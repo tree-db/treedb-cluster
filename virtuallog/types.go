@@ -1,0 +1,99 @@
+// Package virtuallog defines the epoch-fenced VirtualLog and Loglet
+// abstractions together with the Phase 0 single-owner PartitionHost.
+package virtuallog
+
+import (
+	"context"
+	"errors"
+
+	"treedb.dev/replication"
+)
+
+// Tier identifies the durability backend tier of a Loglet epoch.
+type Tier string
+
+const (
+	// TierHotSafekeeper is the primary 3-AZ OLTP tier backed by disaggregated
+	// WAL-only go.etcd.io/raft/v3 Safekeeper nodes.
+	TierHotSafekeeper Tier = "hot-safekeeper"
+
+	// TierColdS3CAS is the serverless / cold-tenant tier backed by conditional
+	// object-store CAS WAL segments and manifests.
+	TierColdS3CAS Tier = "cold-s3cas"
+)
+
+var (
+	// ErrFenced indicates that the caller or Loglet has been fenced out by a
+	// newer epoch or competing owner (for example via CAS ETag conflict).
+	ErrFenced = errors.New("virtuallog: fenced by newer epoch or competing owner")
+
+	// ErrEpochSealed indicates that writes are rejected because the epoch has
+	// been sealed (e.g., during or after an epoch handoff).
+	ErrEpochSealed = errors.New("virtuallog: epoch is sealed")
+
+	// ErrStaleEpoch indicates that an operation targeted an epoch strictly older
+	// than the active epoch.
+	ErrStaleEpoch = errors.New("virtuallog: stale epoch")
+
+	// ErrClosed indicates that the VirtualLog, Loglet, or PartitionHost is closed.
+	ErrClosed = errors.New("virtuallog: closed")
+
+	// ErrNoActiveLoglet indicates that no active Loglet is currently attached.
+	ErrNoActiveLoglet = errors.New("virtuallog: no active loglet")
+
+	// ErrInvalidConfig indicates invalid constructor or configuration arguments.
+	ErrInvalidConfig = errors.New("virtuallog: invalid configuration")
+
+	// ErrInvalidTierTransition indicates an invalid Promote or Demote tier
+	// transition (e.g., calling Promote when already on TierHotSafekeeper).
+	ErrInvalidTierTransition = errors.New("virtuallog: invalid tier transition")
+)
+
+// EpochDescriptor records immutable and lifecycle metadata for a single
+// partition epoch.
+type EpochDescriptor struct {
+	PartitionID  string `json:"partition_id"`
+	Epoch        uint64 `json:"epoch"`
+	Tier         Tier   `json:"tier"`
+	StartIndex   uint64 `json:"start_index"`
+	Sealed       bool   `json:"sealed"`
+	SealedIndex  uint64 `json:"sealed_index"`
+	ManifestETag string `json:"manifest_etag,omitempty"`
+	OwnerID      string `json:"owner_id,omitempty"`
+}
+
+// Record represents a single committed command record stored in a Loglet.
+type Record struct {
+	Watermark      replication.Watermark
+	IdempotencyKey string
+	Payload        []byte
+	RawEnvelope    []byte
+}
+
+// AppendResult summarizes the committed and applied outcome of a Propose call.
+type AppendResult struct {
+	Watermark replication.Watermark
+	Response  []byte
+	Duplicate bool
+}
+
+// Loglet is the narrow, consensus-agnostic durable log interface implemented
+// by both the Hot Safekeeper tier (loglet/safekeeper) and the Cold S3 CAS tier
+// (loglet/s3cas).
+type Loglet interface {
+	Tier() Tier
+	Epoch() uint64
+	Append(ctx context.Context, env replication.CommandEnvelope) (replication.Watermark, error)
+	ReadRange(ctx context.Context, fromIndex uint64, limit int) ([]Record, error)
+	Seal(ctx context.Context) (lastIndex uint64, err error)
+	Watermark(ctx context.Context) (replication.Watermark, error)
+	Close() error
+}
+
+// LogletFactory constructs the Loglet for nextEpoch during an epoch handoff.
+type LogletFactory func(ctx context.Context, nextEpoch uint64) (Loglet, error)
+
+// SnapshotCutFunc drains any remaining committed tail records from sealedLoglet
+// up to sealedWM and exports a CAS-fenced snapshot cut, returning the newly
+// published manifest ETag.
+type SnapshotCutFunc func(ctx context.Context, sealedLoglet Loglet, sealedWM replication.Watermark) (newETag string, err error)

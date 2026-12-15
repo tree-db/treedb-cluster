@@ -1,0 +1,987 @@
+package s3cas
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"treedb.dev/objstore"
+	"treedb.dev/replication"
+
+	"github.com/tree-db/treedb-cluster/virtuallog"
+)
+
+const (
+	defaultMaxWALRecords   = 64
+	defaultMaxWALSegments  = 64
+	defaultMaxWALBytes     = 32 << 20 // 32 MiB
+	defaultMaxBatchRecords = 64
+	defaultMaxBatchBytes   = 4 << 20 // 4 MiB
+	defaultMaxRetries      = 3
+	defaultRetryBackoff    = 5 * time.Millisecond
+)
+
+// WALDepthStats reports current uncompacted WAL depth metrics for the epoch.
+type WALDepthStats struct {
+	Segments         int
+	Records          int
+	Bytes            int64
+	CompactedUpTo    uint64
+	LastIndex        uint64
+	NeedsSnapshotCut bool
+}
+
+// Config configures a serverless S3 CAS Loglet backed by objstore.ConditionalBackend.
+type Config struct {
+	PartitionID string
+	Epoch       uint64
+	OwnerID     string
+	Prefix      string
+	Backend     objstore.Backend
+
+	// ReadOnly opens the Loglet without claiming ownership or writing to
+	// epoch_manifest.json (suitable for cold recovery / inspection).
+	ReadOnly bool
+
+	// Micro-batching knobs (zero background goroutines per partition).
+	BatchWindow     time.Duration
+	MaxBatchRecords int
+	MaxBatchBytes   int
+
+	// Bounded WAL depth watermark thresholds triggering non-blocking snapshot cuts.
+	MaxWALRecords  int
+	MaxWALSegments int
+	MaxWALBytes    int64
+
+	// SnapshotCutTrigger receives the watermark non-blockingly whenever
+	// uncompacted WAL depth reaches MaxWALRecords, MaxWALSegments, or MaxWALBytes.
+	SnapshotCutTrigger chan<- replication.Watermark
+
+	// OnSnapshotCutNeeded is an optional non-blocking callback invoked when
+	// uncompacted WAL depth reaches the configured threshold.
+	OnSnapshotCutNeeded func(wm replication.Watermark)
+
+	// Retry configuration for transient (non-412) object-store errors.
+	MaxRetries   int
+	RetryBackoff time.Duration
+}
+
+type pendingAppend struct {
+	env    replication.CommandEnvelope
+	result chan appendOutcome
+}
+
+type appendOutcome struct {
+	wm  replication.Watermark
+	err error
+}
+
+// Loglet implements virtuallog.Loglet over treedb.dev/objstore ConditionalBackend.
+type Loglet struct {
+	partitionID string
+	epoch       uint64
+	ownerID     string
+	prefix      string
+	manifestKey string
+	readOnly    bool
+
+	backend objstore.Backend
+	cond    objstore.ConditionalBackend
+	gwe     objstore.GetWithETagBackend
+
+	batchWindow     time.Duration
+	maxBatchRecords int
+	maxBatchBytes   int
+	maxWALRecords   int
+	maxWALSegments  int
+	maxWALBytes     int64
+	cutCh           chan<- replication.Watermark
+	onCutNeeded     func(replication.Watermark)
+	maxRetries      int
+	retryBackoff    time.Duration
+
+	// Micro-batch queue + flush serialization (zero background goroutines).
+	queueMu  sync.Mutex
+	pending  []*pendingAppend
+	flushing bool
+
+	// Protected by flushMu for single-writer CAS mutations and stateMu for reads.
+	flushMu sync.Mutex
+
+	stateMu       sync.RWMutex
+	manifest      EpochManifest
+	manifestETag  string
+	compactedUpTo uint64
+	sealed        bool
+	fenced        bool
+	closed        bool
+}
+
+var _ virtuallog.Loglet = (*Loglet)(nil)
+
+// Open constructs and initializes an S3 CAS Loglet for (cfg.PartitionID, cfg.Epoch).
+//
+// When cfg.ReadOnly is false, Open atomically claims or adopts epoch ownership
+// via PutIfAbsent / PutIfMatch on <prefix>/wal/epoch_manifest.json. If a
+// competing owner holds a newer epoch (or wins the CAS race), Open fails closed
+// with virtuallog.ErrFenced (wrapping objstore.ErrPreconditionFailed on HTTP 412).
+func Open(ctx context.Context, cfg Config) (*Loglet, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(cfg.PartitionID) == "" {
+		return nil, fmt.Errorf("%w: partition_id is empty", virtuallog.ErrInvalidConfig)
+	}
+	if cfg.Epoch == 0 {
+		return nil, fmt.Errorf("%w: epoch must be >= 1", virtuallog.ErrInvalidConfig)
+	}
+	if !cfg.ReadOnly && strings.TrimSpace(cfg.OwnerID) == "" {
+		return nil, fmt.Errorf("%w: owner_id is empty", virtuallog.ErrInvalidConfig)
+	}
+	if cfg.Backend == nil {
+		return nil, fmt.Errorf("%w: objstore backend is nil", virtuallog.ErrInvalidConfig)
+	}
+
+	cond, ok := cfg.Backend.(objstore.ConditionalBackend)
+	if !ok {
+		return nil, fmt.Errorf("%w: backend must implement objstore.ConditionalBackend: %w", virtuallog.ErrInvalidConfig, errors.ErrUnsupported)
+	}
+	gwe, ok := cfg.Backend.(objstore.GetWithETagBackend)
+	if !ok {
+		return nil, fmt.Errorf("%w: backend must implement objstore.GetWithETagBackend: %w", virtuallog.ErrInvalidConfig, errors.ErrUnsupported)
+	}
+
+	maxBatchRecs := cfg.MaxBatchRecords
+	if maxBatchRecs <= 0 {
+		maxBatchRecs = defaultMaxBatchRecords
+	}
+	maxBatchBytes := cfg.MaxBatchBytes
+	if maxBatchBytes <= 0 {
+		maxBatchBytes = defaultMaxBatchBytes
+	}
+	maxWALRecs := cfg.MaxWALRecords
+	if maxWALRecs <= 0 {
+		maxWALRecs = defaultMaxWALRecords
+	}
+	maxWALSegs := cfg.MaxWALSegments
+	if maxWALSegs <= 0 {
+		maxWALSegs = defaultMaxWALSegments
+	}
+	maxWALBytes := cfg.MaxWALBytes
+	if maxWALBytes <= 0 {
+		maxWALBytes = defaultMaxWALBytes
+	}
+	maxRetries := cfg.MaxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
+	} else if maxRetries == 0 {
+		maxRetries = defaultMaxRetries
+	}
+	retryBackoff := cfg.RetryBackoff
+	if retryBackoff <= 0 {
+		retryBackoff = defaultRetryBackoff
+	}
+
+	l := &Loglet{
+		partitionID:     cfg.PartitionID,
+		epoch:           cfg.Epoch,
+		ownerID:         cfg.OwnerID,
+		prefix:          cfg.Prefix,
+		manifestKey:     EpochManifestKey(cfg.Prefix),
+		readOnly:        cfg.ReadOnly,
+		backend:         cfg.Backend,
+		cond:            cond,
+		gwe:             gwe,
+		batchWindow:     cfg.BatchWindow,
+		maxBatchRecords: maxBatchRecs,
+		maxBatchBytes:   maxBatchBytes,
+		maxWALRecords:   maxWALRecs,
+		maxWALSegments:  maxWALSegs,
+		maxWALBytes:     maxWALBytes,
+		cutCh:           cfg.SnapshotCutTrigger,
+		onCutNeeded:     cfg.OnSnapshotCutNeeded,
+		maxRetries:      maxRetries,
+		retryBackoff:    retryBackoff,
+	}
+
+	if err := l.claimOrLoadManifest(ctx); err != nil {
+		return nil, err
+	}
+	return l, nil
+}
+
+func (l *Loglet) claimOrLoadManifest(ctx context.Context) error {
+	raw, etag, err := l.getManifestWithRetry(ctx)
+	if errors.Is(err, objstore.ErrNotFound) {
+		if l.readOnly {
+			l.manifest = EpochManifest{
+				Version:     1,
+				PartitionID: l.partitionID,
+				Epoch:       l.epoch,
+				OwnerID:     l.ownerID,
+			}
+			return nil
+		}
+		initial := EpochManifest{
+			Version:     1,
+			PartitionID: l.partitionID,
+			Epoch:       l.epoch,
+			OwnerID:     l.ownerID,
+			LastIndex:   0,
+		}
+		enc, merr := json.Marshal(initial)
+		if merr != nil {
+			return merr
+		}
+		newETag, perr := l.putIfAbsentWithRetry(ctx, l.manifestKey, enc, "application/json")
+		if perr != nil {
+			if errors.Is(perr, objstore.ErrPreconditionFailed) {
+				return fmt.Errorf("%w: %w", virtuallog.ErrFenced, perr)
+			}
+			return perr
+		}
+		l.manifest = initial
+		l.manifestETag = newETag
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	var existing EpochManifest
+	if err := json.Unmarshal(raw, &existing); err != nil {
+		return fmt.Errorf("s3cas: decode epoch manifest: %w", err)
+	}
+	if existing.PartitionID != "" && existing.PartitionID != l.partitionID {
+		return fmt.Errorf("%w: manifest partition %q != configured %q", virtuallog.ErrInvalidConfig, existing.PartitionID, l.partitionID)
+	}
+
+	if l.readOnly {
+		if existing.Epoch > l.epoch {
+			return fmt.Errorf("%w: manifest epoch %d > requested epoch %d", virtuallog.ErrStaleEpoch, existing.Epoch, l.epoch)
+		}
+		l.manifest = existing
+		l.manifestETag = etag
+		l.sealed = existing.Sealed
+		return nil
+	}
+
+	switch {
+	case existing.Epoch > l.epoch:
+		return fmt.Errorf("%w: manifest epoch %d > requested epoch %d", virtuallog.ErrStaleEpoch, existing.Epoch, l.epoch)
+	case existing.Epoch == l.epoch:
+		if existing.Sealed {
+			l.manifest = existing
+			l.manifestETag = etag
+			l.sealed = true
+			return nil
+		}
+		if existing.OwnerID != l.ownerID {
+			return fmt.Errorf("%w: epoch %d already owned by %q (caller %q)", virtuallog.ErrFenced, l.epoch, existing.OwnerID, l.ownerID)
+		}
+		l.manifest = existing
+		l.manifestETag = etag
+		return nil
+	default:
+		// existing.Epoch < l.epoch: claim the new epoch via CAS PutIfMatch so
+		// any stale owner holding the previous ETag is immediately fenced.
+		next := EpochManifest{
+			Version:     1,
+			PartitionID: l.partitionID,
+			Epoch:       l.epoch,
+			OwnerID:     l.ownerID,
+			Sealed:      false,
+			LastIndex:   0,
+		}
+		enc, merr := json.Marshal(next)
+		if merr != nil {
+			return merr
+		}
+		newETag, perr := l.putIfMatchManifestWithRetry(ctx, enc, etag, func(cur EpochManifest) bool {
+			return cur.Epoch == l.epoch && cur.OwnerID == l.ownerID && !cur.Sealed && cur.LastIndex == 0
+		})
+		if perr != nil {
+			return perr
+		}
+		l.manifest = next
+		l.manifestETag = newETag
+		return nil
+	}
+}
+
+// Tier returns virtuallog.TierColdS3CAS.
+func (l *Loglet) Tier() virtuallog.Tier {
+	return virtuallog.TierColdS3CAS
+}
+
+// Epoch returns the monotonic epoch owned by this Loglet.
+func (l *Loglet) Epoch() uint64 {
+	return l.epoch
+}
+
+// ManifestETag returns the currently tracked CAS ETag of epoch_manifest.json.
+func (l *Loglet) ManifestETag() string {
+	l.stateMu.RLock()
+	defer l.stateMu.RUnlock()
+	return l.manifestETag
+}
+
+// WALDepth returns current uncompacted WAL depth statistics.
+func (l *Loglet) WALDepth() WALDepthStats {
+	l.stateMu.RLock()
+	defer l.stateMu.RUnlock()
+	return l.walDepthLocked()
+}
+
+// NotifySnapshotCut advances the compacted index watermark so WALDepth
+// reflects only segments strictly above upToIndex.
+func (l *Loglet) NotifySnapshotCut(upToIndex uint64) {
+	l.stateMu.Lock()
+	if upToIndex > l.compactedUpTo {
+		l.compactedUpTo = upToIndex
+	}
+	l.stateMu.Unlock()
+}
+
+func (l *Loglet) walDepthLocked() WALDepthStats {
+	var segs, recs int
+	var bytesCount int64
+	for _, seg := range l.manifest.Segments {
+		if seg.LastIndex <= l.compactedUpTo {
+			continue
+		}
+		segs++
+		recs += seg.RecordCount
+		bytesCount += seg.SizeBytes
+	}
+	needsCut := segs >= l.maxWALSegments || recs >= l.maxWALRecords || bytesCount >= l.maxWALBytes
+	return WALDepthStats{
+		Segments:         segs,
+		Records:          recs,
+		Bytes:            bytesCount,
+		CompactedUpTo:    l.compactedUpTo,
+		LastIndex:        l.manifest.LastIndex,
+		NeedsSnapshotCut: needsCut,
+	}
+}
+
+// Append durably commits env as part of a micro-batched immutable WAL segment
+// (PutIfAbsent) and CAS-fenced epoch manifest update (PutIfMatch).
+func (l *Loglet) Append(ctx context.Context, env replication.CommandEnvelope) (replication.Watermark, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return replication.Watermark{}, err
+	}
+
+	if err := l.validateAppendEnvelope(&env); err != nil {
+		return replication.Watermark{}, err
+	}
+
+	item := &pendingAppend{
+		env:    env,
+		result: make(chan appendOutcome, 1),
+	}
+
+	l.queueMu.Lock()
+	l.pending = append(l.pending, item)
+	isLeader := !l.flushing
+	if isLeader {
+		l.flushing = true
+	}
+	l.queueMu.Unlock()
+
+	if isLeader {
+		l.runMicroBatchFlush(ctx)
+	}
+
+	select {
+	case out := <-item.result:
+		return out.wm, out.err
+	case <-ctx.Done():
+		return replication.Watermark{}, ctx.Err()
+	}
+}
+
+// AppendBatch atomically commits a slice of envelopes into one immutable WAL
+// segment object via PutIfAbsent + PutIfMatch.
+func (l *Loglet) AppendBatch(ctx context.Context, envs []replication.CommandEnvelope) ([]replication.Watermark, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(envs) == 0 {
+		return nil, nil
+	}
+	items := make([]*pendingAppend, len(envs))
+	for i := range envs {
+		env := envs[i]
+		if err := l.validateAppendEnvelope(&env); err != nil {
+			return nil, err
+		}
+		items[i] = &pendingAppend{
+			env:    env,
+			result: make(chan appendOutcome, 1),
+		}
+	}
+	l.commitBatch(ctx, items)
+	wms := make([]replication.Watermark, len(items))
+	for i, it := range items {
+		out := <-it.result
+		if out.err != nil {
+			return nil, out.err
+		}
+		wms[i] = out.wm
+	}
+	return wms, nil
+}
+
+func (l *Loglet) validateAppendEnvelope(env *replication.CommandEnvelope) error {
+	// Check sealed BEFORE closed so stale writers after handoff deterministically
+	// observe ErrEpochSealed.
+	l.stateMu.RLock()
+	sealed := l.sealed
+	fenced := l.fenced
+	closed := l.closed
+	l.stateMu.RUnlock()
+
+	if sealed {
+		return virtuallog.ErrEpochSealed
+	}
+	if fenced {
+		return fmt.Errorf("%w: %w", virtuallog.ErrFenced, objstore.ErrPreconditionFailed)
+	}
+	if closed {
+		return virtuallog.ErrClosed
+	}
+	if l.readOnly {
+		return fmt.Errorf("%w: loglet is read-only", virtuallog.ErrFenced)
+	}
+	if env.Watermark.PartitionID == "" {
+		env.Watermark.PartitionID = l.partitionID
+	} else if env.Watermark.PartitionID != l.partitionID {
+		return fmt.Errorf("%w: partition %q != %q", virtuallog.ErrInvalidConfig, env.Watermark.PartitionID, l.partitionID)
+	}
+	if env.Watermark.Epoch == 0 {
+		env.Watermark.Epoch = l.epoch
+	} else if env.Watermark.Epoch < l.epoch {
+		return fmt.Errorf("%w: envelope epoch %d < loglet epoch %d", virtuallog.ErrStaleEpoch, env.Watermark.Epoch, l.epoch)
+	} else if env.Watermark.Epoch > l.epoch {
+		return fmt.Errorf("%w: envelope epoch %d > loglet epoch %d", virtuallog.ErrFenced, env.Watermark.Epoch, l.epoch)
+	}
+	env.Version = replication.EnvelopeVersionV1
+	if env.Payload != nil {
+		cp := make([]byte, len(env.Payload))
+		copy(cp, env.Payload)
+		env.Payload = cp
+	}
+	return nil
+}
+
+func (l *Loglet) runMicroBatchFlush(ctx context.Context) {
+	for {
+		if l.batchWindow > 0 {
+			l.queueMu.Lock()
+			needWait := len(l.pending) < l.maxBatchRecords
+			l.queueMu.Unlock()
+			if needWait {
+				timer := time.NewTimer(l.batchWindow)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+				}
+			}
+		}
+
+		l.queueMu.Lock()
+		if len(l.pending) == 0 {
+			l.flushing = false
+			l.queueMu.Unlock()
+			return
+		}
+		batch := l.takeBatchLocked()
+		l.queueMu.Unlock()
+
+		// Use a background context if the leader caller's ctx was cancelled while
+		// other callers remain in the batch, unless all callers share ctx.
+		flushCtx := ctx
+		if flushCtx.Err() != nil && len(batch) > 1 {
+			flushCtx = context.Background()
+		}
+		l.commitBatch(flushCtx, batch)
+	}
+}
+
+func (l *Loglet) takeBatchLocked() []*pendingAppend {
+	n := 0
+	totalBytes := 0
+	for n < len(l.pending) && n < l.maxBatchRecords {
+		sz := len(l.pending[n].env.Payload) + len(l.pending[n].env.IdempotencyKey) + 64
+		if n > 0 && totalBytes+sz > l.maxBatchBytes {
+			break
+		}
+		totalBytes += sz
+		n++
+	}
+	batch := make([]*pendingAppend, n)
+	copy(batch, l.pending[:n])
+	remaining := copy(l.pending, l.pending[n:])
+	clear(l.pending[remaining:])
+	l.pending = l.pending[:remaining]
+	return batch
+}
+
+func (l *Loglet) commitBatch(ctx context.Context, batch []*pendingAppend) {
+	failAll := func(err error) {
+		for _, it := range batch {
+			it.result <- appendOutcome{err: err}
+		}
+	}
+
+	l.flushMu.Lock()
+	defer l.flushMu.Unlock()
+
+	l.stateMu.RLock()
+	if l.sealed {
+		l.stateMu.RUnlock()
+		failAll(virtuallog.ErrEpochSealed)
+		return
+	}
+	if l.fenced {
+		l.stateMu.RUnlock()
+		failAll(fmt.Errorf("%w: %w", virtuallog.ErrFenced, objstore.ErrPreconditionFailed))
+		return
+	}
+	if l.closed {
+		l.stateMu.RUnlock()
+		failAll(virtuallog.ErrClosed)
+		return
+	}
+	curManifest := cloneManifest(l.manifest)
+	curETag := l.manifestETag
+	l.stateMu.RUnlock()
+
+	firstIdx := curManifest.LastIndex + 1
+	lastIdx := firstIdx + uint64(len(batch)) - 1
+	envelopes := make([]replication.CommandEnvelope, len(batch))
+	for i, it := range batch {
+		env := it.env
+		env.Version = replication.EnvelopeVersionV1
+		env.Watermark = replication.Watermark{
+			PartitionID: l.partitionID,
+			Epoch:       l.epoch,
+			Term:        0,
+			Index:       firstIdx + uint64(i),
+		}
+		envelopes[i] = env
+	}
+
+	segBytes, _, err := encodeSegment(envelopes)
+	if err != nil {
+		failAll(err)
+		return
+	}
+
+	segKey := SegmentKey(l.prefix, l.epoch, firstIdx, lastIdx)
+	if _, err := l.putIfAbsentWithRetry(ctx, segKey, segBytes, "application/octet-stream"); err != nil {
+		if errors.Is(err, objstore.ErrPreconditionFailed) {
+			l.stateMu.Lock()
+			l.fenced = true
+			l.stateMu.Unlock()
+			failAll(fmt.Errorf("%w: %w", virtuallog.ErrFenced, err))
+			return
+		}
+		failAll(err)
+		return
+	}
+
+	desc := SegmentDescriptor{
+		Epoch:       l.epoch,
+		FirstIndex:  firstIdx,
+		LastIndex:   lastIdx,
+		Key:         segKey,
+		SizeBytes:   int64(len(segBytes)),
+		RecordCount: len(envelopes),
+	}
+	nextManifest := curManifest
+	nextManifest.LastIndex = lastIdx
+	nextManifest.Segments = append(nextManifest.Segments, desc)
+
+	encManifest, err := json.Marshal(nextManifest)
+	if err != nil {
+		failAll(err)
+		return
+	}
+
+	newETag, err := l.putIfMatchManifestWithRetry(ctx, encManifest, curETag, func(cur EpochManifest) bool {
+		if cur.Epoch != l.epoch || cur.OwnerID != l.ownerID || cur.LastIndex < lastIdx {
+			return false
+		}
+		for _, s := range cur.Segments {
+			if s.Key == segKey && s.FirstIndex == firstIdx && s.LastIndex == lastIdx {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		if errors.Is(err, virtuallog.ErrFenced) || errors.Is(err, objstore.ErrPreconditionFailed) {
+			l.stateMu.Lock()
+			l.fenced = true
+			l.stateMu.Unlock()
+		}
+		failAll(err)
+		return
+	}
+
+	l.stateMu.Lock()
+	l.manifest = nextManifest
+	l.manifestETag = newETag
+	depth := l.walDepthLocked()
+	l.stateMu.Unlock()
+
+	if depth.NeedsSnapshotCut {
+		lastWM := envelopes[len(envelopes)-1].Watermark
+		if l.cutCh != nil {
+			select {
+			case l.cutCh <- lastWM:
+			default:
+			}
+		}
+		if l.onCutNeeded != nil {
+			l.onCutNeeded(lastWM)
+		}
+	}
+
+	for i, it := range batch {
+		it.result <- appendOutcome{wm: envelopes[i].Watermark}
+	}
+}
+
+// Seal marks epoch_manifest.json as sealed via CAS PutIfMatch and rejects all
+// subsequent appends to this epoch.
+func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	l.flushMu.Lock()
+	defer l.flushMu.Unlock()
+
+	l.stateMu.RLock()
+	if l.sealed {
+		idx := l.manifest.LastIndex
+		l.stateMu.RUnlock()
+		return idx, nil
+	}
+	if l.fenced {
+		l.stateMu.RUnlock()
+		return 0, fmt.Errorf("%w: %w", virtuallog.ErrFenced, objstore.ErrPreconditionFailed)
+	}
+	if l.closed {
+		l.stateMu.RUnlock()
+		return 0, virtuallog.ErrClosed
+	}
+	curManifest := cloneManifest(l.manifest)
+	curETag := l.manifestETag
+	l.stateMu.RUnlock()
+
+	if l.readOnly {
+		return 0, fmt.Errorf("%w: cannot seal read-only loglet", virtuallog.ErrFenced)
+	}
+
+	nextManifest := curManifest
+	nextManifest.Sealed = true
+	nextManifest.SealedIndex = nextManifest.LastIndex
+
+	enc, err := json.Marshal(nextManifest)
+	if err != nil {
+		return 0, err
+	}
+
+	newETag, err := l.putIfMatchManifestWithRetry(ctx, enc, curETag, func(cur EpochManifest) bool {
+		return cur.Epoch == l.epoch && cur.OwnerID == l.ownerID && cur.Sealed && cur.SealedIndex == nextManifest.SealedIndex
+	})
+	if err != nil {
+		if errors.Is(err, virtuallog.ErrFenced) || errors.Is(err, objstore.ErrPreconditionFailed) {
+			l.stateMu.Lock()
+			l.fenced = true
+			l.stateMu.Unlock()
+		}
+		return 0, err
+	}
+
+	l.stateMu.Lock()
+	l.manifest = nextManifest
+	l.manifestETag = newETag
+	l.sealed = true
+	l.stateMu.Unlock()
+	return nextManifest.LastIndex, nil
+}
+
+// ReadRange performs cold-safe reads directly from epoch_manifest.json and the
+// ordered immutable WAL segments stored under <prefix>/wal/e<epoch>/...
+func (l *Loglet) ReadRange(ctx context.Context, fromIndex uint64, limit int) ([]virtuallog.Record, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	l.stateMu.RLock()
+	closed := l.closed
+	l.stateMu.RUnlock()
+	if closed {
+		return nil, virtuallog.ErrClosed
+	}
+
+	rawManifest, _, err := l.getManifestWithRetry(ctx)
+	if errors.Is(err, objstore.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var manifest EpochManifest
+	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
+		return nil, fmt.Errorf("s3cas: decode epoch manifest: %w", err)
+	}
+	if manifest.Epoch != l.epoch {
+		// Manifest has moved to a newer epoch; return any local records known for
+		// our epoch or empty if none.
+		l.stateMu.RLock()
+		manifest = cloneManifest(l.manifest)
+		l.stateMu.RUnlock()
+	}
+
+	segs := make([]SegmentDescriptor, 0, len(manifest.Segments))
+	for _, s := range manifest.Segments {
+		if s.Epoch != l.epoch {
+			continue
+		}
+		if s.LastIndex < fromIndex {
+			continue
+		}
+		segs = append(segs, s)
+	}
+	sort.Slice(segs, func(i, j int) bool {
+		return segs[i].FirstIndex < segs[j].FirstIndex
+	})
+
+	var out []virtuallog.Record
+	for _, seg := range segs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		rawSeg, err := l.getObjectWithRetry(ctx, seg.Key)
+		if err != nil {
+			return nil, fmt.Errorf("s3cas: read segment %q: %w", seg.Key, err)
+		}
+		recs, err := decodeSegment(rawSeg)
+		if err != nil {
+			return nil, fmt.Errorf("s3cas: decode segment %q: %w", seg.Key, err)
+		}
+		for _, rec := range recs {
+			if rec.Watermark.Index < fromIndex {
+				continue
+			}
+			out = append(out, rec)
+			if limit > 0 && len(out) >= limit {
+				return out, nil
+			}
+		}
+	}
+	return out, nil
+}
+
+// Watermark returns the latest committed watermark for this s3cas epoch.
+func (l *Loglet) Watermark(ctx context.Context) (replication.Watermark, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return replication.Watermark{}, err
+	}
+
+	l.stateMu.RLock()
+	closed := l.closed
+	localIdx := l.manifest.LastIndex
+	l.stateMu.RUnlock()
+	if closed {
+		return replication.Watermark{}, virtuallog.ErrClosed
+	}
+
+	rawManifest, _, err := l.getManifestWithRetry(ctx)
+	if err == nil {
+		var m EpochManifest
+		if json.Unmarshal(rawManifest, &m) == nil && m.Epoch == l.epoch {
+			localIdx = m.LastIndex
+		}
+	} else if !errors.Is(err, objstore.ErrNotFound) {
+		return replication.Watermark{}, err
+	}
+
+	return replication.Watermark{
+		PartitionID: l.partitionID,
+		Epoch:       l.epoch,
+		Term:        0,
+		Index:       localIdx,
+	}, nil
+}
+
+// Close marks the s3cas Loglet closed.
+func (l *Loglet) Close() error {
+	l.stateMu.Lock()
+	l.closed = true
+	l.stateMu.Unlock()
+	return nil
+}
+
+func (l *Loglet) getManifestWithRetry(ctx context.Context) ([]byte, string, error) {
+	var lastErr error
+	for attempt := 0; attempt <= l.maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+		raw, etag, err := l.gwe.GetWithETag(ctx, l.manifestKey)
+		if err == nil || errors.Is(err, objstore.ErrNotFound) {
+			return raw, etag, err
+		}
+		lastErr = err
+		if attempt < l.maxRetries {
+			if err := sleepCtx(ctx, l.retryBackoff); err != nil {
+				return nil, "", err
+			}
+		}
+	}
+	return nil, "", lastErr
+}
+
+func (l *Loglet) getObjectWithRetry(ctx context.Context, key string) ([]byte, error) {
+	var lastErr error
+	for attempt := 0; attempt <= l.maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		raw, err := l.backend.Get(ctx, key)
+		if err == nil || errors.Is(err, objstore.ErrNotFound) {
+			return raw, err
+		}
+		lastErr = err
+		if attempt < l.maxRetries {
+			if err := sleepCtx(ctx, l.retryBackoff); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return nil, lastErr
+}
+
+func (l *Loglet) putIfAbsentWithRetry(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	var lastErr error
+	for attempt := 0; attempt <= l.maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		etag, err := l.cond.PutIfAbsent(ctx, key, data, contentType)
+		if err == nil {
+			return etag, nil
+		}
+		if errors.Is(err, objstore.ErrPreconditionFailed) {
+			// On a retry attempt after an earlier ambiguous transient failure,
+			// verify whether our exact immutable payload already landed.
+			if attempt > 0 {
+				existing, existingETag, gerr := l.gwe.GetWithETag(ctx, key)
+				if gerr == nil && bytes.Equal(existing, data) {
+					return existingETag, nil
+				}
+			}
+			return "", err
+		}
+		lastErr = err
+		if attempt < l.maxRetries {
+			if err := sleepCtx(ctx, l.retryBackoff); err != nil {
+				return "", err
+			}
+		}
+	}
+	return "", lastErr
+}
+
+func (l *Loglet) putIfMatchManifestWithRetry(
+	ctx context.Context,
+	data []byte,
+	expectedETag string,
+	alreadyCommitted func(EpochManifest) bool,
+) (string, error) {
+	var lastErr error
+	for attempt := 0; attempt <= l.maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		newETag, err := l.cond.PutIfMatch(ctx, l.manifestKey, data, "application/json", expectedETag)
+		if err == nil {
+			return newETag, nil
+		}
+		if errors.Is(err, objstore.ErrPreconditionFailed) {
+			if attempt > 0 && alreadyCommitted != nil {
+				raw, curETag, gerr := l.gwe.GetWithETag(ctx, l.manifestKey)
+				if gerr == nil {
+					var cur EpochManifest
+					if json.Unmarshal(raw, &cur) == nil && alreadyCommitted(cur) {
+						return curETag, nil
+					}
+				}
+			}
+			return "", fmt.Errorf("%w: %w", virtuallog.ErrFenced, err)
+		}
+		lastErr = err
+		if attempt < l.maxRetries {
+			if err := sleepCtx(ctx, l.retryBackoff); err != nil {
+				return "", err
+			}
+		}
+	}
+	return "", lastErr
+}
+
+func cloneManifest(m EpochManifest) EpochManifest {
+	out := m
+	if len(m.Segments) > 0 {
+		out.Segments = make([]SegmentDescriptor, len(m.Segments))
+		copy(out.Segments, m.Segments)
+	}
+	return out
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
