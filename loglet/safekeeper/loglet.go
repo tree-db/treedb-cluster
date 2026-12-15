@@ -103,6 +103,19 @@ type wmReply struct {
 	commitIndex      uint64
 	sealed           bool
 	sealBarrierIndex uint64
+	err              error
+}
+
+type deferredNotification struct {
+	propID uint64
+	out    propOutcome
+}
+
+type applySummary struct {
+	notifications    []deferredNotification
+	sealed           bool
+	sealBarrierIndex uint64
+	sealedCmdIndex   uint64
 }
 
 type skCmdKind uint8
@@ -175,11 +188,13 @@ type skNode struct {
 	mu      sync.Mutex
 	stopped bool
 	workers []*skWorker
+	doneCh  chan struct{}
 
-	isLeader    atomic.Bool
-	leadID      atomic.Uint64
-	quiescent   atomic.Bool
-	commitIndex atomic.Uint64
+	isLeader     atomic.Bool
+	leadID       atomic.Uint64
+	quiescent    atomic.Bool
+	commitIndex  atomic.Uint64
+	appliedIndex atomic.Uint64
 }
 
 // Loglet implements virtuallog.Loglet over a disaggregated WAL-only
@@ -207,6 +222,7 @@ type Loglet struct {
 	sealBarrierIndex uint64
 	sealedCmdIndex   uint64
 	closed           bool
+	closedCh         chan struct{}
 
 	waitersMu  sync.Mutex
 	waiters    map[uint64]*propWaiter
@@ -291,6 +307,7 @@ func NewClusterLoglet(cfg Config) (*Loglet, error) {
 		nodes:            make(map[uint64]*skNode, len(cleanIDs)),
 		wals:             make(map[uint64]WALStore, len(cleanIDs)),
 		waiters:          make(map[uint64]*propWaiter),
+		closedCh:         make(chan struct{}),
 	}
 
 	for _, id := range cleanIDs {
@@ -365,7 +382,7 @@ func (l *Loglet) LeaderID() uint64 {
 	return 0
 }
 
-// WaitLeader blocks until a quorum leader is elected or ctx expires.
+// WaitLeader blocks until a quorum leader is elected, the Loglet closes, or ctx expires.
 func (l *Loglet) WaitLeader(ctx context.Context) (uint64, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -373,11 +390,18 @@ func (l *Loglet) WaitLeader(ctx context.Context) (uint64, error) {
 	ticker := time.NewTicker(l.tickInterval)
 	defer ticker.Stop()
 	for {
+		select {
+		case <-l.closedCh:
+			return 0, virtuallog.ErrClosed
+		default:
+		}
 		if id := l.LeaderID(); id != 0 {
 			return id, nil
 		}
 		l.WakeAll()
 		select {
+		case <-l.closedCh:
+			return 0, virtuallog.ErrClosed
 		case <-ctx.Done():
 			return 0, ctx.Err()
 		case <-ticker.C:
@@ -556,6 +580,8 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 		select {
 		case out := <-waiter.ch:
 			return out.wm, out.err
+		case <-l.closedCh:
+			return replication.Watermark{}, virtuallog.ErrClosed
 		case <-ctx.Done():
 			return replication.Watermark{}, ctx.Err()
 		case <-retryTimer.C:
@@ -623,6 +649,13 @@ func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
 			l.sealedCmdIndex = out.wm.Index
 			l.stateMu.Unlock()
 			return out.wm.Index, nil
+		case <-l.closedCh:
+			l.stateMu.Lock()
+			if !l.sealed {
+				l.sealing = false
+			}
+			l.stateMu.Unlock()
+			return 0, virtuallog.ErrClosed
 		case <-ctx.Done():
 			l.stateMu.Lock()
 			if !l.sealed {
@@ -672,6 +705,8 @@ func (l *Loglet) ReadRange(ctx context.Context, fromIndex uint64, limit int) ([]
 	select {
 	case rep := <-replyCh:
 		return rep.records, rep.err
+	case <-node.doneCh:
+		return nil, virtuallog.ErrClosed
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -708,6 +743,9 @@ func (l *Loglet) Watermark(ctx context.Context) (replication.Watermark, error) {
 	}
 	select {
 	case rep := <-replyCh:
+		if rep.err != nil {
+			return replication.Watermark{}, rep.err
+		}
 		wm := rep.wm
 		if wm.PartitionID == "" {
 			wm.PartitionID = l.partitionID
@@ -716,6 +754,8 @@ func (l *Loglet) Watermark(ctx context.Context) (replication.Watermark, error) {
 			wm.Epoch = l.epoch
 		}
 		return wm, nil
+	case <-node.doneCh:
+		return replication.Watermark{}, virtuallog.ErrClosed
 	case <-ctx.Done():
 		return replication.Watermark{}, ctx.Err()
 	}
@@ -729,6 +769,7 @@ func (l *Loglet) Close() error {
 		return nil
 	}
 	l.closed = true
+	close(l.closedCh)
 	l.stateMu.Unlock()
 
 	l.nodesMu.Lock()
@@ -741,9 +782,14 @@ func (l *Loglet) Close() error {
 	}
 	l.nodesMu.Unlock()
 
+	// Signal stop on ALL nodes first (preventing sequential shutdown blocking),
+	// then wait for all worker pools to drain and exit.
 	for _, n := range nodes {
 		l.transport.Unregister(n.id)
-		n.stop()
+		n.signalStop()
+	}
+	for _, n := range nodes {
+		n.waitStop()
 	}
 
 	l.waitersMu.Lock()
@@ -765,23 +811,57 @@ func (l *Loglet) Close() error {
 
 func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode, error) {
 	if sealed {
-		// Once sealed, pick the live node with the highest commitIndex.
-		l.nodesMu.RLock()
-		var best *skNode
-		for _, id := range l.nodeIDs {
-			n := l.nodes[id]
-			if n == nil {
-				continue
+		// Once sealed, NEVER return a lagging node whose commit/applied index
+		// is below sealBarrierIndex; wait until a caught-up live node exists or
+		// ctx expires.
+		ticker := time.NewTicker(l.tickInterval)
+		defer ticker.Stop()
+		for {
+			l.stateMu.RLock()
+			closed := l.closed
+			barrierIdx := l.sealBarrierIndex
+			l.stateMu.RUnlock()
+			if closed {
+				return nil, virtuallog.ErrClosed
 			}
-			if best == nil || n.commitIndex.Load() > best.commitIndex.Load() {
-				best = n
+
+			l.nodesMu.RLock()
+			liveCount := 0
+			var best *skNode
+			var bestCommit uint64
+			for _, id := range l.nodeIDs {
+				n := l.nodes[id]
+				if n == nil {
+					continue
+				}
+				liveCount++
+				ci := n.commitIndex.Load()
+				ai := n.appliedIndex.Load()
+				if ci < barrierIdx || ai < barrierIdx {
+					continue
+				}
+				if best == nil || ci > bestCommit {
+					best = n
+					bestCommit = ci
+				}
+			}
+			l.nodesMu.RUnlock()
+
+			if best != nil {
+				return best, nil
+			}
+			if liveCount == 0 {
+				return nil, virtuallog.ErrClosed
+			}
+			l.WakeAll()
+			select {
+			case <-l.closedCh:
+				return nil, virtuallog.ErrClosed
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-ticker.C:
 			}
 		}
-		l.nodesMu.RUnlock()
-		if best == nil {
-			return nil, virtuallog.ErrClosed
-		}
-		return best, nil
 	}
 
 	retryInterval := l.tickInterval * 4
@@ -814,6 +894,11 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 			if rep.err == nil {
 				return node, nil
 			}
+		case <-l.closedCh:
+			timer.Stop()
+			return nil, virtuallog.ErrClosed
+		case <-node.doneCh:
+			timer.Stop()
 		case <-ctx.Done():
 			timer.Stop()
 			return nil, ctx.Err()
@@ -858,6 +943,8 @@ func (l *Loglet) submitProposalToNode(ctx context.Context, node *skNode, rawFram
 	select {
 	case err := <-errCh:
 		return err
+	case <-node.doneCh:
+		return virtuallog.ErrClosed
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -966,7 +1053,17 @@ func (l *Loglet) startNodeLocked(nodeID uint64, wal WALStore) (*skNode, error) {
 	// on restart so ReadRange/Watermark reflect durable state immediately.
 	if g.commitIndex > g.appliedIndex {
 		if ents, err := storage.Entries(g.appliedIndex+1, g.commitIndex+1, 64<<20); err == nil {
-			l.applyCommittedEntries(g, ents, false)
+			summary := l.applyCommittedEntries(g, ents, false)
+			if summary.sealed {
+				l.stateMu.Lock()
+				if !l.sealed {
+					l.sealed = true
+					l.sealing = false
+					l.sealBarrierIndex = summary.sealBarrierIndex
+					l.sealedCmdIndex = summary.sealedCmdIndex
+				}
+				l.stateMu.Unlock()
+			}
 		}
 	}
 
@@ -975,8 +1072,10 @@ func (l *Loglet) startNodeLocked(nodeID uint64, wal WALStore) (*skNode, error) {
 		id:      nodeID,
 		wal:     wal,
 		workers: make([]*skWorker, l.workerCount),
+		doneCh:  make(chan struct{}),
 	}
 	node.commitIndex.Store(g.commitIndex)
+	node.appliedIndex.Store(g.appliedIndex)
 
 	targetShard := shardForKey(l.groupKey, l.workerCount)
 	for i := 0; i < l.workerCount; i++ {
@@ -995,8 +1094,10 @@ func (l *Loglet) startNodeLocked(nodeID uint64, wal WALStore) (*skNode, error) {
 		go w.run()
 	}
 
+	// Non-blocking transport delivery prevents AB-BA deadlocks if two nodes'
+	// worker inboxes fill simultaneously; Raft retransmits dropped messages.
 	l.transport.Register(nodeID, func(ctx context.Context, msg *raftpb.Message) error {
-		node.enqueue(skCmd{
+		node.tryEnqueue(skCmd{
 			kind:     skCmdStep,
 			groupKey: l.groupKey,
 			msg:      msg,
@@ -1013,6 +1114,38 @@ func shardForKey(key string, shards int) int {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(key))
 	return int(h.Sum32() % uint32(shards))
+}
+
+func failCmdClosed(cmd skCmd) {
+	if cmd.propErrCh != nil {
+		cmd.propErrCh <- virtuallog.ErrClosed
+	}
+	if cmd.readIdxCh != nil {
+		cmd.readIdxCh <- readIndexReply{err: virtuallog.ErrClosed}
+	}
+	if cmd.rangeCh != nil {
+		cmd.rangeCh <- readRangeReply{err: virtuallog.ErrClosed}
+	}
+	if cmd.wmCh != nil {
+		cmd.wmCh <- wmReply{err: virtuallog.ErrClosed}
+	}
+}
+
+func (n *skNode) tryEnqueue(cmd skCmd) bool {
+	n.mu.Lock()
+	if n.stopped {
+		n.mu.Unlock()
+		return false
+	}
+	w := n.workers[shardForKey(cmd.groupKey, len(n.workers))]
+	n.mu.Unlock()
+
+	select {
+	case w.inbox <- cmd:
+		return true
+	default:
+		return false
+	}
 }
 
 func (n *skNode) enqueue(cmd skCmd) bool {
@@ -1033,11 +1166,11 @@ func (n *skNode) enqueue(cmd skCmd) bool {
 	}
 }
 
-func (n *skNode) stop() {
+func (n *skNode) signalStop() []*skWorker {
 	n.mu.Lock()
 	if n.stopped {
 		n.mu.Unlock()
-		return
+		return nil
 	}
 	n.stopped = true
 	workers := n.workers
@@ -1046,12 +1179,39 @@ func (n *skNode) stop() {
 	for _, w := range workers {
 		close(w.stopCh)
 	}
+	return workers
+}
+
+func (n *skNode) waitStop() {
+	n.mu.Lock()
+	workers := n.workers
+	n.mu.Unlock()
+
 	for _, w := range workers {
 		<-w.doneCh
+		for {
+			select {
+			case cmd := <-w.inbox:
+				failCmdClosed(cmd)
+			default:
+				goto nextWorker
+			}
+		}
+	nextWorker:
 	}
 	n.isLeader.Store(false)
 	n.leadID.Store(0)
 	n.quiescent.Store(false)
+	select {
+	case <-n.doneCh:
+	default:
+		close(n.doneCh)
+	}
+}
+
+func (n *skNode) stop() {
+	n.signalStop()
+	n.waitStop()
 }
 
 func (w *skWorker) run() {
@@ -1075,7 +1235,14 @@ func (w *skWorker) run() {
 					delete(g.pendingReads, id)
 				}
 			}
-			return
+			for {
+				select {
+				case cmd := <-w.inbox:
+					failCmdClosed(cmd)
+				default:
+					return
+				}
+			}
 		case cmd := <-w.inbox:
 			w.handleCmd(cmd, dirty)
 			// Drain additional queued commands before flushing Ready batches.
@@ -1152,7 +1319,7 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		case skCmdReadRange:
 			cmd.rangeCh <- readRangeReply{err: virtuallog.ErrNoActiveLoglet}
 		case skCmdWatermark:
-			cmd.wmCh <- wmReply{}
+			cmd.wmCh <- wmReply{err: virtuallog.ErrNoActiveLoglet}
 		}
 		return
 	}
@@ -1269,8 +1436,9 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			_ = w.node.loglet.transport.Send(context.Background(), m)
 		}
 
+		var summary applySummary
 		if len(rd.CommittedEntries) > 0 {
-			w.node.loglet.applyCommittedEntries(g, rd.CommittedEntries, true)
+			summary = w.node.loglet.applyCommittedEntries(g, rd.CommittedEntries, true)
 		}
 
 		for _, rs := range rd.ReadStates {
@@ -1291,6 +1459,25 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 
 		g.rn.Advance(rd)
 		w.updateStatus(g)
+
+		// Publish sealed state and notify proposal/seal waiters ONLY AFTER
+		// g.appliedIndex, g.commitIndex, g.rn.Advance(rd), and w.updateStatus(g)
+		// are visible so immediate sealed ReadRange/Watermark calls never observe
+		// a stale commitIndex/appliedIndex.
+		if summary.sealed {
+			w.node.loglet.stateMu.Lock()
+			if !w.node.loglet.sealed {
+				w.node.loglet.sealed = true
+				w.node.loglet.sealing = false
+				w.node.loglet.sealBarrierIndex = summary.sealBarrierIndex
+				w.node.loglet.sealedCmdIndex = summary.sealedCmdIndex
+			}
+			w.node.loglet.stateMu.Unlock()
+		}
+		for _, n := range summary.notifications {
+			w.node.loglet.notifyWaiter(n.propID, n.out)
+		}
+
 		if !w.node.isLeader.Load() && len(g.pendingReads) > 0 {
 			for id, pr := range g.pendingReads {
 				pr.ch <- readIndexReply{err: errors.New("safekeeper: leadership lost during read index")}
@@ -1305,9 +1492,11 @@ func (w *skWorker) updateStatus(g *skGroup) {
 	w.node.isLeader.Store(st.RaftState == raft.StateLeader)
 	w.node.leadID.Store(st.Lead)
 	w.node.commitIndex.Store(g.commitIndex)
+	w.node.appliedIndex.Store(g.appliedIndex)
 }
 
-func (l *Loglet) applyCommittedEntries(g *skGroup, entries []*raftpb.Entry, notify bool) {
+func (l *Loglet) applyCommittedEntries(g *skGroup, entries []*raftpb.Entry, notify bool) applySummary {
+	var summary applySummary
 	for _, e := range entries {
 		idx := e.GetIndex()
 		if idx <= g.appliedIndex {
@@ -1348,27 +1537,33 @@ func (l *Loglet) applyCommittedEntries(g *skGroup, entries []*raftpb.Entry, noti
 					g.sealed = true
 					g.sealBarrierIndex = idx
 				}
-				l.stateMu.Lock()
-				if !l.sealed {
-					l.sealed = true
-					l.sealing = false
-					l.sealBarrierIndex = g.sealBarrierIndex
-					l.sealedCmdIndex = g.lastCmdWM.Index
+				if !summary.sealed {
+					summary.sealed = true
+					summary.sealBarrierIndex = g.sealBarrierIndex
+					summary.sealedCmdIndex = g.lastCmdWM.Index
 				}
-				l.stateMu.Unlock()
 				if notify {
-					l.notifyWaiter(frame.propID, propOutcome{wm: g.lastCmdWM})
+					summary.notifications = append(summary.notifications, deferredNotification{
+						propID: frame.propID,
+						out:    propOutcome{wm: g.lastCmdWM},
+					})
 				}
 			case frameKindCommand:
 				if g.sealed && idx > g.sealBarrierIndex {
 					if notify {
-						l.notifyWaiter(frame.propID, propOutcome{err: virtuallog.ErrEpochSealed})
+						summary.notifications = append(summary.notifications, deferredNotification{
+							propID: frame.propID,
+							out:    propOutcome{err: virtuallog.ErrEpochSealed},
+						})
 					}
 					break
 				}
 				if frame.env.Watermark.PartitionID != l.partitionID || frame.env.Watermark.Epoch != l.epoch {
 					if notify {
-						l.notifyWaiter(frame.propID, propOutcome{err: virtuallog.ErrFenced})
+						summary.notifications = append(summary.notifications, deferredNotification{
+							propID: frame.propID,
+							out:    propOutcome{err: virtuallog.ErrFenced},
+						})
 					}
 					break
 				}
@@ -1384,7 +1579,10 @@ func (l *Loglet) applyCommittedEntries(g *skGroup, entries []*raftpb.Entry, noti
 				}
 				g.lastCmdWM = wm
 				if notify {
-					l.notifyWaiter(frame.propID, propOutcome{wm: wm})
+					summary.notifications = append(summary.notifications, deferredNotification{
+						propID: frame.propID,
+						out:    propOutcome{wm: wm},
+					})
 				}
 			}
 		}
@@ -1393,6 +1591,7 @@ func (l *Loglet) applyCommittedEntries(g *skGroup, entries []*raftpb.Entry, noti
 			g.commitIndex = idx
 		}
 	}
+	return summary
 }
 
 func (l *Loglet) readCommittedRecords(g *skGroup, fromIndex uint64, limit int) ([]virtuallog.Record, error) {
@@ -1428,6 +1627,10 @@ func (l *Loglet) readCommittedRecords(g *skGroup, fromIndex uint64, limit int) (
 		frame, err := decodeFrame(e.GetData())
 		if err != nil || frame.kind != frameKindCommand {
 			continue
+		}
+		if frame.env.Watermark.PartitionID != l.partitionID || frame.env.Watermark.Epoch != l.epoch {
+			return nil, fmt.Errorf("%w: committed entry at index %d has (%q, epoch %d), want (%q, epoch %d)",
+				virtuallog.ErrFenced, idx, frame.env.Watermark.PartitionID, frame.env.Watermark.Epoch, l.partitionID, l.epoch)
 		}
 		if _, dup := seenProps[frame.propID]; dup {
 			continue

@@ -3,9 +3,12 @@ package virtuallog_test
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"sync"
 	"testing"
 
+	treedb "treedb.dev"
+	"treedb.dev/objstore"
 	"treedb.dev/replication"
 
 	"github.com/tree-db/treedb-cluster/virtuallog"
@@ -184,5 +187,64 @@ func TestVirtualLogEpochFencingAndTierTransitions(t *testing.T) {
 	hist := vl.Coordinator().History()
 	if len(hist) != 2 || !hist[0].Sealed || !hist[1].Sealed || hist[0].Epoch != 1 || hist[1].Epoch != 2 {
 		t.Fatalf("unexpected epoch history: %+v", hist)
+	}
+}
+
+func TestPartitionHost_MissingSnapshotObjectFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	backend := objstore.NewMemoryBackend()
+	const prefix = "cluster/corrupt-snap"
+
+	l1 := newStubLoglet(virtuallog.TierColdS3CAS, "p-corrupt", 1)
+	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: "p-corrupt",
+		OwnerID:     "owner-1",
+		DBDir:       filepath.Join(t.TempDir(), "src"),
+		Backend:     backend,
+		Prefix:      prefix,
+		Loglet:      l1,
+		ApplyFunc: func(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
+			return []byte("ok"), batch.Set([]byte("k1"), env.Payload)
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost initial: %v", err)
+	}
+	if _, err := host.Propose(ctx, "cmd-1", []byte("important-data"), nil); err != nil {
+		t.Fatalf("Propose: %v", err)
+	}
+	manifest, _, err := host.CheckpointCut(ctx)
+	if err != nil {
+		t.Fatalf("CheckpointCut: %v", err)
+	}
+	if err := host.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Delete the snapshot's metadata archive while keeping <prefix>/manifest.json
+	// intact. OpenPartitionHost MUST fail closed rather than silently mounting
+	// as an empty partition and losing committed data!
+	metaKey := prefix + "/" + manifest.MetaFile
+	if err := backend.Delete(ctx, metaKey); err != nil {
+		t.Fatalf("Delete(%q): %v", metaKey, err)
+	}
+
+	l2 := newStubLoglet(virtuallog.TierColdS3CAS, "p-corrupt", 2)
+	_, mountErr := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: "p-corrupt",
+		OwnerID:     "owner-2",
+		DBDir:       filepath.Join(t.TempDir(), "dst"),
+		Backend:     backend,
+		Prefix:      prefix,
+		Loglet:      l2,
+		ApplyFunc: func(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
+			return []byte("ok"), batch.Set([]byte("k1"), env.Payload)
+		},
+	})
+	if mountErr == nil {
+		t.Fatalf("expected OpenPartitionHost to fail closed when manifest exists but snapshot object is missing")
+	}
+	if !errors.Is(mountErr, objstore.ErrNotFound) {
+		t.Fatalf("expected error wrapping objstore.ErrNotFound, got: %v", mountErr)
 	}
 }

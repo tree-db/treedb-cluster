@@ -76,9 +76,19 @@ func EpochManifestKey(prefix string) string {
 }
 
 // SegmentKey returns the canonical GC-safe object key for an immutable WAL
-// segment: <prefix>/wal/e<epoch:020d>/i<firstIdx:020d>-<lastIdx:020d>.wal.
-func SegmentKey(prefix string, epoch, firstIdx, lastIdx uint64) string {
-	rel := fmt.Sprintf("%s/e%020d/i%020d-%020d.wal", walSubdirName, epoch, firstIdx, lastIdx)
+// segment under <prefix>/wal/...:
+//   - nonce == 0: <prefix>/wal/e<epoch:020d>/i<firstIdx:020d>-<lastIdx:020d>.wal
+//   - nonce != 0: <prefix>/wal/e<epoch:020d>/i<firstIdx:020d>-<lastIdx:020d>-<nonce:016x>.wal
+//
+// Including a unique per-attempt nonce prevents an orphaned segment object
+// left behind by a failed PutIfMatch from self-fencing a healthy owner on retry.
+func SegmentKey(prefix string, epoch, firstIdx, lastIdx, nonce uint64) string {
+	var rel string
+	if nonce == 0 {
+		rel = fmt.Sprintf("%s/e%020d/i%020d-%020d.wal", walSubdirName, epoch, firstIdx, lastIdx)
+	} else {
+		rel = fmt.Sprintf("%s/e%020d/i%020d-%020d-%016x.wal", walSubdirName, epoch, firstIdx, lastIdx, nonce)
+	}
 	return joinPrefix(prefix, rel)
 }
 

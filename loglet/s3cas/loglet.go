@@ -3,12 +3,15 @@ package s3cas
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"treedb.dev/objstore"
@@ -73,6 +76,7 @@ type Config struct {
 }
 
 type pendingAppend struct {
+	ctx    context.Context
 	env    replication.CommandEnvelope
 	result chan appendOutcome
 }
@@ -112,7 +116,8 @@ type Loglet struct {
 	flushing bool
 
 	// Protected by flushMu for single-writer CAS mutations and stateMu for reads.
-	flushMu sync.Mutex
+	flushMu  sync.Mutex
+	nonceSeq atomic.Uint64
 
 	stateMu       sync.RWMutex
 	manifest      EpochManifest
@@ -212,6 +217,7 @@ func Open(ctx context.Context, cfg Config) (*Loglet, error) {
 		maxRetries:      maxRetries,
 		retryBackoff:    retryBackoff,
 	}
+	l.nonceSeq.Store(initRandomNonce())
 
 	if err := l.claimOrLoadManifest(ctx); err != nil {
 		return nil, err
@@ -306,9 +312,7 @@ func (l *Loglet) claimOrLoadManifest(ctx context.Context) error {
 		if merr != nil {
 			return merr
 		}
-		newETag, perr := l.putIfMatchManifestWithRetry(ctx, enc, etag, func(cur EpochManifest) bool {
-			return cur.Epoch == l.epoch && cur.OwnerID == l.ownerID && !cur.Sealed && cur.LastIndex == 0
-		})
+		newETag, perr := l.putIfMatchManifestWithRetry(ctx, enc, etag)
 		if perr != nil {
 			return perr
 		}
@@ -389,6 +393,7 @@ func (l *Loglet) Append(ctx context.Context, env replication.CommandEnvelope) (r
 	}
 
 	item := &pendingAppend{
+		ctx:    ctx,
 		env:    env,
 		result: make(chan appendOutcome, 1),
 	}
@@ -402,7 +407,7 @@ func (l *Loglet) Append(ctx context.Context, env replication.CommandEnvelope) (r
 	l.queueMu.Unlock()
 
 	if isLeader {
-		l.runMicroBatchFlush(ctx)
+		l.runMicroBatchFlush()
 	}
 
 	select {
@@ -432,6 +437,7 @@ func (l *Loglet) AppendBatch(ctx context.Context, envs []replication.CommandEnve
 			return nil, err
 		}
 		items[i] = &pendingAppend{
+			ctx:    ctx,
 			env:    env,
 			result: make(chan appendOutcome, 1),
 		}
@@ -490,18 +496,26 @@ func (l *Loglet) validateAppendEnvelope(env *replication.CommandEnvelope) error 
 	return nil
 }
 
-func (l *Loglet) runMicroBatchFlush(ctx context.Context) {
+func (l *Loglet) runMicroBatchFlush() {
 	for {
 		if l.batchWindow > 0 {
 			l.queueMu.Lock()
-			needWait := len(l.pending) < l.maxBatchRecords
+			needWait := len(l.pending) > 0 && len(l.pending) < l.maxBatchRecords
+			var waitCtx context.Context
+			if needWait && len(l.pending) == 1 {
+				waitCtx = l.pending[0].ctx
+			}
 			l.queueMu.Unlock()
 			if needWait {
 				timer := time.NewTimer(l.batchWindow)
-				select {
-				case <-timer.C:
-				case <-ctx.Done():
-					timer.Stop()
+				if waitCtx != nil {
+					select {
+					case <-timer.C:
+					case <-waitCtx.Done():
+						timer.Stop()
+					}
+				} else {
+					<-timer.C
 				}
 			}
 		}
@@ -515,13 +529,25 @@ func (l *Loglet) runMicroBatchFlush(ctx context.Context) {
 		batch := l.takeBatchLocked()
 		l.queueMu.Unlock()
 
-		// Use a background context if the leader caller's ctx was cancelled while
-		// other callers remain in the batch, unless all callers share ctx.
-		flushCtx := ctx
-		if flushCtx.Err() != nil && len(batch) > 1 {
-			flushCtx = context.Background()
+		// Derive flushCtx strictly from the batch's own active callers so a
+		// cancelled batch leader can never fail a healthy peer's append.
+		active := make([]*pendingAppend, 0, len(batch))
+		for _, it := range batch {
+			if it.ctx != nil && it.ctx.Err() != nil {
+				it.result <- appendOutcome{err: it.ctx.Err()}
+				continue
+			}
+			active = append(active, it)
 		}
-		l.commitBatch(flushCtx, batch)
+		if len(active) == 0 {
+			continue
+		}
+
+		flushCtx := context.Background()
+		if len(active) == 1 && active[0].ctx != nil {
+			flushCtx = active[0].ctx
+		}
+		l.commitBatch(flushCtx, active)
 	}
 }
 
@@ -595,7 +621,8 @@ func (l *Loglet) commitBatch(ctx context.Context, batch []*pendingAppend) {
 		return
 	}
 
-	segKey := SegmentKey(l.prefix, l.epoch, firstIdx, lastIdx)
+	nonce := l.nextNonce()
+	segKey := SegmentKey(l.prefix, l.epoch, firstIdx, lastIdx, nonce)
 	if _, err := l.putIfAbsentWithRetry(ctx, segKey, segBytes, "application/octet-stream"); err != nil {
 		if errors.Is(err, objstore.ErrPreconditionFailed) {
 			l.stateMu.Lock()
@@ -626,25 +653,56 @@ func (l *Loglet) commitBatch(ctx context.Context, batch []*pendingAppend) {
 		return
 	}
 
-	newETag, err := l.putIfMatchManifestWithRetry(ctx, encManifest, curETag, func(cur EpochManifest) bool {
-		if cur.Epoch != l.epoch || cur.OwnerID != l.ownerID || cur.LastIndex < lastIdx {
-			return false
-		}
-		for _, s := range cur.Segments {
-			if s.Key == segKey && s.FirstIndex == firstIdx && s.LastIndex == lastIdx {
-				return true
-			}
-		}
-		return false
-	})
+	newETag, err := l.putIfMatchManifestWithRetry(ctx, encManifest, curETag)
 	if err != nil {
-		if errors.Is(err, virtuallog.ErrFenced) || errors.Is(err, objstore.ErrPreconditionFailed) {
+		switch {
+		case errors.Is(err, virtuallog.ErrEpochSealed):
+			l.stateMu.Lock()
+			l.sealed = true
+			l.stateMu.Unlock()
+			failAll(err)
+			return
+		case errors.Is(err, virtuallog.ErrFenced) || errors.Is(err, objstore.ErrPreconditionFailed):
 			l.stateMu.Lock()
 			l.fenced = true
 			l.stateMu.Unlock()
+			failAll(err)
+			return
+		default:
+			// Ambiguous transient failure after PutIfMatch retries exhausted:
+			// reconcile epoch_manifest.json before failing. If our exact bytes
+			// landed on the final attempt, adopt the committed ETag; if a newer
+			// epoch/owner or seal took over, fail closed; otherwise leave the
+			// owner unfenced so a subsequent Append can retry with a fresh nonce.
+			if raw, curRemoteETag, gerr := l.gwe.GetWithETag(ctx, l.manifestKey); gerr == nil {
+				if bytes.Equal(raw, encManifest) {
+					newETag = curRemoteETag
+					err = nil
+					break
+				}
+				var remote EpochManifest
+				if json.Unmarshal(raw, &remote) == nil {
+					if remote.Epoch != l.epoch || remote.OwnerID != l.ownerID {
+						l.stateMu.Lock()
+						l.fenced = true
+						l.stateMu.Unlock()
+						failAll(fmt.Errorf("%w: %w", virtuallog.ErrFenced, err))
+						return
+					}
+					if remote.Sealed {
+						l.stateMu.Lock()
+						l.sealed = true
+						l.stateMu.Unlock()
+						failAll(fmt.Errorf("%w: %w", virtuallog.ErrEpochSealed, err))
+						return
+					}
+				}
+			}
+			if err != nil {
+				failAll(err)
+				return
+			}
 		}
-		failAll(err)
-		return
 	}
 
 	l.stateMu.Lock()
@@ -715,11 +773,13 @@ func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
 		return 0, err
 	}
 
-	newETag, err := l.putIfMatchManifestWithRetry(ctx, enc, curETag, func(cur EpochManifest) bool {
-		return cur.Epoch == l.epoch && cur.OwnerID == l.ownerID && cur.Sealed && cur.SealedIndex == nextManifest.SealedIndex
-	})
+	newETag, err := l.putIfMatchManifestWithRetry(ctx, enc, curETag)
 	if err != nil {
-		if errors.Is(err, virtuallog.ErrFenced) || errors.Is(err, objstore.ErrPreconditionFailed) {
+		if errors.Is(err, virtuallog.ErrEpochSealed) {
+			l.stateMu.Lock()
+			l.sealed = true
+			l.stateMu.Unlock()
+		} else if errors.Is(err, virtuallog.ErrFenced) || errors.Is(err, objstore.ErrPreconditionFailed) {
 			l.stateMu.Lock()
 			l.fenced = true
 			l.stateMu.Unlock()
@@ -930,7 +990,6 @@ func (l *Loglet) putIfMatchManifestWithRetry(
 	ctx context.Context,
 	data []byte,
 	expectedETag string,
-	alreadyCommitted func(EpochManifest) bool,
 ) (string, error) {
 	var lastErr error
 	for attempt := 0; attempt <= l.maxRetries; attempt++ {
@@ -942,12 +1001,18 @@ func (l *Loglet) putIfMatchManifestWithRetry(
 			return newETag, nil
 		}
 		if errors.Is(err, objstore.ErrPreconditionFailed) {
-			if attempt > 0 && alreadyCommitted != nil {
+			if attempt > 0 {
 				raw, curETag, gerr := l.gwe.GetWithETag(ctx, l.manifestKey)
 				if gerr == nil {
-					var cur EpochManifest
-					if json.Unmarshal(raw, &cur) == nil && alreadyCommitted(cur) {
+					// Adopt curETag ONLY on exact byte equality with data so a
+					// subsequent write or Seal can never be silently overwritten
+					// by stale local l.manifest state.
+					if bytes.Equal(raw, data) {
 						return curETag, nil
+					}
+					var cur EpochManifest
+					if json.Unmarshal(raw, &cur) == nil && cur.Epoch == l.epoch && cur.Sealed {
+						return "", fmt.Errorf("%w: %w", virtuallog.ErrEpochSealed, err)
 					}
 				}
 			}
@@ -961,6 +1026,24 @@ func (l *Loglet) putIfMatchManifestWithRetry(
 		}
 	}
 	return "", lastErr
+}
+
+func initRandomNonce() uint64 {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		if v := binary.BigEndian.Uint64(buf[:]); v != 0 {
+			return v
+		}
+	}
+	return uint64(time.Now().UnixNano()) | 1
+}
+
+func (l *Loglet) nextNonce() uint64 {
+	v := l.nonceSeq.Add(1)
+	if v == 0 {
+		v = l.nonceSeq.Add(1)
+	}
+	return v
 }
 
 func cloneManifest(m EpochManifest) EpochManifest {

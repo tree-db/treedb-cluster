@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -114,6 +115,17 @@ func OpenPartitionHost(ctx context.Context, cfg PartitionHostConfig) (*Partition
 		}
 		expectedETag = etag
 	case errors.Is(installErr, objstore.ErrNotFound):
+		// Verify that <prefix>/manifest.json itself is absent before treating
+		// the partition as empty; if manifest.json exists (or Stat fails with
+		// another error), installErr was caused by a missing metadata/segment
+		// object and we MUST fail closed.
+		manifestKey := joinObjstoreKey(cfg.Prefix, objstore.DefaultManifestFileName)
+		if _, statErr := cfg.Backend.Stat(ctx, manifestKey); !errors.Is(statErr, objstore.ErrNotFound) {
+			if statErr == nil {
+				return nil, fmt.Errorf("virtuallog: install snapshot cut failed with missing snapshot object while manifest %q exists: %w", manifestKey, installErr)
+			}
+			return nil, fmt.Errorf("virtuallog: install snapshot cut (%w); stat manifest %q: %w", installErr, manifestKey, statErr)
+		}
 		// Empty-partition initial mount: start at zero Watermark with empty
 		// ExpectedETag so the first ExportSnapshotCut fences creation via
 		// If-None-Match: *.
@@ -499,6 +511,18 @@ func (h *PartitionHost) Close() error {
 		}
 	}
 	return firstErr
+}
+
+func joinObjstoreKey(prefix, name string) string {
+	p := strings.Trim(strings.ReplaceAll(strings.TrimSpace(prefix), "\\", "/"), "/")
+	n := strings.Trim(strings.ReplaceAll(strings.TrimSpace(name), "\\", "/"), "/")
+	if p == "" {
+		return n
+	}
+	if n == "" {
+		return p
+	}
+	return path.Join(p, n)
 }
 
 // CloseLocalOnly closes the local *treedb.DB WITHOUT closing the underlying
