@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"go.etcd.io/raft/v3"
@@ -11,6 +12,16 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"treedb.dev/replication"
+)
+
+var (
+	// ErrCorruptWAL indicates that a persisted WAL segment contains corrupt or
+	// non-trailing truncated framing data.
+	ErrCorruptWAL = errors.New("safekeeper: corrupt WAL")
+
+	// ErrCompacted indicates that requested Raft log entries have already been
+	// compacted away by a snapshot.
+	ErrCompacted = errors.New("safekeeper: log entries compacted")
 )
 
 const (
@@ -36,6 +47,14 @@ type WALStore interface {
 	Close() error
 }
 
+// CompactableWALStore is an optional extension implemented by WALStore backends
+// that reclaim persisted entries at or below a snapshotted index. Callers MUST
+// persist a raftpb.Snapshot at or beyond upToIndex before calling Compact.
+type CompactableWALStore interface {
+	WALStore
+	Compact(upToIndex uint64) error
+}
+
 // MemoryWALStore is an in-memory durable WALStore that survives node crashes
 // and restarts while cloning protobuf state defensively.
 type MemoryWALStore struct {
@@ -46,7 +65,10 @@ type MemoryWALStore struct {
 	maxIndex uint64
 }
 
-var _ WALStore = (*MemoryWALStore)(nil)
+var (
+	_ WALStore            = (*MemoryWALStore)(nil)
+	_ CompactableWALStore = (*MemoryWALStore)(nil)
+)
 
 // NewMemoryWALStore constructs an empty MemoryWALStore.
 func NewMemoryWALStore() *MemoryWALStore {
@@ -133,18 +155,14 @@ func (s *MemoryWALStore) Load() (WALState, error) {
 	}
 
 	if len(s.entries) > 0 {
-		var minIdx uint64
+		indices := make([]uint64, 0, len(s.entries))
 		for idx := range s.entries {
-			if minIdx == 0 || idx < minIdx {
-				minIdx = idx
-			}
+			indices = append(indices, idx)
 		}
-		st.Entries = make([]*raftpb.Entry, 0, len(s.entries))
-		for idx := minIdx; idx <= s.maxIndex; idx++ {
-			raw, ok := s.entries[idx]
-			if !ok {
-				continue
-			}
+		slices.Sort(indices)
+		st.Entries = make([]*raftpb.Entry, 0, len(indices))
+		for _, idx := range indices {
+			raw := s.entries[idx]
 			e := &raftpb.Entry{}
 			if err := proto.Unmarshal(raw, e); err != nil {
 				return WALState{}, fmt.Errorf("safekeeper wal: unmarshal entry %d: %w", idx, err)
@@ -153,6 +171,29 @@ func (s *MemoryWALStore) Load() (WALState, error) {
 		}
 	}
 	return st, nil
+}
+
+// Compact removes persisted entries with index <= upToIndex while preserving
+// the latest HardState and Snapshot.
+func (s *MemoryWALStore) Compact(upToIndex uint64) error {
+	if upToIndex == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var newMax uint64
+	for idx := range s.entries {
+		if idx <= upToIndex {
+			delete(s.entries, idx)
+			continue
+		}
+		if idx > newMax {
+			newMax = idx
+		}
+	}
+	s.maxIndex = newMax
+	return nil
 }
 
 // Close is a no-op for MemoryWALStore so crashed nodes can restart from it.

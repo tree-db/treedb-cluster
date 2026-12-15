@@ -289,3 +289,290 @@ func TestSafekeeper_CloseAndKillNodeDrainInboxWithoutHang(t *testing.T) {
 		t.Fatalf("concurrent callers hung after Close() (undrained worker inbox)")
 	}
 }
+
+func TestSafekeeper_MultiProcessLocalNodeID_FollowerAppendAndReadIndex(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Invalid LocalNodeID not present in NodeIDs must fail fast.
+	if _, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID: "sk-bad-local",
+		Epoch:       1,
+		NodeIDs:     []uint64{1, 2, 3},
+		LocalNodeID: 99,
+	}); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for invalid LocalNodeID, got %v", err)
+	}
+
+	sharedTransport := safekeeper.NewMemoryTransport(1234)
+	instances := make(map[uint64]*safekeeper.Loglet, 3)
+	for _, id := range []uint64{1, 2, 3} {
+		sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID:   "sk-multiproc",
+			Epoch:         1,
+			NodeIDs:       []uint64{1, 2, 3},
+			LocalNodeID:   id,
+			TickInterval:  10 * time.Millisecond,
+			ElectionTick:  8,
+			HeartbeatTick: 1,
+			Transport:     sharedTransport,
+		})
+		if err != nil {
+			t.Fatalf("NewClusterLoglet(local=%d): %v", id, err)
+		}
+		instances[id] = sk
+		defer func(inst *safekeeper.Loglet) { _ = inst.Close() }(sk)
+
+		live := sk.LiveNodeIDs()
+		if len(live) != 1 || live[0] != id {
+			t.Fatalf("instance %d LiveNodeIDs = %v, want [%d]", id, live, id)
+		}
+		all := sk.NodeIDs()
+		if len(all) != 3 {
+			t.Fatalf("instance %d NodeIDs = %v, want 3 peers", id, all)
+		}
+	}
+
+	// All 3 separate instances must converge on the same leader ID, including
+	// remote leader visibility on follower instances.
+	leaderID, err := instances[1].WaitLeader(ctx)
+	if err != nil {
+		t.Fatalf("WaitLeader(1): %v", err)
+	}
+	for _, id := range []uint64{2, 3} {
+		seenLead, err := instances[id].WaitLeader(ctx)
+		if err != nil {
+			t.Fatalf("WaitLeader(%d): %v", id, err)
+		}
+		if seenLead != leaderID {
+			t.Fatalf("instance %d saw leader %d, want %d", id, seenLead, leaderID)
+		}
+		if got := instances[id].LeaderID(); got != leaderID {
+			t.Fatalf("instance %d LeaderID() = %d, want %d", id, got, leaderID)
+		}
+	}
+
+	// Identify the two follower instances.
+	var followers []uint64
+	for _, id := range []uint64{1, 2, 3} {
+		if id != leaderID {
+			followers = append(followers, id)
+		}
+	}
+	if len(followers) != 2 {
+		t.Fatalf("expected 2 followers, got %v", followers)
+	}
+
+	// Append via leader, then append via follower (proposal forwarding).
+	wm1, err := instances[leaderID].Append(ctx, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: "sk-multiproc", Epoch: 1},
+		IdempotencyKey: "from-leader",
+		Payload:        []byte("payload-leader"),
+	})
+	if err != nil {
+		t.Fatalf("leader Append: %v", err)
+	}
+
+	wm2, err := instances[followers[0]].Append(ctx, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: "sk-multiproc", Epoch: 1},
+		IdempotencyKey: "from-follower-0",
+		Payload:        []byte("payload-follower-0"),
+	})
+	if err != nil {
+		t.Fatalf("follower %d Append: %v", followers[0], err)
+	}
+	if wm2.Index <= wm1.Index {
+		t.Fatalf("expected follower Append index > leader Append index (%d <= %d)", wm2.Index, wm1.Index)
+	}
+
+	// Linearizable follower ReadIndex: Watermark and ReadRange on BOTH followers
+	// (including follower[1] which did not originate either write) must see both records.
+	for _, fid := range followers {
+		gotWM, err := instances[fid].Watermark(ctx)
+		if err != nil {
+			t.Fatalf("follower %d Watermark: %v", fid, err)
+		}
+		if gotWM != wm2 {
+			t.Fatalf("follower %d Watermark = %+v, want %+v", fid, gotWM, wm2)
+		}
+
+		recs, err := instances[fid].ReadRange(ctx, 1, 0)
+		if err != nil {
+			t.Fatalf("follower %d ReadRange: %v", fid, err)
+		}
+		if len(recs) != 2 {
+			t.Fatalf("follower %d ReadRange len = %d, want 2", fid, len(recs))
+		}
+		if recs[0].Watermark != wm1 || string(recs[0].Payload) != "payload-leader" {
+			t.Fatalf("follower %d rec[0] = %+v, want wm1", fid, recs[0])
+		}
+		if recs[1].Watermark != wm2 || string(recs[1].Payload) != "payload-follower-0" {
+			t.Fatalf("follower %d rec[1] = %+v, want wm2", fid, recs[1])
+		}
+	}
+
+	// Clean Close on all 3 instances without hanging.
+	for _, id := range []uint64{1, 2, 3} {
+		if err := instances[id].Close(); err != nil {
+			t.Fatalf("Close(%d): %v", id, err)
+		}
+	}
+}
+
+func TestSafekeeper_BootUniquePropIDAcrossRestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Share durable MemoryWALStores across two consecutive ClusterLoglet boots.
+	wals := map[uint64]*safekeeper.MemoryWALStore{
+		1: safekeeper.NewMemoryWALStore(),
+		2: safekeeper.NewMemoryWALStore(),
+		3: safekeeper.NewMemoryWALStore(),
+	}
+	factory := func(id uint64) safekeeper.WALStore { return wals[id] }
+
+	sk1, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:   "sk-prop-boot",
+		Epoch:         1,
+		NodeIDs:       []uint64{1, 2, 3},
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     safekeeper.NewMemoryTransport(11),
+		WALFactory:    factory,
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet boot 1: %v", err)
+	}
+	if _, err := sk1.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader boot 1: %v", err)
+	}
+
+	wm1, err := sk1.Append(ctx, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: "sk-prop-boot", Epoch: 1},
+		IdempotencyKey: "boot1-k1",
+		Payload:        []byte("boot1-v1"),
+	})
+	if err != nil {
+		t.Fatalf("boot 1 Append: %v", err)
+	}
+	if err := sk1.Close(); err != nil {
+		t.Fatalf("Close boot 1: %v", err)
+	}
+
+	// Boot 2 starts a brand new Loglet over the same WALs. If propID started at 1
+	// again, seenProps would drop boot 2's first proposal silently!
+	sk2, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:   "sk-prop-boot",
+		Epoch:         1,
+		NodeIDs:       []uint64{1, 2, 3},
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     safekeeper.NewMemoryTransport(22),
+		WALFactory:    factory,
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet boot 2: %v", err)
+	}
+	defer func() { _ = sk2.Close() }()
+	if _, err := sk2.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader boot 2: %v", err)
+	}
+
+	wm2, err := sk2.Append(ctx, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: "sk-prop-boot", Epoch: 1},
+		IdempotencyKey: "boot2-k1",
+		Payload:        []byte("boot2-v1"),
+	})
+	if err != nil {
+		t.Fatalf("boot 2 Append (possible propID collision): %v", err)
+	}
+	if wm2.Index <= wm1.Index {
+		t.Fatalf("expected boot 2 watermark index > boot 1 (%d <= %d)", wm2.Index, wm1.Index)
+	}
+
+	recs, err := sk2.ReadRange(ctx, 1, 0)
+	if err != nil {
+		t.Fatalf("ReadRange after boot 2: %v", err)
+	}
+	if len(recs) != 2 || string(recs[0].Payload) != "boot1-v1" || string(recs[1].Payload) != "boot2-v1" {
+		t.Fatalf("unexpected records across boot 1 + boot 2: %+v", recs)
+	}
+}
+
+func TestSafekeeper_CompactBefore_ValidationAndErrCompacted(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:   "sk-compact-unit",
+		Epoch:         1,
+		NodeIDs:       []uint64{1, 2, 3},
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     safekeeper.NewMemoryTransport(555),
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet: %v", err)
+	}
+	defer func() { _ = sk.Close() }()
+
+	if _, err := sk.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+
+	// CompactBefore(0) must be rejected with ErrInvalidConfig.
+	if err := sk.CompactBefore(ctx, 0); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for CompactBefore(0), got %v", err)
+	}
+
+	var wms []replication.Watermark
+	for i := 1; i <= 6; i++ {
+		wm, err := sk.Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: "sk-compact-unit", Epoch: 1},
+			IdempotencyKey: fmt.Sprintf("c-%d", i),
+			Payload:        []byte(fmt.Sprintf("val-%d", i)),
+		})
+		if err != nil {
+			t.Fatalf("Append %d: %v", i, err)
+		}
+		wms = append(wms, wm)
+	}
+
+	// CompactBefore beyond appliedIndex must be rejected cleanly.
+	if err := sk.CompactBefore(ctx, wms[len(wms)-1].Index+100); err == nil {
+		t.Fatalf("expected error for CompactBefore beyond appliedIndex, got nil")
+	}
+
+	// Compact through record 3.
+	compactIdx := wms[2].Index
+	compactWhenCaughtUp(t, ctx, sk, compactIdx)
+	// Repeated CompactBefore at <= compactIdx is idempotent.
+	if err := sk.CompactBefore(ctx, compactIdx); err != nil {
+		t.Fatalf("idempotent CompactBefore(%d): %v", compactIdx, err)
+	}
+
+	// ReadRange requesting any index <= compactIdx must return ErrCompacted.
+	if _, err := sk.ReadRange(ctx, 1, 0); !errors.Is(err, safekeeper.ErrCompacted) {
+		t.Fatalf("expected ErrCompacted for ReadRange(1), got %v", err)
+	}
+	if _, err := sk.ReadRange(ctx, compactIdx, 0); !errors.Is(err, safekeeper.ErrCompacted) {
+		t.Fatalf("expected ErrCompacted for ReadRange(%d), got %v", compactIdx, err)
+	}
+
+	// ReadRange starting at compactIdx+1 returns records 4..6.
+	recs, err := sk.ReadRange(ctx, compactIdx+1, 0)
+	if err != nil {
+		t.Fatalf("ReadRange(%d): %v", compactIdx+1, err)
+	}
+	if len(recs) != 3 {
+		t.Fatalf("expected 3 records after compact, got %d", len(recs))
+	}
+	for i, r := range recs {
+		if r.Watermark != wms[3+i] {
+			t.Fatalf("rec[%d].Watermark = %+v, want %+v", i, r.Watermark, wms[3+i])
+		}
+	}
+}

@@ -2,7 +2,9 @@ package safekeeper
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -28,6 +30,12 @@ type Config struct {
 	// NodeIDs lists the Raft member IDs in the Safekeeper quorum.
 	// Defaults to []uint64{1, 2, 3}.
 	NodeIDs []uint64
+
+	// LocalNodeID, when non-zero, starts ONLY that single Raft member locally
+	// (while keeping all NodeIDs as Raft voting peers), enabling multi-process
+	// Safekeeper deployments where peer nodes run in separate OS processes
+	// communicating via Transport. When 0, all NodeIDs run locally in-process.
+	LocalNodeID uint64
 
 	// WorkerCount sets the sharded worker-pool size per Safekeeper node.
 	// Defaults to 2.
@@ -128,26 +136,62 @@ const (
 	skCmdWatermark
 	skCmdWake
 	skCmdCampaign
+	skCmdCompact
 )
 
 type skCmd struct {
-	kind      skCmdKind
-	groupKey  string
-	msg       *raftpb.Message
-	data      []byte
-	fromIndex uint64
-	limit     int
-	readID    uint64
-	propErrCh chan error
-	readIdxCh chan readIndexReply
-	rangeCh   chan readRangeReply
-	wmCh      chan wmReply
+	kind         skCmdKind
+	groupKey     string
+	msg          *raftpb.Message
+	data         []byte
+	fromIndex    uint64
+	limit        int
+	readID       uint64
+	compactIndex uint64
+	propErrCh    chan error
+	readIdxCh    chan readIndexReply
+	rangeCh      chan readRangeReply
+	wmCh         chan wmReply
+	compactErrCh chan error
 }
 
 type pendingRead struct {
 	ch        chan readIndexReply
+	leadID    uint64
 	readIndex uint64
 	ready     bool
+}
+
+const safekeeperSnapshotMetaVersion uint32 = 1
+
+type safekeeperSnapshotMeta struct {
+	Version          uint32                `json:"v"`
+	LastCmdWM        replication.Watermark `json:"last_cmd_wm"`
+	Sealed           bool                  `json:"sealed"`
+	SealBarrierIndex uint64                `json:"seal_barrier_index"`
+}
+
+func encodeSnapshotMeta(meta safekeeperSnapshotMeta) ([]byte, error) {
+	meta.Version = safekeeperSnapshotMetaVersion
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return nil, fmt.Errorf("safekeeper: marshal snapshot metadata: %w", err)
+	}
+	return raw, nil
+}
+
+func decodeSnapshotMeta(data []byte) (safekeeperSnapshotMeta, error) {
+	if len(data) == 0 {
+		return safekeeperSnapshotMeta{}, nil
+	}
+	var meta safekeeperSnapshotMeta
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return safekeeperSnapshotMeta{}, fmt.Errorf("safekeeper: unmarshal snapshot metadata: %w", err)
+	}
+	if meta.Version != safekeeperSnapshotMetaVersion {
+		return safekeeperSnapshotMeta{}, fmt.Errorf("safekeeper: unsupported snapshot metadata version %d", meta.Version)
+	}
+	return meta, nil
 }
 
 type skGroup struct {
@@ -159,6 +203,7 @@ type skGroup struct {
 	storage          *raft.MemoryStorage
 	wal              WALStore
 	confState        *raftpb.ConfState
+	snapMeta         safekeeperSnapshotMeta
 	appliedIndex     uint64
 	commitIndex      uint64
 	sealed           bool
@@ -204,6 +249,7 @@ type Loglet struct {
 	epoch            uint64
 	groupKey         string
 	nodeIDs          []uint64
+	localNodeID      uint64
 	peers            []raft.Peer
 	workerCount      int
 	tickInterval     time.Duration
@@ -224,13 +270,35 @@ type Loglet struct {
 	closed           bool
 	closedCh         chan struct{}
 
-	waitersMu  sync.Mutex
-	waiters    map[uint64]*propWaiter
-	nextPropID atomic.Uint64
-	nextReadID atomic.Uint64
+	waitersMu    sync.Mutex
+	waiters      map[uint64]*propWaiter
+	propIDPrefix uint64
+	nextPropID   atomic.Uint64
+	nextReadID   atomic.Uint64
 }
 
 var _ virtuallog.Loglet = (*Loglet)(nil)
+
+func newBootPropIDPrefix() (uint64, error) {
+	var buf [4]byte
+	for {
+		if _, err := rand.Read(buf[:]); err != nil {
+			return 0, fmt.Errorf("safekeeper: generate boot propID prefix: %w", err)
+		}
+		prefix := binary.BigEndian.Uint32(buf[:])
+		if prefix != 0 {
+			return uint64(prefix) << 32, nil
+		}
+	}
+}
+
+func (l *Loglet) allocPropID() uint64 {
+	seq := l.nextPropID.Add(1)
+	if uint32(seq) == 0 {
+		seq = l.nextPropID.Add(1)
+	}
+	return l.propIDPrefix | uint64(uint32(seq))
+}
 
 // NewClusterLoglet creates and starts a disaggregated WAL-only Safekeeper
 // quorum Loglet for (cfg.PartitionID, cfg.Epoch).
@@ -258,6 +326,13 @@ func NewClusterLoglet(cfg Config) (*Loglet, error) {
 		seen[id] = struct{}{}
 		cleanIDs = append(cleanIDs, id)
 		peers = append(peers, raft.Peer{ID: id})
+	}
+	startIDs := cleanIDs
+	if cfg.LocalNodeID != 0 {
+		if _, ok := seen[cfg.LocalNodeID]; !ok {
+			return nil, fmt.Errorf("%w: local_node_id %d not in node_ids", virtuallog.ErrInvalidConfig, cfg.LocalNodeID)
+		}
+		startIDs = []uint64{cfg.LocalNodeID}
 	}
 
 	workerCount := cfg.WorkerCount
@@ -291,12 +366,17 @@ func NewClusterLoglet(cfg Config) (*Loglet, error) {
 	if walFactory == nil {
 		walFactory = func(uint64) WALStore { return NewMemoryWALStore() }
 	}
+	propIDPrefix, err := newBootPropIDPrefix()
+	if err != nil {
+		return nil, err
+	}
 
 	l := &Loglet{
 		partitionID:      cfg.PartitionID,
 		epoch:            cfg.Epoch,
 		groupKey:         fmt.Sprintf("%s#%d", cfg.PartitionID, cfg.Epoch),
 		nodeIDs:          cleanIDs,
+		localNodeID:      cfg.LocalNodeID,
 		peers:            peers,
 		workerCount:      workerCount,
 		tickInterval:     tickInterval,
@@ -304,13 +384,14 @@ func NewClusterLoglet(cfg Config) (*Loglet, error) {
 		heartbeatTick:    heartbeatTick,
 		quiesceIdleTicks: quiesceIdleTicks,
 		transport:        transport,
-		nodes:            make(map[uint64]*skNode, len(cleanIDs)),
-		wals:             make(map[uint64]WALStore, len(cleanIDs)),
+		nodes:            make(map[uint64]*skNode, len(startIDs)),
+		wals:             make(map[uint64]WALStore, len(startIDs)),
 		waiters:          make(map[uint64]*propWaiter),
+		propIDPrefix:     propIDPrefix,
 		closedCh:         make(chan struct{}),
 	}
 
-	for _, id := range cleanIDs {
+	for _, id := range startIDs {
 		wal := walFactory(id)
 		l.wals[id] = wal
 		node, err := l.startNodeLocked(id, wal)
@@ -364,6 +445,8 @@ func (l *Loglet) LiveNodeIDs() []uint64 {
 }
 
 // LeaderID returns the currently elected Raft leader node ID, or 0 if unknown.
+// In single-node multi-process mode (Config.LocalNodeID != 0), this returns the
+// known remote leader ID even though that leader does not run in this process.
 func (l *Loglet) LeaderID() uint64 {
 	l.nodesMu.RLock()
 	defer l.nodesMu.RUnlock()
@@ -374,8 +457,10 @@ func (l *Loglet) LeaderID() uint64 {
 	}
 	for _, id := range l.nodeIDs {
 		if n := l.nodes[id]; n != nil {
-			if lead := n.leadID.Load(); lead != 0 && l.nodes[lead] != nil {
-				return lead
+			if lead := n.leadID.Load(); lead != 0 {
+				if l.localNodeID != 0 || l.nodes[lead] != nil {
+					return lead
+				}
 			}
 		}
 	}
@@ -527,7 +612,7 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 		return replication.Watermark{}, fmt.Errorf("%w: envelope epoch %d > loglet epoch %d", virtuallog.ErrFenced, env.Watermark.Epoch, l.epoch)
 	}
 
-	propID := l.nextPropID.Add(1)
+	propID := l.allocPropID()
 	rawFrame, err := encodeCommandFrame(propID, env)
 	if err != nil {
 		return replication.Watermark{}, err
@@ -615,7 +700,7 @@ func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
 	l.sealing = true
 	l.stateMu.Unlock()
 
-	propID := l.nextPropID.Add(1)
+	propID := l.allocPropID()
 	rawFrame := encodeSealFrame(propID, l.epoch)
 	waiter := l.registerWaiter(propID)
 	defer l.deleteWaiter(propID)
@@ -761,6 +846,66 @@ func (l *Loglet) Watermark(ctx context.Context) (replication.Watermark, error) {
 	}
 }
 
+// CompactBefore persists a Raft snapshot carrying safekeeper metadata at
+// upToIndex on every live local node before compacting raft.MemoryStorage and
+// reclaiming superseded WAL segments (when the WALStore implements
+// CompactableWALStore). All Raft storage mutations execute strictly on each
+// node's worker goroutine.
+func (l *Loglet) CompactBefore(ctx context.Context, upToIndex uint64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if upToIndex == 0 {
+		return fmt.Errorf("%w: upToIndex must be >= 1", virtuallog.ErrInvalidConfig)
+	}
+	l.stateMu.RLock()
+	closed := l.closed
+	l.stateMu.RUnlock()
+	if closed {
+		return virtuallog.ErrClosed
+	}
+
+	l.nodesMu.RLock()
+	liveNodes := make([]*skNode, 0, len(l.nodes))
+	for _, id := range l.nodeIDs {
+		if n := l.nodes[id]; n != nil {
+			liveNodes = append(liveNodes, n)
+		}
+	}
+	l.nodesMu.RUnlock()
+	if len(liveNodes) == 0 {
+		return virtuallog.ErrClosed
+	}
+
+	for _, node := range liveNodes {
+		errCh := make(chan error, 1)
+		if !node.enqueue(skCmd{
+			kind:         skCmdCompact,
+			groupKey:     l.groupKey,
+			compactIndex: upToIndex,
+			compactErrCh: errCh,
+		}) {
+			return virtuallog.ErrClosed
+		}
+		select {
+		case err := <-errCh:
+			if err != nil {
+				return err
+			}
+		case <-l.closedCh:
+			return virtuallog.ErrClosed
+		case <-node.doneCh:
+			return virtuallog.ErrClosed
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
 // Close shuts down all Safekeeper node worker pools cleanly with zero goroutine leaks.
 func (l *Loglet) Close() error {
 	l.stateMu.Lock()
@@ -875,6 +1020,19 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 		}
 		node := l.getNode(leaderID)
 		if node == nil {
+			// In single-node multi-process mode (LocalNodeID != 0), the Raft
+			// leader may run in a remote process; forward MsgReadIndex through
+			// our local follower node (go.etcd.io/raft/v3 handles forwarding).
+			node = l.pickProposalNode()
+		}
+		if node == nil {
+			select {
+			case <-l.closedCh:
+				return nil, virtuallog.ErrClosed
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(l.tickInterval):
+			}
 			continue
 		}
 		readID := l.nextReadID.Add(1)
@@ -893,6 +1051,13 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 			timer.Stop()
 			if rep.err == nil {
 				return node, nil
+			}
+			select {
+			case <-l.closedCh:
+				return nil, virtuallog.ErrClosed
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(l.tickInterval):
 			}
 		case <-l.closedCh:
 			timer.Stop()
@@ -980,15 +1145,33 @@ func (l *Loglet) startNodeLocked(nodeID uint64, wal WALStore) (*skNode, error) {
 		return nil, fmt.Errorf("safekeeper: load wal for node %d: %w", nodeID, err)
 	}
 	var snapIndex uint64
+	var snapMeta safekeeperSnapshotMeta
 	if !raft.IsEmptySnap(st.Snapshot) {
+		meta, err := decodeSnapshotMeta(st.Snapshot.GetData())
+		if err != nil {
+			return nil, fmt.Errorf("safekeeper: decode wal snapshot metadata on node %d: %w", nodeID, err)
+		}
 		if err := storage.ApplySnapshot(st.Snapshot); err != nil {
 			return nil, fmt.Errorf("safekeeper: apply wal snapshot on node %d: %w", nodeID, err)
 		}
 		snapIndex = st.Snapshot.GetMetadata().GetIndex()
+		snapMeta = meta
 	}
 	if len(st.Entries) > 0 {
-		if err := storage.Append(st.Entries); err != nil {
-			return nil, fmt.Errorf("safekeeper: append wal entries on node %d: %w", nodeID, err)
+		entriesToAppend := st.Entries
+		if snapIndex > 0 {
+			filtered := make([]*raftpb.Entry, 0, len(st.Entries))
+			for _, e := range st.Entries {
+				if e.GetIndex() > snapIndex {
+					filtered = append(filtered, e)
+				}
+			}
+			entriesToAppend = filtered
+		}
+		if len(entriesToAppend) > 0 {
+			if err := storage.Append(entriesToAppend); err != nil {
+				return nil, fmt.Errorf("safekeeper: append wal entries on node %d: %w", nodeID, err)
+			}
 		}
 	}
 	if !raft.IsEmptyHardState(st.HardState) {
@@ -1024,17 +1207,31 @@ func (l *Loglet) startNodeLocked(nodeID uint64, wal WALStore) (*skNode, error) {
 	}
 
 	g := &skGroup{
-		key:          l.groupKey,
-		nodeID:       nodeID,
-		partitionID:  l.partitionID,
-		epoch:        l.epoch,
-		rn:           rn,
-		storage:      storage,
-		wal:          wal,
-		appliedIndex: snapIndex,
-		commitIndex:  snapIndex,
-		seenProps:    make(map[uint64]struct{}),
-		pendingReads: make(map[uint64]*pendingRead),
+		key:              l.groupKey,
+		nodeID:           nodeID,
+		partitionID:      l.partitionID,
+		epoch:            l.epoch,
+		rn:               rn,
+		storage:          storage,
+		wal:              wal,
+		snapMeta:         snapMeta,
+		appliedIndex:     snapIndex,
+		commitIndex:      snapIndex,
+		sealed:           snapMeta.Sealed,
+		sealBarrierIndex: snapMeta.SealBarrierIndex,
+		lastCmdWM:        snapMeta.LastCmdWM,
+		seenProps:        make(map[uint64]struct{}),
+		pendingReads:     make(map[uint64]*pendingRead),
+	}
+	if g.sealed {
+		l.stateMu.Lock()
+		if !l.sealed {
+			l.sealed = true
+			l.sealing = false
+			l.sealBarrierIndex = g.sealBarrierIndex
+			l.sealedCmdIndex = g.lastCmdWM.Index
+		}
+		l.stateMu.Unlock()
 	}
 	if st.HardState != nil && st.HardState.GetCommit() > g.commitIndex {
 		g.commitIndex = st.HardState.GetCommit()
@@ -1052,17 +1249,27 @@ func (l *Loglet) startNodeLocked(nodeID uint64, wal WALStore) (*skNode, error) {
 	// Reconstruct local applied state for any already-committed entries in WAL
 	// on restart so ReadRange/Watermark reflect durable state immediately.
 	if g.commitIndex > g.appliedIndex {
-		if ents, err := storage.Entries(g.appliedIndex+1, g.commitIndex+1, 64<<20); err == nil {
-			summary := l.applyCommittedEntries(g, ents, false)
-			if summary.sealed {
-				l.stateMu.Lock()
-				if !l.sealed {
-					l.sealed = true
-					l.sealing = false
-					l.sealBarrierIndex = summary.sealBarrierIndex
-					l.sealedCmdIndex = summary.sealedCmdIndex
+		firstIdx, err := storage.FirstIndex()
+		if err != nil {
+			return nil, fmt.Errorf("safekeeper: first index on node %d: %w", nodeID, err)
+		}
+		startIdx := snapIndex + 1
+		if firstIdx > startIdx {
+			startIdx = firstIdx
+		}
+		if startIdx <= g.commitIndex {
+			if ents, err := storage.Entries(startIdx, g.commitIndex+1, 64<<20); err == nil {
+				summary := l.applyCommittedEntries(g, ents, false)
+				if summary.sealed {
+					l.stateMu.Lock()
+					if !l.sealed {
+						l.sealed = true
+						l.sealing = false
+						l.sealBarrierIndex = summary.sealBarrierIndex
+						l.sealedCmdIndex = summary.sealedCmdIndex
+					}
+					l.stateMu.Unlock()
 				}
-				l.stateMu.Unlock()
 			}
 		}
 	}
@@ -1128,6 +1335,9 @@ func failCmdClosed(cmd skCmd) {
 	}
 	if cmd.wmCh != nil {
 		cmd.wmCh <- wmReply{err: virtuallog.ErrClosed}
+	}
+	if cmd.compactErrCh != nil {
+		cmd.compactErrCh <- virtuallog.ErrClosed
 	}
 }
 
@@ -1320,6 +1530,8 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 			cmd.rangeCh <- readRangeReply{err: virtuallog.ErrNoActiveLoglet}
 		case skCmdWatermark:
 			cmd.wmCh <- wmReply{err: virtuallog.ErrNoActiveLoglet}
+		case skCmdCompact:
+			cmd.compactErrCh <- virtuallog.ErrNoActiveLoglet
 		}
 		return
 	}
@@ -1364,13 +1576,16 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		}
 		w.wakeGroup(g)
 		st := g.rn.BasicStatus()
-		if st.RaftState != raft.StateLeader {
-			cmd.readIdxCh <- readIndexReply{err: errors.New("safekeeper: not leader")}
+		if st.Lead == raft.None {
+			cmd.readIdxCh <- readIndexReply{err: errors.New("safekeeper: no leader")}
 			return
 		}
 		var reqCtx [8]byte
 		binary.BigEndian.PutUint64(reqCtx[:], cmd.readID)
-		g.pendingReads[cmd.readID] = &pendingRead{ch: cmd.readIdxCh}
+		g.pendingReads[cmd.readID] = &pendingRead{
+			ch:     cmd.readIdxCh,
+			leadID: st.Lead,
+		}
 		g.rn.ReadIndex(reqCtx[:])
 		dirty[g.key] = g
 	case skCmdReadRange:
@@ -1383,7 +1598,134 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 			sealed:           g.sealed,
 			sealBarrierIndex: g.sealBarrierIndex,
 		}
+	case skCmdCompact:
+		cmd.compactErrCh <- w.handleCompact(g, cmd.compactIndex)
 	}
+}
+
+func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
+	if g.walErr != nil {
+		return g.walErr
+	}
+	if upToIndex == 0 {
+		return fmt.Errorf("%w: upToIndex must be >= 1", virtuallog.ErrInvalidConfig)
+	}
+	if upToIndex > g.appliedIndex {
+		return fmt.Errorf("safekeeper: compact index %d exceeds applied index %d on node %d", upToIndex, g.appliedIndex, g.nodeID)
+	}
+
+	curSnap, err := g.storage.Snapshot()
+	if err != nil {
+		return fmt.Errorf("safekeeper: read current snapshot on node %d: %w", g.nodeID, err)
+	}
+	existingSnapIdx := curSnap.GetMetadata().GetIndex()
+	if upToIndex <= existingSnapIdx {
+		if cw, ok := g.wal.(CompactableWALStore); ok {
+			return cw.Compact(existingSnapIdx)
+		}
+		return nil
+	}
+
+	meta, err := w.node.loglet.snapshotMetaAtIndex(g, upToIndex)
+	if err != nil {
+		return fmt.Errorf("safekeeper: compute snapshot metadata at %d on node %d: %w", upToIndex, g.nodeID, err)
+	}
+	metaBytes, err := encodeSnapshotMeta(meta)
+	if err != nil {
+		return err
+	}
+
+	snap, err := g.storage.CreateSnapshot(upToIndex, g.confState, metaBytes)
+	if err != nil {
+		return fmt.Errorf("safekeeper: create snapshot at %d on node %d: %w", upToIndex, g.nodeID, err)
+	}
+	hs, _, err := g.storage.InitialState()
+	if err != nil {
+		return fmt.Errorf("safekeeper: read hardstate before compact on node %d: %w", g.nodeID, err)
+	}
+
+	// Persist the snapshot (and latest HardState) durably to WAL FIRST before
+	// compacting in-memory storage or removing superseded WAL segments.
+	if err := g.wal.Save(hs, snap, nil); err != nil {
+		g.walErr = err
+		return fmt.Errorf("safekeeper: persist snapshot at %d on node %d: %w", upToIndex, g.nodeID, err)
+	}
+
+	if err := g.storage.Compact(upToIndex); err != nil && !errors.Is(err, raft.ErrCompacted) {
+		return fmt.Errorf("safekeeper: compact memory storage at %d on node %d: %w", upToIndex, g.nodeID, err)
+	}
+	g.snapMeta = meta
+
+	if cw, ok := g.wal.(CompactableWALStore); ok {
+		if err := cw.Compact(upToIndex); err != nil {
+			return fmt.Errorf("safekeeper: compact wal at %d on node %d: %w", upToIndex, g.nodeID, err)
+		}
+	}
+	return nil
+}
+
+func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSnapshotMeta, error) {
+	if upToIndex == g.appliedIndex {
+		return safekeeperSnapshotMeta{
+			Version:          safekeeperSnapshotMetaVersion,
+			LastCmdWM:        g.lastCmdWM,
+			Sealed:           g.sealed,
+			SealBarrierIndex: g.sealBarrierIndex,
+		}, nil
+	}
+	meta := g.snapMeta
+	meta.Version = safekeeperSnapshotMetaVersion
+
+	firstIdx, err := g.storage.FirstIndex()
+	if err != nil {
+		return safekeeperSnapshotMeta{}, err
+	}
+	if upToIndex < firstIdx {
+		return meta, nil
+	}
+	entries, err := g.storage.Entries(firstIdx, upToIndex+1, 256<<20)
+	if err != nil {
+		return safekeeperSnapshotMeta{}, err
+	}
+	seenProps := make(map[uint64]struct{}, len(entries))
+	for _, e := range entries {
+		idx := e.GetIndex()
+		if e.GetType() != raftpb.EntryNormal || len(e.GetData()) == 0 {
+			continue
+		}
+		frame, err := decodeFrame(e.GetData())
+		if err != nil {
+			continue
+		}
+		switch frame.kind {
+		case frameKindSeal:
+			if frame.epoch != l.epoch {
+				continue
+			}
+			if !meta.Sealed {
+				meta.Sealed = true
+				meta.SealBarrierIndex = idx
+			}
+		case frameKindCommand:
+			if meta.Sealed && idx > meta.SealBarrierIndex {
+				continue
+			}
+			if frame.env.Watermark.PartitionID != l.partitionID || frame.env.Watermark.Epoch != l.epoch {
+				continue
+			}
+			if _, dup := seenProps[frame.propID]; dup {
+				continue
+			}
+			seenProps[frame.propID] = struct{}{}
+			meta.LastCmdWM = replication.Watermark{
+				PartitionID: l.partitionID,
+				Epoch:       l.epoch,
+				Term:        e.GetTerm(),
+				Index:       idx,
+			}
+		}
+	}
+	return meta, nil
 }
 
 func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
@@ -1407,10 +1749,26 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			continue
 		}
 
+		var snapSealed bool
+		var snapSealBarrier uint64
+		var snapSealedCmdIdx uint64
 		if !raft.IsEmptySnap(rd.Snapshot) {
 			_ = g.storage.ApplySnapshot(rd.Snapshot)
 			if cs := rd.Snapshot.GetMetadata().GetConfState(); cs != nil {
 				g.confState = cs
+			}
+			if meta, err := decodeSnapshotMeta(rd.Snapshot.GetData()); err == nil && meta.Version != 0 {
+				g.snapMeta = meta
+				if meta.LastCmdWM.Index >= g.lastCmdWM.Index {
+					g.lastCmdWM = meta.LastCmdWM
+				}
+				if meta.Sealed && !g.sealed {
+					g.sealed = true
+					g.sealBarrierIndex = meta.SealBarrierIndex
+					snapSealed = true
+					snapSealBarrier = meta.SealBarrierIndex
+					snapSealedCmdIdx = g.lastCmdWM.Index
+				}
 			}
 			if idx := rd.Snapshot.GetMetadata().GetIndex(); idx > g.appliedIndex {
 				g.appliedIndex = idx
@@ -1464,6 +1822,11 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 		// g.appliedIndex, g.commitIndex, g.rn.Advance(rd), and w.updateStatus(g)
 		// are visible so immediate sealed ReadRange/Watermark calls never observe
 		// a stale commitIndex/appliedIndex.
+		if snapSealed && !summary.sealed {
+			summary.sealed = true
+			summary.sealBarrierIndex = snapSealBarrier
+			summary.sealedCmdIndex = snapSealedCmdIdx
+		}
 		if summary.sealed {
 			w.node.loglet.stateMu.Lock()
 			if !w.node.loglet.sealed {
@@ -1478,10 +1841,13 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			w.node.loglet.notifyWaiter(n.propID, n.out)
 		}
 
-		if !w.node.isLeader.Load() && len(g.pendingReads) > 0 {
+		if len(g.pendingReads) > 0 {
+			curLead := w.node.leadID.Load()
 			for id, pr := range g.pendingReads {
-				pr.ch <- readIndexReply{err: errors.New("safekeeper: leadership lost during read index")}
-				delete(g.pendingReads, id)
+				if curLead == raft.None || (pr.leadID != 0 && curLead != pr.leadID) {
+					pr.ch <- readIndexReply{err: errors.New("safekeeper: leader lost or changed during read index")}
+					delete(g.pendingReads, id)
+				}
 			}
 		}
 	}
@@ -1606,11 +1972,22 @@ func (l *Loglet) readCommittedRecords(g *skGroup, fromIndex uint64, limit int) (
 	if err != nil {
 		return nil, err
 	}
+	snap, err := g.storage.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	snapIdx := snap.GetMetadata().GetIndex()
+	if fromIndex > 0 && fromIndex < firstIdx && snapIdx > 0 {
+		return nil, fmt.Errorf("%w: requested index %d < first available index %d (compacted through %d)", ErrCompacted, fromIndex, firstIdx, snapIdx)
+	}
 	if firstIdx > maxIndex {
 		return nil, nil
 	}
 	entries, err := g.storage.Entries(firstIdx, maxIndex+1, 256<<20)
 	if err != nil {
+		if errors.Is(err, raft.ErrCompacted) {
+			return nil, fmt.Errorf("%w: %v", ErrCompacted, err)
+		}
 		return nil, err
 	}
 
