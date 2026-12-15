@@ -53,6 +53,11 @@ func NewP2PSnapshotServer(cfg P2PSnapshotServerConfig) (*P2PSnapshotServer, erro
 	if cfg.Backend == nil {
 		return nil, errors.New("p2p snapshot server: backend is nil")
 	}
+	if objstore.SupportsConditional(cfg.Backend) {
+		if _, ok := cfg.Backend.(objstore.GetWithETagBackend); !ok {
+			return nil, errors.New("p2p snapshot server: conditional backend must implement objstore.GetWithETagBackend for atomic data+ETag serving")
+		}
+	}
 	listenAddr := cfg.ListenAddr
 	if listenAddr == "" {
 		listenAddr = "127.0.0.1:0"
@@ -237,12 +242,11 @@ func (s *P2PSnapshotServer) handleObj(w http.ResponseWriter, r *http.Request) {
 		if gwe, ok := s.backend.(objstore.GetWithETagBackend); ok {
 			data, etag, err = gwe.GetWithETag(ctx, key)
 		} else {
+			// Never synthesize an ETag via a separate Stat() call after Get():
+			// a concurrent publish between Get and Stat would pair old bytes
+			// with a newer ETag. Return an empty ETag instead.
 			data, err = s.backend.Get(ctx, key)
-			if err == nil {
-				if meta, statErr := s.backend.Stat(ctx, key); statErr == nil {
-					etag = meta.ETag
-				}
-			}
+			etag = ""
 		}
 		if errors.Is(err, objstore.ErrNotFound) {
 			http.NotFound(w, r)

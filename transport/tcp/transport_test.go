@@ -382,3 +382,72 @@ func TestP2PSnapshot_NoS3ExportAndInstallRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+type plainBackendNoGWE struct {
+	inner *objstore.MemoryBackend
+}
+
+func (b *plainBackendNoGWE) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *plainBackendNoGWE) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *plainBackendNoGWE) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *plainBackendNoGWE) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+type condBackendNoGWE struct {
+	plainBackendNoGWE
+}
+
+func (b *condBackendNoGWE) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return b.inner.PutIfAbsent(ctx, key, data, contentType)
+}
+func (b *condBackendNoGWE) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	return b.inner.PutIfMatch(ctx, key, data, contentType, expectedETag)
+}
+
+func TestP2PSnapshot_NoSynthesizedETagAndConditionalFailClosed(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+	if err := mem.Put(ctx, "p1/manifest.json", []byte(`{"ok":true}`), "application/json"); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	// Conditional backend without GetWithETagBackend must be rejected up front.
+	if _, err := tcp.NewP2PSnapshotServer(tcp.P2PSnapshotServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Backend:    &condBackendNoGWE{plainBackendNoGWE{inner: mem}},
+	}); err == nil {
+		t.Fatal("expected NewP2PSnapshotServer to reject conditional backend without GetWithETagBackend")
+	}
+
+	// Non-conditional backend without GetWithETagBackend serves bytes with empty ETag (no racy Stat fallback).
+	srv, err := tcp.NewP2PSnapshotServer(tcp.P2PSnapshotServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Backend:    &plainBackendNoGWE{inner: mem},
+	})
+	if err != nil {
+		t.Fatalf("NewP2PSnapshotServer(plain): %v", err)
+	}
+	defer func() { _ = srv.Close(ctx) }()
+
+	client, err := tcp.NewP2PSnapshotClient(srv.URL(), nil)
+	if err != nil {
+		t.Fatalf("NewP2PSnapshotClient: %v", err)
+	}
+	data, etag, err := client.GetWithETag(ctx, "p1/manifest.json")
+	if err != nil {
+		t.Fatalf("GetWithETag: %v", err)
+	}
+	if string(data) != `{"ok":true}` {
+		t.Fatalf("data = %q, want %q", data, `{"ok":true}`)
+	}
+	if etag != "" {
+		t.Fatalf("etag = %q, want empty (must not synthesize ETag from separate Stat)", etag)
+	}
+}
