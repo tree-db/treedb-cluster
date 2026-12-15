@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -162,17 +163,54 @@ type pendingRead struct {
 	ready     bool
 }
 
-const safekeeperSnapshotMetaVersion uint32 = 1
+const (
+	safekeeperSnapshotMetaVersion uint32 = 1
+	storageScanBatchBytes         uint64 = 64 << 20
+)
 
 type safekeeperSnapshotMeta struct {
 	Version          uint32                `json:"v"`
 	LastCmdWM        replication.Watermark `json:"last_cmd_wm"`
 	Sealed           bool                  `json:"sealed"`
 	SealBarrierIndex uint64                `json:"seal_barrier_index"`
+	SeenProps        []uint64              `json:"seen_props,omitempty"`
+}
+
+func sortedPropIDs(seen map[uint64]struct{}) []uint64 {
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]uint64, 0, len(seen))
+	for id := range seen {
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func propIDSet(ids []uint64) map[uint64]struct{} {
+	out := make(map[uint64]struct{}, len(ids))
+	for _, id := range ids {
+		out[id] = struct{}{}
+	}
+	return out
+}
+
+func clonePropIDSet(src map[uint64]struct{}) map[uint64]struct{} {
+	out := make(map[uint64]struct{}, len(src))
+	for id := range src {
+		out[id] = struct{}{}
+	}
+	return out
 }
 
 func encodeSnapshotMeta(meta safekeeperSnapshotMeta) ([]byte, error) {
 	meta.Version = safekeeperSnapshotMetaVersion
+	if len(meta.SeenProps) > 0 {
+		dedup := append([]uint64(nil), meta.SeenProps...)
+		slices.Sort(dedup)
+		meta.SeenProps = slices.Compact(dedup)
+	}
 	raw, err := json.Marshal(meta)
 	if err != nil {
 		return nil, fmt.Errorf("safekeeper: marshal snapshot metadata: %w", err)
@@ -195,25 +233,26 @@ func decodeSnapshotMeta(data []byte) (safekeeperSnapshotMeta, error) {
 }
 
 type skGroup struct {
-	key              string
-	nodeID           uint64
-	partitionID      string
-	epoch            uint64
-	rn               *raft.RawNode
-	storage          *raft.MemoryStorage
-	wal              WALStore
-	confState        *raftpb.ConfState
-	snapMeta         safekeeperSnapshotMeta
-	appliedIndex     uint64
-	commitIndex      uint64
-	sealed           bool
-	sealBarrierIndex uint64
-	lastCmdWM        replication.Watermark
-	seenProps        map[uint64]struct{}
-	idleTicks        int
-	quiescent        bool
-	walErr           error
-	pendingReads     map[uint64]*pendingRead
+	key                string
+	nodeID             uint64
+	partitionID        string
+	epoch              uint64
+	rn                 *raft.RawNode
+	storage            *raft.MemoryStorage
+	wal                WALStore
+	confState          *raftpb.ConfState
+	snapMeta           safekeeperSnapshotMeta
+	appliedIndex       uint64
+	commitIndex        uint64
+	sealed             bool
+	sealBarrierIndex   uint64
+	lastCmdWM          replication.Watermark
+	compactedSeenProps map[uint64]struct{}
+	seenProps          map[uint64]struct{}
+	idleTicks          int
+	quiescent          bool
+	walErr             error
+	pendingReads       map[uint64]*pendingRead
 }
 
 type skWorker struct {
@@ -846,6 +885,71 @@ func (l *Loglet) Watermark(ctx context.Context) (replication.Watermark, error) {
 	}
 }
 
+// LinearizableWatermark performs a live Raft ReadIndex quorum check (never
+// bypassing ReadIndex) and returns the latest committed command watermark
+// while this epoch is active. If the epoch is already sealed or becomes sealed
+// by the confirmed ReadIndex, LinearizableWatermark returns
+// virtuallog.ErrEpochSealed.
+func (l *Loglet) LinearizableWatermark(ctx context.Context) (replication.Watermark, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return replication.Watermark{}, err
+	}
+	l.stateMu.RLock()
+	if l.sealed {
+		l.stateMu.RUnlock()
+		return replication.Watermark{}, virtuallog.ErrEpochSealed
+	}
+	if l.closed {
+		l.stateMu.RUnlock()
+		return replication.Watermark{}, virtuallog.ErrClosed
+	}
+	l.stateMu.RUnlock()
+
+	node, err := l.linearizableReadNode(ctx, false)
+	if err != nil {
+		return replication.Watermark{}, err
+	}
+
+	replyCh := make(chan wmReply, 1)
+	if !node.enqueue(skCmd{
+		kind:     skCmdWatermark,
+		groupKey: l.groupKey,
+		wmCh:     replyCh,
+	}) {
+		return replication.Watermark{}, virtuallog.ErrClosed
+	}
+	select {
+	case rep := <-replyCh:
+		if rep.err != nil {
+			return replication.Watermark{}, rep.err
+		}
+		if rep.sealed {
+			return replication.Watermark{}, virtuallog.ErrEpochSealed
+		}
+		l.stateMu.RLock()
+		sealed := l.sealed
+		l.stateMu.RUnlock()
+		if sealed {
+			return replication.Watermark{}, virtuallog.ErrEpochSealed
+		}
+		wm := rep.wm
+		if wm.PartitionID == "" {
+			wm.PartitionID = l.partitionID
+		}
+		if wm.Epoch == 0 {
+			wm.Epoch = l.epoch
+		}
+		return wm, nil
+	case <-node.doneCh:
+		return replication.Watermark{}, virtuallog.ErrClosed
+	case <-ctx.Done():
+		return replication.Watermark{}, ctx.Err()
+	}
+}
+
 // CompactBefore persists a Raft snapshot carrying safekeeper metadata at
 // upToIndex on every live local node before compacting raft.MemoryStorage and
 // reclaiming superseded WAL segments (when the WALStore implements
@@ -1206,22 +1310,24 @@ func (l *Loglet) startNodeLocked(nodeID uint64, wal WALStore) (*skNode, error) {
 		}
 	}
 
+	compactedSeen := propIDSet(snapMeta.SeenProps)
 	g := &skGroup{
-		key:              l.groupKey,
-		nodeID:           nodeID,
-		partitionID:      l.partitionID,
-		epoch:            l.epoch,
-		rn:               rn,
-		storage:          storage,
-		wal:              wal,
-		snapMeta:         snapMeta,
-		appliedIndex:     snapIndex,
-		commitIndex:      snapIndex,
-		sealed:           snapMeta.Sealed,
-		sealBarrierIndex: snapMeta.SealBarrierIndex,
-		lastCmdWM:        snapMeta.LastCmdWM,
-		seenProps:        make(map[uint64]struct{}),
-		pendingReads:     make(map[uint64]*pendingRead),
+		key:                l.groupKey,
+		nodeID:             nodeID,
+		partitionID:        l.partitionID,
+		epoch:              l.epoch,
+		rn:                 rn,
+		storage:            storage,
+		wal:                wal,
+		snapMeta:           snapMeta,
+		appliedIndex:       snapIndex,
+		commitIndex:        snapIndex,
+		sealed:             snapMeta.Sealed,
+		sealBarrierIndex:   snapMeta.SealBarrierIndex,
+		lastCmdWM:          snapMeta.LastCmdWM,
+		compactedSeenProps: compactedSeen,
+		seenProps:          clonePropIDSet(compactedSeen),
+		pendingReads:       make(map[uint64]*pendingRead),
 	}
 	if g.sealed {
 		l.stateMu.Lock()
@@ -1257,20 +1363,27 @@ func (l *Loglet) startNodeLocked(nodeID uint64, wal WALStore) (*skNode, error) {
 		if firstIdx > startIdx {
 			startIdx = firstIdx
 		}
-		if startIdx <= g.commitIndex {
-			if ents, err := storage.Entries(startIdx, g.commitIndex+1, 64<<20); err == nil {
-				summary := l.applyCommittedEntries(g, ents, false)
-				if summary.sealed {
-					l.stateMu.Lock()
-					if !l.sealed {
-						l.sealed = true
-						l.sealing = false
-						l.sealBarrierIndex = summary.sealBarrierIndex
-						l.sealedCmdIndex = summary.sealedCmdIndex
-					}
-					l.stateMu.Unlock()
-				}
+		for cur := startIdx; cur <= g.commitIndex; {
+			ents, err := storage.Entries(cur, g.commitIndex+1, storageScanBatchBytes)
+			if err != nil || len(ents) == 0 {
+				break
 			}
+			summary := l.applyCommittedEntries(g, ents, false)
+			if summary.sealed {
+				l.stateMu.Lock()
+				if !l.sealed {
+					l.sealed = true
+					l.sealing = false
+					l.sealBarrierIndex = summary.sealBarrierIndex
+					l.sealedCmdIndex = summary.sealedCmdIndex
+				}
+				l.stateMu.Unlock()
+			}
+			lastSeen := ents[len(ents)-1].GetIndex()
+			if lastSeen < cur {
+				break
+			}
+			cur = lastSeen + 1
 		}
 	}
 
@@ -1655,6 +1768,7 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 		return fmt.Errorf("safekeeper: compact memory storage at %d on node %d: %w", upToIndex, g.nodeID, err)
 	}
 	g.snapMeta = meta
+	g.compactedSeenProps = propIDSet(meta.SeenProps)
 
 	if cw, ok := g.wal.(CompactableWALStore); ok {
 		if err := cw.Compact(upToIndex); err != nil {
@@ -1671,60 +1785,73 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 			LastCmdWM:        g.lastCmdWM,
 			Sealed:           g.sealed,
 			SealBarrierIndex: g.sealBarrierIndex,
+			SeenProps:        sortedPropIDs(g.seenProps),
 		}, nil
 	}
 	meta := g.snapMeta
 	meta.Version = safekeeperSnapshotMetaVersion
+	seenProps := clonePropIDSet(g.compactedSeenProps)
 
 	firstIdx, err := g.storage.FirstIndex()
 	if err != nil {
 		return safekeeperSnapshotMeta{}, err
 	}
 	if upToIndex < firstIdx {
+		meta.SeenProps = sortedPropIDs(seenProps)
 		return meta, nil
 	}
-	entries, err := g.storage.Entries(firstIdx, upToIndex+1, 256<<20)
-	if err != nil {
-		return safekeeperSnapshotMeta{}, err
-	}
-	seenProps := make(map[uint64]struct{}, len(entries))
-	for _, e := range entries {
-		idx := e.GetIndex()
-		if e.GetType() != raftpb.EntryNormal || len(e.GetData()) == 0 {
-			continue
-		}
-		frame, err := decodeFrame(e.GetData())
+	for cur := firstIdx; cur <= upToIndex; {
+		entries, err := g.storage.Entries(cur, upToIndex+1, storageScanBatchBytes)
 		if err != nil {
-			continue
+			return safekeeperSnapshotMeta{}, err
 		}
-		switch frame.kind {
-		case frameKindSeal:
-			if frame.epoch != l.epoch {
+		if len(entries) == 0 {
+			return safekeeperSnapshotMeta{}, fmt.Errorf("safekeeper: missing storage entries at index %d (target %d)", cur, upToIndex)
+		}
+		for _, e := range entries {
+			idx := e.GetIndex()
+			if e.GetType() != raftpb.EntryNormal || len(e.GetData()) == 0 {
 				continue
 			}
-			if !meta.Sealed {
-				meta.Sealed = true
-				meta.SealBarrierIndex = idx
-			}
-		case frameKindCommand:
-			if meta.Sealed && idx > meta.SealBarrierIndex {
+			frame, err := decodeFrame(e.GetData())
+			if err != nil {
 				continue
 			}
-			if frame.env.Watermark.PartitionID != l.partitionID || frame.env.Watermark.Epoch != l.epoch {
-				continue
-			}
-			if _, dup := seenProps[frame.propID]; dup {
-				continue
-			}
-			seenProps[frame.propID] = struct{}{}
-			meta.LastCmdWM = replication.Watermark{
-				PartitionID: l.partitionID,
-				Epoch:       l.epoch,
-				Term:        e.GetTerm(),
-				Index:       idx,
+			switch frame.kind {
+			case frameKindSeal:
+				if frame.epoch != l.epoch {
+					continue
+				}
+				if !meta.Sealed {
+					meta.Sealed = true
+					meta.SealBarrierIndex = idx
+				}
+			case frameKindCommand:
+				if meta.Sealed && idx > meta.SealBarrierIndex {
+					continue
+				}
+				if frame.env.Watermark.PartitionID != l.partitionID || frame.env.Watermark.Epoch != l.epoch {
+					continue
+				}
+				if _, dup := seenProps[frame.propID]; dup {
+					continue
+				}
+				seenProps[frame.propID] = struct{}{}
+				meta.LastCmdWM = replication.Watermark{
+					PartitionID: l.partitionID,
+					Epoch:       l.epoch,
+					Term:        e.GetTerm(),
+					Index:       idx,
+				}
 			}
 		}
+		lastSeen := entries[len(entries)-1].GetIndex()
+		if lastSeen < cur {
+			return safekeeperSnapshotMeta{}, fmt.Errorf("safekeeper: non-advancing storage scan at index %d", lastSeen)
+		}
+		cur = lastSeen + 1
 	}
+	meta.SeenProps = sortedPropIDs(seenProps)
 	return meta, nil
 }
 
@@ -1759,6 +1886,10 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			}
 			if meta, err := decodeSnapshotMeta(rd.Snapshot.GetData()); err == nil && meta.Version != 0 {
 				g.snapMeta = meta
+				g.compactedSeenProps = propIDSet(meta.SeenProps)
+				for id := range g.compactedSeenProps {
+					g.seenProps[id] = struct{}{}
+				}
 				if meta.LastCmdWM.Index >= g.lastCmdWM.Index {
 					g.lastCmdWM = meta.LastCmdWM
 				}
@@ -1983,63 +2114,76 @@ func (l *Loglet) readCommittedRecords(g *skGroup, fromIndex uint64, limit int) (
 	if firstIdx > maxIndex {
 		return nil, nil
 	}
-	entries, err := g.storage.Entries(firstIdx, maxIndex+1, 256<<20)
-	if err != nil {
-		if errors.Is(err, raft.ErrCompacted) {
-			return nil, fmt.Errorf("%w: %v", ErrCompacted, err)
-		}
-		return nil, err
-	}
 
-	seenProps := make(map[uint64]struct{}, len(entries))
+	seenProps := clonePropIDSet(g.compactedSeenProps)
 	var out []virtuallog.Record
-	for _, e := range entries {
-		idx := e.GetIndex()
-		if g.sealed && idx > g.sealBarrierIndex {
-			break
-		}
-		if e.GetType() != raftpb.EntryNormal || len(e.GetData()) == 0 {
-			continue
-		}
-		frame, err := decodeFrame(e.GetData())
-		if err != nil || frame.kind != frameKindCommand {
-			continue
-		}
-		if frame.env.Watermark.PartitionID != l.partitionID || frame.env.Watermark.Epoch != l.epoch {
-			return nil, fmt.Errorf("%w: committed entry at index %d has (%q, epoch %d), want (%q, epoch %d)",
-				virtuallog.ErrFenced, idx, frame.env.Watermark.PartitionID, frame.env.Watermark.Epoch, l.partitionID, l.epoch)
-		}
-		if _, dup := seenProps[frame.propID]; dup {
-			continue
-		}
-		seenProps[frame.propID] = struct{}{}
-
-		if idx < fromIndex {
-			continue
-		}
-		env := frame.env
-		env.Version = replication.EnvelopeVersionV1
-		env.Watermark = replication.Watermark{
-			PartitionID: l.partitionID,
-			Epoch:       l.epoch,
-			Term:        e.GetTerm(),
-			Index:       idx,
-		}
-		rawEnv, err := replication.EncodeEnvelope(env)
+	done := false
+	for cur := firstIdx; cur <= maxIndex && !done; {
+		entries, err := g.storage.Entries(cur, maxIndex+1, storageScanBatchBytes)
 		if err != nil {
+			if errors.Is(err, raft.ErrCompacted) {
+				return nil, fmt.Errorf("%w: %v", ErrCompacted, err)
+			}
 			return nil, err
 		}
-		payloadCopy := make([]byte, len(env.Payload))
-		copy(payloadCopy, env.Payload)
-		out = append(out, virtuallog.Record{
-			Watermark:      env.Watermark,
-			IdempotencyKey: env.IdempotencyKey,
-			Payload:        payloadCopy,
-			RawEnvelope:    rawEnv,
-		})
-		if limit > 0 && len(out) >= limit {
+		if len(entries) == 0 {
 			break
 		}
+		for _, e := range entries {
+			idx := e.GetIndex()
+			if g.sealed && idx > g.sealBarrierIndex {
+				done = true
+				break
+			}
+			if e.GetType() != raftpb.EntryNormal || len(e.GetData()) == 0 {
+				continue
+			}
+			frame, err := decodeFrame(e.GetData())
+			if err != nil || frame.kind != frameKindCommand {
+				continue
+			}
+			if frame.env.Watermark.PartitionID != l.partitionID || frame.env.Watermark.Epoch != l.epoch {
+				return nil, fmt.Errorf("%w: committed entry at index %d has (%q, epoch %d), want (%q, epoch %d)",
+					virtuallog.ErrFenced, idx, frame.env.Watermark.PartitionID, frame.env.Watermark.Epoch, l.partitionID, l.epoch)
+			}
+			if _, dup := seenProps[frame.propID]; dup {
+				continue
+			}
+			seenProps[frame.propID] = struct{}{}
+
+			if idx < fromIndex {
+				continue
+			}
+			env := frame.env
+			env.Version = replication.EnvelopeVersionV1
+			env.Watermark = replication.Watermark{
+				PartitionID: l.partitionID,
+				Epoch:       l.epoch,
+				Term:        e.GetTerm(),
+				Index:       idx,
+			}
+			rawEnv, err := replication.EncodeEnvelope(env)
+			if err != nil {
+				return nil, err
+			}
+			payloadCopy := make([]byte, len(env.Payload))
+			copy(payloadCopy, env.Payload)
+			out = append(out, virtuallog.Record{
+				Watermark:      env.Watermark,
+				IdempotencyKey: env.IdempotencyKey,
+				Payload:        payloadCopy,
+				RawEnvelope:    rawEnv,
+			})
+			if limit > 0 && len(out) >= limit {
+				done = true
+				break
+			}
+		}
+		lastSeen := entries[len(entries)-1].GetIndex()
+		if lastSeen < cur {
+			break
+		}
+		cur = lastSeen + 1
 	}
 	return out, nil
 }

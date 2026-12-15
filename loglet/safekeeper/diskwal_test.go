@@ -396,6 +396,49 @@ func TestDiskWALStore_MidFileAndEarlierSegmentCorruptionFailsClosed(t *testing.T
 		}
 	})
 
+	t.Run("mid_segment_length_landing_at_eof", func(t *testing.T) {
+		dir := t.TempDir()
+		wal, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+		for i := uint64(1); i <= 2; i++ {
+			if err := wal.Save(
+				makeHS(1, 0, i),
+				nil,
+				[]*raftpb.Entry{makeEntry(1, i, []byte(fmt.Sprintf("rec-%d", i)))},
+			); err != nil {
+				t.Fatalf("Save %d: %v", i, err)
+			}
+		}
+		_ = wal.Close()
+
+		segPath := filepath.Join(dir, listSegFiles(t, dir)[0])
+		raw, err := os.ReadFile(segPath)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		origSize := len(raw)
+		// Corrupt frame 1's payloadLen so its computed end lands exactly at EOF
+		// (10B header + payloadLen + 4B crc == len(raw)) while frame 2 remains
+		// intact inside the file. Must fail closed instead of truncating frame 2!
+		binary.BigEndian.PutUint32(raw[6:10], uint32(len(raw)-14))
+		if err := os.WriteFile(segPath, raw, 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		if _, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{}); !errors.Is(err, safekeeper.ErrCorruptWAL) {
+			t.Fatalf("expected ErrCorruptWAL when corrupted length lands at EOF over valid frame 2, got %v", err)
+		}
+		fi, err := os.Stat(segPath)
+		if err != nil {
+			t.Fatalf("Stat: %v", err)
+		}
+		if fi.Size() != int64(origSize) {
+			t.Fatalf("corrupt segment was unexpectedly truncated: size=%d want=%d", fi.Size(), origSize)
+		}
+	})
+
 	t.Run("earlier_segment_truncation_fails_closed", func(t *testing.T) {
 		dir := t.TempDir()
 		wal, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{MaxSegmentBytes: 1024})
@@ -877,5 +920,173 @@ func TestSafekeeper_DiskWAL_SealedCompactedRestartPreservesMetadata(t *testing.T
 
 	if _, err := sk2.ReadRange(ctx, 1, 0); !errors.Is(err, safekeeper.ErrCompacted) {
 		t.Fatalf("expected ErrCompacted for ReadRange(1), got %v", err)
+	}
+}
+
+func TestSafekeeper_DiskWAL_DuplicatePropIDSuppressedAcrossCompactionAndReopen(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	baseDir := t.TempDir()
+	nodeDirs := map[uint64]string{
+		1: filepath.Join(baseDir, "n1"),
+		2: filepath.Join(baseDir, "n2"),
+		3: filepath.Join(baseDir, "n3"),
+	}
+
+	openCluster := func(seed int64) *safekeeper.Loglet {
+		t.Helper()
+		sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID:   "sk-dup-compact",
+			Epoch:         1,
+			NodeIDs:       []uint64{1, 2, 3},
+			TickInterval:  10 * time.Millisecond,
+			ElectionTick:  8,
+			HeartbeatTick: 1,
+			Transport:     safekeeper.NewMemoryTransport(seed),
+			WALFactory: func(nodeID uint64) safekeeper.WALStore {
+				wal, err := safekeeper.OpenDiskWALStore(nodeDirs[nodeID], safekeeper.DiskWALOptions{
+					MaxSegmentBytes: 4096,
+				})
+				if err != nil {
+					panic(err)
+				}
+				return wal
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClusterLoglet: %v", err)
+		}
+		return sk
+	}
+
+	// Phase 1: Append cmd-1 at index i, then cleanly close.
+	sk1 := openCluster(11)
+	if _, err := sk1.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader phase 1: %v", err)
+	}
+	wm1, err := sk1.Append(ctx, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: "sk-dup-compact", Epoch: 1},
+		IdempotencyKey: "k-1",
+		Payload:        []byte("cmd-1"),
+	})
+	if err != nil {
+		t.Fatalf("Append cmd-1: %v", err)
+	}
+	if err := sk1.Close(); err != nil {
+		t.Fatalf("Close sk1: %v", err)
+	}
+
+	// Inject a committed Raft retry duplicate of cmd-1 (exact same propID/frame)
+	// at index wm1.Index+1 into every node's WAL, simulating a leader retry.
+	dupIdx := wm1.Index + 1
+	var prefixEntries []*raftpb.Entry
+	var cmd1Data []byte
+	var cmd1Term uint64
+	var maxTerm uint64
+	for _, id := range []uint64{1, 2, 3} {
+		wal, err := safekeeper.OpenDiskWALStore(nodeDirs[id], safekeeper.DiskWALOptions{MaxSegmentBytes: 4096})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore(%d): %v", id, err)
+		}
+		st, err := wal.Load()
+		_ = wal.Close()
+		if err != nil {
+			t.Fatalf("Load(%d): %v", id, err)
+		}
+		if st.HardState.GetTerm() > maxTerm {
+			maxTerm = st.HardState.GetTerm()
+		}
+		if cmd1Data == nil {
+			for _, e := range st.Entries {
+				if e.GetIndex() == wm1.Index {
+					cmd1Data = append([]byte(nil), e.GetData()...)
+					cmd1Term = e.GetTerm()
+					for _, pe := range st.Entries {
+						if pe.GetIndex() <= wm1.Index {
+							prefixEntries = append(prefixEntries, pe)
+						}
+					}
+					break
+				}
+			}
+		}
+	}
+	if len(cmd1Data) == 0 || len(prefixEntries) == 0 {
+		t.Fatalf("failed to find committed entry %d in quorum WALs", wm1.Index)
+	}
+	entsWithDup := append(prefixEntries, makeEntry(cmd1Term, dupIdx, cmd1Data))
+	for _, id := range []uint64{1, 2, 3} {
+		wal, err := safekeeper.OpenDiskWALStore(nodeDirs[id], safekeeper.DiskWALOptions{MaxSegmentBytes: 4096})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore(%d): %v", id, err)
+		}
+		st, err := wal.Load()
+		if err != nil {
+			_ = wal.Close()
+			t.Fatalf("Load(%d): %v", id, err)
+		}
+		hs := makeHS(maxTerm, st.HardState.GetVote(), dupIdx)
+		if err := wal.Save(hs, nil, entsWithDup); err != nil {
+			_ = wal.Close()
+			t.Fatalf("Save dup entry on node %d: %v", id, err)
+		}
+		if err := wal.Close(); err != nil {
+			t.Fatalf("Close wal %d: %v", id, err)
+		}
+	}
+
+	// Phase 2: Reopen, append cmd-2, verify duplicate at dupIdx is suppressed,
+	// then compact through wm1.Index (removing the original entry while leaving
+	// the duplicate at dupIdx in the retained suffix!).
+	sk2 := openCluster(22)
+	if _, err := sk2.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader phase 2: %v", err)
+	}
+	wm2, err := sk2.Append(ctx, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: "sk-dup-compact", Epoch: 1},
+		IdempotencyKey: "k-2",
+		Payload:        []byte("cmd-2"),
+	})
+	if err != nil {
+		t.Fatalf("Append cmd-2: %v", err)
+	}
+
+	recsBefore, err := sk2.ReadRange(ctx, wm1.Index, 0)
+	if err != nil {
+		t.Fatalf("ReadRange before compact: %v", err)
+	}
+	if len(recsBefore) != 2 || string(recsBefore[0].Payload) != "cmd-1" || string(recsBefore[1].Payload) != "cmd-2" {
+		t.Fatalf("expected [cmd-1, cmd-2] before compact, got %+v", recsBefore)
+	}
+
+	compactWhenCaughtUp(t, ctx, sk2, wm1.Index)
+
+	// After compacting through wm1.Index, ReadRange(dupIdx, 0) MUST NOT re-emit
+	// the duplicate entry at dupIdx!
+	recsAfter, err := sk2.ReadRange(ctx, dupIdx, 0)
+	if err != nil {
+		t.Fatalf("ReadRange after compact: %v", err)
+	}
+	if len(recsAfter) != 1 || recsAfter[0].Watermark != wm2 || string(recsAfter[0].Payload) != "cmd-2" {
+		t.Fatalf("duplicate propID leaked after compaction! got %+v, want only cmd-2 (%+v)", recsAfter, wm2)
+	}
+	if err := sk2.Close(); err != nil {
+		t.Fatalf("Close sk2: %v", err)
+	}
+
+	// Phase 3: Reopen from compacted DiskWALStore; duplicate at dupIdx MUST STILL
+	// remain suppressed because SeenProps was persisted in raftpb.Snapshot.Data!
+	sk3 := openCluster(33)
+	defer func() { _ = sk3.Close() }()
+	if _, err := sk3.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader phase 3: %v", err)
+	}
+	recsReopen, err := sk3.ReadRange(ctx, dupIdx, 0)
+	if err != nil {
+		t.Fatalf("ReadRange after compacted reopen: %v", err)
+	}
+	if len(recsReopen) != 1 || recsReopen[0].Watermark != wm2 || string(recsReopen[0].Payload) != "cmd-2" {
+		t.Fatalf("duplicate propID leaked after compacted reopen! got %+v, want only cmd-2 (%+v)", recsReopen, wm2)
 	}
 }

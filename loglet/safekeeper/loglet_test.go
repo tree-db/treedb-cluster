@@ -576,3 +576,68 @@ func TestSafekeeper_CompactBefore_ValidationAndErrCompacted(t *testing.T) {
 		}
 	}
 }
+
+func TestSafekeeper_LinearizableWatermark_ActiveAndSealed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:   "sk-lin-wm",
+		Epoch:         4,
+		NodeIDs:       []uint64{1, 2, 3},
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     safekeeper.NewMemoryTransport(888),
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet: %v", err)
+	}
+	defer func() { _ = sk.Close() }()
+
+	if _, err := sk.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+
+	// Active empty epoch: LinearizableWatermark succeeds with zero Index.
+	wm0, err := sk.LinearizableWatermark(ctx)
+	if err != nil {
+		t.Fatalf("LinearizableWatermark initial: %v", err)
+	}
+	if wm0.PartitionID != "sk-lin-wm" || wm0.Epoch != 4 || wm0.Index != 0 {
+		t.Fatalf("unexpected initial LinearizableWatermark: %+v", wm0)
+	}
+
+	wm1, err := sk.Append(ctx, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: "sk-lin-wm", Epoch: 4},
+		IdempotencyKey: "lw-1",
+		Payload:        []byte("hello"),
+	})
+	if err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	gotWM, err := sk.LinearizableWatermark(ctx)
+	if err != nil {
+		t.Fatalf("LinearizableWatermark active: %v", err)
+	}
+	if gotWM != wm1 {
+		t.Fatalf("LinearizableWatermark = %+v, want %+v", gotWM, wm1)
+	}
+
+	// Seal the epoch: LinearizableWatermark MUST return ErrEpochSealed, while
+	// Watermark continues returning the final sealed watermark.
+	sealedIdx, err := sk.Seal(ctx)
+	if err != nil || sealedIdx != wm1.Index {
+		t.Fatalf("Seal: idx=%d err=%v (want %d)", sealedIdx, err, wm1.Index)
+	}
+
+	if _, err := sk.LinearizableWatermark(ctx); !errors.Is(err, virtuallog.ErrEpochSealed) {
+		t.Fatalf("expected ErrEpochSealed from LinearizableWatermark after Seal, got %v", err)
+	}
+
+	wmAfterSeal, err := sk.Watermark(ctx)
+	if err != nil || wmAfterSeal != wm1 {
+		t.Fatalf("Watermark after Seal = %+v (err=%v), want %+v", wmAfterSeal, err, wm1)
+	}
+}

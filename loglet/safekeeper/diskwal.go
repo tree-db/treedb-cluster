@@ -795,7 +795,7 @@ func scanSegmentFile(path string, isLast bool, allowTruncate bool, disableSync b
 		wantCRC := binary.BigEndian.Uint32(data[payloadEnd:frameEnd])
 		gotCRC := crc32.Checksum(data[off:payloadEnd], walCRC32CTable)
 		if gotCRC != wantCRC {
-			if !isLast || frameEnd < len(data) {
+			if !isLast || frameEnd < len(data) || hasSubsequentValidFrame(data, off+4) {
 				return 0, 0, fmt.Errorf("%w: crc32c mismatch in segment %q at offset %d (got 0x%08x, want 0x%08x)", ErrCorruptWAL, path, off, gotCRC, wantCRC)
 			}
 			truncated = true
@@ -804,7 +804,7 @@ func scanSegmentFile(path string, isLast bool, allowTruncate bool, disableSync b
 
 		decoded, err := decodeWALPayload(kind, data[payloadStart:payloadEnd])
 		if err != nil {
-			if !isLast || frameEnd < len(data) {
+			if !isLast || frameEnd < len(data) || hasSubsequentValidFrame(data, off+4) {
 				return 0, 0, fmt.Errorf("%w: decode frame in segment %q at offset %d: %v", ErrCorruptWAL, path, off, err)
 			}
 			truncated = true
