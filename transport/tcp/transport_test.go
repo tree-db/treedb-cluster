@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -608,13 +609,72 @@ func TestTCPTransport_ScopedPeersAndAuthorizerAndInboundLimit(t *testing.T) {
 		}
 	}
 
-	// Verify MaxInboundConns=1 drops excess raw connections without stalling.
+	// Verify MaxInboundConns=1 actually rejects excess raw connections with
+	// immediate close/reset (never hanging until timeout) while the existing
+	// authorized connection keeps delivering messages.
 	extraConn, err := net.DialTimeout("tcp", dst1.Addr(), time.Second)
-	if err == nil {
-		_ = extraConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-		buf := make([]byte, 1)
-		_, _ = extraConn.Read(buf)
-		_ = extraConn.Close()
+	if err != nil {
+		t.Fatalf("Dial(extraConn): %v", err)
+	}
+	_ = extraConn.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 1)
+	n, readErr := extraConn.Read(buf)
+	_ = extraConn.Close()
+	if readErr == nil || n != 0 {
+		t.Fatalf("expected excess inbound conn to be closed immediately, got n=%d err=%v", n, readErr)
+	}
+	var netErr net.Error
+	if errors.As(readErr, &netErr) && netErr.Timeout() {
+		t.Fatalf("excess inbound conn timed out instead of being rejected by MaxInboundConns=1: %v", readErr)
+	}
+	// Existing authorized connection must continue delivering messages.
+	if err := src.ScopedTransport("g1").Send(context.Background(), &raftpb.Message{
+		Type: raftpb.MsgHeartbeat.Enum(),
+		From: proto.Uint64(1),
+		To:   proto.Uint64(2),
+		Term: proto.Uint64(2),
+	}); err != nil {
+		t.Fatalf("Send(g1 after excess conn): %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for g1Got.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("existing authorized connection stopped delivering: g1Got=%d", g1Got.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Verify baseURL rejects empty '?' and '#' delimiters.
+	for _, badURL := range []string{"http://127.0.0.1:8080?", "http://127.0.0.1:8080#", "http://127.0.0.1:8080/obj?key=fixed#frag"} {
+		if _, err := tcp.NewP2PSnapshotClient(badURL, nil); err == nil {
+			t.Fatalf("expected NewP2PSnapshotClient(%q) to fail", badURL)
+		}
+	}
+
+	// Verify redirected PUT (302 -> GET 200) is rejected for both default and
+	// redirect-following custom HTTP clients.
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ok" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.Redirect(w, r, "/ok", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	for _, tc := range []struct {
+		name   string
+		client *http.Client
+	}{
+		{"default_client", nil},
+		{"redirect_following_client", redirSrv.Client()},
+	} {
+		c, err := tcp.NewP2PSnapshotClient(redirSrv.URL, tc.client)
+		if err != nil {
+			t.Fatalf("NewP2PSnapshotClient(%s): %v", tc.name, err)
+		}
+		if err := c.Put(context.Background(), "p1/redir.bin", []byte("payload"), "application/octet-stream"); err == nil {
+			t.Fatalf("%s: expected redirected PUT to fail instead of falsely acknowledging write", tc.name)
+		}
 	}
 
 	// Verify P2P PUT does not synthesize an ETag header via a separate Stat.

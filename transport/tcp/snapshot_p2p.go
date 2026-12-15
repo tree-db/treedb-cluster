@@ -390,7 +390,8 @@ func NewP2PSnapshotClient(baseURL string, client *http.Client) (*P2PSnapshotClie
 		return nil, errors.New("p2p snapshot client: baseURL is empty")
 	}
 	parsed, err := url.Parse(trimmed)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" ||
+		parsed.RawQuery != "" || parsed.Fragment != "" || parsed.ForceQuery || strings.ContainsAny(trimmed, "?#") {
 		return nil, fmt.Errorf("p2p snapshot client: invalid baseURL %q", baseURL)
 	}
 	if client == nil {
@@ -409,7 +410,12 @@ func NewP2PSnapshotClient(baseURL string, client *http.Client) (*P2PSnapshotClie
 		}).DialContext
 		tr.TLSHandshakeTimeout = defaultDialTimeoutP2P
 		tr.ResponseHeaderTimeout = defaultRespHeaderTimeout
-		client = &http.Client{Transport: tr}
+		client = &http.Client{
+			Transport: tr,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	return &P2PSnapshotClient{
 		baseURL: trimmed,
@@ -447,6 +453,10 @@ func (c *P2PSnapshotClient) Put(ctx context.Context, key string, data []byte, co
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusNoContent {
+		if resp.Request != nil && resp.Request.Method != http.MethodPut {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			return fmt.Errorf("p2p snapshot client: PUT %q redirected to %s (write not acknowledged)", key, resp.Request.Method)
+		}
 		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil
 	}
@@ -526,7 +536,59 @@ func (c *P2PSnapshotClient) GetRange(ctx context.Context, key string, offset, le
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return nil, fmt.Errorf("p2p snapshot client: GET range %q: expected 206, got %d: %s", key, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
-	return io.ReadAll(resp.Body)
+	crStart, crEnd, crTotal, err := parseContentRangeHeader(resp.Header.Get("Content-Range"))
+	if err != nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil, fmt.Errorf("p2p snapshot client: GET range %q: %w", key, err)
+	}
+	if crStart != offset || crEnd < crStart || crEnd >= crTotal {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil, fmt.Errorf("p2p snapshot client: GET range %q: Content-Range %d-%d/%d does not match requested offset %d", key, crStart, crEnd, crTotal, offset)
+	}
+	wantLen := crEnd - crStart + 1
+	if wantLen > length {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil, fmt.Errorf("p2p snapshot client: GET range %q: Content-Range span %d exceeds requested length %d", key, wantLen, length)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, wantLen+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) != wantLen {
+		return nil, fmt.Errorf("p2p snapshot client: GET range %q: body length %d != Content-Range span %d", key, len(data), wantLen)
+	}
+	return data, nil
+}
+
+func parseContentRangeHeader(hdr string) (start, end, total int64, err error) {
+	h := strings.TrimSpace(hdr)
+	if !strings.HasPrefix(h, "bytes ") {
+		return 0, 0, 0, fmt.Errorf("invalid Content-Range %q", hdr)
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(h, "bytes "))
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 || slash == len(rest)-1 {
+		return 0, 0, 0, fmt.Errorf("invalid Content-Range %q", hdr)
+	}
+	rangePart := rest[:slash]
+	totalPart := rest[slash+1:]
+	dash := strings.IndexByte(rangePart, '-')
+	if dash <= 0 || dash == len(rangePart)-1 {
+		return 0, 0, 0, fmt.Errorf("invalid Content-Range %q", hdr)
+	}
+	start, err = strconv.ParseInt(rangePart[:dash], 10, 64)
+	if err != nil || start < 0 {
+		return 0, 0, 0, fmt.Errorf("invalid Content-Range start in %q", hdr)
+	}
+	end, err = strconv.ParseInt(rangePart[dash+1:], 10, 64)
+	if err != nil || end < start {
+		return 0, 0, 0, fmt.Errorf("invalid Content-Range end in %q", hdr)
+	}
+	total, err = strconv.ParseInt(totalPart, 10, 64)
+	if err != nil || total <= 0 || end >= total {
+		return 0, 0, 0, fmt.Errorf("invalid Content-Range total in %q", hdr)
+	}
+	return start, end, total, nil
 }
 
 // Stat returns size and ETag metadata for key via HTTP HEAD.
