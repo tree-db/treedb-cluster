@@ -48,10 +48,14 @@ type WALStore interface {
 }
 
 // CompactableWALStore is an optional extension implemented by WALStore backends
-// that reclaim persisted entries at or below a snapshotted index. Callers MUST
-// persist a raftpb.Snapshot at or beyond upToIndex before calling Compact.
+// that support local snapshot-backed log compaction. SaveCompactSnapshot
+// persists a locally created snapshot and HardState while preserving retained
+// entries strictly after snap.Metadata.Index (unlike WALStore.Save with a
+// remote snapshot, which replaces the log and discards any divergent suffix).
+// Compact then reclaims persisted entries/segments at or below upToIndex.
 type CompactableWALStore interface {
 	WALStore
+	SaveCompactSnapshot(hs *raftpb.HardState, snap *raftpb.Snapshot) error
 	Compact(upToIndex uint64) error
 }
 
@@ -78,6 +82,10 @@ func NewMemoryWALStore() *MemoryWALStore {
 }
 
 // Save atomically persists hs, snap, and entries into the in-memory WAL.
+// When snap is non-empty (remote snapshot installation from Raft Ready), all
+// prior entries—including any divergent uncommitted suffix above snapIdx—are
+// discarded before appending entries from the same batch, mirroring
+// raft.MemoryStorage.ApplySnapshot.
 func (s *MemoryWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entries []*raftpb.Entry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -88,15 +96,8 @@ func (s *MemoryWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entri
 			return fmt.Errorf("safekeeper wal: marshal snapshot: %w", err)
 		}
 		s.snap = raw
-		snapIdx := snap.GetMetadata().GetIndex()
-		for idx := range s.entries {
-			if idx <= snapIdx {
-				delete(s.entries, idx)
-			}
-		}
-		if snapIdx > s.maxIndex {
-			s.maxIndex = snapIdx
-		}
+		clear(s.entries)
+		s.maxIndex = snap.GetMetadata().GetIndex()
 	}
 
 	if len(entries) > 0 {
@@ -171,6 +172,41 @@ func (s *MemoryWALStore) Load() (WALState, error) {
 		}
 	}
 	return st, nil
+}
+
+// SaveCompactSnapshot persists a locally created compaction snapshot and
+// HardState while preserving retained entries with index > snap.Metadata.Index.
+func (s *MemoryWALStore) SaveCompactSnapshot(hs *raftpb.HardState, snap *raftpb.Snapshot) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !raft.IsEmptySnap(snap) {
+		raw, err := proto.Marshal(snap)
+		if err != nil {
+			return fmt.Errorf("safekeeper wal: marshal compact snapshot: %w", err)
+		}
+		s.snap = raw
+		snapIdx := snap.GetMetadata().GetIndex()
+		var newMax uint64 = snapIdx
+		for idx := range s.entries {
+			if idx <= snapIdx {
+				delete(s.entries, idx)
+				continue
+			}
+			if idx > newMax {
+				newMax = idx
+			}
+		}
+		s.maxIndex = newMax
+	}
+	if !raft.IsEmptyHardState(hs) {
+		raw, err := proto.Marshal(hs)
+		if err != nil {
+			return fmt.Errorf("safekeeper wal: marshal hardstate: %w", err)
+		}
+		s.hs = raw
+	}
+	return nil
 }
 
 // Compact removes persisted entries with index <= upToIndex while preserving

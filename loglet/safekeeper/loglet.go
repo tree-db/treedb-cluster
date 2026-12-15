@@ -140,6 +140,8 @@ const (
 	skCmdCompact
 )
 
+type readCtxKey [16]byte
+
 type skCmd struct {
 	kind         skCmdKind
 	groupKey     string
@@ -147,7 +149,7 @@ type skCmd struct {
 	data         []byte
 	fromIndex    uint64
 	limit        int
-	readID       uint64
+	readCtx      readCtxKey
 	compactIndex uint64
 	propErrCh    chan error
 	readIdxCh    chan readIndexReply
@@ -252,7 +254,7 @@ type skGroup struct {
 	idleTicks          int
 	quiescent          bool
 	walErr             error
-	pendingReads       map[uint64]*pendingRead
+	pendingReads       map[readCtxKey]*pendingRead
 }
 
 type skWorker struct {
@@ -1138,12 +1140,14 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 			}
 			continue
 		}
-		readID := l.nextReadID.Add(1)
+		var readCtx readCtxKey
+		binary.BigEndian.PutUint64(readCtx[0:8], l.propIDMask)
+		binary.BigEndian.PutUint64(readCtx[8:16], l.nextReadID.Add(1))
 		ch := make(chan readIndexReply, 1)
 		if !node.enqueue(skCmd{
 			kind:      skCmdReadIndex,
 			groupKey:  l.groupKey,
-			readID:    readID,
+			readCtx:   readCtx,
 			readIdxCh: ch,
 		}) {
 			continue
@@ -1326,7 +1330,7 @@ func (l *Loglet) startNodeLocked(nodeID uint64, wal WALStore) (*skNode, error) {
 		lastCmdWM:          snapMeta.LastCmdWM,
 		compactedSeenProps: compactedSeen,
 		seenProps:          clonePropIDSet(compactedSeen),
-		pendingReads:       make(map[uint64]*pendingRead),
+		pendingReads:       make(map[readCtxKey]*pendingRead),
 	}
 	if g.sealed {
 		l.stateMu.Lock()
@@ -1692,9 +1696,8 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 			cmd.readIdxCh <- readIndexReply{err: errors.New("safekeeper: no leader")}
 			return
 		}
-		var reqCtx [8]byte
-		binary.BigEndian.PutUint64(reqCtx[:], cmd.readID)
-		g.pendingReads[cmd.readID] = &pendingRead{
+		reqCtx := cmd.readCtx
+		g.pendingReads[reqCtx] = &pendingRead{
 			ch:     cmd.readIdxCh,
 			leadID: st.Lead,
 		}
@@ -1756,11 +1759,41 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 		return fmt.Errorf("safekeeper: read hardstate before compact on node %d: %w", g.nodeID, err)
 	}
 
-	// Persist the snapshot (and latest HardState) durably to WAL FIRST before
-	// compacting in-memory storage or removing superseded WAL segments.
-	if err := g.wal.Save(hs, snap, nil); err != nil {
-		g.walErr = err
-		return fmt.Errorf("safekeeper: persist snapshot at %d on node %d: %w", upToIndex, g.nodeID, err)
+	// Persist the compaction snapshot (and latest HardState) durably to WAL
+	// FIRST before compacting in-memory storage or removing superseded segments.
+	// CompactableWALStore.SaveCompactSnapshot uses a compaction checkpoint record
+	// so retained entries > upToIndex are preserved (distinct from remote
+	// snapshot installation via WALStore.Save, which discards divergent suffixes).
+	if cw, ok := g.wal.(CompactableWALStore); ok {
+		if err := cw.SaveCompactSnapshot(hs, snap); err != nil {
+			g.walErr = err
+			return fmt.Errorf("safekeeper: persist compact snapshot at %d on node %d: %w", upToIndex, g.nodeID, err)
+		}
+	} else {
+		var retained []*raftpb.Entry
+		lastIdx, err := g.storage.LastIndex()
+		if err != nil {
+			return fmt.Errorf("safekeeper: read last index before compact on node %d: %w", g.nodeID, err)
+		}
+		for cur := upToIndex + 1; cur <= lastIdx; {
+			ents, err := g.storage.Entries(cur, lastIdx+1, storageScanBatchBytes)
+			if err != nil {
+				return fmt.Errorf("safekeeper: read retained entries before compact on node %d: %w", g.nodeID, err)
+			}
+			if len(ents) == 0 {
+				break
+			}
+			retained = append(retained, ents...)
+			lastSeen := ents[len(ents)-1].GetIndex()
+			if lastSeen < cur {
+				break
+			}
+			cur = lastSeen + 1
+		}
+		if err := g.wal.Save(hs, snap, retained); err != nil {
+			g.walErr = err
+			return fmt.Errorf("safekeeper: persist snapshot at %d on node %d: %w", upToIndex, g.nodeID, err)
+		}
 	}
 
 	if err := g.storage.Compact(upToIndex); err != nil && !errors.Is(err, raft.ErrCompacted) {
@@ -1930,8 +1963,9 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 		}
 
 		for _, rs := range rd.ReadStates {
-			if len(rs.RequestCtx) == 8 {
-				rid := binary.BigEndian.Uint64(rs.RequestCtx)
+			if len(rs.RequestCtx) == len(readCtxKey{}) {
+				var rid readCtxKey
+				copy(rid[:], rs.RequestCtx)
 				if pr, ok := g.pendingReads[rid]; ok {
 					pr.readIndex = rs.Index
 					pr.ready = true

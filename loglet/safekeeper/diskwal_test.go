@@ -502,10 +502,10 @@ func TestDiskWALStore_RotationAndCompactReclaimsSegments(t *testing.T) {
 		t.Fatalf("expected >= 4 rotated segments before compact, got %d (%v)", len(segsBefore), segsBefore)
 	}
 
-	// Persist snapshot at index 14 first, then Compact(14).
+	// Persist local compaction snapshot at index 14 first, then Compact(14).
 	snap := makeSnap(1, 14, []byte("snap-14"), []uint64{1, 2, 3})
-	if err := wal.Save(makeHS(1, 1, 20), snap, nil); err != nil {
-		t.Fatalf("Save snapshot: %v", err)
+	if err := wal.SaveCompactSnapshot(makeHS(1, 1, 20), snap); err != nil {
+		t.Fatalf("SaveCompactSnapshot: %v", err)
 	}
 	if err := wal.Compact(14); err != nil {
 		t.Fatalf("Compact(14): %v", err)
@@ -548,8 +548,8 @@ func TestDiskWALStore_RotationAndCompactReclaimsSegments(t *testing.T) {
 
 	// Compact everything up through 20; only the fresh checkpoint segment should remain.
 	snap20 := makeSnap(1, 20, []byte("snap-20"), []uint64{1, 2, 3})
-	if err := wal2.Save(makeHS(1, 1, 20), snap20, nil); err != nil {
-		t.Fatalf("Save snap20: %v", err)
+	if err := wal2.SaveCompactSnapshot(makeHS(1, 1, 20), snap20); err != nil {
+		t.Fatalf("SaveCompactSnapshot snap20: %v", err)
 	}
 	if err := wal2.Compact(20); err != nil {
 		t.Fatalf("Compact(20): %v", err)
@@ -609,8 +609,8 @@ func TestDiskWALStore_CompactPrefixOnlyPreservesTermConflictTruncation(t *testin
 	// Compact(4): seg 1 has maxEntryIndex=6 > 4, so seg 2 (maxEntryIndex=4) MUST NOT
 	// be unlinked out-of-order, otherwise stale term-1 entries 5..6 would resurrect!
 	snap4 := makeSnap(2, 4, nil, []uint64{1, 2, 3})
-	if err := wal.Save(makeHS(2, 0, 4), snap4, nil); err != nil {
-		t.Fatalf("Save snap4: %v", err)
+	if err := wal.SaveCompactSnapshot(makeHS(2, 0, 4), snap4); err != nil {
+		t.Fatalf("SaveCompactSnapshot snap4: %v", err)
 	}
 	if err := wal.Compact(4); err != nil {
 		t.Fatalf("Compact(4): %v", err)
@@ -630,6 +630,126 @@ func TestDiskWALStore_CompactPrefixOnlyPreservesTermConflictTruncation(t *testin
 	if len(st.Entries) != 0 {
 		t.Fatalf("stale term-1 entries resurrected after Compact(4): %+v", st.Entries)
 	}
+}
+
+func TestDiskWALStore_RemoteSnapshotInstallDiscardsDivergentSuffix(t *testing.T) {
+	t.Run("diskwal_remote_snap_discards_suffix_across_reopen", func(t *testing.T) {
+		dir := t.TempDir()
+		wal, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{MaxSegmentBytes: 512})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+
+		// Follower has entries 1..15 from old term 1 (including divergent uncommitted suffix 10..15).
+		for i := uint64(1); i <= 15; i++ {
+			if err := wal.Save(
+				makeHS(1, 1, 5),
+				nil,
+				[]*raftpb.Entry{makeEntry(1, i, []byte(fmt.Sprintf("divergent-t1-%02d", i)))},
+			); err != nil {
+				t.Fatalf("Save %d: %v", i, err)
+			}
+		}
+
+		// Remote leader installs snapshot at index 8 (term 2) via Save(hs, snap, nil).
+		remoteSnap := makeSnap(2, 8, []byte("remote-snap-8"), []uint64{1, 2, 3})
+		if err := wal.Save(makeHS(2, 2, 8), remoteSnap, nil); err != nil {
+			t.Fatalf("Save remote snapshot: %v", err)
+		}
+		if err := wal.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		wal2, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{MaxSegmentBytes: 512})
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = wal2.Close() }()
+
+		st, err := wal2.Load()
+		if err != nil {
+			t.Fatalf("Load after reopen: %v", err)
+		}
+		if st.Snapshot == nil || st.Snapshot.GetMetadata().GetIndex() != 8 || st.Snapshot.GetMetadata().GetTerm() != 2 {
+			t.Fatalf("unexpected Snapshot after remote install reopen: %+v", st.Snapshot)
+		}
+		if len(st.Entries) != 0 {
+			t.Fatalf("divergent suffix 10..15 resurrected after remote snapshot install: %+v", st.Entries)
+		}
+		if st.HardState.GetTerm() != 2 || st.HardState.GetCommit() != 8 {
+			t.Fatalf("unexpected HardState after remote install reopen: %+v", st.HardState)
+		}
+	})
+
+	t.Run("diskwal_remote_snap_with_new_entries_discards_old_suffix", func(t *testing.T) {
+		dir := t.TempDir()
+		wal, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{MaxSegmentBytes: 512})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+
+		for i := uint64(1); i <= 15; i++ {
+			if err := wal.Save(
+				makeHS(1, 1, 5),
+				nil,
+				[]*raftpb.Entry{makeEntry(1, i, []byte(fmt.Sprintf("old-t1-%02d", i)))},
+			); err != nil {
+				t.Fatalf("Save %d: %v", i, err)
+			}
+		}
+
+		// Remote snapshot at 8 + leader's new entry 9 in the same Ready batch.
+		remoteSnap := makeSnap(2, 8, []byte("remote-snap-8"), []uint64{1, 2, 3})
+		if err := wal.Save(makeHS(2, 2, 9), remoteSnap, []*raftpb.Entry{makeEntry(2, 9, []byte("leader-t2-09"))}); err != nil {
+			t.Fatalf("Save remote snapshot + entry 9: %v", err)
+		}
+		_ = wal.Close()
+
+		wal2, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{MaxSegmentBytes: 512})
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = wal2.Close() }()
+
+		st, err := wal2.Load()
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if len(st.Entries) != 1 || st.Entries[0].GetIndex() != 9 || st.Entries[0].GetTerm() != 2 || string(st.Entries[0].GetData()) != "leader-t2-09" {
+			t.Fatalf("expected only new entry 9 after remote snap install, got %+v", st.Entries)
+		}
+	})
+
+	t.Run("memwal_remote_snap_discards_suffix_while_compact_preserves", func(t *testing.T) {
+		mem := safekeeper.NewMemoryWALStore()
+		for i := uint64(1); i <= 15; i++ {
+			if err := mem.Save(makeHS(1, 1, 5), nil, []*raftpb.Entry{makeEntry(1, i, []byte(fmt.Sprintf("e-%d", i)))}); err != nil {
+				t.Fatalf("Save %d: %v", i, err)
+			}
+		}
+		// Local compaction snapshot at 6 preserves 7..15.
+		if err := mem.SaveCompactSnapshot(makeHS(1, 1, 6), makeSnap(1, 6, nil, []uint64{1, 2, 3})); err != nil {
+			t.Fatalf("SaveCompactSnapshot(6): %v", err)
+		}
+		stCompact, err := mem.Load()
+		if err != nil {
+			t.Fatalf("Load after compact snap: %v", err)
+		}
+		if len(stCompact.Entries) != 9 || stCompact.Entries[0].GetIndex() != 7 || stCompact.Entries[8].GetIndex() != 15 {
+			t.Fatalf("expected entries 7..15 preserved after SaveCompactSnapshot(6), got %d", len(stCompact.Entries))
+		}
+		// Remote snapshot install at 8 discards 9..15.
+		if err := mem.Save(makeHS(2, 2, 8), makeSnap(2, 8, nil, []uint64{1, 2, 3}), nil); err != nil {
+			t.Fatalf("Save remote snap(8): %v", err)
+		}
+		stRemote, err := mem.Load()
+		if err != nil {
+			t.Fatalf("Load after remote snap: %v", err)
+		}
+		if len(stRemote.Entries) != 0 {
+			t.Fatalf("expected divergent suffix 9..15 discarded after MemoryWALStore.Save(remoteSnap), got %+v", stRemote.Entries)
+		}
+	})
 }
 
 func compactWhenCaughtUp(t *testing.T, ctx context.Context, sk *safekeeper.Loglet, upToIndex uint64) {

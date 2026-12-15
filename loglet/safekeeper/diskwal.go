@@ -262,6 +262,65 @@ func (s *DiskWALStore) Load() (WALState, error) {
 	return acc.toWALState(), nil
 }
 
+// SaveCompactSnapshot atomically persists a locally created compaction snapshot
+// and HardState using a CompactCheckpoint frame so replay discards only entries
+// <= snap.Metadata.Index while preserving valid retained entries > snapIdx.
+func (s *DiskWALStore) SaveCompactSnapshot(hs *raftpb.HardState, snap *raftpb.Snapshot) error {
+	var hsRaw []byte
+	var snapRaw []byte
+	var snapIdx uint64
+
+	if !raft.IsEmptySnap(snap) {
+		raw, err := proto.Marshal(snap)
+		if err != nil {
+			return fmt.Errorf("safekeeper diskwal: marshal compact snapshot: %w", err)
+		}
+		snapRaw = raw
+		snapIdx = snap.GetMetadata().GetIndex()
+	}
+	if !raft.IsEmptyHardState(hs) {
+		raw, err := proto.Marshal(hs)
+		if err != nil {
+			return fmt.Errorf("safekeeper diskwal: marshal compact hardstate: %w", err)
+		}
+		hsRaw = raw
+	}
+	if len(hsRaw) == 0 && len(snapRaw) == 0 {
+		return nil
+	}
+
+	payload, err := encodeCompactCheckpointPayload(snapIdx, hsRaw, snapRaw)
+	if err != nil {
+		return err
+	}
+	frame, err := encodeWALFrame(walFrameKindCompactCheckpoint, payload)
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return virtuallog.ErrClosed
+	}
+
+	if s.activeFile == nil || (s.activeSize > 0 && s.activeSize+int64(len(frame)) > s.maxSegmentBytes) {
+		if err := s.rotateLocked(); err != nil {
+			return err
+		}
+	}
+	if err := s.appendFrameLocked(frame); err != nil {
+		return err
+	}
+	if len(snapRaw) > 0 {
+		s.latestSnap = snapRaw
+	}
+	if len(hsRaw) > 0 {
+		s.latestHS = hsRaw
+	}
+	return nil
+}
+
 // Compact durably writes a CompactCheckpoint frame carrying the latest
 // HardState and Snapshot into a fresh active segment (fsync'd + dir-synced)
 // BEFORE unlinking older segments whose maxEntryIndex <= upToIndex.
@@ -673,13 +732,23 @@ func (a *walReplayAcc) apply(frame decodedWALFrame) {
 		a.snap = frame.snap
 		a.snapRaw = frame.snapRaw
 		snapIdx := frame.snap.GetMetadata().GetIndex()
-		for idx := range a.entries {
-			if idx <= snapIdx {
-				delete(a.entries, idx)
-			}
-		}
-		if snapIdx > a.maxIndex {
+		if frame.kind == walFrameKindBatch {
+			// Remote snapshot installation (Save from Raft Ready) replaces the
+			// entire prior log, discarding any divergent uncommitted suffix
+			// above snapIdx—mirroring raft.MemoryStorage.ApplySnapshot.
+			clear(a.entries)
 			a.maxIndex = snapIdx
+		} else {
+			// Local compaction checkpoint drops only entries <= snapIdx while
+			// preserving valid retained entries strictly after snapIdx.
+			for idx := range a.entries {
+				if idx <= snapIdx {
+					delete(a.entries, idx)
+				}
+			}
+			if snapIdx > a.maxIndex {
+				a.maxIndex = snapIdx
+			}
 		}
 	}
 	if frame.kind == walFrameKindCompactCheckpoint && frame.compactedUpTo > 0 {

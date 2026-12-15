@@ -641,3 +641,96 @@ func TestSafekeeper_LinearizableWatermark_ActiveAndSealed(t *testing.T) {
 		t.Fatalf("Watermark after Seal = %+v (err=%v), want %+v", wmAfterSeal, err, wm1)
 	}
 }
+
+func TestSafekeeper_MultiProcessLocalNodeID_ConcurrentFollowerReadIndex(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	sharedTransport := safekeeper.NewMemoryTransport(9090)
+	instances := make(map[uint64]*safekeeper.Loglet, 3)
+	for _, id := range []uint64{1, 2, 3} {
+		sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID:   "sk-multiproc-conc-read",
+			Epoch:         1,
+			NodeIDs:       []uint64{1, 2, 3},
+			LocalNodeID:   id,
+			TickInterval:  10 * time.Millisecond,
+			ElectionTick:  10,
+			HeartbeatTick: 1,
+			Transport:     sharedTransport,
+		})
+		if err != nil {
+			t.Fatalf("NewClusterLoglet(local=%d): %v", id, err)
+		}
+		instances[id] = sk
+		defer func(inst *safekeeper.Loglet) { _ = inst.Close() }(sk)
+	}
+
+	leaderID, err := instances[1].WaitLeader(ctx)
+	if err != nil {
+		t.Fatalf("WaitLeader(1): %v", err)
+	}
+	var followers []uint64
+	for _, id := range []uint64{1, 2, 3} {
+		if _, err := instances[id].WaitLeader(ctx); err != nil {
+			t.Fatalf("WaitLeader(%d): %v", id, err)
+		}
+		if id != leaderID {
+			followers = append(followers, id)
+		}
+	}
+	if len(followers) != 2 {
+		t.Fatalf("expected 2 followers, got %v", followers)
+	}
+
+	// Run multiple rounds of barrier-synchronized concurrent Watermark and
+	// LinearizableWatermark calls across BOTH follower instances simultaneously
+	// (starting from seq 1 on both instances so any un-namespaced RequestCtx
+	// collision at the leader would stall one caller).
+	for round := 1; round <= 4; round++ {
+		wantWM, err := instances[leaderID].Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: "sk-multiproc-conc-read", Epoch: 1},
+			IdempotencyKey: fmt.Sprintf("r-%d", round),
+			Payload:        []byte(fmt.Sprintf("payload-%d", round)),
+		})
+		if err != nil {
+			t.Fatalf("round %d Append: %v", round, err)
+		}
+
+		const perFollower = 8
+		startCh := make(chan struct{})
+		errCh := make(chan error, len(followers)*perFollower)
+		var wg sync.WaitGroup
+
+		for _, fid := range followers {
+			for j := 0; j < perFollower; j++ {
+				wg.Add(1)
+				go func(followerID uint64, idx int) {
+					defer wg.Done()
+					<-startCh
+					var got replication.Watermark
+					var err error
+					if idx%2 == 0 {
+						got, err = instances[followerID].Watermark(ctx)
+					} else {
+						got, err = instances[followerID].LinearizableWatermark(ctx)
+					}
+					if err != nil {
+						errCh <- fmt.Errorf("round %d follower %d caller %d: %w", round, followerID, idx, err)
+						return
+					}
+					if got != wantWM {
+						errCh <- fmt.Errorf("round %d follower %d caller %d: got %+v, want %+v", round, followerID, idx, got, wantWM)
+					}
+				}(fid, j)
+			}
+		}
+
+		close(startCh)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+	}
+}
