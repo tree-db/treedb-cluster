@@ -80,6 +80,7 @@ type DiskWALStore struct {
 	activeSize            int64
 	latestHS              []byte
 	latestSnap            []byte
+	latestSnapIndex       uint64
 	lastCheckpointValid   bool
 	lastCheckpointUpTo    uint64
 	lastCheckpointHS      []byte
@@ -112,13 +113,22 @@ func ensureDirDurable(dir string, disableSync bool) error {
 	if err := os.MkdirAll(cleanDir, 0o755); err != nil {
 		return fmt.Errorf("safekeeper diskwal: mkdir %q: %w", cleanDir, err)
 	}
-	if !disableSync && len(toSync) > 0 {
+	if !disableSync {
 		if err := syncDir(cleanDir); err != nil {
-			return fmt.Errorf("safekeeper diskwal: sync new dir %q: %w", cleanDir, err)
+			return fmt.Errorf("safekeeper diskwal: sync dir %q: %w", cleanDir, err)
+		}
+		parent := filepath.Dir(cleanDir)
+		if parent != cleanDir {
+			if err := syncDir(parent); err != nil {
+				return fmt.Errorf("safekeeper diskwal: sync parent dir %q: %w", parent, err)
+			}
 		}
 		for _, p := range toSync {
+			if p == parent {
+				continue
+			}
 			if err := syncDir(p); err != nil {
-				return fmt.Errorf("safekeeper diskwal: sync parent dir %q: %w", p, err)
+				return fmt.Errorf("safekeeper diskwal: sync ancestor dir %q: %w", p, err)
 			}
 		}
 	}
@@ -177,8 +187,9 @@ func OpenDiskWALStore(dir string, opts DiskWALOptions) (*DiskWALStore, error) {
 	acc := newWALReplayAcc()
 	var lastValidSize int64
 	for i, seg := range segs {
+		isFirst := i == 0
 		isLast := i == len(segs)-1
-		validSize, maxIdx, err := scanSegmentFile(seg.path, isLast, isLast, s.disableSync, acc)
+		validSize, maxIdx, err := scanSegmentFile(seg.path, seg.seq, isFirst, isLast, isLast, s.disableSync, acc)
 		if err != nil {
 			return nil, err
 		}
@@ -186,6 +197,12 @@ func OpenDiskWALStore(dir string, opts DiskWALOptions) (*DiskWALStore, error) {
 		if isLast {
 			lastValidSize = validSize
 		}
+	}
+	if len(segs) > 0 && segs[0].seq > 1 && acc.snap == nil && acc.hs == nil {
+		return nil, fmt.Errorf("%w: compacted WAL base segment %q contains no checkpoint state", ErrCorruptWAL, segs[0].path)
+	}
+	if _, err := acc.toWALState(); err != nil {
+		return nil, err
 	}
 
 	lastSeg := segs[len(segs)-1]
@@ -204,6 +221,9 @@ func OpenDiskWALStore(dir string, opts DiskWALOptions) (*DiskWALStore, error) {
 	s.activeSize = lastValidSize
 	s.latestHS = append([]byte(nil), acc.hsRaw...)
 	s.latestSnap = append([]byte(nil), acc.snapRaw...)
+	if acc.snap != nil {
+		s.latestSnapIndex = acc.snap.GetMetadata().GetIndex()
+	}
 	releaseLockOnErr = false
 	return s, nil
 }
@@ -213,6 +233,7 @@ func OpenDiskWALStore(dir string, opts DiskWALOptions) (*DiskWALStore, error) {
 func (s *DiskWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entries []*raftpb.Entry) error {
 	var hsRaw []byte
 	var snapRaw []byte
+	var snapIdx uint64
 	var entryRaws [][]byte
 	var batchMaxEntryIdx uint64
 
@@ -222,6 +243,7 @@ func (s *DiskWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entries
 			return fmt.Errorf("safekeeper diskwal: marshal snapshot: %w", err)
 		}
 		snapRaw = raw
+		snapIdx = snap.GetMetadata().GetIndex()
 	}
 	if len(entries) > 0 {
 		entryRaws = make([][]byte, len(entries))
@@ -282,6 +304,7 @@ func (s *DiskWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entries
 	}
 	if len(snapRaw) > 0 {
 		s.latestSnap = snapRaw
+		s.latestSnapIndex = snapIdx
 	}
 	if len(hsRaw) > 0 {
 		s.latestHS = hsRaw
@@ -302,8 +325,9 @@ func (s *DiskWALStore) Load() (WALState, error) {
 
 	acc := newWALReplayAcc()
 	for i, seg := range s.segments {
+		isFirst := i == 0
 		isLast := i == len(s.segments)-1
-		validSize, maxIdx, err := scanSegmentFile(seg.path, isLast, isLast, s.disableSync, acc)
+		validSize, maxIdx, err := scanSegmentFile(seg.path, seg.seq, isFirst, isLast, isLast, s.disableSync, acc)
 		if err != nil {
 			return WALState{}, err
 		}
@@ -316,9 +340,21 @@ func (s *DiskWALStore) Load() (WALState, error) {
 		}
 	}
 
+	if len(s.segments) > 0 && s.segments[0].seq > 1 && acc.snap == nil && acc.hs == nil {
+		return WALState{}, fmt.Errorf("%w: compacted WAL base segment %q contains no checkpoint state", ErrCorruptWAL, s.segments[0].path)
+	}
+	st, err := acc.toWALState()
+	if err != nil {
+		return WALState{}, err
+	}
 	s.latestHS = append([]byte(nil), acc.hsRaw...)
 	s.latestSnap = append([]byte(nil), acc.snapRaw...)
-	return acc.toWALState(), nil
+	if acc.snap != nil {
+		s.latestSnapIndex = acc.snap.GetMetadata().GetIndex()
+	} else {
+		s.latestSnapIndex = 0
+	}
+	return st, nil
 }
 
 // SaveCompactSnapshot atomically persists a locally created compaction snapshot
@@ -376,6 +412,7 @@ func (s *DiskWALStore) SaveCompactSnapshot(hs *raftpb.HardState, snap *raftpb.Sn
 	}
 	if len(snapRaw) > 0 {
 		s.latestSnap = snapRaw
+		s.latestSnapIndex = snapIdx
 	}
 	if len(hsRaw) > 0 {
 		s.latestHS = hsRaw
@@ -387,6 +424,8 @@ func (s *DiskWALStore) SaveCompactSnapshot(hs *raftpb.HardState, snap *raftpb.Sn
 // Compact durably writes a CompactCheckpoint frame carrying the latest
 // HardState and Snapshot into a fresh active segment (fsync'd + dir-synced)
 // BEFORE unlinking older segments whose maxEntryIndex <= upToIndex.
+// Rejects upToIndex > saved snapshot index so entries not covered by a
+// persisted snapshot are never discarded.
 func (s *DiskWALStore) Compact(upToIndex uint64) error {
 	if upToIndex == 0 {
 		return nil
@@ -399,6 +438,10 @@ func (s *DiskWALStore) Compact(upToIndex uint64) error {
 	}
 	if s.poisoned != nil {
 		return s.poisoned
+	}
+	if upToIndex > s.latestSnapIndex {
+		return fmt.Errorf("%w: cannot compact index %d beyond saved snapshot index %d",
+			virtuallog.ErrInvalidConfig, upToIndex, s.latestSnapIndex)
 	}
 
 	alreadyCheckpointed := s.lastCheckpointValid &&
@@ -905,7 +948,7 @@ func (a *walReplayAcc) apply(frame decodedWALFrame) {
 	}
 }
 
-func (a *walReplayAcc) toWALState() WALState {
+func (a *walReplayAcc) toWALState() (WALState, error) {
 	var st WALState
 	if a.hs != nil {
 		st.HardState = a.hs
@@ -913,24 +956,64 @@ func (a *walReplayAcc) toWALState() WALState {
 	if a.snap != nil {
 		st.Snapshot = a.snap
 	}
+	var snapIdx uint64
+	if st.Snapshot != nil {
+		snapIdx = st.Snapshot.GetMetadata().GetIndex()
+	}
 	if len(a.entries) > 0 {
 		indices := make([]uint64, 0, len(a.entries))
 		for idx := range a.entries {
 			indices = append(indices, idx)
 		}
 		slices.Sort(indices)
+
+		wantFirst := snapIdx + 1
+		if indices[0] != wantFirst {
+			return WALState{}, fmt.Errorf("%w: non-contiguous WAL entry start %d (want %d after snapshot %d)",
+				ErrCorruptWAL, indices[0], wantFirst, snapIdx)
+		}
+		for i := 1; i < len(indices); i++ {
+			if indices[i] != indices[i-1]+1 {
+				return WALState{}, fmt.Errorf("%w: gap in recovered WAL entries between %d and %d",
+					ErrCorruptWAL, indices[i-1], indices[i])
+			}
+		}
+
 		st.Entries = make([]*raftpb.Entry, len(indices))
 		for i, idx := range indices {
 			st.Entries[i] = a.entries[idx]
 		}
 	}
-	return st
+	if commit := st.HardState.GetCommit(); commit > snapIdx {
+		if len(st.Entries) == 0 || st.Entries[len(st.Entries)-1].GetIndex() < commit {
+			var lastIdx uint64
+			if len(st.Entries) > 0 {
+				lastIdx = st.Entries[len(st.Entries)-1].GetIndex()
+			}
+			return WALState{}, fmt.Errorf("%w: committed index %d exceeds recovered WAL entries (last=%d, snap=%d)",
+				ErrCorruptWAL, commit, lastIdx, snapIdx)
+		}
+	}
+	return st, nil
 }
 
-func scanSegmentFile(path string, isLast bool, allowTruncate bool, disableSync bool, acc *walReplayAcc) (int64, uint64, error) {
+func scanSegmentFile(path string, seq uint64, isFirst bool, isLast bool, allowTruncate bool, disableSync bool, acc *walReplayAcc) (int64, uint64, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return 0, 0, fmt.Errorf("safekeeper diskwal: read segment %q: %w", path, err)
+	}
+
+	// Never allow torn-tail truncation at offset 0 of a compacted base segment
+	// (seq > 1 and first surviving segment), because doing so would silently
+	// wipe the sole surviving compaction checkpoint instead of failing closed.
+	canTruncateTailAt := func(off int) bool {
+		if !isLast {
+			return false
+		}
+		if off == 0 && isFirst && seq > 1 {
+			return false
+		}
+		return true
 	}
 
 	off := 0
@@ -940,7 +1023,7 @@ func scanSegmentFile(path string, isLast bool, allowTruncate bool, disableSync b
 	for off < len(data) {
 		rem := len(data) - off
 		if rem < walFrameMinBytes {
-			if !isLast {
+			if !canTruncateTailAt(off) {
 				return 0, 0, fmt.Errorf("%w: truncated header in segment %q at offset %d", ErrCorruptWAL, path, off)
 			}
 			truncated = true
@@ -952,7 +1035,7 @@ func scanSegmentFile(path string, isLast bool, allowTruncate bool, disableSync b
 			(data[off+5] == walFrameKindBatch || data[off+5] == walFrameKindCompactCheckpoint)
 
 		if !validHeader {
-			if !isLast {
+			if !canTruncateTailAt(off) {
 				return 0, 0, fmt.Errorf("%w: invalid frame header in segment %q at offset %d", ErrCorruptWAL, path, off)
 			}
 			if hasSubsequentValidFrame(data, off+1) {
@@ -967,7 +1050,7 @@ func scanSegmentFile(path string, isLast bool, allowTruncate bool, disableSync b
 		total := uint64(walFrameHeaderBytes) + payloadLen + uint64(walFrameTrailerBytes)
 
 		if total > uint64(rem) {
-			if !isLast {
+			if !canTruncateTailAt(off) {
 				return 0, 0, fmt.Errorf("%w: truncated frame in segment %q at offset %d (need %d bytes, have %d)", ErrCorruptWAL, path, off, total, rem)
 			}
 			if hasSubsequentValidFrame(data, off+4) {
@@ -983,7 +1066,7 @@ func scanSegmentFile(path string, isLast bool, allowTruncate bool, disableSync b
 		wantCRC := binary.BigEndian.Uint32(data[payloadEnd:frameEnd])
 		gotCRC := crc32.Checksum(data[off:payloadEnd], walCRC32CTable)
 		if gotCRC != wantCRC {
-			if !isLast || frameEnd < len(data) || hasSubsequentValidFrame(data, off+4) {
+			if !canTruncateTailAt(off) || frameEnd < len(data) || hasSubsequentValidFrame(data, off+4) {
 				return 0, 0, fmt.Errorf("%w: crc32c mismatch in segment %q at offset %d (got 0x%08x, want 0x%08x)", ErrCorruptWAL, path, off, gotCRC, wantCRC)
 			}
 			truncated = true
@@ -992,7 +1075,7 @@ func scanSegmentFile(path string, isLast bool, allowTruncate bool, disableSync b
 
 		decoded, err := decodeWALPayload(kind, data[payloadStart:payloadEnd])
 		if err != nil {
-			if !isLast || frameEnd < len(data) || hasSubsequentValidFrame(data, off+4) {
+			if !canTruncateTailAt(off) || frameEnd < len(data) || hasSubsequentValidFrame(data, off+4) {
 				return 0, 0, fmt.Errorf("%w: decode frame in segment %q at offset %d: %v", ErrCorruptWAL, path, off, err)
 			}
 			truncated = true

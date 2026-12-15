@@ -878,3 +878,131 @@ func TestSafekeeper_DroppedFirstMsgSnapStillCatchesUpWithoutLeaderChange(t *test
 		}
 	}
 }
+
+func TestSafekeeper_FollowerAppendResolvedViaSnapshotWithOriginalWatermark(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	sharedTransport := safekeeper.NewMemoryTransport(8181)
+	instances := make(map[uint64]*safekeeper.Loglet, 3)
+	for _, id := range []uint64{1, 2, 3} {
+		sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID:   "sk-snap-prop-outcome",
+			Epoch:         1,
+			NodeIDs:       []uint64{1, 2, 3},
+			LocalNodeID:   id,
+			TickInterval:  10 * time.Millisecond,
+			ElectionTick:  10,
+			HeartbeatTick: 1,
+			Transport:     sharedTransport,
+		})
+		if err != nil {
+			t.Fatalf("NewClusterLoglet(local=%d): %v", id, err)
+		}
+		instances[id] = sk
+		defer func(inst *safekeeper.Loglet) { _ = inst.Close() }(sk)
+	}
+
+	leaderID, err := instances[1].WaitLeader(ctx)
+	if err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+	var f1, f2 uint64
+	for _, id := range []uint64{1, 2, 3} {
+		if _, err := instances[id].WaitLeader(ctx); err != nil {
+			t.Fatalf("WaitLeader(%d): %v", id, err)
+		}
+		if id == leaderID {
+			continue
+		}
+		if f1 == 0 {
+			f1 = id
+		} else {
+			f2 = id
+		}
+	}
+
+	// Let f1 forward its MsgProp to leader, then immediately partition inbound
+	// traffic TO f1 so leader+f2 commit f1's proposal while f1 never sees MsgApp.
+	var propForwarded atomic.Bool
+	sharedTransport.SetDropPredicate(func(m *raftpb.Message) bool {
+		if m.GetFrom() == f1 && m.GetType() == raftpb.MsgProp {
+			if propForwarded.CompareAndSwap(false, true) {
+				return false // Allow the first forwarded MsgProp through to leader!
+			}
+		}
+		if propForwarded.Load() && m.GetTo() == f1 {
+			return true
+		}
+		return false
+	})
+
+	type appendRes struct {
+		wm  replication.Watermark
+		err error
+	}
+	appendDone := make(chan appendRes, 1)
+	go func() {
+		wm, err := instances[f1].Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: "sk-snap-prop-outcome", Epoch: 1},
+			IdempotencyKey: "follower-prop-1",
+			Payload:        []byte("via-follower-covered-by-snap"),
+		})
+		appendDone <- appendRes{wm: wm, err: err}
+	}()
+
+	// Wait for leader+f2 to commit f1's forwarded proposal and capture its exact original watermark.
+	var origWM replication.Watermark
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		wm, err := instances[leaderID].Watermark(ctx)
+		if err != nil {
+			t.Fatalf("leader Watermark: %v", err)
+		}
+		if wm.Index > 0 {
+			origWM = wm
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for leader to commit f1's forwarded proposal")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Append 2 more records on leader and compact leader + f2 PAST origWM.Index
+	// so f1 can only catch up via MsgSnap (never via MsgApp for origWM.Index).
+	var latestWM replication.Watermark
+	for i := 1; i <= 2; i++ {
+		wm, err := instances[leaderID].Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: "sk-snap-prop-outcome", Epoch: 1},
+			IdempotencyKey: fmt.Sprintf("post-%d", i),
+			Payload:        []byte(fmt.Sprintf("post-val-%d", i)),
+		})
+		if err != nil {
+			t.Fatalf("leader Append post-%d: %v", i, err)
+		}
+		latestWM = wm
+	}
+	compactIdx := origWM.Index + 1
+	if compactIdx > latestWM.Index {
+		compactIdx = latestWM.Index
+	}
+	compactWhenCaughtUp(t, ctx, instances[leaderID], compactIdx)
+	compactWhenCaughtUp(t, ctx, instances[f2], compactIdx)
+
+	// Heal transport: f1 installs leader's snapshot and MUST resolve the pending
+	// follower Append with its exact original watermark (origWM)!
+	sharedTransport.Heal()
+
+	select {
+	case res := <-appendDone:
+		if res.err != nil {
+			t.Fatalf("follower Append failed after snapshot install: %v", res.err)
+		}
+		if res.wm != origWM {
+			t.Fatalf("follower Append watermark = %+v, want exact original %+v", res.wm, origWM)
+		}
+	case <-ctx.Done():
+		t.Fatalf("follower Append hung after snapshot install: %v", ctx.Err())
+	}
+}

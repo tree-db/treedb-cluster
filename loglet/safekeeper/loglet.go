@@ -171,6 +171,12 @@ const (
 	storageScanBatchBytes         uint64 = 64 << 20
 )
 
+type snapshotPropOutcome struct {
+	PropID uint64 `json:"prop_id"`
+	Term   uint64 `json:"term"`
+	Index  uint64 `json:"index"`
+}
+
 type safekeeperSnapshotMeta struct {
 	Version          uint32                `json:"v"`
 	PartitionID      string                `json:"partition_id"`
@@ -179,32 +185,56 @@ type safekeeperSnapshotMeta struct {
 	Sealed           bool                  `json:"sealed"`
 	SealBarrierIndex uint64                `json:"seal_barrier_index"`
 	SeenProps        []uint64              `json:"seen_props,omitempty"`
+	SeenOutcomes     []snapshotPropOutcome `json:"seen_outcomes,omitempty"`
 }
 
-func sortedPropIDs(seen map[uint64]struct{}) []uint64 {
+func sortedPropOutcomes(seen map[uint64]replication.Watermark) ([]uint64, []snapshotPropOutcome) {
 	if len(seen) == 0 {
-		return nil
+		return nil, nil
 	}
-	out := make([]uint64, 0, len(seen))
+	ids := make([]uint64, 0, len(seen))
 	for id := range seen {
-		out = append(out, id)
+		ids = append(ids, id)
 	}
-	slices.Sort(out)
-	return out
-}
-
-func propIDSet(ids []uint64) map[uint64]struct{} {
-	out := make(map[uint64]struct{}, len(ids))
+	slices.Sort(ids)
+	outcomes := make([]snapshotPropOutcome, 0, len(ids))
 	for _, id := range ids {
-		out[id] = struct{}{}
+		wm := seen[id]
+		if wm.Index > 0 {
+			outcomes = append(outcomes, snapshotPropOutcome{
+				PropID: id,
+				Term:   wm.Term,
+				Index:  wm.Index,
+			})
+		}
+	}
+	return ids, outcomes
+}
+
+func propOutcomeMap(meta safekeeperSnapshotMeta, partitionID string, epoch uint64) map[uint64]replication.Watermark {
+	n := len(meta.SeenProps)
+	if len(meta.SeenOutcomes) > n {
+		n = len(meta.SeenOutcomes)
+	}
+	out := make(map[uint64]replication.Watermark, n)
+	for _, id := range meta.SeenProps {
+		out[id] = replication.Watermark{}
+	}
+	for _, po := range meta.SeenOutcomes {
+		out[po.PropID] = replication.Watermark{
+			PartitionID: partitionID,
+			Epoch:       epoch,
+			Term:        po.Term,
+			Index:       po.Index,
+		}
 	}
 	return out
 }
 
-func clonePropIDSet(src map[uint64]struct{}) map[uint64]struct{} {
-	out := make(map[uint64]struct{}, len(src))
-	for id := range src {
-		out[id] = struct{}{}
+func clonePropOutcomeMap(src map[uint64]replication.Watermark) map[uint64]replication.Watermark {
+	out := make(map[uint64]replication.Watermark, len(src))
+	for id, wm := range src {
+		out[id] = wm
 	}
 	return out
 }
@@ -215,6 +245,21 @@ func encodeSnapshotMeta(meta safekeeperSnapshotMeta) ([]byte, error) {
 		dedup := append([]uint64(nil), meta.SeenProps...)
 		slices.Sort(dedup)
 		meta.SeenProps = slices.Compact(dedup)
+	}
+	if len(meta.SeenOutcomes) > 0 {
+		dedup := append([]snapshotPropOutcome(nil), meta.SeenOutcomes...)
+		slices.SortFunc(dedup, func(a, b snapshotPropOutcome) int {
+			if a.PropID < b.PropID {
+				return -1
+			}
+			if a.PropID > b.PropID {
+				return 1
+			}
+			return 0
+		})
+		meta.SeenOutcomes = slices.CompactFunc(dedup, func(a, b snapshotPropOutcome) bool {
+			return a.PropID == b.PropID
+		})
 	}
 	raw, err := json.Marshal(meta)
 	if err != nil {
@@ -263,8 +308,8 @@ type skGroup struct {
 	sealed             bool
 	sealBarrierIndex   uint64
 	lastCmdWM          replication.Watermark
-	compactedSeenProps map[uint64]struct{}
-	seenProps          map[uint64]struct{}
+	compactedSeenProps map[uint64]replication.Watermark
+	seenProps          map[uint64]replication.Watermark
 	idleTicks          int
 	quiescent          bool
 	walErr             error
@@ -562,13 +607,14 @@ func (l *Loglet) QuiescentNodes() int {
 	return count
 }
 
-// WakeAll wakes all live Safekeeper nodes out of quiescence.
+// WakeAll wakes all live Safekeeper nodes out of quiescence without blocking
+// (a full worker inbox already guarantees the worker is awake and active).
 func (l *Loglet) WakeAll() {
 	l.nodesMu.RLock()
 	defer l.nodesMu.RUnlock()
 	for _, n := range l.nodes {
 		if n != nil {
-			n.enqueue(skCmd{kind: skCmdWake, groupKey: l.groupKey})
+			n.tryEnqueue(skCmd{kind: skCmdWake, groupKey: l.groupKey})
 		}
 	}
 }
@@ -832,14 +878,14 @@ func (l *Loglet) ReadRange(ctx context.Context, fromIndex uint64, limit int) ([]
 	}
 
 	replyCh := make(chan readRangeReply, 1)
-	if !node.enqueue(skCmd{
+	if err := node.enqueueContext(ctx, skCmd{
 		kind:      skCmdReadRange,
 		groupKey:  l.groupKey,
 		fromIndex: fromIndex,
 		limit:     limit,
 		rangeCh:   replyCh,
-	}) {
-		return nil, virtuallog.ErrClosed
+	}); err != nil {
+		return nil, err
 	}
 	select {
 	case rep := <-replyCh:
@@ -873,12 +919,12 @@ func (l *Loglet) Watermark(ctx context.Context) (replication.Watermark, error) {
 	}
 
 	replyCh := make(chan wmReply, 1)
-	if !node.enqueue(skCmd{
+	if err := node.enqueueContext(ctx, skCmd{
 		kind:     skCmdWatermark,
 		groupKey: l.groupKey,
 		wmCh:     replyCh,
-	}) {
-		return replication.Watermark{}, virtuallog.ErrClosed
+	}); err != nil {
+		return replication.Watermark{}, err
 	}
 	select {
 	case rep := <-replyCh:
@@ -929,12 +975,12 @@ func (l *Loglet) LinearizableWatermark(ctx context.Context) (replication.Waterma
 	}
 
 	replyCh := make(chan wmReply, 1)
-	if !node.enqueue(skCmd{
+	if err := node.enqueueContext(ctx, skCmd{
 		kind:     skCmdWatermark,
 		groupKey: l.groupKey,
 		wmCh:     replyCh,
-	}) {
-		return replication.Watermark{}, virtuallog.ErrClosed
+	}); err != nil {
+		return replication.Watermark{}, err
 	}
 	select {
 	case rep := <-replyCh:
@@ -1158,13 +1204,21 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 		binary.BigEndian.PutUint64(readCtx[0:8], l.propIDMask)
 		binary.BigEndian.PutUint64(readCtx[8:16], l.nextReadID.Add(1))
 		ch := make(chan readIndexReply, 1)
-		if !node.enqueue(skCmd{
+		if err := node.enqueueContext(ctx, skCmd{
 			kind:      skCmdReadIndex,
 			groupKey:  l.groupKey,
 			readCtx:   readCtx,
 			readIdxCh: ch,
-		}) {
-			continue
+		}); err != nil {
+			if errors.Is(err, virtuallog.ErrClosed) {
+				select {
+				case <-l.closedCh:
+					return nil, virtuallog.ErrClosed
+				default:
+					continue
+				}
+			}
+			return nil, err
 		}
 		timer := time.NewTimer(retryInterval * 5)
 		select {
@@ -1269,6 +1323,39 @@ func (l *Loglet) notifyWaiter(propID uint64, out propOutcome) {
 	}
 }
 
+func (l *Loglet) resolveSnapshotWaiters(outcomes map[uint64]replication.Watermark) {
+	if len(outcomes) == 0 {
+		return
+	}
+	l.waitersMu.Lock()
+	if len(l.waiters) == 0 {
+		l.waitersMu.Unlock()
+		return
+	}
+	var resolved []deferredNotification
+	for propID := range l.waiters {
+		wm, ok := outcomes[propID]
+		if !ok {
+			continue
+		}
+		if wm.Index > 0 {
+			resolved = append(resolved, deferredNotification{
+				propID: propID,
+				out:    propOutcome{wm: wm},
+			})
+		} else {
+			resolved = append(resolved, deferredNotification{
+				propID: propID,
+				out:    propOutcome{err: errors.New("safekeeper: proposal committed before snapshot without watermark outcome")},
+			})
+		}
+	}
+	l.waitersMu.Unlock()
+	for _, n := range resolved {
+		l.notifyWaiter(n.propID, n.out)
+	}
+}
+
 func (l *Loglet) startNodeLocked(nodeID uint64, wal WALStore) (*skNode, error) {
 	storage := raft.NewMemoryStorage()
 	st, err := wal.Load()
@@ -1340,7 +1427,7 @@ func (l *Loglet) startNodeLocked(nodeID uint64, wal WALStore) (*skNode, error) {
 		}
 	}
 
-	compactedSeen := propIDSet(snapMeta.SeenProps)
+	compactedSeen := propOutcomeMap(snapMeta, l.partitionID, l.epoch)
 	g := &skGroup{
 		key:                l.groupKey,
 		nodeID:             nodeID,
@@ -1356,7 +1443,7 @@ func (l *Loglet) startNodeLocked(nodeID uint64, wal WALStore) (*skNode, error) {
 		sealBarrierIndex:   snapMeta.SealBarrierIndex,
 		lastCmdWM:          snapMeta.LastCmdWM,
 		compactedSeenProps: compactedSeen,
-		seenProps:          clonePropIDSet(compactedSeen),
+		seenProps:          clonePropOutcomeMap(compactedSeen),
 		pendingReads:       make(map[readCtxKey]*pendingRead),
 	}
 	if g.sealed {
@@ -1799,23 +1886,34 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 		return err
 	}
 
-	snap, err := g.storage.CreateSnapshot(upToIndex, g.confState, metaBytes)
+	snapTerm, err := g.storage.Term(upToIndex)
 	if err != nil {
-		return fmt.Errorf("safekeeper: create snapshot at %d on node %d: %w", upToIndex, g.nodeID, err)
+		return fmt.Errorf("safekeeper: read term at %d on node %d: %w", upToIndex, g.nodeID, err)
 	}
 	hs, _, err := g.storage.InitialState()
 	if err != nil {
 		return fmt.Errorf("safekeeper: read hardstate before compact on node %d: %w", g.nodeID, err)
 	}
 
+	// Build the candidate snapshot WITHOUT mutating g.storage so a recoverable
+	// WAL save error leaves the Raft worker healthy and CompactBefore retryable.
+	csCopy, _ := proto.Clone(g.confState).(*raftpb.ConfState)
+	snap := &raftpb.Snapshot{
+		Data: metaBytes,
+		Metadata: &raftpb.SnapshotMetadata{
+			Index:     proto.Uint64(upToIndex),
+			Term:      proto.Uint64(snapTerm),
+			ConfState: csCopy,
+		},
+	}
+
 	// Persist the compaction snapshot (and latest HardState) durably to WAL
-	// FIRST before compacting in-memory storage or removing superseded segments.
+	// FIRST before mutating g.storage or removing superseded segments.
 	// CompactableWALStore.SaveCompactSnapshot uses a compaction checkpoint record
 	// so retained entries > upToIndex are preserved (distinct from remote
 	// snapshot installation via WALStore.Save, which discards divergent suffixes).
 	if cw, ok := g.wal.(CompactableWALStore); ok {
 		if err := cw.SaveCompactSnapshot(hs, snap); err != nil {
-			g.walErr = err
 			return fmt.Errorf("safekeeper: persist compact snapshot at %d on node %d: %w", upToIndex, g.nodeID, err)
 		}
 	} else {
@@ -1840,16 +1938,18 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 			cur = lastSeen + 1
 		}
 		if err := g.wal.Save(hs, snap, retained); err != nil {
-			g.walErr = err
 			return fmt.Errorf("safekeeper: persist snapshot at %d on node %d: %w", upToIndex, g.nodeID, err)
 		}
 	}
 
+	if _, err := g.storage.CreateSnapshot(upToIndex, g.confState, metaBytes); err != nil {
+		return fmt.Errorf("safekeeper: create snapshot at %d on node %d: %w", upToIndex, g.nodeID, err)
+	}
 	if err := g.storage.Compact(upToIndex); err != nil && !errors.Is(err, raft.ErrCompacted) {
 		return fmt.Errorf("safekeeper: compact memory storage at %d on node %d: %w", upToIndex, g.nodeID, err)
 	}
 	g.snapMeta = meta
-	g.compactedSeenProps = propIDSet(meta.SeenProps)
+	g.compactedSeenProps = propOutcomeMap(meta, w.node.loglet.partitionID, w.node.loglet.epoch)
 
 	if cw, ok := g.wal.(CompactableWALStore); ok {
 		if err := cw.Compact(upToIndex); err != nil {
@@ -1861,6 +1961,7 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 
 func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSnapshotMeta, error) {
 	if upToIndex == g.appliedIndex {
+		seenProps, seenOutcomes := sortedPropOutcomes(g.seenProps)
 		return safekeeperSnapshotMeta{
 			Version:          safekeeperSnapshotMetaVersion,
 			PartitionID:      l.partitionID,
@@ -1868,21 +1969,22 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 			LastCmdWM:        g.lastCmdWM,
 			Sealed:           g.sealed,
 			SealBarrierIndex: g.sealBarrierIndex,
-			SeenProps:        sortedPropIDs(g.seenProps),
+			SeenProps:        seenProps,
+			SeenOutcomes:     seenOutcomes,
 		}, nil
 	}
 	meta := g.snapMeta
 	meta.Version = safekeeperSnapshotMetaVersion
 	meta.PartitionID = l.partitionID
 	meta.Epoch = l.epoch
-	seenProps := clonePropIDSet(g.compactedSeenProps)
+	seenProps := clonePropOutcomeMap(g.compactedSeenProps)
 
 	firstIdx, err := g.storage.FirstIndex()
 	if err != nil {
 		return safekeeperSnapshotMeta{}, err
 	}
 	if upToIndex < firstIdx {
-		meta.SeenProps = sortedPropIDs(seenProps)
+		meta.SeenProps, meta.SeenOutcomes = sortedPropOutcomes(seenProps)
 		return meta, nil
 	}
 	for cur := firstIdx; cur <= upToIndex; {
@@ -1921,13 +2023,14 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 				if _, dup := seenProps[frame.propID]; dup {
 					continue
 				}
-				seenProps[frame.propID] = struct{}{}
-				meta.LastCmdWM = replication.Watermark{
+				wm := replication.Watermark{
 					PartitionID: l.partitionID,
 					Epoch:       l.epoch,
 					Term:        e.GetTerm(),
 					Index:       idx,
 				}
+				seenProps[frame.propID] = wm
+				meta.LastCmdWM = wm
 			}
 		}
 		lastSeen := entries[len(entries)-1].GetIndex()
@@ -1936,7 +2039,7 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 		}
 		cur = lastSeen + 1
 	}
-	meta.SeenProps = sortedPropIDs(seenProps)
+	meta.SeenProps, meta.SeenOutcomes = sortedPropOutcomes(seenProps)
 	return meta, nil
 }
 
@@ -1988,6 +2091,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 		var snapSealed bool
 		var snapSealBarrier uint64
 		var snapSealedCmdIdx uint64
+		var snapOutcomes map[uint64]replication.Watermark
 		if !raft.IsEmptySnap(rd.Snapshot) {
 			_ = g.storage.ApplySnapshot(rd.Snapshot)
 			if cs := rd.Snapshot.GetMetadata().GetConfState(); cs != nil {
@@ -1995,9 +2099,12 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			}
 			if hasSnapMeta {
 				g.snapMeta = snapMeta
-				g.compactedSeenProps = propIDSet(snapMeta.SeenProps)
-				for id := range g.compactedSeenProps {
-					g.seenProps[id] = struct{}{}
+				snapOutcomes = propOutcomeMap(snapMeta, w.node.loglet.partitionID, w.node.loglet.epoch)
+				g.compactedSeenProps = snapOutcomes
+				for id, wm := range snapOutcomes {
+					if existing, ok := g.seenProps[id]; !ok || (existing.Index == 0 && wm.Index > 0) {
+						g.seenProps[id] = wm
+					}
 				}
 				if snapMeta.LastCmdWM.Index >= g.lastCmdWM.Index {
 					g.lastCmdWM = snapMeta.LastCmdWM
@@ -2096,6 +2203,9 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 		for _, n := range summary.notifications {
 			w.node.loglet.notifyWaiter(n.propID, n.out)
 		}
+		if len(snapOutcomes) > 0 {
+			w.node.loglet.resolveSnapshotWaiters(snapOutcomes)
+		}
 
 		if len(g.pendingReads) > 0 {
 			curLead := w.node.leadID.Load()
@@ -2192,13 +2302,13 @@ func (l *Loglet) applyCommittedEntries(g *skGroup, entries []*raftpb.Entry, noti
 				if _, dup := g.seenProps[frame.propID]; dup {
 					break
 				}
-				g.seenProps[frame.propID] = struct{}{}
 				wm := replication.Watermark{
 					PartitionID: l.partitionID,
 					Epoch:       l.epoch,
 					Term:        e.GetTerm(),
 					Index:       idx,
 				}
+				g.seenProps[frame.propID] = wm
 				g.lastCmdWM = wm
 				if notify {
 					summary.notifications = append(summary.notifications, deferredNotification{
@@ -2240,7 +2350,7 @@ func (l *Loglet) readCommittedRecords(g *skGroup, fromIndex uint64, limit int) (
 		return nil, nil
 	}
 
-	seenProps := clonePropIDSet(g.compactedSeenProps)
+	suffixSeen := make(map[uint64]struct{})
 	var out []virtuallog.Record
 	done := false
 	for cur := firstIdx; cur <= maxIndex && !done; {
@@ -2271,10 +2381,13 @@ func (l *Loglet) readCommittedRecords(g *skGroup, fromIndex uint64, limit int) (
 				return nil, fmt.Errorf("%w: committed entry at index %d has (%q, epoch %d), want (%q, epoch %d)",
 					virtuallog.ErrFenced, idx, frame.env.Watermark.PartitionID, frame.env.Watermark.Epoch, l.partitionID, l.epoch)
 			}
-			if _, dup := seenProps[frame.propID]; dup {
+			if _, inCompact := g.compactedSeenProps[frame.propID]; inCompact {
 				continue
 			}
-			seenProps[frame.propID] = struct{}{}
+			if _, dup := suffixSeen[frame.propID]; dup {
+				continue
+			}
+			suffixSeen[frame.propID] = struct{}{}
 
 			if idx < fromIndex {
 				continue

@@ -508,6 +508,154 @@ func TestDiskWALStore_MidFileAndEarlierSegmentCorruptionFailsClosed(t *testing.T
 			t.Fatalf("expected ErrCorruptWAL when interior segment %s is missing, got %v", segs[1], err)
 		}
 	})
+
+	t.Run("middle_segment_truncated_to_zero_fails_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		wal, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{MaxSegmentBytes: 1024})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+		payload := bytes.Repeat([]byte("z"), 600)
+		for i := uint64(1); i <= 10; i++ {
+			if err := wal.Save(
+				makeHS(1, 0, i),
+				nil,
+				[]*raftpb.Entry{makeEntry(1, i, payload)},
+			); err != nil {
+				t.Fatalf("Save %d: %v", i, err)
+			}
+		}
+		if err := wal.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		segs := listSegFiles(t, dir)
+		if len(segs) < 3 {
+			t.Fatalf("expected >= 3 segments, got %v", segs)
+		}
+		if err := os.Truncate(filepath.Join(dir, segs[1]), 0); err != nil {
+			t.Fatalf("Truncate middle segment %s: %v", segs[1], err)
+		}
+
+		if _, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{MaxSegmentBytes: 1024}); !errors.Is(err, safekeeper.ErrCorruptWAL) {
+			t.Fatalf("expected ErrCorruptWAL when middle segment %s is truncated to 0 bytes, got %v", segs[1], err)
+		}
+	})
+
+	t.Run("sole_compaction_checkpoint_corruption_fails_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		wal, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{MaxSegmentBytes: 1024})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+		payload := bytes.Repeat([]byte("c"), 512)
+		for i := uint64(1); i <= 6; i++ {
+			if err := wal.Save(
+				makeHS(1, 1, i),
+				nil,
+				[]*raftpb.Entry{makeEntry(1, i, payload)},
+			); err != nil {
+				t.Fatalf("Save %d: %v", i, err)
+			}
+		}
+		if err := wal.SaveCompactSnapshot(makeHS(1, 1, 6), makeSnap(1, 6, []byte("cp-6"), []uint64{1, 2, 3})); err != nil {
+			t.Fatalf("SaveCompactSnapshot: %v", err)
+		}
+		if err := wal.Compact(6); err != nil {
+			t.Fatalf("Compact(6): %v", err)
+		}
+		if err := wal.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		segs := listSegFiles(t, dir)
+		if len(segs) != 1 || segs[0] == "wal-0000000000000001.seg" {
+			t.Fatalf("expected sole compacted segment with seq > 1, got %v", segs)
+		}
+		solePath := filepath.Join(dir, segs[0])
+		raw, err := os.ReadFile(solePath)
+		if err != nil {
+			t.Fatalf("ReadFile sole segment: %v", err)
+		}
+		origSize := len(raw)
+		raw[len(raw)-1] ^= 0xff // Corrupt CRC of sole compaction checkpoint at offset 0.
+		if err := os.WriteFile(solePath, raw, 0o644); err != nil {
+			t.Fatalf("WriteFile corrupt sole segment: %v", err)
+		}
+
+		if _, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{MaxSegmentBytes: 1024}); !errors.Is(err, safekeeper.ErrCorruptWAL) {
+			t.Fatalf("expected ErrCorruptWAL when sole compaction checkpoint is corrupted, got %v", err)
+		}
+		fi, err := os.Stat(solePath)
+		if err != nil {
+			t.Fatalf("Stat sole segment: %v", err)
+		}
+		if fi.Size() != int64(origSize) {
+			t.Fatalf("corrupt sole compaction checkpoint was truncated: size=%d want=%d", fi.Size(), origSize)
+		}
+	})
+}
+
+func TestWALStore_CompactBeyondSavedSnapshotRejected(t *testing.T) {
+	t.Run("memory_wal", func(t *testing.T) {
+		mem := safekeeper.NewMemoryWALStore()
+		for i := uint64(1); i <= 5; i++ {
+			if err := mem.Save(makeHS(1, 1, i), nil, []*raftpb.Entry{makeEntry(1, i, []byte("v"))}); err != nil {
+				t.Fatalf("Save %d: %v", i, err)
+			}
+		}
+		// Reject before any snapshot is saved.
+		if err := mem.Compact(3); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig compacting without snapshot, got %v", err)
+		}
+		if err := mem.SaveCompactSnapshot(makeHS(1, 1, 5), makeSnap(1, 3, nil, []uint64{1, 2, 3})); err != nil {
+			t.Fatalf("SaveCompactSnapshot(3): %v", err)
+		}
+		// Reject compacting past saved snapshot index 3.
+		if err := mem.Compact(4); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig compacting past snapshot 3, got %v", err)
+		}
+		st, err := mem.Load()
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if len(st.Entries) != 2 || st.Entries[0].GetIndex() != 4 || st.Entries[1].GetIndex() != 5 {
+			t.Fatalf("expected entries 4..5 intact after rejected Compact(4), got %+v", st.Entries)
+		}
+	})
+
+	t.Run("disk_wal", func(t *testing.T) {
+		dir := t.TempDir()
+		wal, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{MaxSegmentBytes: 1024})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+		defer func() { _ = wal.Close() }()
+
+		for i := uint64(1); i <= 5; i++ {
+			if err := wal.Save(makeHS(1, 1, i), nil, []*raftpb.Entry{makeEntry(1, i, bytes.Repeat([]byte("d"), 300))}); err != nil {
+				t.Fatalf("Save %d: %v", i, err)
+			}
+		}
+		// Reject before any snapshot is saved.
+		if err := wal.Compact(3); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig compacting DiskWAL without snapshot, got %v", err)
+		}
+		if err := wal.SaveCompactSnapshot(makeHS(1, 1, 5), makeSnap(1, 3, nil, []uint64{1, 2, 3})); err != nil {
+			t.Fatalf("SaveCompactSnapshot(3): %v", err)
+		}
+		// Reject compacting past saved snapshot index 3.
+		if err := wal.Compact(4); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig compacting DiskWAL past snapshot 3, got %v", err)
+		}
+		st, err := wal.Load()
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if len(st.Entries) != 2 || st.Entries[0].GetIndex() != 4 || st.Entries[1].GetIndex() != 5 {
+			t.Fatalf("expected entries 4..5 intact after rejected DiskWAL Compact(4), got %+v", st.Entries)
+		}
+	})
 }
 
 func TestDiskWALStore_ConcurrentSecondWriterRejected(t *testing.T) {

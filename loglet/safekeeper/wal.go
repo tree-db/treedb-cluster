@@ -12,6 +12,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"treedb.dev/replication"
+
+	"github.com/tree-db/treedb-cluster/virtuallog"
 )
 
 var (
@@ -66,11 +68,12 @@ type CompactableWALStore interface {
 // MemoryWALStore is an in-memory durable WALStore that survives node crashes
 // and restarts while cloning protobuf state defensively.
 type MemoryWALStore struct {
-	mu       sync.Mutex
-	hs       []byte
-	snap     []byte
-	entries  map[uint64][]byte
-	maxIndex uint64
+	mu              sync.Mutex
+	hs              []byte
+	snap            []byte
+	latestSnapIndex uint64
+	entries         map[uint64][]byte
+	maxIndex        uint64
 }
 
 var (
@@ -100,8 +103,10 @@ func (s *MemoryWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entri
 			return fmt.Errorf("safekeeper wal: marshal snapshot: %w", err)
 		}
 		s.snap = raw
+		snapIdx := snap.GetMetadata().GetIndex()
+		s.latestSnapIndex = snapIdx
 		clear(s.entries)
-		s.maxIndex = snap.GetMetadata().GetIndex()
+		s.maxIndex = snapIdx
 	}
 
 	if len(entries) > 0 {
@@ -202,6 +207,7 @@ func (s *MemoryWALStore) SaveCompactSnapshot(hs *raftpb.HardState, snap *raftpb.
 		}
 		s.snap = raw
 		snapIdx := snap.GetMetadata().GetIndex()
+		s.latestSnapIndex = snapIdx
 		var newMax uint64 = snapIdx
 		for idx := range s.entries {
 			if idx <= snapIdx {
@@ -225,7 +231,8 @@ func (s *MemoryWALStore) SaveCompactSnapshot(hs *raftpb.HardState, snap *raftpb.
 }
 
 // Compact removes persisted entries with index <= upToIndex while preserving
-// the latest HardState and Snapshot.
+// the latest HardState and Snapshot. Rejects any upToIndex > saved snapshot
+// index so callers can never compact away entries not covered by a snapshot.
 func (s *MemoryWALStore) Compact(upToIndex uint64) error {
 	if upToIndex == 0 {
 		return nil
@@ -233,7 +240,12 @@ func (s *MemoryWALStore) Compact(upToIndex uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var newMax uint64
+	if upToIndex > s.latestSnapIndex {
+		return fmt.Errorf("%w: cannot compact index %d beyond saved snapshot index %d",
+			virtuallog.ErrInvalidConfig, upToIndex, s.latestSnapIndex)
+	}
+
+	newMax := s.latestSnapIndex
 	for idx := range s.entries {
 		if idx <= upToIndex {
 			delete(s.entries, idx)
