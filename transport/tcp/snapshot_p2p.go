@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -209,7 +210,12 @@ func (s *P2PSnapshotServer) handleObj(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "invalid Range header", http.StatusRequestedRangeNotSatisfiable)
 				return
 			}
-			length := end - start + 1
+			var length int64
+			if end-start == math.MaxInt64 {
+				length = math.MaxInt64
+			} else {
+				length = end - start + 1
+			}
 			var (
 				data      []byte
 				totalSize int64
@@ -384,7 +390,7 @@ func NewP2PSnapshotClient(baseURL string, client *http.Client) (*P2PSnapshotClie
 		return nil, errors.New("p2p snapshot client: baseURL is empty")
 	}
 	parsed, err := url.Parse(trimmed)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return nil, fmt.Errorf("p2p snapshot client: invalid baseURL %q", baseURL)
 	}
 	if client == nil {

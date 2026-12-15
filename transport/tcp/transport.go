@@ -432,9 +432,21 @@ func (t *TCPTransport) sendScoped(ctx context.Context, groupKey string, msg *raf
 
 	if ps == nil {
 		// Allow local delivery (e.g., self-directed message) if registered locally.
+		// Propagate transport shutdown cancellation (t.ctx) into the local handler
+		// context so Close() cancels local handlers identically to inbound handlers.
 		if localHandler != nil {
 			t.delivered.Add(1)
-			return localHandler(ctx, msg)
+			localCtx, cancel := context.WithCancel(t.ctx)
+			var stopAfter func() bool
+			if ctx != nil && ctx.Done() != nil {
+				stopAfter = context.AfterFunc(ctx, cancel)
+			}
+			err := localHandler(localCtx, msg)
+			if stopAfter != nil {
+				stopAfter()
+			}
+			cancel()
+			return err
 		}
 		t.dropped.Add(1)
 		return nil
