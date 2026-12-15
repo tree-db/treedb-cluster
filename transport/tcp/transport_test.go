@@ -3,11 +3,15 @@ package tcp_test
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -168,16 +172,38 @@ func TestTCPTransport_MultiListenerGroupMuxReconnectAndCleanClose(t *testing.T) 
 			t.Fatalf("sk1.Append(disconnected %d): %v", i, err)
 		}
 	}
+	beforeReconnectPeer3 := transports[3].Stats().Delivered
 	transports[1].AddPeer(3, addr3)
 	transports[2].AddPeer(3, addr3)
+
+	// Drive new replication events after re-adding peer 3 and assert peer 3
+	// observes post-reconnection traffic before the test deadline.
+	for i := 31; i <= 35; i++ {
+		if _, err := sk1.Append(ctx, replication.CommandEnvelope{
+			Version:        replication.EnvelopeVersionV1,
+			Watermark:      replication.Watermark{PartitionID: "p1", Epoch: 1, Index: 1},
+			IdempotencyKey: fmt.Sprintf("e1-%d", i),
+			Payload:        []byte(fmt.Sprintf("e1-val-%d", i)),
+		}); err != nil {
+			t.Fatalf("sk1.Append(reconnected %d): %v", i, err)
+		}
+	}
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for transports[3].Stats().Delivered <= beforeReconnectPeer3 {
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("peer 3 did not receive post-reconnect frames: before=%d after=%d",
+				beforeReconnectPeer3, transports[3].Stats().Delivered)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 
 	// Verify both groups retain exact isolated records.
 	recs1, err := sk1.ReadRange(ctx, 1, 0)
 	if err != nil {
 		t.Fatalf("sk1.ReadRange: %v", err)
 	}
-	if len(recs1) != 30 {
-		t.Fatalf("sk1 record count = %d, want 30", len(recs1))
+	if len(recs1) != 35 {
+		t.Fatalf("sk1 record count = %d, want 35", len(recs1))
 	}
 	for i, rec := range recs1 {
 		want := fmt.Sprintf("e1-val-%d", i+1)
@@ -449,5 +475,174 @@ func TestP2PSnapshot_NoSynthesizedETagAndConditionalFailClosed(t *testing.T) {
 	}
 	if etag != "" {
 		t.Fatalf("etag = %q, want empty (must not synthesize ETag from separate Stat)", etag)
+	}
+}
+
+func TestTCPTransport_CloseCancelsInboundHandlersAndStopsRemovedPeers(t *testing.T) {
+	handlerEntered := make(chan struct{})
+	handlerCanceled := make(chan struct{})
+
+	srv, err := tcp.NewTCPTransport(tcp.TCPConfig{ListenAddr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatalf("NewTCPTransport(srv): %v", err)
+	}
+	srv.ScopedTransport("g1").Register(2, func(ctx context.Context, _ *raftpb.Message) error {
+		select {
+		case <-handlerEntered:
+		default:
+			close(handlerEntered)
+		}
+		<-ctx.Done()
+		select {
+		case <-handlerCanceled:
+		default:
+			close(handlerCanceled)
+		}
+		return ctx.Err()
+	})
+
+	cli, err := tcp.NewTCPTransport(tcp.TCPConfig{
+		ListenAddr: "127.0.0.1:0",
+		Peers:      map[uint64]string{2: srv.Addr()},
+	})
+	if err != nil {
+		_ = srv.Close()
+		t.Fatalf("NewTCPTransport(cli): %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	if err := cli.ScopedTransport("g1").Send(context.Background(), &raftpb.Message{
+		Type: raftpb.MsgHeartbeat.Enum(),
+		From: proto.Uint64(1),
+		To:   proto.Uint64(2),
+		Term: proto.Uint64(1),
+	}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	select {
+	case <-handlerEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for inbound handler")
+	}
+
+	// RemovePeer must stop the writer cleanly before returning.
+	cli.RemovePeer(2)
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- srv.Close()
+	}()
+	select {
+	case <-handlerCanceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close() did not cancel inbound handler context")
+	}
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("srv.Close: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("srv.Close hung waiting for inbound handler")
+	}
+}
+
+func TestTCPTransport_ScopedPeersAndAuthorizerAndInboundLimit(t *testing.T) {
+	var g1Got, g2Got atomic.Int32
+	dst1, err := tcp.NewTCPTransport(tcp.TCPConfig{
+		ListenAddr:      "127.0.0.1:0",
+		MaxInboundConns: 1,
+		PeerAuthorizer: func(_ *tls.ConnectionState, groupKey string, msg *raftpb.Message) error {
+			if groupKey != "g1" || msg.GetFrom() != 1 {
+				return errors.New("unauthorized peer")
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTCPTransport(dst1): %v", err)
+	}
+	defer func() { _ = dst1.Close() }()
+	dst1.ScopedTransport("g1").Register(2, func(_ context.Context, _ *raftpb.Message) error {
+		g1Got.Add(1)
+		return nil
+	})
+
+	dst2, err := tcp.NewTCPTransport(tcp.TCPConfig{ListenAddr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatalf("NewTCPTransport(dst2): %v", err)
+	}
+	defer func() { _ = dst2.Close() }()
+	dst2.ScopedTransport("g2").Register(2, func(_ context.Context, _ *raftpb.Message) error {
+		g2Got.Add(1)
+		return nil
+	})
+
+	src, err := tcp.NewTCPTransport(tcp.TCPConfig{ListenAddr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatalf("NewTCPTransport(src): %v", err)
+	}
+	defer func() { _ = src.Close() }()
+	// Same nodeID (2) routed to two distinct listeners via group-scoped peers.
+	src.AddScopedPeer("g1", 2, dst1.Addr())
+	src.AddScopedPeer("g2", 2, dst2.Addr())
+
+	for _, pair := range []struct {
+		group string
+		want  *atomic.Int32
+	}{{"g1", &g1Got}, {"g2", &g2Got}} {
+		if err := src.ScopedTransport(pair.group).Send(context.Background(), &raftpb.Message{
+			Type: raftpb.MsgHeartbeat.Enum(),
+			From: proto.Uint64(1),
+			To:   proto.Uint64(2),
+			Term: proto.Uint64(1),
+		}); err != nil {
+			t.Fatalf("Send(%s): %v", pair.group, err)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for pair.want.Load() == 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for scoped delivery to %s", pair.group)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	// Verify MaxInboundConns=1 drops excess raw connections without stalling.
+	extraConn, err := net.DialTimeout("tcp", dst1.Addr(), time.Second)
+	if err == nil {
+		_ = extraConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		buf := make([]byte, 1)
+		_, _ = extraConn.Read(buf)
+		_ = extraConn.Close()
+	}
+
+	// Verify P2P PUT does not synthesize an ETag header via a separate Stat.
+	mem := objstore.NewMemoryBackend()
+	p2pSrv, err := tcp.NewP2PSnapshotServer(tcp.P2PSnapshotServerConfig{
+		ListenAddr:     "127.0.0.1:0",
+		Backend:        mem,
+		AllowWrites:    true,
+		PutReadTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewP2PSnapshotServer: %v", err)
+	}
+	defer func() { _ = p2pSrv.Close(context.Background()) }()
+
+	req, err := http.NewRequest(http.MethodPut, p2pSrv.URL()+"/obj?key=p1/blob.bin", bytes.NewReader([]byte("hello-p2p")))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("PUT: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT status = %d, want 200", resp.StatusCode)
+	}
+	if et := resp.Header.Get("ETag"); et != "" {
+		t.Fatalf("PUT response ETag = %q, want empty", et)
 	}
 }

@@ -19,8 +19,10 @@ import (
 
 const (
 	defaultReadHeaderTimeout = 10 * time.Second
+	defaultPutReadTimeout    = 60 * time.Second
 	defaultMaxPutBytes       = 256 << 20 // 256 MiB
-	defaultHTTPClientTimeout = 30 * time.Second
+	defaultDialTimeoutP2P    = 10 * time.Second
+	defaultRespHeaderTimeout = 30 * time.Second
 )
 
 // P2PSnapshotServerConfig configures a peer-to-peer HTTP snapshot server
@@ -32,20 +34,24 @@ type P2PSnapshotServerConfig struct {
 	AllowWrites       bool
 	MaxPutBytes       int64
 	ReadHeaderTimeout time.Duration
-	TLSConfig         *tls.Config
+	// PutReadTimeout bounds elapsed time to read a PUT request body when
+	// AllowWrites is enabled (defaults to 60s).
+	PutReadTimeout time.Duration
+	TLSConfig      *tls.Config
 }
 
 // P2PSnapshotServer serves snapshot manifests and immutable objects over HTTP
 // directly from a local objstore.Backend so lagging peers can catch up without
 // requiring S3.
 type P2PSnapshotServer struct {
-	backend     objstore.Backend
-	allowWrites bool
-	maxPutBytes int64
-	ln          net.Listener
-	srv         *http.Server
-	scheme      string
-	addr        string
+	backend        objstore.Backend
+	allowWrites    bool
+	maxPutBytes    int64
+	putReadTimeout time.Duration
+	ln             net.Listener
+	srv            *http.Server
+	scheme         string
+	addr           string
 }
 
 // NewP2PSnapshotServer starts an HTTP/HTTPS peer-to-peer snapshot server.
@@ -65,6 +71,10 @@ func NewP2PSnapshotServer(cfg P2PSnapshotServerConfig) (*P2PSnapshotServer, erro
 	readHeaderTimeout := cfg.ReadHeaderTimeout
 	if readHeaderTimeout <= 0 {
 		readHeaderTimeout = defaultReadHeaderTimeout
+	}
+	putReadTimeout := cfg.PutReadTimeout
+	if putReadTimeout <= 0 {
+		putReadTimeout = defaultPutReadTimeout
 	}
 	maxPutBytes := cfg.MaxPutBytes
 	if maxPutBytes <= 0 {
@@ -87,12 +97,13 @@ func NewP2PSnapshotServer(cfg P2PSnapshotServerConfig) (*P2PSnapshotServer, erro
 	}
 
 	s := &P2PSnapshotServer{
-		backend:     cfg.Backend,
-		allowWrites: cfg.AllowWrites,
-		maxPutBytes: maxPutBytes,
-		ln:          ln,
-		scheme:      scheme,
-		addr:        ln.Addr().String(),
+		backend:        cfg.Backend,
+		allowWrites:    cfg.AllowWrites,
+		maxPutBytes:    maxPutBytes,
+		putReadTimeout: putReadTimeout,
+		ln:             ln,
+		scheme:         scheme,
+		addr:           ln.Addr().String(),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/obj", s.handleObj)
@@ -198,37 +209,67 @@ func (s *P2PSnapshotServer) handleObj(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "invalid Range header", http.StatusRequestedRangeNotSatisfiable)
 				return
 			}
-			meta, err := s.backend.Stat(ctx, key)
-			if errors.Is(err, objstore.ErrNotFound) {
-				http.NotFound(w, r)
-				return
+			length := end - start + 1
+			var (
+				data      []byte
+				totalSize int64
+				etag      string
+			)
+			if vrb, ok := s.backend.(objstore.VerifiedRangeBackend); ok {
+				// Derive range bytes, total size, and ETag atomically from one
+				// backend representation snapshot (no racy separate Stat call).
+				resp, err := vrb.GetRangeVerified(ctx, key, start, length, -1, "")
+				if errors.Is(err, objstore.ErrNotFound) {
+					http.NotFound(w, r)
+					return
+				}
+				if errors.Is(err, objstore.ErrRemoteSnapshotStale) {
+					http.Error(w, "range out of bounds", http.StatusRequestedRangeNotSatisfiable)
+					return
+				}
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				data = resp.Data
+				totalSize = resp.TotalSize
+				etag = resp.ETag
+			} else {
+				var full []byte
+				if gwe, ok := s.backend.(objstore.GetWithETagBackend); ok {
+					full, etag, err = gwe.GetWithETag(ctx, key)
+				} else {
+					full, err = s.backend.Get(ctx, key)
+					etag = ""
+				}
+				if errors.Is(err, objstore.ErrNotFound) {
+					http.NotFound(w, r)
+					return
+				}
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				totalSize = int64(len(full))
+				if totalSize <= 0 || start >= totalSize {
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
+					http.Error(w, "range out of bounds", http.StatusRequestedRangeNotSatisfiable)
+					return
+				}
+				if end >= totalSize {
+					end = totalSize - 1
+				}
+				data = full[start : end+1]
 			}
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			if meta.Size <= 0 || start >= meta.Size {
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", meta.Size))
+			if len(data) == 0 {
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
 				http.Error(w, "range out of bounds", http.StatusRequestedRangeNotSatisfiable)
 				return
 			}
-			if end >= meta.Size {
-				end = meta.Size - 1
+			if etag != "" {
+				w.Header().Set("ETag", formatETagHeader(etag))
 			}
-			length := end - start + 1
-			data, err := s.backend.GetRange(ctx, key, start, length)
-			if errors.Is(err, objstore.ErrNotFound) {
-				http.NotFound(w, r)
-				return
-			}
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			if meta.ETag != "" {
-				w.Header().Set("ETag", formatETagHeader(meta.ETag))
-			}
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+int64(len(data))-1, meta.Size))
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+int64(len(data))-1, totalSize))
 			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 			w.WriteHeader(http.StatusPartialContent)
 			_, _ = w.Write(data)
@@ -268,12 +309,21 @@ func (s *P2PSnapshotServer) handleObj(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "writes disabled on read-only P2P snapshot server", http.StatusForbidden)
 			return
 		}
+		if s.putReadTimeout > 0 {
+			rc := http.NewResponseController(w)
+			_ = rc.SetReadDeadline(time.Now().Add(s.putReadTimeout))
+		}
 		r.Body = http.MaxBytesReader(w, r.Body, s.maxPutBytes)
 		data, err := io.ReadAll(r.Body)
 		if err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
 				http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				http.Error(w, "request body read timeout", http.StatusRequestTimeout)
 				return
 			}
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -287,9 +337,8 @@ func (s *P2PSnapshotServer) handleObj(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		if meta, statErr := s.backend.Stat(ctx, key); statErr == nil && meta.ETag != "" {
-			w.Header().Set("ETag", formatETagHeader(meta.ETag))
-		}
+		// Never synthesize a PUT response ETag via a separate Stat() call, which
+		// could observe a newer concurrent overwrite.
 		w.WriteHeader(http.StatusOK)
 
 	default:
@@ -339,7 +388,22 @@ func NewP2PSnapshotClient(baseURL string, client *http.Client) (*P2PSnapshotClie
 		return nil, fmt.Errorf("p2p snapshot client: invalid baseURL %q", baseURL)
 	}
 	if client == nil {
-		client = &http.Client{Timeout: defaultHTTPClientTimeout}
+		// Use phase-specific transport timeouts without a fixed whole-transfer
+		// http.Client.Timeout so large snapshot downloads rely on the caller's
+		// context deadline rather than failing after 30s mid-body.
+		var tr *http.Transport
+		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr = base.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
+		tr.DialContext = (&net.Dialer{
+			Timeout:   defaultDialTimeoutP2P,
+			KeepAlive: 30 * time.Second,
+		}).DialContext
+		tr.TLSHandshakeTimeout = defaultDialTimeoutP2P
+		tr.ResponseHeaderTimeout = defaultRespHeaderTimeout
+		client = &http.Client{Transport: tr}
 	}
 	return &P2PSnapshotClient{
 		baseURL: trimmed,

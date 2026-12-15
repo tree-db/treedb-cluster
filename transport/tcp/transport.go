@@ -18,14 +18,28 @@ import (
 )
 
 const (
-	defaultSendQueueSize = 256
-	defaultDialTimeout   = 2 * time.Second
-	defaultWriteTimeout  = 5 * time.Second
-	minReconnectBackoff  = 20 * time.Millisecond
-	maxReconnectBackoff  = 250 * time.Millisecond
+	defaultSendQueueSize    = 256
+	defaultDialTimeout      = 2 * time.Second
+	defaultWriteTimeout     = 5 * time.Second
+	defaultHandshakeTimeout = 5 * time.Second
+	defaultReadTimeout      = 60 * time.Second
+	defaultMaxInboundConns  = 1024
+	minReconnectBackoff     = 20 * time.Millisecond
+	maxReconnectBackoff     = 250 * time.Millisecond
 )
 
+// PeerAuthorizer optionally authenticates/authorizes inbound Raft messages
+// before dispatch. When TLSConfig is configured on the listener, state is the
+// negotiated TLS ConnectionState (or nil for plaintext trusted-network links).
+// Returning a non-nil error drops the message and closes the connection.
+type PeerAuthorizer func(state *tls.ConnectionState, groupKey string, msg *raftpb.Message) error
+
 // TCPConfig configures a multi-host framed TCP/TLS Raft transport.
+//
+// Security note: plaintext listeners (TLSConfig == nil) do not authenticate
+// peers and are intended only for trusted private networks or loopback tests.
+// Exposed listeners should configure mutual TLS (TLSConfig + ClientTLSConfig)
+// and a PeerAuthorizer.
 type TCPConfig struct {
 	// ListenAddr is the TCP address to bind (e.g., "127.0.0.1:0" or ":7400").
 	ListenAddr string
@@ -33,7 +47,8 @@ type TCPConfig struct {
 	TLSConfig *tls.Config
 	// ClientTLSConfig, when non-nil, wraps outbound peer connections with TLS.
 	ClientTLSConfig *tls.Config
-	// Peers maps remote Raft node IDs to their TCP host:port addresses.
+	// Peers maps remote Raft node IDs to their default (unscoped) TCP host:port
+	// addresses. Group-specific overrides can be registered via AddScopedPeer.
 	Peers map[uint64]string
 	// SendQueueSize bounds buffered outbound frames per peer. Full queues drop
 	// frames non-blockingly so Raft workers never stall or deadlock.
@@ -42,8 +57,22 @@ type TCPConfig struct {
 	DialTimeout time.Duration
 	// WriteTimeout bounds each outbound frame write.
 	WriteTimeout time.Duration
-	// MaxFrameBytes bounds the encoded protobuf payload length per frame.
+	// HandshakeTimeout bounds inbound TLS handshakes (defaults to 5s).
+	HandshakeTimeout time.Duration
+	// ReadTimeout bounds idle/incomplete inbound frame reads (defaults to 60s).
+	// Healthy persistent Raft peers send heartbeats far more frequently; stalled
+	// sockets are closed and dropped.
+	ReadTimeout time.Duration
+	// MaxInboundConns caps concurrent accepted inbound TCP connections
+	// (defaults to 1024).
+	MaxInboundConns int
+	// MaxFrameBytes bounds the encoded protobuf payload length per frame
+	// (defaults to DefaultMaxFrameBytes = 16 MiB). Callers proposing entries into
+	// Raft must ensure encoded frames do not exceed this limit.
 	MaxFrameBytes int
+	// PeerAuthorizer optionally validates each inbound Raft message (and its TLS
+	// peer state) before dispatching to a registered handler.
+	PeerAuthorizer PeerAuthorizer
 }
 
 // TCPTransportStats snapshots transport delivery and fault counters.
@@ -61,38 +90,83 @@ type handlerKey struct {
 }
 
 type peerSender struct {
-	nodeID uint64
+	key    handlerKey
 	addr   string
 	ch     chan []byte
-	stopCh chan struct{}
-	once   sync.Once
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	connMu     sync.Mutex
+	activeConn net.Conn
+	stopped    bool
 }
 
 func (p *peerSender) stop() {
-	p.once.Do(func() {
-		close(p.stopCh)
-	})
+	p.cancel()
+	p.connMu.Lock()
+	p.stopped = true
+	c := p.activeConn
+	p.activeConn = nil
+	p.connMu.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
+}
+
+func (p *peerSender) setConn(c net.Conn) bool {
+	p.connMu.Lock()
+	if p.stopped {
+		p.connMu.Unlock()
+		if c != nil {
+			_ = c.Close()
+		}
+		return false
+	}
+	prev := p.activeConn
+	p.activeConn = c
+	p.connMu.Unlock()
+	if prev != nil && prev != c {
+		_ = prev.Close()
+	}
+	return true
+}
+
+func (p *peerSender) closeConn() {
+	p.connMu.Lock()
+	c := p.activeConn
+	p.activeConn = nil
+	p.connMu.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
 }
 
 // TCPTransport implements safekeeper.Transport over persistent framed TCP/TLS
 // connections and supports multiplexing multiple Raft groups (partitions and
 // epochs) over one listener via ScopedTransport(groupKey).
 type TCPTransport struct {
-	ln              net.Listener
-	addr            string
-	clientTLSConfig *tls.Config
-	sendQueueSize   int
-	dialTimeout     time.Duration
-	writeTimeout    time.Duration
-	maxFrameBytes   int
+	ln               net.Listener
+	addr             string
+	clientTLSConfig  *tls.Config
+	sendQueueSize    int
+	dialTimeout      time.Duration
+	writeTimeout     time.Duration
+	handshakeTimeout time.Duration
+	readTimeout      time.Duration
+	maxFrameBytes    int
+	authorizer       PeerAuthorizer
+	inboundSem       chan struct{}
 
 	mu       sync.RWMutex
 	handlers map[handlerKey]safekeeper.MessageHandler
-	peers    map[uint64]*peerSender
+	peers    map[handlerKey]*peerSender
 
 	connMu sync.Mutex
 	conns  map[net.Conn]struct{}
 
+	ctx       context.Context
+	cancel    context.CancelFunc
 	doneCh    chan struct{}
 	closeOnce sync.Once
 	wg        sync.WaitGroup
@@ -125,6 +199,18 @@ func NewTCPTransport(cfg TCPConfig) (*TCPTransport, error) {
 	if writeTimeout <= 0 {
 		writeTimeout = defaultWriteTimeout
 	}
+	handshakeTimeout := cfg.HandshakeTimeout
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = defaultHandshakeTimeout
+	}
+	readTimeout := cfg.ReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = defaultReadTimeout
+	}
+	maxInboundConns := cfg.MaxInboundConns
+	if maxInboundConns <= 0 {
+		maxInboundConns = defaultMaxInboundConns
+	}
 	maxFrameBytes := cfg.MaxFrameBytes
 	if maxFrameBytes <= 0 {
 		maxFrameBytes = DefaultMaxFrameBytes
@@ -143,18 +229,25 @@ func NewTCPTransport(cfg TCPConfig) (*TCPTransport, error) {
 		return nil, fmt.Errorf("tcp transport: listen %q: %w", listenAddr, err)
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	t := &TCPTransport{
-		ln:              ln,
-		addr:            ln.Addr().String(),
-		clientTLSConfig: cfg.ClientTLSConfig,
-		sendQueueSize:   sendQueueSize,
-		dialTimeout:     dialTimeout,
-		writeTimeout:    writeTimeout,
-		maxFrameBytes:   maxFrameBytes,
-		handlers:        make(map[handlerKey]safekeeper.MessageHandler),
-		peers:           make(map[uint64]*peerSender),
-		conns:           make(map[net.Conn]struct{}),
-		doneCh:          make(chan struct{}),
+		ln:               ln,
+		addr:             ln.Addr().String(),
+		clientTLSConfig:  cfg.ClientTLSConfig,
+		sendQueueSize:    sendQueueSize,
+		dialTimeout:      dialTimeout,
+		writeTimeout:     writeTimeout,
+		handshakeTimeout: handshakeTimeout,
+		readTimeout:      readTimeout,
+		maxFrameBytes:    maxFrameBytes,
+		authorizer:       cfg.PeerAuthorizer,
+		inboundSem:       make(chan struct{}, maxInboundConns),
+		handlers:         make(map[handlerKey]safekeeper.MessageHandler),
+		peers:            make(map[handlerKey]*peerSender),
+		conns:            make(map[net.Conn]struct{}),
+		ctx:              ctx,
+		cancel:           cancel,
+		doneCh:           make(chan struct{}),
 	}
 
 	for id, addr := range cfg.Peers {
@@ -174,6 +267,11 @@ func (t *TCPTransport) Addr() string {
 	return t.addr
 }
 
+// MaxFrameBytes returns the configured maximum Raft protobuf payload size.
+func (t *TCPTransport) MaxFrameBytes() int {
+	return t.maxFrameBytes
+}
+
 // Stats returns a snapshot of transport counters.
 func (t *TCPTransport) Stats() TCPTransportStats {
 	return TCPTransportStats{
@@ -185,8 +283,18 @@ func (t *TCPTransport) Stats() TCPTransportStats {
 	}
 }
 
-// AddPeer registers or replaces the outbound address for remote nodeID.
+// AddPeer registers or replaces the default (unscoped) outbound address for
+// remote nodeID. Any previous writer for nodeID is stopped and joined before
+// AddPeer returns.
 func (t *TCPTransport) AddPeer(nodeID uint64, addr string) {
+	t.AddScopedPeer("", nodeID, addr)
+}
+
+// AddScopedPeer registers or replaces the outbound address for (groupKey, nodeID).
+// When sending for a groupKey, scoped routes take precedence over unscoped
+// AddPeer routes. Any previous writer for the same (groupKey, nodeID) is
+// stopped and joined before AddScopedPeer returns.
+func (t *TCPTransport) AddScopedPeer(groupKey string, nodeID uint64, addr string) {
 	if nodeID == 0 || addr == "" {
 		return
 	}
@@ -196,39 +304,54 @@ func (t *TCPTransport) AddPeer(nodeID uint64, addr string) {
 	default:
 	}
 
+	key := handlerKey{groupKey: groupKey, nodeID: nodeID}
+	psCtx, psCancel := context.WithCancel(t.ctx)
 	ps := &peerSender{
-		nodeID: nodeID,
+		key:    key,
 		addr:   addr,
 		ch:     make(chan []byte, t.sendQueueSize),
-		stopCh: make(chan struct{}),
+		ctx:    psCtx,
+		cancel: psCancel,
+		done:   make(chan struct{}),
 	}
 
 	t.mu.Lock()
 	select {
 	case <-t.doneCh:
 		t.mu.Unlock()
+		psCancel()
 		return
 	default:
 	}
-	old := t.peers[nodeID]
-	t.peers[nodeID] = ps
+	old := t.peers[key]
+	t.peers[key] = ps
 	t.wg.Add(1)
 	t.mu.Unlock()
 
 	if old != nil {
 		old.stop()
+		<-old.done
 	}
 	go t.peerWriteLoop(ps)
 }
 
-// RemovePeer disconnects and stops outbound delivery for nodeID.
+// RemovePeer disconnects and stops outbound delivery for the default (unscoped)
+// route of nodeID, waiting for the writer goroutine to exit before returning.
 func (t *TCPTransport) RemovePeer(nodeID uint64) {
+	t.RemoveScopedPeer("", nodeID)
+}
+
+// RemoveScopedPeer disconnects and stops outbound delivery for (groupKey, nodeID),
+// waiting for the writer goroutine to exit before returning.
+func (t *TCPTransport) RemoveScopedPeer(groupKey string, nodeID uint64) {
+	key := handlerKey{groupKey: groupKey, nodeID: nodeID}
 	t.mu.Lock()
-	old := t.peers[nodeID]
-	delete(t.peers, nodeID)
+	old := t.peers[key]
+	delete(t.peers, key)
 	t.mu.Unlock()
 	if old != nil {
 		old.stop()
+		<-old.done
 	}
 }
 
@@ -300,7 +423,10 @@ func (t *TCPTransport) sendScoped(ctx context.Context, groupKey string, msg *raf
 	}
 
 	t.mu.RLock()
-	ps := t.peers[msg.GetTo()]
+	ps := t.peers[handlerKey{groupKey: groupKey, nodeID: msg.GetTo()}]
+	if ps == nil && groupKey != "" {
+		ps = t.peers[handlerKey{groupKey: "", nodeID: msg.GetTo()}]
+	}
 	localHandler := t.handlers[handlerKey{groupKey: groupKey, nodeID: msg.GetTo()}]
 	t.mu.RUnlock()
 
@@ -323,9 +449,18 @@ func (t *TCPTransport) sendScoped(ctx context.Context, groupKey string, msg *raf
 	// Strictly non-blocking enqueue; peer.ch is never closed so concurrent Sends
 	// never panic even racing with Close() or RemovePeer().
 	select {
+	case <-ps.ctx.Done():
+		t.dropped.Add(1)
+		return nil
+	case <-t.doneCh:
+		t.dropped.Add(1)
+		return nil
+	default:
+	}
+	select {
 	case ps.ch <- frame:
 		return nil
-	case <-ps.stopCh:
+	case <-ps.ctx.Done():
 		t.dropped.Add(1)
 		return nil
 	case <-t.doneCh:
@@ -337,12 +472,18 @@ func (t *TCPTransport) sendScoped(ctx context.Context, groupKey string, msg *raf
 	}
 }
 
-// Close shuts down the listener, all active inbound connections, and all
-// outbound peer writer goroutines cleanly without goroutine leaks.
+// Close shuts down the listener, cancels inbound handler contexts, closes all
+// active inbound connections, and waits for all inbound/outbound goroutines to
+// exit cleanly without leaks.
+//
+// Registered MessageHandlers receive a context cancelled by Close(); handlers
+// must honor context cancellation and must not synchronously call Close() from
+// within a handler callback.
 func (t *TCPTransport) Close() error {
 	var closeErr error
 	t.closeOnce.Do(func() {
 		close(t.doneCh)
+		t.cancel()
 		if t.ln != nil {
 			closeErr = t.ln.Close()
 		}
@@ -397,7 +538,15 @@ func (t *TCPTransport) acceptLoop() {
 				continue
 			}
 		}
+		select {
+		case t.inboundSem <- struct{}{}:
+		default:
+			t.dropped.Add(1)
+			_ = conn.Close()
+			continue
+		}
 		if !t.trackConn(conn) {
+			<-t.inboundSem
 			_ = conn.Close()
 			return
 		}
@@ -411,10 +560,27 @@ func (t *TCPTransport) handleInboundConn(conn net.Conn) {
 	defer func() {
 		t.untrackConn(conn)
 		_ = conn.Close()
+		<-t.inboundSem
 	}()
+
+	var tlsState *tls.ConnectionState
+	if tc, ok := conn.(*tls.Conn); ok {
+		hsCtx, hsCancel := context.WithTimeout(t.ctx, t.handshakeTimeout)
+		err := tc.HandshakeContext(hsCtx)
+		hsCancel()
+		if err != nil {
+			t.dropped.Add(1)
+			return
+		}
+		st := tc.ConnectionState()
+		tlsState = &st
+	}
 
 	br := bufio.NewReaderSize(conn, 64*1024)
 	for {
+		if t.readTimeout > 0 {
+			_ = conn.SetReadDeadline(time.Now().Add(t.readTimeout))
+		}
 		groupKey, msg, err := readFrame(br, t.maxFrameBytes)
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
@@ -431,6 +597,13 @@ func (t *TCPTransport) handleInboundConn(conn net.Conn) {
 			return
 		}
 
+		if t.authorizer != nil {
+			if err := t.authorizer(tlsState, groupKey, msg); err != nil {
+				t.dropped.Add(1)
+				return
+			}
+		}
+
 		t.mu.RLock()
 		handler := t.handlers[handlerKey{groupKey: groupKey, nodeID: msg.GetTo()}]
 		t.mu.RUnlock()
@@ -439,20 +612,26 @@ func (t *TCPTransport) handleInboundConn(conn net.Conn) {
 			continue
 		}
 		t.delivered.Add(1)
-		_ = handler(context.Background(), msg)
+		_ = handler(t.ctx, msg)
 	}
 }
 
-func (t *TCPTransport) dialPeer(addr string) (net.Conn, error) {
+func (t *TCPTransport) dialPeer(ctx context.Context, addr string) (net.Conn, error) {
 	dialer := &net.Dialer{Timeout: t.dialTimeout}
 	if t.clientTLSConfig != nil {
-		return tls.DialWithDialer(dialer, "tcp", addr, t.clientTLSConfig.Clone())
+		td := &tls.Dialer{
+			NetDialer: dialer,
+			Config:    t.clientTLSConfig.Clone(),
+		}
+		return td.DialContext(ctx, "tcp", addr)
 	}
-	return dialer.Dial("tcp", addr)
+	return dialer.DialContext(ctx, "tcp", addr)
 }
 
 func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 	defer t.wg.Done()
+	defer close(ps.done)
+	defer ps.closeConn()
 
 	var (
 		conn    net.Conn
@@ -460,11 +639,10 @@ func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 	)
 	closeConn := func() {
 		if conn != nil {
-			_ = conn.Close()
+			ps.closeConn()
 			conn = nil
 		}
 	}
-	defer closeConn()
 
 	writeAll := func(c net.Conn, data []byte) error {
 		if t.writeTimeout > 0 {
@@ -481,21 +659,37 @@ func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 	}
 
 	for {
+		// Check cancellation before consuming any queued frame so a stopped
+		// writer never starts another dial or write on the old route.
 		select {
 		case <-t.doneCh:
 			return
-		case <-ps.stopCh:
+		case <-ps.ctx.Done():
+			return
+		default:
+		}
+
+		select {
+		case <-t.doneCh:
+			return
+		case <-ps.ctx.Done():
 			return
 		case frame := <-ps.ch:
+			if ps.ctx.Err() != nil {
+				return
+			}
 			if conn == nil {
-				c, err := t.dialPeer(ps.addr)
+				c, err := t.dialPeer(ps.ctx, ps.addr)
 				if err != nil {
+					if ps.ctx.Err() != nil {
+						return
+					}
 					t.dropped.Add(1)
 					t.reconnects.Add(1)
 					timer := time.NewTimer(backoff)
 					select {
 					case <-timer.C:
-					case <-ps.stopCh:
+					case <-ps.ctx.Done():
 						timer.Stop()
 						return
 					case <-t.doneCh:
@@ -508,18 +702,30 @@ func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 					}
 					continue
 				}
+				if !ps.setConn(c) {
+					return
+				}
 				conn = c
 				backoff = minReconnectBackoff
 			}
 
 			if err := writeAll(conn, frame); err != nil {
 				closeConn()
+				if ps.ctx.Err() != nil {
+					return
+				}
 				t.reconnects.Add(1)
 				// One immediate reconnect attempt for the current frame before dropping.
-				c, dialErr := t.dialPeer(ps.addr)
+				c, dialErr := t.dialPeer(ps.ctx, ps.addr)
 				if dialErr != nil {
+					if ps.ctx.Err() != nil {
+						return
+					}
 					t.dropped.Add(1)
 					continue
+				}
+				if !ps.setConn(c) {
+					return
 				}
 				conn = c
 				if retryErr := writeAll(conn, frame); retryErr != nil {
