@@ -22,6 +22,61 @@ const (
 	TierColdS3CAS Tier = "cold-s3cas"
 )
 
+// Role identifies whether a PartitionHost is a writable primary or a read-only
+// streaming follower / warm standby.
+type Role string
+
+const (
+	// RolePrimary is a writable PartitionHost that proposes commands to the
+	// active Loglet and exports snapshots.
+	RolePrimary Role = "primary"
+
+	// RoleFollower is a read-only warm standby / read replica that tails the
+	// active Loglet and serves local reads.
+	RoleFollower Role = "follower"
+)
+
+// ReadConsistency selects the freshness and linearizability guarantee for
+// PartitionHost.Read calls.
+type ReadConsistency int
+
+const (
+	// ReadEventual reads immediately against the host's local TreeDB state
+	// without waiting for remote WAL catch-up.
+	ReadEventual ReadConsistency = iota
+
+	// ReadSession ensures local state has caught up to at least
+	// (ReadOptions.MinEpoch, ReadOptions.MinIndex) before executing the read.
+	ReadSession
+
+	// ReadLinearizable queries the active Loglet's authoritative committed
+	// watermark (linearizable ReadIndex on Safekeeper or authoritative manifest
+	// read on S3 CAS) and catches local state up to at least that watermark
+	// before executing the read.
+	ReadLinearizable
+)
+
+// String returns a human-readable name for the ReadConsistency level.
+func (c ReadConsistency) String() string {
+	switch c {
+	case ReadEventual:
+		return "eventual"
+	case ReadSession:
+		return "session"
+	case ReadLinearizable:
+		return "linearizable"
+	default:
+		return "unknown"
+	}
+}
+
+// ReadOptions configures consistency bounds for PartitionHost.Read.
+type ReadOptions struct {
+	Consistency ReadConsistency
+	MinEpoch    uint64
+	MinIndex    uint64
+}
+
 var (
 	// ErrFenced indicates that the caller or Loglet has been fenced out by a
 	// newer epoch or competing owner (for example via CAS ETag conflict).
@@ -47,6 +102,10 @@ var (
 	// ErrInvalidTierTransition indicates an invalid Promote or Demote tier
 	// transition (e.g., calling Promote when already on TierHotSafekeeper).
 	ErrInvalidTierTransition = errors.New("virtuallog: invalid tier transition")
+
+	// ErrReadOnlyReplica indicates that a write or primary-only lifecycle
+	// operation was attempted on a RoleFollower PartitionHost.
+	ErrReadOnlyReplica = errors.New("virtuallog: host is a read-only replica")
 )
 
 // EpochDescriptor records immutable and lifecycle metadata for a single
