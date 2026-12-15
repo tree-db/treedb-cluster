@@ -1,0 +1,384 @@
+package tcp_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
+
+	treedb "treedb.dev"
+	"treedb.dev/objstore"
+	"treedb.dev/replication"
+
+	"github.com/tree-db/treedb-cluster/loglet/safekeeper"
+	"github.com/tree-db/treedb-cluster/transport/tcp"
+)
+
+// multiListenerRouter adapts per-node TCPTransport listeners to a single
+// safekeeper.Transport for in-process multi-listener Raft tests: each node
+// registers on its own TCPTransport listener and sends outbound messages over
+// its own TCPTransport (which delivers over real loopback TCP to peer listeners).
+type multiListenerRouter struct {
+	mu     sync.RWMutex
+	scoped map[uint64]safekeeper.Transport
+}
+
+func newMultiListenerRouter(transports map[uint64]*tcp.TCPTransport, groupKey string) *multiListenerRouter {
+	r := &multiListenerRouter{
+		scoped: make(map[uint64]safekeeper.Transport, len(transports)),
+	}
+	for id, tr := range transports {
+		r.scoped[id] = tr.ScopedTransport(groupKey)
+	}
+	return r
+}
+
+func (r *multiListenerRouter) Register(nodeID uint64, handler safekeeper.MessageHandler) {
+	r.mu.RLock()
+	st := r.scoped[nodeID]
+	r.mu.RUnlock()
+	if st != nil {
+		st.Register(nodeID, handler)
+	}
+}
+
+func (r *multiListenerRouter) Unregister(nodeID uint64) {
+	r.mu.RLock()
+	st := r.scoped[nodeID]
+	r.mu.RUnlock()
+	if st != nil {
+		st.Unregister(nodeID)
+	}
+}
+
+func (r *multiListenerRouter) Send(ctx context.Context, msg *raftpb.Message) error {
+	r.mu.RLock()
+	st := r.scoped[msg.GetFrom()]
+	r.mu.RUnlock()
+	if st == nil {
+		return nil
+	}
+	return st.Send(ctx, msg)
+}
+
+func TestTCPTransport_MultiListenerGroupMuxReconnectAndCleanClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Create 3 independent loopback TCPTransport listeners.
+	nodeIDs := []uint64{1, 2, 3}
+	transports := make(map[uint64]*tcp.TCPTransport, len(nodeIDs))
+	for _, id := range nodeIDs {
+		tr, err := tcp.NewTCPTransport(tcp.TCPConfig{
+			ListenAddr:    "127.0.0.1:0",
+			SendQueueSize: 128,
+			DialTimeout:   500 * time.Millisecond,
+			WriteTimeout:  1 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewTCPTransport(%d): %v", id, err)
+		}
+		transports[id] = tr
+		defer func(tr *tcp.TCPTransport) { _ = tr.Close() }(tr)
+	}
+	for _, fromID := range nodeIDs {
+		for _, toID := range nodeIDs {
+			if fromID == toID {
+				continue
+			}
+			transports[fromID].AddPeer(toID, transports[toID].Addr())
+		}
+	}
+
+	// Mount TWO independent Raft groups ("p1/e1" and "p1/e2") over the exact
+	// same 3 TCP listeners to prove groupKey multiplexing isolation.
+	r1 := newMultiListenerRouter(transports, "p1/e1")
+	r2 := newMultiListenerRouter(transports, "p1/e2")
+
+	sk1, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:  "p1",
+		Epoch:        1,
+		NodeIDs:      nodeIDs,
+		Transport:    r1,
+		TickInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet(e1): %v", err)
+	}
+	defer func() { _ = sk1.Close() }()
+
+	sk2, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:  "p1",
+		Epoch:        2,
+		NodeIDs:      nodeIDs,
+		Transport:    r2,
+		TickInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet(e2): %v", err)
+	}
+	defer func() { _ = sk2.Close() }()
+
+	if _, err := sk1.WaitLeader(ctx); err != nil {
+		t.Fatalf("sk1.WaitLeader: %v", err)
+	}
+	if _, err := sk2.WaitLeader(ctx); err != nil {
+		t.Fatalf("sk2.WaitLeader: %v", err)
+	}
+
+	// Propose 20 commands to BOTH groups over real loopback TCP.
+	for i := 1; i <= 20; i++ {
+		if _, err := sk1.Append(ctx, replication.CommandEnvelope{
+			Version:        replication.EnvelopeVersionV1,
+			Watermark:      replication.Watermark{PartitionID: "p1", Epoch: 1, Index: 1},
+			IdempotencyKey: fmt.Sprintf("e1-%d", i),
+			Payload:        []byte(fmt.Sprintf("e1-val-%d", i)),
+		}); err != nil {
+			t.Fatalf("sk1.Append(%d): %v", i, err)
+		}
+		if _, err := sk2.Append(ctx, replication.CommandEnvelope{
+			Version:        replication.EnvelopeVersionV1,
+			Watermark:      replication.Watermark{PartitionID: "p1", Epoch: 2, Index: 1},
+			IdempotencyKey: fmt.Sprintf("e2-%d", i),
+			Payload:        []byte(fmt.Sprintf("e2-val-%d", i)),
+		}); err != nil {
+			t.Fatalf("sk2.Append(%d): %v", i, err)
+		}
+	}
+
+	// Disconnect peer 3 from peers 1 and 2, verify quorum continues, then reconnect.
+	addr3 := transports[3].Addr()
+	transports[1].RemovePeer(3)
+	transports[2].RemovePeer(3)
+	for i := 21; i <= 30; i++ {
+		if _, err := sk1.Append(ctx, replication.CommandEnvelope{
+			Version:        replication.EnvelopeVersionV1,
+			Watermark:      replication.Watermark{PartitionID: "p1", Epoch: 1, Index: 1},
+			IdempotencyKey: fmt.Sprintf("e1-%d", i),
+			Payload:        []byte(fmt.Sprintf("e1-val-%d", i)),
+		}); err != nil {
+			t.Fatalf("sk1.Append(disconnected %d): %v", i, err)
+		}
+	}
+	transports[1].AddPeer(3, addr3)
+	transports[2].AddPeer(3, addr3)
+
+	// Verify both groups retain exact isolated records.
+	recs1, err := sk1.ReadRange(ctx, 1, 0)
+	if err != nil {
+		t.Fatalf("sk1.ReadRange: %v", err)
+	}
+	if len(recs1) != 30 {
+		t.Fatalf("sk1 record count = %d, want 30", len(recs1))
+	}
+	for i, rec := range recs1 {
+		want := fmt.Sprintf("e1-val-%d", i+1)
+		if string(rec.Payload) != want || rec.Watermark.Epoch != 1 {
+			t.Fatalf("sk1 rec[%d] = (%q, epoch=%d), want (%q, epoch=1)", i, rec.Payload, rec.Watermark.Epoch, want)
+		}
+	}
+
+	recs2, err := sk2.ReadRange(ctx, 1, 0)
+	if err != nil {
+		t.Fatalf("sk2.ReadRange: %v", err)
+	}
+	if len(recs2) != 20 {
+		t.Fatalf("sk2 record count = %d, want 20", len(recs2))
+	}
+	for i, rec := range recs2 {
+		want := fmt.Sprintf("e2-val-%d", i+1)
+		if string(rec.Payload) != want || rec.Watermark.Epoch != 2 {
+			t.Fatalf("sk2 rec[%d] = (%q, epoch=%d), want (%q, epoch=2)", i, rec.Payload, rec.Watermark.Epoch, want)
+		}
+	}
+
+	// Verify real TCP delivery happened on all listeners.
+	var totalDelivered uint64
+	for _, id := range nodeIDs {
+		totalDelivered += transports[id].Stats().Delivered
+	}
+	if totalDelivered == 0 {
+		t.Fatal("expected non-zero TCP delivered messages")
+	}
+}
+
+func TestTCPTransport_NonBlockingDropAndRaceFreeClose(t *testing.T) {
+	tr, err := tcp.NewTCPTransport(tcp.TCPConfig{
+		ListenAddr:    "127.0.0.1:0",
+		SendQueueSize: 4,
+		DialTimeout:   50 * time.Millisecond,
+		WriteTimeout:  50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewTCPTransport: %v", err)
+	}
+	// Point peer 99 at a closed port so outbound queue fills quickly.
+	tr.AddPeer(99, "127.0.0.1:1")
+
+	var wg sync.WaitGroup
+	start := time.Now()
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			st := tr.ScopedTransport("drop-test")
+			for i := 0; i < 100; i++ {
+				_ = st.Send(context.Background(), &raftpb.Message{
+					Type: raftpb.MsgHeartbeat.Enum(),
+					From: proto.Uint64(1),
+					To:   proto.Uint64(99),
+					Term: proto.Uint64(uint64(i + 1)),
+				})
+			}
+		}(g)
+	}
+	// Close concurrently while Sends are in flight — must NOT panic or hang!
+	time.Sleep(5 * time.Millisecond)
+	if err := tr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	wg.Wait()
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("non-blocking Send + Close took too long: %v", time.Since(start))
+	}
+	if tr.Stats().Dropped == 0 {
+		t.Fatal("expected dropped frames when peer queue saturated/closed")
+	}
+}
+
+func TestP2PSnapshot_NoS3ExportAndInstallRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	fsDir := filepath.Join(t.TempDir(), "primary-snap-store")
+	fsBackend, err := objstore.NewFSBackend(fsDir)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+
+	// Read-only P2P snapshot server (AllowWrites defaults to false).
+	srv, err := tcp.NewP2PSnapshotServer(tcp.P2PSnapshotServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Backend:    fsBackend,
+	})
+	if err != nil {
+		t.Fatalf("NewP2PSnapshotServer: %v", err)
+	}
+	defer func() { _ = srv.Close(ctx) }()
+
+	client, err := tcp.NewP2PSnapshotClient(srv.URL(), nil)
+	if err != nil {
+		t.Fatalf("NewP2PSnapshotClient: %v", err)
+	}
+
+	// 1. PUT must be rejected when AllowWrites == false.
+	if err := client.Put(ctx, "p1/blocked.bin", []byte("nope"), "application/octet-stream"); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("Put(AllowWrites=false) err=%v, want 403 error", err)
+	}
+
+	// 2. Stat/Get on missing key returns objstore.ErrNotFound.
+	if _, err := client.Stat(ctx, "p1/missing.json"); !errors.Is(err, objstore.ErrNotFound) {
+		t.Fatalf("Stat(missing) err=%v, want objstore.ErrNotFound", err)
+	}
+	if _, _, err := client.GetWithETag(ctx, "p1/missing.json"); !errors.Is(err, objstore.ErrNotFound) {
+		t.Fatalf("GetWithETag(missing) err=%v, want objstore.ErrNotFound", err)
+	}
+
+	// 3. Populate a real TreeDB on primary, export snapshot cut to primary's
+	// local FSBackend (zero S3!), and verify P2P range reads + full restore!
+	srcDir := filepath.Join(t.TempDir(), "primary-db")
+	srcOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, srcDir)
+	srcOpts.ValueLog.PointerThreshold = 64
+	srcDB, err := treedb.Open(srcOpts)
+	if err != nil {
+		t.Fatalf("treedb.Open(src): %v", err)
+	}
+	applier, err := replication.NewStateApplier(srcDB, replication.Options{Sync: true})
+	if err != nil {
+		_ = srcDB.Close()
+		t.Fatalf("NewStateApplier: %v", err)
+	}
+
+	var lastWM replication.Watermark
+	for i := uint64(1); i <= 10; i++ {
+		wm := replication.Watermark{PartitionID: "p-nos3", Epoch: 1, Term: 1, Index: i}
+		val := bytes.Repeat([]byte(fmt.Sprintf("val-%02d-", i)), 24)
+		if _, err := applier.Apply(ctx, replication.CommandEnvelope{
+			Version:        replication.EnvelopeVersionV1,
+			Watermark:      wm,
+			IdempotencyKey: fmt.Sprintf("k-%d", i),
+			Payload:        val,
+		}, func(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
+			return nil, batch.Set([]byte(fmt.Sprintf("user/k-%02d", env.Watermark.Index)), env.Payload)
+		}); err != nil {
+			_ = srcDB.Close()
+			t.Fatalf("Apply(%d): %v", i, err)
+		}
+		lastWM = wm
+	}
+
+	const prefix = "nos3/p-nos3"
+	exportedManifest, exportedETag, err := replication.ExportSnapshotCut(ctx, srcDB, srcDir, fsBackend, prefix, lastWM, replication.SnapshotCutOptions{
+		PublishOpts: objstore.PublishOptions{SnapshotID: "p2p-cut-1"},
+		Applier:     applier,
+	})
+	if err != nil {
+		_ = srcDB.Close()
+		t.Fatalf("ExportSnapshotCut: %v", err)
+	}
+	_ = srcDB.Close()
+
+	// Verify HTTP 206 Partial Content GetRange against the published manifest.
+	manifestKey := prefix + "/" + objstore.DefaultManifestFileName
+	fullManifest, gotETag, err := client.GetWithETag(ctx, manifestKey)
+	if err != nil {
+		t.Fatalf("GetWithETag(manifest): %v", err)
+	}
+	if gotETag == "" || (exportedETag != "" && gotETag != strings.Trim(exportedETag, "\"")) {
+		t.Fatalf("GetWithETag etag = %q, exported = %q", gotETag, exportedETag)
+	}
+	slice, err := client.GetRange(ctx, manifestKey, 5, 25)
+	if err != nil {
+		t.Fatalf("GetRange(manifest): %v", err)
+	}
+	if !bytes.Equal(slice, fullManifest[5:30]) {
+		t.Fatalf("GetRange mismatch: got %q, want %q", slice, fullManifest[5:30])
+	}
+
+	// Restore on a peer directory directly via P2PSnapshotClient (zero S3!).
+	dstDir := filepath.Join(t.TempDir(), "peer-db")
+	restoredManifest, restoredWM, restoredETag, err := replication.InstallSnapshotCut(ctx, client, prefix, dstDir)
+	if err != nil {
+		t.Fatalf("InstallSnapshotCut(P2P): %v", err)
+	}
+	if restoredManifest.SnapshotID != exportedManifest.SnapshotID {
+		t.Fatalf("SnapshotID = %q, want %q", restoredManifest.SnapshotID, exportedManifest.SnapshotID)
+	}
+	if restoredWM != lastWM {
+		t.Fatalf("restoredWM = %+v, want %+v", restoredWM, lastWM)
+	}
+	if restoredETag != gotETag {
+		t.Fatalf("restoredETag = %q, want %q", restoredETag, gotETag)
+	}
+
+	dstOpts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALDurable, dstDir)
+	dstDB, err := treedb.Open(dstOpts)
+	if err != nil {
+		t.Fatalf("treedb.Open(dst): %v", err)
+	}
+	defer func() { _ = dstDB.Close() }()
+
+	for i := uint64(1); i <= 10; i++ {
+		got, err := dstDB.Get([]byte(fmt.Sprintf("user/k-%02d", i)))
+		want := bytes.Repeat([]byte(fmt.Sprintf("val-%02d-", i)), 24)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("dstDB.Get(k-%02d): err=%v match=%v", i, err, bytes.Equal(got, want))
+		}
+	}
+}
