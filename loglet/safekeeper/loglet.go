@@ -309,34 +309,33 @@ type Loglet struct {
 	closed           bool
 	closedCh         chan struct{}
 
-	waitersMu    sync.Mutex
-	waiters      map[uint64]*propWaiter
-	propIDPrefix uint64
-	nextPropID   atomic.Uint64
-	nextReadID   atomic.Uint64
+	waitersMu  sync.Mutex
+	waiters    map[uint64]*propWaiter
+	propIDMask uint64
+	nextPropID atomic.Uint64
+	nextReadID atomic.Uint64
 }
 
 var _ virtuallog.Loglet = (*Loglet)(nil)
 
-func newBootPropIDPrefix() (uint64, error) {
-	var buf [4]byte
+func newBootPropIDMask() (uint64, error) {
+	var buf [8]byte
 	for {
 		if _, err := rand.Read(buf[:]); err != nil {
-			return 0, fmt.Errorf("safekeeper: generate boot propID prefix: %w", err)
+			return 0, fmt.Errorf("safekeeper: generate boot propID mask: %w", err)
 		}
-		prefix := binary.BigEndian.Uint32(buf[:])
-		if prefix != 0 {
-			return uint64(prefix) << 32, nil
+		if mask := binary.BigEndian.Uint64(buf[:]); mask != 0 {
+			return mask, nil
 		}
 	}
 }
 
 func (l *Loglet) allocPropID() uint64 {
-	seq := l.nextPropID.Add(1)
-	if uint32(seq) == 0 {
-		seq = l.nextPropID.Add(1)
+	for {
+		if id := l.propIDMask ^ l.nextPropID.Add(1); id != 0 {
+			return id
+		}
 	}
-	return l.propIDPrefix | uint64(uint32(seq))
 }
 
 // NewClusterLoglet creates and starts a disaggregated WAL-only Safekeeper
@@ -405,7 +404,7 @@ func NewClusterLoglet(cfg Config) (*Loglet, error) {
 	if walFactory == nil {
 		walFactory = func(uint64) WALStore { return NewMemoryWALStore() }
 	}
-	propIDPrefix, err := newBootPropIDPrefix()
+	propIDMask, err := newBootPropIDMask()
 	if err != nil {
 		return nil, err
 	}
@@ -426,7 +425,7 @@ func NewClusterLoglet(cfg Config) (*Loglet, error) {
 		nodes:            make(map[uint64]*skNode, len(startIDs)),
 		wals:             make(map[uint64]WALStore, len(startIDs)),
 		waiters:          make(map[uint64]*propWaiter),
-		propIDPrefix:     propIDPrefix,
+		propIDMask:       propIDMask,
 		closedCh:         make(chan struct{}),
 	}
 
