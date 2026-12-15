@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"go.etcd.io/raft/v3/raftpb"
 	"treedb.dev/replication"
 
 	"github.com/tree-db/treedb-cluster/loglet/safekeeper"
@@ -731,6 +733,148 @@ func TestSafekeeper_MultiProcessLocalNodeID_ConcurrentFollowerReadIndex(t *testi
 		close(errCh)
 		for err := range errCh {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestSafekeeper_DroppedFirstMsgSnapStillCatchesUpWithoutLeaderChange(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	sharedTransport := safekeeper.NewMemoryTransport(7070)
+	wals := map[uint64]*safekeeper.MemoryWALStore{
+		1: safekeeper.NewMemoryWALStore(),
+		2: safekeeper.NewMemoryWALStore(),
+		3: safekeeper.NewMemoryWALStore(),
+	}
+
+	startInstance := func(id uint64) *safekeeper.Loglet {
+		t.Helper()
+		sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID:   "sk-drop-snap",
+			Epoch:         1,
+			NodeIDs:       []uint64{1, 2, 3},
+			LocalNodeID:   id,
+			TickInterval:  10 * time.Millisecond,
+			ElectionTick:  10,
+			HeartbeatTick: 1,
+			Transport:     sharedTransport,
+			WALFactory:    func(nodeID uint64) safekeeper.WALStore { return wals[nodeID] },
+		})
+		if err != nil {
+			t.Fatalf("NewClusterLoglet(local=%d): %v", id, err)
+		}
+		return sk
+	}
+
+	instances := make(map[uint64]*safekeeper.Loglet, 3)
+	for _, id := range []uint64{1, 2, 3} {
+		instances[id] = startInstance(id)
+	}
+	defer func() {
+		for _, inst := range instances {
+			if inst != nil {
+				_ = inst.Close()
+			}
+		}
+	}()
+
+	origLeader, err := instances[1].WaitLeader(ctx)
+	if err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+	var lagging uint64
+	var healthyFollower uint64
+	for _, id := range []uint64{1, 2, 3} {
+		if _, err := instances[id].WaitLeader(ctx); err != nil {
+			t.Fatalf("WaitLeader(%d): %v", id, err)
+		}
+		if id == origLeader {
+			continue
+		}
+		if lagging == 0 {
+			lagging = id
+		} else {
+			healthyFollower = id
+		}
+	}
+
+	// Stop lagging follower so its WAL remains behind the upcoming compaction cut.
+	if err := instances[lagging].Close(); err != nil {
+		t.Fatalf("Close lagging %d: %v", lagging, err)
+	}
+	instances[lagging] = nil
+
+	var wms []replication.Watermark
+	for i := 1; i <= 8; i++ {
+		wm, err := instances[origLeader].Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: "sk-drop-snap", Epoch: 1},
+			IdempotencyKey: fmt.Sprintf("snap-%d", i),
+			Payload:        []byte(fmt.Sprintf("val-%d", i)),
+		})
+		if err != nil {
+			t.Fatalf("Append %d: %v", i, err)
+		}
+		wms = append(wms, wm)
+	}
+
+	// Compact both live nodes through record 6 so the lagging follower MUST
+	// catch up via MsgSnap.
+	compactIdx := wms[5].Index
+	compactWhenCaughtUp(t, ctx, instances[origLeader], compactIdx)
+	compactWhenCaughtUp(t, ctx, instances[healthyFollower], compactIdx)
+
+	// Drop the very first MsgSnap addressed to lagging; without ReportSnapshot
+	// the leader would remain stuck in StateSnapshot and never retry!
+	var droppedSnaps atomic.Int32
+	sharedTransport.SetDropPredicate(func(m *raftpb.Message) bool {
+		if m.GetType() == raftpb.MsgSnap && m.GetTo() == lagging {
+			return droppedSnaps.Add(1) == 1
+		}
+		return false
+	})
+
+	// Restart lagging follower from its old WAL and append 2 more records.
+	instances[lagging] = startInstance(lagging)
+	for i := 9; i <= 10; i++ {
+		wm, err := instances[origLeader].Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: "sk-drop-snap", Epoch: 1},
+			IdempotencyKey: fmt.Sprintf("snap-%d", i),
+			Payload:        []byte(fmt.Sprintf("val-%d", i)),
+		})
+		if err != nil {
+			t.Fatalf("Append %d after restart: %v", i, err)
+		}
+		wms = append(wms, wm)
+	}
+
+	// Lagging follower must recover via retried MsgSnap and serve linearizable
+	// Watermark + ReadRange matching all post-compaction records without any
+	// leadership change.
+	gotWM, err := instances[lagging].Watermark(ctx)
+	if err != nil {
+		t.Fatalf("lagging Watermark: %v", err)
+	}
+	if gotWM != wms[9] {
+		t.Fatalf("lagging Watermark = %+v, want %+v", gotWM, wms[9])
+	}
+	if droppedSnaps.Load() < 1 {
+		t.Fatalf("expected at least 1 MsgSnap drop to exercise ReportSnapshot retry, got %d", droppedSnaps.Load())
+	}
+	if curLead := instances[origLeader].LeaderID(); curLead != origLeader {
+		t.Fatalf("unexpected leadership change during snapshot recovery: got %d, want %d", curLead, origLeader)
+	}
+
+	recs, err := instances[lagging].ReadRange(ctx, compactIdx+1, 0)
+	if err != nil {
+		t.Fatalf("lagging ReadRange(%d): %v", compactIdx+1, err)
+	}
+	if len(recs) != 4 {
+		t.Fatalf("expected 4 post-compaction records (7..10) on lagging follower, got %d", len(recs))
+	}
+	for i, r := range recs {
+		if r.Watermark != wms[6+i] {
+			t.Fatalf("rec[%d].Watermark = %+v, want %+v", i, r.Watermark, wms[6+i])
 		}
 	}
 }

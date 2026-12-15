@@ -475,6 +475,96 @@ func TestDiskWALStore_MidFileAndEarlierSegmentCorruptionFailsClosed(t *testing.T
 			t.Fatalf("expected ErrCorruptWAL for earlier-segment truncation, got %v", err)
 		}
 	})
+
+	t.Run("interior_missing_segment_fails_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		wal, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{MaxSegmentBytes: 1024})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+		payload := bytes.Repeat([]byte("m"), 600)
+		for i := uint64(1); i <= 10; i++ {
+			if err := wal.Save(
+				makeHS(1, 0, i),
+				nil,
+				[]*raftpb.Entry{makeEntry(1, i, payload)},
+			); err != nil {
+				t.Fatalf("Save %d: %v", i, err)
+			}
+		}
+		if err := wal.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		segs := listSegFiles(t, dir)
+		if len(segs) < 3 {
+			t.Fatalf("expected >= 3 segments, got %v", segs)
+		}
+		if err := os.Remove(filepath.Join(dir, segs[1])); err != nil {
+			t.Fatalf("Remove middle segment %s: %v", segs[1], err)
+		}
+
+		if _, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{MaxSegmentBytes: 1024}); !errors.Is(err, safekeeper.ErrCorruptWAL) {
+			t.Fatalf("expected ErrCorruptWAL when interior segment %s is missing, got %v", segs[1], err)
+		}
+	})
+}
+
+func TestDiskWALStore_ConcurrentSecondWriterRejected(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "nested", "wal")
+	wal1, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{})
+	if err != nil {
+		t.Fatalf("OpenDiskWALStore #1: %v", err)
+	}
+
+	if _, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{}); !errors.Is(err, safekeeper.ErrWALLocked) {
+		_ = wal1.Close()
+		t.Fatalf("expected ErrWALLocked on concurrent second writer, got %v", err)
+	}
+
+	if err := wal1.Close(); err != nil {
+		t.Fatalf("Close #1: %v", err)
+	}
+
+	wal2, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{})
+	if err != nil {
+		t.Fatalf("OpenDiskWALStore #2 after Close: %v", err)
+	}
+	if err := wal2.Close(); err != nil {
+		t.Fatalf("Close #2: %v", err)
+	}
+}
+
+func TestDiskWALStore_CompactIdempotentDoesNotRotateRedundantly(t *testing.T) {
+	dir := t.TempDir()
+	wal, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{MaxSegmentBytes: 1024})
+	if err != nil {
+		t.Fatalf("OpenDiskWALStore: %v", err)
+	}
+	defer func() { _ = wal.Close() }()
+
+	payload := bytes.Repeat([]byte("r"), 512)
+	for i := uint64(1); i <= 6; i++ {
+		if err := wal.Save(makeHS(1, 1, i), nil, []*raftpb.Entry{makeEntry(1, i, payload)}); err != nil {
+			t.Fatalf("Save %d: %v", i, err)
+		}
+	}
+	if err := wal.SaveCompactSnapshot(makeHS(1, 1, 6), makeSnap(1, 6, nil, []uint64{1, 2, 3})); err != nil {
+		t.Fatalf("SaveCompactSnapshot: %v", err)
+	}
+	if err := wal.Compact(6); err != nil {
+		t.Fatalf("Compact #1: %v", err)
+	}
+	segs1 := listSegFiles(t, dir)
+
+	// Calling Compact(6) again with unchanged state must not rotate a new segment.
+	if err := wal.Compact(6); err != nil {
+		t.Fatalf("Compact #2: %v", err)
+	}
+	segs2 := listSegFiles(t, dir)
+	if !slices.Equal(segs1, segs2) {
+		t.Fatalf("redundant Compact rotated segment: before=%v after=%v", segs1, segs2)
+	}
 }
 
 func TestDiskWALStore_RotationAndCompactReclaimsSegments(t *testing.T) {
@@ -1208,5 +1298,92 @@ func TestSafekeeper_DiskWAL_DuplicatePropIDSuppressedAcrossCompactionAndReopen(t
 	}
 	if len(recsReopen) != 1 || recsReopen[0].Watermark != wm2 || string(recsReopen[0].Payload) != "cmd-2" {
 		t.Fatalf("duplicate propID leaked after compacted reopen! got %+v, want only cmd-2 (%+v)", recsReopen, wm2)
+	}
+}
+
+func TestSafekeeper_DiskWAL_SnapshotPartitionAndEpochMismatchFenced(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	baseDir := t.TempDir()
+	nodeDirs := map[uint64]string{
+		1: filepath.Join(baseDir, "n1"),
+		2: filepath.Join(baseDir, "n2"),
+		3: filepath.Join(baseDir, "n3"),
+	}
+
+	makeFactory := func() func(uint64) safekeeper.WALStore {
+		return func(nodeID uint64) safekeeper.WALStore {
+			wal, err := safekeeper.OpenDiskWALStore(nodeDirs[nodeID], safekeeper.DiskWALOptions{
+				MaxSegmentBytes: 4096,
+			})
+			if err != nil {
+				panic(err)
+			}
+			return wal
+		}
+	}
+
+	sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:   "sk-part-a",
+		Epoch:         2,
+		NodeIDs:       []uint64{1, 2, 3},
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     safekeeper.NewMemoryTransport(401),
+		WALFactory:    makeFactory(),
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet initial: %v", err)
+	}
+	if _, err := sk.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+	wm, err := sk.Append(ctx, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: "sk-part-a", Epoch: 2},
+		IdempotencyKey: "m-1",
+		Payload:        []byte("val-1"),
+	})
+	if err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	compactWhenCaughtUp(t, ctx, sk, wm.Index)
+	if err := sk.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopening compacted WAL under a different epoch must fail closed with ErrFenced.
+	if skBadEpoch, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:   "sk-part-a",
+		Epoch:         3,
+		NodeIDs:       []uint64{1, 2, 3},
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     safekeeper.NewMemoryTransport(402),
+		WALFactory:    makeFactory(),
+	}); !errors.Is(err, virtuallog.ErrFenced) {
+		if skBadEpoch != nil {
+			_ = skBadEpoch.Close()
+		}
+		t.Fatalf("expected ErrFenced reopening compacted WAL under wrong epoch, got %v", err)
+	}
+
+	// Reopening compacted WAL under a different partition must fail closed with ErrFenced.
+	if skBadPart, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:   "sk-part-b",
+		Epoch:         2,
+		NodeIDs:       []uint64{1, 2, 3},
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     safekeeper.NewMemoryTransport(403),
+		WALFactory:    makeFactory(),
+	}); !errors.Is(err, virtuallog.ErrFenced) {
+		if skBadPart != nil {
+			_ = skBadPart.Close()
+		}
+		t.Fatalf("expected ErrFenced reopening compacted WAL under wrong partition, got %v", err)
 	}
 }

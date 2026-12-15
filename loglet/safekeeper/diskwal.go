@@ -70,14 +70,21 @@ type DiskWALStore struct {
 	maxSegmentBytes int64
 	disableSync     bool
 
-	mu         sync.Mutex
-	closed     bool
-	segments   []*diskWALSegment
-	lastSeq    uint64
-	activeFile *os.File
-	activeSize int64
-	latestHS   []byte
-	latestSnap []byte
+	mu                    sync.Mutex
+	closed                bool
+	poisoned              error
+	lockFile              *os.File
+	segments              []*diskWALSegment
+	lastSeq               uint64
+	activeFile            *os.File
+	activeSize            int64
+	latestHS              []byte
+	latestSnap            []byte
+	lastCheckpointValid   bool
+	lastCheckpointUpTo    uint64
+	lastCheckpointHS      []byte
+	lastCheckpointSnap    []byte
+	pendingCompactDirSync bool
 }
 
 var (
@@ -85,17 +92,62 @@ var (
 	_ CompactableWALStore = (*DiskWALStore)(nil)
 )
 
-// OpenDiskWALStore opens or creates a segmented DiskWALStore in dir, validating
-// all persisted segments and truncating any torn trailing frame at EOF of the
-// last segment. Corrupt or truncated frames in earlier segments or followed by
-// further bytes fail closed with ErrCorruptWAL.
+func ensureDirDurable(dir string, disableSync bool) error {
+	cleanDir := filepath.Clean(dir)
+	var toSync []string
+	cur := cleanDir
+	for {
+		if _, err := os.Stat(cur); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("safekeeper diskwal: stat %q: %w", cur, err)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		toSync = append(toSync, parent)
+		cur = parent
+	}
+	if err := os.MkdirAll(cleanDir, 0o755); err != nil {
+		return fmt.Errorf("safekeeper diskwal: mkdir %q: %w", cleanDir, err)
+	}
+	if !disableSync && len(toSync) > 0 {
+		if err := syncDir(cleanDir); err != nil {
+			return fmt.Errorf("safekeeper diskwal: sync new dir %q: %w", cleanDir, err)
+		}
+		for _, p := range toSync {
+			if err := syncDir(p); err != nil {
+				return fmt.Errorf("safekeeper diskwal: sync parent dir %q: %w", p, err)
+			}
+		}
+	}
+	return nil
+}
+
+// OpenDiskWALStore opens or creates a segmented DiskWALStore in dir, acquiring
+// an exclusive directory lock, validating all persisted segments, and
+// truncating any torn trailing frame at EOF of the last segment. Corrupt or
+// truncated frames in earlier segments, missing interior segments, or corrupt
+// frames followed by further bytes fail closed with ErrCorruptWAL.
 func OpenDiskWALStore(dir string, opts DiskWALOptions) (*DiskWALStore, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, fmt.Errorf("%w: disk WAL dir is empty", virtuallog.ErrInvalidConfig)
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, fmt.Errorf("safekeeper diskwal: mkdir %q: %w", dir, err)
+	if err := ensureDirDurable(dir, opts.DisableSync); err != nil {
+		return nil, err
 	}
+
+	lockFile, err := lockWALDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	releaseLockOnErr := true
+	defer func() {
+		if releaseLockOnErr {
+			_ = unlockWALDir(lockFile)
+		}
+	}()
 
 	maxSeg := opts.MaxSegmentBytes
 	if maxSeg <= 0 {
@@ -106,6 +158,7 @@ func OpenDiskWALStore(dir string, opts DiskWALOptions) (*DiskWALStore, error) {
 		dir:             dir,
 		maxSegmentBytes: maxSeg,
 		disableSync:     opts.DisableSync,
+		lockFile:        lockFile,
 	}
 
 	segs, err := discoverWALSegments(dir)
@@ -117,6 +170,7 @@ func OpenDiskWALStore(dir string, opts DiskWALOptions) (*DiskWALStore, error) {
 		if err := s.rotateLocked(); err != nil {
 			return nil, err
 		}
+		releaseLockOnErr = false
 		return s, nil
 	}
 
@@ -150,6 +204,7 @@ func OpenDiskWALStore(dir string, opts DiskWALOptions) (*DiskWALStore, error) {
 	s.activeSize = lastValidSize
 	s.latestHS = append([]byte(nil), acc.hsRaw...)
 	s.latestSnap = append([]byte(nil), acc.snapRaw...)
+	releaseLockOnErr = false
 	return s, nil
 }
 
@@ -207,6 +262,9 @@ func (s *DiskWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entries
 	if s.closed {
 		return virtuallog.ErrClosed
 	}
+	if s.poisoned != nil {
+		return s.poisoned
+	}
 
 	if s.activeFile == nil || (s.activeSize > 0 && s.activeSize+int64(len(frame)) > s.maxSegmentBytes) {
 		if err := s.rotateLocked(); err != nil {
@@ -228,6 +286,7 @@ func (s *DiskWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entries
 	if len(hsRaw) > 0 {
 		s.latestHS = hsRaw
 	}
+	s.lastCheckpointValid = false
 	return nil
 }
 
@@ -303,6 +362,9 @@ func (s *DiskWALStore) SaveCompactSnapshot(hs *raftpb.HardState, snap *raftpb.Sn
 	if s.closed {
 		return virtuallog.ErrClosed
 	}
+	if s.poisoned != nil {
+		return s.poisoned
+	}
 
 	if s.activeFile == nil || (s.activeSize > 0 && s.activeSize+int64(len(frame)) > s.maxSegmentBytes) {
 		if err := s.rotateLocked(); err != nil {
@@ -318,6 +380,7 @@ func (s *DiskWALStore) SaveCompactSnapshot(hs *raftpb.HardState, snap *raftpb.Sn
 	if len(hsRaw) > 0 {
 		s.latestHS = hsRaw
 	}
+	s.lastCheckpointValid = false
 	return nil
 }
 
@@ -334,24 +397,39 @@ func (s *DiskWALStore) Compact(upToIndex uint64) error {
 	if s.closed {
 		return virtuallog.ErrClosed
 	}
-
-	payload, err := encodeCompactCheckpointPayload(upToIndex, s.latestHS, s.latestSnap)
-	if err != nil {
-		return err
-	}
-	frame, err := encodeWALFrame(walFrameKindCompactCheckpoint, payload)
-	if err != nil {
-		return err
+	if s.poisoned != nil {
+		return s.poisoned
 	}
 
-	// Always rotate to a fresh active segment first so the CompactCheckpoint is
-	// durable in a new segment that will never be unlinked, and every preceding
-	// segment whose entries are <= upToIndex can be safely removed.
-	if err := s.rotateLocked(); err != nil {
-		return err
-	}
-	if err := s.appendFrameLocked(frame); err != nil {
-		return err
+	alreadyCheckpointed := s.lastCheckpointValid &&
+		s.lastCheckpointUpTo >= upToIndex &&
+		bytes.Equal(s.lastCheckpointSnap, s.latestSnap) &&
+		bytes.Equal(s.lastCheckpointHS, s.latestHS)
+
+	if !alreadyCheckpointed {
+		payload, err := encodeCompactCheckpointPayload(upToIndex, s.latestHS, s.latestSnap)
+		if err != nil {
+			return err
+		}
+		frame, err := encodeWALFrame(walFrameKindCompactCheckpoint, payload)
+		if err != nil {
+			return err
+		}
+
+		// Always rotate to a fresh active segment first so the CompactCheckpoint is
+		// durable in a new segment that will never be unlinked, and every preceding
+		// segment whose entries are <= upToIndex can be safely removed.
+		if err := s.rotateLocked(); err != nil {
+			return err
+		}
+		if err := s.appendFrameLocked(frame); err != nil {
+			return err
+		}
+
+		s.lastCheckpointValid = true
+		s.lastCheckpointUpTo = upToIndex
+		s.lastCheckpointHS = append([]byte(nil), s.latestHS...)
+		s.lastCheckpointSnap = append([]byte(nil), s.latestSnap...)
 	}
 
 	// Only unlink a contiguous oldest prefix of superseded segments so a later
@@ -364,23 +442,28 @@ func (s *DiskWALStore) Compact(upToIndex uint64) error {
 		}
 		if err := os.Remove(s.segments[i].path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			s.segments = s.segments[removeCount:]
+			if removeCount > 0 {
+				s.pendingCompactDirSync = true
+			}
 			return fmt.Errorf("safekeeper diskwal: remove compacted segment %q: %w", s.segments[0].path, err)
 		}
 		removeCount++
 	}
 	if removeCount > 0 {
 		s.segments = s.segments[removeCount:]
-		if !s.disableSync {
-			if err := syncDir(s.dir); err != nil {
-				return fmt.Errorf("safekeeper diskwal: sync dir after compact: %w", err)
-			}
+		s.pendingCompactDirSync = true
+	}
+	if s.pendingCompactDirSync && !s.disableSync {
+		if err := syncDir(s.dir); err != nil {
+			return fmt.Errorf("safekeeper diskwal: sync dir after compact: %w", err)
 		}
+		s.pendingCompactDirSync = false
 	}
 	return nil
 }
 
-// Close flushes and closes the active WAL segment file. Calling Close more than
-// once is safe and returns nil.
+// Close flushes and closes the active WAL segment file and releases the
+// exclusive directory lock. Calling Close more than once is safe and returns nil.
 func (s *DiskWALStore) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -388,32 +471,46 @@ func (s *DiskWALStore) Close() error {
 		return nil
 	}
 	s.closed = true
-	if s.activeFile == nil {
-		return nil
+
+	var firstErr error
+	if s.activeFile != nil {
+		f := s.activeFile
+		s.activeFile = nil
+		if !s.disableSync {
+			if err := f.Sync(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if err := f.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	f := s.activeFile
-	s.activeFile = nil
-	var syncErr error
-	if !s.disableSync {
-		syncErr = f.Sync()
+	if s.lockFile != nil {
+		lf := s.lockFile
+		s.lockFile = nil
+		if err := unlockWALDir(lf); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	closeErr := f.Close()
-	if syncErr != nil {
-		return syncErr
+	return firstErr
+}
+
+func (s *DiskWALStore) rollbackActiveLocked(cause error) {
+	truncErr := s.activeFile.Truncate(s.activeSize)
+	_, seekErr := s.activeFile.Seek(s.activeSize, io.SeekStart)
+	if truncErr != nil || seekErr != nil {
+		s.poisoned = fmt.Errorf("safekeeper diskwal: poisoned after rollback failure (cause=%v, truncate=%v, seek=%v)", cause, truncErr, seekErr)
 	}
-	return closeErr
 }
 
 func (s *DiskWALStore) appendFrameLocked(frame []byte) error {
 	if err := writeFull(s.activeFile, frame); err != nil {
-		_ = s.activeFile.Truncate(s.activeSize)
-		_, _ = s.activeFile.Seek(s.activeSize, io.SeekStart)
+		s.rollbackActiveLocked(err)
 		return fmt.Errorf("safekeeper diskwal: write frame: %w", err)
 	}
 	if !s.disableSync {
 		if err := s.activeFile.Sync(); err != nil {
-			_ = s.activeFile.Truncate(s.activeSize)
-			_, _ = s.activeFile.Seek(s.activeSize, io.SeekStart)
+			s.rollbackActiveLocked(err)
 			return fmt.Errorf("safekeeper diskwal: sync frame: %w", err)
 		}
 	}
@@ -443,6 +540,9 @@ func (s *DiskWALStore) rotateLocked() error {
 	if !s.disableSync {
 		if err := syncDir(s.dir); err != nil {
 			_ = f.Close()
+			if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				s.poisoned = fmt.Errorf("safekeeper diskwal: poisoned after failed rotation cleanup %q: %v (dir sync: %v)", path, rmErr, err)
+			}
 			return fmt.Errorf("safekeeper diskwal: sync dir for segment %q: %w", path, err)
 		}
 	}
@@ -504,6 +604,14 @@ func discoverWALSegments(dir string) ([]*diskWALSegment, error) {
 		}
 		return 0
 	})
+	// Prefix compaction may start at any positive sequence number, but interior
+	// gaps indicate missing WAL segments and must fail closed.
+	for i := 1; i < len(segs); i++ {
+		if segs[i].seq != segs[i-1].seq+1 {
+			return nil, fmt.Errorf("%w: missing WAL segment(s) between %s and %s",
+				ErrCorruptWAL, segmentFilename(segs[i-1].seq), segmentFilename(segs[i].seq))
+		}
+	}
 	return segs, nil
 }
 
@@ -763,14 +871,25 @@ func (a *walReplayAcc) apply(frame decodedWALFrame) {
 	}
 	if len(frame.entries) > 0 {
 		first := frame.entries[0].GetIndex()
-		// Honor Raft term-conflict suffix truncation.
-		for idx := range a.entries {
-			if idx >= first {
-				delete(a.entries, idx)
+		// Honor Raft term-conflict suffix truncation without O(N^2) scanning on
+		// sequential WAL batches.
+		if first <= a.maxIndex {
+			if a.maxIndex-first < uint64(len(a.entries)) {
+				for idx := first; idx <= a.maxIndex; idx++ {
+					delete(a.entries, idx)
+				}
+			} else {
+				for idx := range a.entries {
+					if idx >= first {
+						delete(a.entries, idx)
+					}
+				}
 			}
-		}
-		if first > 0 && first-1 < a.maxIndex {
-			a.maxIndex = first - 1
+			if first > 0 {
+				a.maxIndex = first - 1
+			} else {
+				a.maxIndex = 0
+			}
 		}
 		for _, e := range frame.entries {
 			idx := e.GetIndex()

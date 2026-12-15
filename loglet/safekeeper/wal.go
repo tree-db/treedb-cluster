@@ -22,6 +22,10 @@ var (
 	// ErrCompacted indicates that requested Raft log entries have already been
 	// compacted away by a snapshot.
 	ErrCompacted = errors.New("safekeeper: log entries compacted")
+
+	// ErrWALLocked indicates that another writer already holds the exclusive
+	// directory lock on the target DiskWALStore directory.
+	ErrWALLocked = errors.New("safekeeper: WAL directory already locked")
 )
 
 const (
@@ -102,14 +106,25 @@ func (s *MemoryWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entri
 
 	if len(entries) > 0 {
 		first := entries[0].GetIndex()
-		// Truncate any conflicting suffix from a superseded term.
-		for idx := range s.entries {
-			if idx >= first {
-				delete(s.entries, idx)
+		// Truncate any conflicting suffix from a superseded term without
+		// scanning the entire map on sequential appends.
+		if first <= s.maxIndex {
+			if s.maxIndex-first < uint64(len(s.entries)) {
+				for idx := first; idx <= s.maxIndex; idx++ {
+					delete(s.entries, idx)
+				}
+			} else {
+				for idx := range s.entries {
+					if idx >= first {
+						delete(s.entries, idx)
+					}
+				}
 			}
-		}
-		if first > 0 && first-1 < s.maxIndex {
-			s.maxIndex = first - 1
+			if first > 0 {
+				s.maxIndex = first - 1
+			} else {
+				s.maxIndex = 0
+			}
 		}
 		for _, e := range entries {
 			raw, err := proto.Marshal(e)

@@ -138,6 +138,7 @@ const (
 	skCmdWake
 	skCmdCampaign
 	skCmdCompact
+	skCmdCancelRead
 )
 
 type readCtxKey [16]byte
@@ -172,6 +173,8 @@ const (
 
 type safekeeperSnapshotMeta struct {
 	Version          uint32                `json:"v"`
+	PartitionID      string                `json:"partition_id"`
+	Epoch            uint64                `json:"epoch"`
 	LastCmdWM        replication.Watermark `json:"last_cmd_wm"`
 	Sealed           bool                  `json:"sealed"`
 	SealBarrierIndex uint64                `json:"seal_barrier_index"`
@@ -232,6 +235,17 @@ func decodeSnapshotMeta(data []byte) (safekeeperSnapshotMeta, error) {
 		return safekeeperSnapshotMeta{}, fmt.Errorf("safekeeper: unsupported snapshot metadata version %d", meta.Version)
 	}
 	return meta, nil
+}
+
+func (l *Loglet) validateSnapshotMeta(meta safekeeperSnapshotMeta) error {
+	if meta.Version == 0 {
+		return nil
+	}
+	if meta.PartitionID != l.partitionID || meta.Epoch != l.epoch {
+		return fmt.Errorf("%w: snapshot metadata has (%q, epoch %d), want (%q, epoch %d)",
+			virtuallog.ErrFenced, meta.PartitionID, meta.Epoch, l.partitionID, l.epoch)
+	}
+	return nil
 }
 
 type skGroup struct {
@@ -987,13 +1001,13 @@ func (l *Loglet) CompactBefore(ctx context.Context, upToIndex uint64) error {
 
 	for _, node := range liveNodes {
 		errCh := make(chan error, 1)
-		if !node.enqueue(skCmd{
+		if err := node.enqueueContext(ctx, skCmd{
 			kind:         skCmdCompact,
 			groupKey:     l.groupKey,
 			compactIndex: upToIndex,
 			compactErrCh: errCh,
-		}) {
-			return virtuallog.ErrClosed
+		}); err != nil {
+			return err
 		}
 		select {
 		case err := <-errCh:
@@ -1173,8 +1187,18 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 			timer.Stop()
 		case <-ctx.Done():
 			timer.Stop()
+			node.tryEnqueue(skCmd{
+				kind:     skCmdCancelRead,
+				groupKey: l.groupKey,
+				readCtx:  readCtx,
+			})
 			return nil, ctx.Err()
 		case <-timer.C:
+			node.tryEnqueue(skCmd{
+				kind:     skCmdCancelRead,
+				groupKey: l.groupKey,
+				readCtx:  readCtx,
+			})
 			l.WakeAll()
 		}
 	}
@@ -1257,6 +1281,9 @@ func (l *Loglet) startNodeLocked(nodeID uint64, wal WALStore) (*skNode, error) {
 		meta, err := decodeSnapshotMeta(st.Snapshot.GetData())
 		if err != nil {
 			return nil, fmt.Errorf("safekeeper: decode wal snapshot metadata on node %d: %w", nodeID, err)
+		}
+		if err := l.validateSnapshotMeta(meta); err != nil {
+			return nil, fmt.Errorf("safekeeper: validate wal snapshot metadata on node %d: %w", nodeID, err)
 		}
 		if err := storage.ApplySnapshot(st.Snapshot); err != nil {
 			return nil, fmt.Errorf("safekeeper: apply wal snapshot on node %d: %w", nodeID, err)
@@ -1471,6 +1498,26 @@ func (n *skNode) tryEnqueue(cmd skCmd) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func (n *skNode) enqueueContext(ctx context.Context, cmd skCmd) error {
+	n.mu.Lock()
+	if n.stopped {
+		n.mu.Unlock()
+		return virtuallog.ErrClosed
+	}
+	w := n.workers[shardForKey(cmd.groupKey, len(n.workers))]
+	stopCh := w.stopCh
+	n.mu.Unlock()
+
+	select {
+	case w.inbox <- cmd:
+		return nil
+	case <-stopCh:
+		return virtuallog.ErrClosed
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -1715,6 +1762,8 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		}
 	case skCmdCompact:
 		cmd.compactErrCh <- w.handleCompact(g, cmd.compactIndex)
+	case skCmdCancelRead:
+		delete(g.pendingReads, cmd.readCtx)
 	}
 }
 
@@ -1814,6 +1863,8 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 	if upToIndex == g.appliedIndex {
 		return safekeeperSnapshotMeta{
 			Version:          safekeeperSnapshotMetaVersion,
+			PartitionID:      l.partitionID,
+			Epoch:            l.epoch,
 			LastCmdWM:        g.lastCmdWM,
 			Sealed:           g.sealed,
 			SealBarrierIndex: g.sealBarrierIndex,
@@ -1822,6 +1873,8 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 	}
 	meta := g.snapMeta
 	meta.Version = safekeeperSnapshotMetaVersion
+	meta.PartitionID = l.partitionID
+	meta.Epoch = l.epoch
 	seenProps := clonePropIDSet(g.compactedSeenProps)
 
 	firstIdx, err := g.storage.FirstIndex()
@@ -1899,6 +1952,30 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 		}
 		rd := g.rn.Ready()
 
+		var snapMeta safekeeperSnapshotMeta
+		var hasSnapMeta bool
+		if !raft.IsEmptySnap(rd.Snapshot) {
+			meta, err := decodeSnapshotMeta(rd.Snapshot.GetData())
+			if err != nil {
+				g.walErr = err
+				for id, pr := range g.pendingReads {
+					pr.ch <- readIndexReply{err: err}
+					delete(g.pendingReads, id)
+				}
+				continue
+			}
+			if err := w.node.loglet.validateSnapshotMeta(meta); err != nil {
+				g.walErr = err
+				for id, pr := range g.pendingReads {
+					pr.ch <- readIndexReply{err: err}
+					delete(g.pendingReads, id)
+				}
+				continue
+			}
+			snapMeta = meta
+			hasSnapMeta = meta.Version != 0
+		}
+
 		if err := g.wal.Save(rd.HardState, rd.Snapshot, rd.Entries); err != nil {
 			g.walErr = err
 			for id, pr := range g.pendingReads {
@@ -1916,20 +1993,20 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			if cs := rd.Snapshot.GetMetadata().GetConfState(); cs != nil {
 				g.confState = cs
 			}
-			if meta, err := decodeSnapshotMeta(rd.Snapshot.GetData()); err == nil && meta.Version != 0 {
-				g.snapMeta = meta
-				g.compactedSeenProps = propIDSet(meta.SeenProps)
+			if hasSnapMeta {
+				g.snapMeta = snapMeta
+				g.compactedSeenProps = propIDSet(snapMeta.SeenProps)
 				for id := range g.compactedSeenProps {
 					g.seenProps[id] = struct{}{}
 				}
-				if meta.LastCmdWM.Index >= g.lastCmdWM.Index {
-					g.lastCmdWM = meta.LastCmdWM
+				if snapMeta.LastCmdWM.Index >= g.lastCmdWM.Index {
+					g.lastCmdWM = snapMeta.LastCmdWM
 				}
-				if meta.Sealed && !g.sealed {
+				if snapMeta.Sealed && !g.sealed {
 					g.sealed = true
-					g.sealBarrierIndex = meta.SealBarrierIndex
+					g.sealBarrierIndex = snapMeta.SealBarrierIndex
 					snapSealed = true
-					snapSealBarrier = meta.SealBarrierIndex
+					snapSealBarrier = snapMeta.SealBarrierIndex
 					snapSealedCmdIdx = g.lastCmdWM.Index
 				}
 			}
@@ -1950,11 +2027,23 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			}
 		}
 
+		type snapReport struct {
+			to     uint64
+			status raft.SnapshotStatus
+		}
+		var snapReports []snapReport
 		for _, m := range rd.Messages {
 			if m.GetTo() == 0 || m.GetTo() == g.nodeID {
 				continue
 			}
-			_ = w.node.loglet.transport.Send(context.Background(), m)
+			sendErr := w.node.loglet.transport.Send(context.Background(), m)
+			if m.GetType() == raftpb.MsgSnap {
+				status := raft.SnapshotFinish
+				if sendErr != nil {
+					status = raft.SnapshotFailure
+				}
+				snapReports = append(snapReports, snapReport{to: m.GetTo(), status: status})
+			}
 		}
 
 		var summary applySummary
@@ -1980,6 +2069,9 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 		}
 
 		g.rn.Advance(rd)
+		for _, sr := range snapReports {
+			g.rn.ReportSnapshot(sr.to, sr.status)
+		}
 		w.updateStatus(g)
 
 		// Publish sealed state and notify proposal/seal waiters ONLY AFTER
