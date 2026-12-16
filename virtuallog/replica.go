@@ -1377,6 +1377,14 @@ func (h *PartitionHost) drainLogletUnlocked(
 
 		recs, err := loglet.ReadRange(ctx, fromIndex, limit)
 		if err != nil {
+			if errors.Is(err, ErrWALPruned) {
+				caughtUpWM, catchErr := h.catchUpFromSnapshot(ctx, logletEpoch, appliedWM)
+				if catchErr == nil {
+					appliedWM = caughtUpWM
+					continue
+				}
+				return appliedWM, fmt.Errorf("%w: snapshot catch-up failed: %w", err, catchErr)
+			}
 			return appliedWM, err
 		}
 		if len(recs) == 0 {

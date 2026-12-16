@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
+	"path/filepath"
 	"strings"
 
+	treedb "treedb.dev"
 	"treedb.dev/objstore"
 	"treedb.dev/replication"
 )
@@ -298,4 +301,298 @@ func (h *PartitionHost) checkpointCutHybridLocked(
 	h.vlog.UpdateManifestETag(newETag)
 	h.lastManifest = cloneSnapshotManifest(manifest)
 	return cloneSnapshotManifest(manifest), newETag, nil
+}
+
+func watermarkStrictlyAfter(a, b replication.Watermark) bool {
+	return a.Epoch > b.Epoch || (a.Epoch == b.Epoch && a.Index > b.Index)
+}
+
+// catchUpFromSnapshot recovers a lagging RoleFollower PartitionHost when a
+// required WAL segment has been pruned (ErrWALPruned) by staging the latest
+// durable remote snapshot into a sibling temporary directory outside opMu/dbMu,
+// verifying partition/epoch/watermark monotonicity, and atomically swapping the
+// local DB directory under opMu -> dbMu.
+func (h *PartitionHost) catchUpFromSnapshot(
+	ctx context.Context,
+	maxEpoch uint64,
+	minCurrentWM replication.Watermark,
+) (replication.Watermark, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return replication.Watermark{}, err
+	}
+	if h.Role() != RoleFollower {
+		return replication.Watermark{}, ErrReadOnlyReplica
+	}
+	if h.backend == nil || strings.TrimSpace(h.prefix) == "" {
+		return replication.Watermark{}, fmt.Errorf("%w: snapshot catch-up requires non-nil Backend and non-empty Prefix", ErrInvalidConfig)
+	}
+
+	parentDir := filepath.Dir(h.dbDir)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return replication.Watermark{}, fmt.Errorf("virtuallog: ensure catch-up parent dir %q: %w", parentDir, err)
+	}
+	stageParent, err := os.MkdirTemp(parentDir, ".treedb-catchup-*")
+	if err != nil {
+		return replication.Watermark{}, fmt.Errorf("virtuallog: create catch-up temp dir: %w", err)
+	}
+	defer func() {
+		_ = os.RemoveAll(stageParent)
+	}()
+
+	stagedDBDir := filepath.Join(stageParent, "db")
+	backupDir := filepath.Join(stageParent, "old")
+
+	var (
+		targetManifest *objstore.SnapshotManifest
+		targetWM       replication.Watermark
+		targetETag     string
+		hybridOpts     objstore.OpenOptions
+	)
+
+	if h.hybridMount {
+		manifestKey := joinObjstoreKey(h.prefix, objstore.DefaultManifestFileName)
+		supportsCond := objstore.SupportsConditional(h.backend)
+		gwe, hasGWE := h.backend.(objstore.GetWithETagBackend)
+		if supportsCond && !hasGWE {
+			return replication.Watermark{}, fmt.Errorf("%w: %w: conditional backend does not implement GetWithETagBackend for snapshot catch-up", ErrInvalidConfig, errors.ErrUnsupported)
+		}
+
+		var raw []byte
+		if hasGWE {
+			raw, targetETag, err = gwe.GetWithETag(ctx, manifestKey)
+		} else {
+			raw, err = h.backend.Get(ctx, manifestKey)
+		}
+		if err != nil {
+			return replication.Watermark{}, fmt.Errorf("virtuallog: catch-up fetch manifest %q: %w", manifestKey, err)
+		}
+		targetETag = strings.TrimSpace(targetETag)
+		if supportsCond && targetETag == "" {
+			return replication.Watermark{}, fmt.Errorf("%w: conditional backend returned empty ETag for %q", ErrInvalidConfig, manifestKey)
+		}
+
+		var fetched objstore.SnapshotManifest
+		if err := json.Unmarshal(raw, &fetched); err != nil {
+			return replication.Watermark{}, fmt.Errorf("virtuallog: catch-up decode manifest %q: %w", manifestKey, err)
+		}
+		if fetched.PartitionID != h.partitionID {
+			return replication.Watermark{}, fmt.Errorf("%w: catch-up snapshot partition %q != host partition %q", ErrInvalidConfig, fetched.PartitionID, h.partitionID)
+		}
+		if fetched.ConsensusIndex == 0 {
+			return replication.Watermark{}, fmt.Errorf("%w: catch-up snapshot consensus index must be >= 1", replication.ErrInvalidWatermark)
+		}
+		if fetched.ConsensusEpoch > maxEpoch {
+			return replication.Watermark{}, fmt.Errorf("%w: catch-up snapshot epoch %d > loglet epoch %d", ErrStaleEpoch, fetched.ConsensusEpoch, maxEpoch)
+		}
+		targetWM = replication.Watermark{
+			PartitionID: fetched.PartitionID,
+			Epoch:       fetched.ConsensusEpoch,
+			Term:        fetched.ConsensusTerm,
+			Index:       fetched.ConsensusIndex,
+		}
+		if !watermarkStrictlyAfter(targetWM, minCurrentWM) {
+			return replication.Watermark{}, fmt.Errorf("%w: remote snapshot watermark %+v is not ahead of local watermark %+v", ErrWALPruned, targetWM, minCurrentWM)
+		}
+
+		hybridOpts = h.hybridOpenOpts
+		hybridOpts.ManifestKey = path.Join("snapshots", fetched.SnapshotID, objstore.DefaultManifestFileName)
+		if hybridOpts.DBOptions != nil {
+			cp := *hybridOpts.DBOptions
+			hybridOpts.DBOptions = &cp
+		} else if h.dbOpts != nil {
+			cp := *h.dbOpts
+			hybridOpts.DBOptions = &cp
+		}
+
+		stageHandle, err := objstore.OpenHybridSnapshot(ctx, stagedDBDir, h.backend, h.prefix, hybridOpts)
+		if err != nil {
+			return replication.Watermark{}, fmt.Errorf("virtuallog: stage hybrid catch-up snapshot: %w", err)
+		}
+		if stageHandle == nil || stageHandle.DB == nil || stageHandle.Manifest == nil {
+			if stageHandle != nil {
+				_ = stageHandle.Close()
+			}
+			return replication.Watermark{}, fmt.Errorf("%w: OpenHybridSnapshot returned incomplete handle during catch-up", ErrInvalidConfig)
+		}
+		if !manifestIdentityMatches(stageHandle.Manifest, &fetched) {
+			_ = stageHandle.Close()
+			return replication.Watermark{}, fmt.Errorf("%w: catch-up hybrid snapshot identity mismatch", ErrFenced)
+		}
+		stageApplier, err := replication.NewStateApplier(stageHandle.DB, h.applierOpts)
+		if err != nil {
+			_ = stageHandle.Close()
+			return replication.Watermark{}, fmt.Errorf("virtuallog: create catch-up hybrid state applier: %w", err)
+		}
+		stagedWM, err := stageApplier.AppliedWatermark(h.partitionID)
+		if err != nil {
+			_ = stageHandle.Close()
+			return replication.Watermark{}, fmt.Errorf("virtuallog: read catch-up hybrid watermark: %w", err)
+		}
+		if stagedWM != targetWM {
+			_ = stageHandle.Close()
+			return replication.Watermark{}, fmt.Errorf("%w: catch-up hybrid DB watermark %+v != manifest watermark %+v", replication.ErrWatermarkMismatch, stagedWM, targetWM)
+		}
+		if err := validateLocalWatermark(stageHandle.DB, stageApplier, h.applierOpts.KeyPrefix, h.partitionID, maxEpoch); err != nil {
+			_ = stageHandle.Close()
+			return replication.Watermark{}, err
+		}
+		if err := stageHandle.Close(); err != nil {
+			return replication.Watermark{}, fmt.Errorf("virtuallog: close staged hybrid catch-up handle: %w", err)
+		}
+		targetManifest = cloneSnapshotManifest(&fetched)
+	} else {
+		restoredManifest, restoredWM, etag, err := replication.InstallSnapshotCutWithPrefix(
+			ctx,
+			h.backend,
+			h.prefix,
+			stagedDBDir,
+			h.applierOpts.KeyPrefix,
+		)
+		if err != nil {
+			return replication.Watermark{}, fmt.Errorf("virtuallog: stage catch-up snapshot cut: %w", err)
+		}
+		if restoredWM.PartitionID != h.partitionID {
+			return replication.Watermark{}, fmt.Errorf("%w: catch-up snapshot partition %q != host partition %q", ErrInvalidConfig, restoredWM.PartitionID, h.partitionID)
+		}
+		if restoredWM.Epoch > maxEpoch {
+			return replication.Watermark{}, fmt.Errorf("%w: catch-up snapshot epoch %d > loglet epoch %d", ErrStaleEpoch, restoredWM.Epoch, maxEpoch)
+		}
+		if !watermarkStrictlyAfter(restoredWM, minCurrentWM) {
+			return replication.Watermark{}, fmt.Errorf("%w: remote snapshot watermark %+v is not ahead of local watermark %+v", ErrWALPruned, restoredWM, minCurrentWM)
+		}
+		targetManifest = cloneSnapshotManifest(restoredManifest)
+		targetWM = restoredWM
+		targetETag = etag
+	}
+
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
+	if h.closed {
+		return replication.Watermark{}, ErrClosed
+	}
+	if h.role != RoleFollower {
+		return replication.Watermark{}, ErrReadOnlyReplica
+	}
+	curWM, err := h.applier.AppliedWatermark(h.partitionID)
+	if err != nil {
+		return replication.Watermark{}, err
+	}
+	if !watermarkStrictlyAfter(targetWM, curWM) {
+		return curWM, nil
+	}
+
+	h.dbMu.Lock()
+	defer h.dbMu.Unlock()
+	if h.dbClosed {
+		return replication.Watermark{}, ErrClosed
+	}
+
+	// Close the active local DB / hybrid handle before swapping directories.
+	if h.remoteHandle != nil {
+		if cerr := h.remoteHandle.Close(); cerr != nil {
+			return replication.Watermark{}, fmt.Errorf("virtuallog: close old hybrid handle for catch-up: %w", cerr)
+		}
+		h.remoteHandle = nil
+		h.db = nil
+	} else if h.db != nil {
+		if cerr := h.db.Close(); cerr != nil {
+			return replication.Watermark{}, fmt.Errorf("virtuallog: close old DB for catch-up: %w", cerr)
+		}
+		h.db = nil
+	}
+
+	failClosedSwap := func(swapErr error) (replication.Watermark, error) {
+		h.dbClosed = true
+		h.db = nil
+		h.remoteHandle = nil
+		return replication.Watermark{}, swapErr
+	}
+
+	if err := os.Rename(h.dbDir, backupDir); err != nil {
+		return failClosedSwap(fmt.Errorf("virtuallog: backup old db dir %q for catch-up: %w", h.dbDir, err))
+	}
+	if err := os.Rename(stagedDBDir, h.dbDir); err != nil {
+		_ = os.Rename(backupDir, h.dbDir)
+		return failClosedSwap(fmt.Errorf("virtuallog: install catch-up db dir %q: %w", h.dbDir, err))
+	}
+
+	var (
+		newHandle  *objstore.RemoteHandle
+		newDB      *treedb.DB
+		newApplier *replication.StateApplier
+	)
+	if h.hybridMount {
+		newHandle, err = objstore.OpenHybridSnapshot(ctx, h.dbDir, h.backend, h.prefix, hybridOpts)
+		if err != nil {
+			_ = os.RemoveAll(h.dbDir)
+			_ = os.Rename(backupDir, h.dbDir)
+			return failClosedSwap(fmt.Errorf("virtuallog: reopen caught-up hybrid snapshot: %w", err))
+		}
+		if newHandle == nil || newHandle.DB == nil {
+			if newHandle != nil {
+				_ = newHandle.Close()
+			}
+			_ = os.RemoveAll(h.dbDir)
+			_ = os.Rename(backupDir, h.dbDir)
+			return failClosedSwap(fmt.Errorf("%w: reopened hybrid catch-up handle is nil", ErrInvalidConfig))
+		}
+		newDB = newHandle.DB
+	} else {
+		var dbOpts treedb.Options
+		if h.dbOpts != nil {
+			dbOpts = *h.dbOpts
+		}
+		dbOpts.Dir = h.dbDir
+		newDB, err = treedb.Open(dbOpts)
+		if err != nil {
+			_ = os.RemoveAll(h.dbDir)
+			_ = os.Rename(backupDir, h.dbDir)
+			return failClosedSwap(fmt.Errorf("virtuallog: reopen caught-up treedb %q: %w", h.dbDir, err))
+		}
+	}
+
+	newApplier, err = replication.NewStateApplier(newDB, h.applierOpts)
+	if err != nil {
+		if newHandle != nil {
+			_ = newHandle.Close()
+		} else {
+			_ = newDB.Close()
+		}
+		_ = os.RemoveAll(h.dbDir)
+		_ = os.Rename(backupDir, h.dbDir)
+		return failClosedSwap(fmt.Errorf("virtuallog: create caught-up state applier: %w", err))
+	}
+
+	reopenedWM, err := newApplier.AppliedWatermark(h.partitionID)
+	if err != nil || reopenedWM != targetWM {
+		if newHandle != nil {
+			_ = newHandle.Close()
+		} else {
+			_ = newDB.Close()
+		}
+		_ = os.RemoveAll(h.dbDir)
+		_ = os.Rename(backupDir, h.dbDir)
+		if err != nil {
+			return failClosedSwap(fmt.Errorf("virtuallog: read caught-up watermark: %w", err))
+		}
+		return failClosedSwap(fmt.Errorf("%w: caught-up DB watermark %+v != expected %+v", replication.ErrWatermarkMismatch, reopenedWM, targetWM))
+	}
+
+	h.remoteHandle = newHandle
+	h.db = newDB
+	h.applier = newApplier
+	h.lastManifest = cloneSnapshotManifest(targetManifest)
+	h.expectedETag = targetETag
+	etagCopy := targetETag
+	h.etagPtr.Store(&etagCopy)
+	if h.vlog != nil {
+		h.vlog.UpdateManifestETag(targetETag)
+	}
+	if h.applyFuncFactory != nil {
+		h.applyFn = h.applyFuncFactory(newDB)
+	}
+	return reopenedWM, nil
 }

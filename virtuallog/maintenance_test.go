@@ -33,6 +33,7 @@ type hybridCountingBackend struct {
 	rangeKeys     []string
 	onGet         func(ctx context.Context, key string) ([]byte, error, bool)
 	onGetWithETag func(ctx context.Context, key string) ([]byte, string, error, bool)
+	onDelete      func(ctx context.Context, key string) (error, bool)
 }
 
 func newHybridCountingBackend(mem *objstore.MemoryBackend) *hybridCountingBackend {
@@ -76,6 +77,18 @@ func (b *hybridCountingBackend) GetRangeVerified(ctx context.Context, key string
 	b.rangeKeys = append(b.rangeKeys, key)
 	b.mu.Unlock()
 	return b.MemoryBackend.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+}
+
+func (b *hybridCountingBackend) Delete(ctx context.Context, key string) error {
+	b.mu.Lock()
+	hook := b.onDelete
+	b.mu.Unlock()
+	if hook != nil {
+		if err, handled := hook(ctx, key); handled {
+			return err
+		}
+	}
+	return b.MemoryBackend.Delete(ctx, key)
 }
 
 func (b *hybridCountingBackend) resetCounts() {
@@ -898,4 +911,456 @@ func TestMaintenanceWorker_FollowerSkipClosedChannelAndValidation(t *testing.T) 
 	if skippedCount.Load() != 1 || errCount.Load() != 0 {
 		t.Fatalf("expected 1 clean follower skip and 0 errors, got skipped=%d errs=%d", skippedCount.Load(), errCount.Load())
 	}
+}
+
+func TestReplica_SnapshotCatchUpWhenWALPruned(t *testing.T) {
+	for _, hybrid := range []bool{false, true} {
+		name := "full-restore"
+		if hybrid {
+			name = "hybrid-mount"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			mem := objstore.NewMemoryBackend()
+			setMonotonicClock(mem)
+			partID := "p-catchup-" + name
+			prefix := "cluster/" + partID
+
+			lPrimary, err := s3cas.Open(ctx, s3cas.Config{
+				PartitionID:     partID,
+				Epoch:           1,
+				OwnerID:         "primary-1",
+				Prefix:          prefix,
+				Backend:         mem,
+				MaxBatchRecords: 1,
+			})
+			if err != nil {
+				t.Fatalf("s3cas.Open primary: %v", err)
+			}
+			primary, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+				PartitionID: partID,
+				OwnerID:     "primary-1",
+				DBDir:       filepath.Join(t.TempDir(), "primary"),
+				Backend:     mem,
+				Prefix:      prefix,
+				Loglet:      lPrimary,
+				ApplyFunc:   hybridKVApplyFunc,
+				DBOptions:   pointerThresholdDBOpts(64),
+			})
+			if err != nil {
+				t.Fatalf("OpenPartitionHost primary: %v", err)
+			}
+			defer func() { _ = primary.Close() }()
+
+			want := make(map[string][]byte, 26)
+			writeKey := func(i int) {
+				k := fmt.Sprintf("k-%03d", i)
+				v := []byte(fmt.Sprintf("val-%03d-%s", i, strings.Repeat("pruned-wal-catchup-", 12)))
+				want[k] = v
+				if _, err := primary.Propose(ctx, "cmd-"+k, hybridKVPayload(k, v), nil); err != nil {
+					t.Fatalf("Propose(%s): %v", k, err)
+				}
+			}
+
+			// Primary writes keys 1..5 and cuts an initial snapshot so the hybrid
+			// subtest starts with an active RemoteHandle before catching up later.
+			for i := 1; i <= 5; i++ {
+				writeKey(i)
+			}
+			if _, _, err := primary.CheckpointCut(ctx); err != nil {
+				t.Fatalf("CheckpointCut at 5: %v", err)
+			}
+
+			// Follower mounts and catches up only through index 5.
+			lFollower, err := s3cas.Open(ctx, s3cas.Config{
+				PartitionID: partID,
+				Epoch:       1,
+				Prefix:      prefix,
+				Backend:     mem,
+				ReadOnly:    true,
+			})
+			if err != nil {
+				t.Fatalf("s3cas.Open follower: %v", err)
+			}
+			follower, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+				PartitionID: partID,
+				OwnerID:     "follower-1",
+				DBDir:       filepath.Join(t.TempDir(), "follower"),
+				Backend:     mem,
+				Prefix:      prefix,
+				Loglet:      lFollower,
+				ApplyFunc:   hybridKVApplyFunc,
+				DBOptions:   pointerThresholdDBOpts(64),
+				HybridMount: hybrid,
+			}, virtuallog.ReplicaOptions{})
+			if err != nil {
+				t.Fatalf("OpenReplicaHost follower: %v", err)
+			}
+			defer func() { _ = follower.Close() }()
+
+			fWM, err := follower.Watermark()
+			if err != nil || fWM.Index != 5 {
+				t.Fatalf("initial follower watermark = %+v, err=%v (want index 5)", fWM, err)
+			}
+
+			// Primary writes keys 6..20, cuts snapshot at 20, and prunes WAL <= 20.
+			for i := 6; i <= 20; i++ {
+				writeKey(i)
+			}
+			m20, _, err := primary.CheckpointCut(ctx)
+			if err != nil {
+				t.Fatalf("CheckpointCut at 20: %v", err)
+			}
+			pruneStats, err := s3cas.PruneWALBefore(ctx, mem, prefix, replication.Watermark{
+				PartitionID: partID,
+				Epoch:       m20.ConsensusEpoch,
+				Index:       m20.ConsensusIndex,
+			})
+			if err != nil {
+				t.Fatalf("PruneWALBefore: %v", err)
+			}
+			if pruneStats.Deleted < 20 {
+				t.Fatalf("expected >= 20 WAL segments pruned, got %+v", pruneStats)
+			}
+
+			// Confirm direct ReadRange at index 6 now returns ErrWALPruned.
+			if _, rerr := lFollower.ReadRange(ctx, 6, 10); !errors.Is(rerr, virtuallog.ErrWALPruned) || !errors.Is(rerr, objstore.ErrNotFound) {
+				t.Fatalf("expected ReadRange(6) to wrap ErrWALPruned + ErrNotFound, got %v", rerr)
+			}
+
+			// Primary writes keys 21..25 (surviving in WAL above pruned snapshot).
+			for i := 21; i <= 25; i++ {
+				writeKey(i)
+			}
+
+			// Lagging follower performs ReadLinearizable: must automatically catch up
+			// from the remote snapshot at 20, drain WAL 21..25, and see all 25 keys!
+			if err := follower.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(db *treedb.DB) error {
+				for k, wantVal := range want {
+					got, gerr := db.Get([]byte(k))
+					if gerr != nil {
+						return fmt.Errorf("follower Get(%s): %w", k, gerr)
+					}
+					if !bytes.Equal(got, wantVal) {
+						return fmt.Errorf("follower Get(%s) mismatch", k)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("follower ReadLinearizable after WAL prune failed: %v", err)
+			}
+
+			// Subsequent write + SyncOnce continues cleanly with zero stall.
+			writeKey(26)
+			wm26, err := follower.SyncOnce(ctx)
+			if err != nil || wm26.Index != 26 {
+				t.Fatalf("follower SyncOnce after catch-up: wm=%+v err=%v (want index 26)", wm26, err)
+			}
+			if err := follower.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(db *treedb.DB) error {
+				got, gerr := db.Get([]byte("k-026"))
+				if gerr != nil {
+					return gerr
+				}
+				if !bytes.Equal(got, want["k-026"]) {
+					return fmt.Errorf("k-026 mismatch")
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("verify k-026 on follower: %v", err)
+			}
+		})
+	}
+}
+
+func TestMaintenanceWorker_ReplicaSafeWatermarkClamping(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+	setMonotonicClock(mem)
+	const (
+		partID = "p-clamp"
+		prefix = "cluster/p-clamp"
+	)
+
+	l1, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID:     partID,
+		Epoch:           1,
+		OwnerID:         "primary-1",
+		Prefix:          prefix,
+		Backend:         mem,
+		MaxBatchRecords: 1,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open: %v", err)
+	}
+	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "primary-1",
+		DBDir:       filepath.Join(t.TempDir(), "primary"),
+		Backend:     mem,
+		Prefix:      prefix,
+		Loglet:      l1,
+		ApplyFunc:   hybridKVApplyFunc,
+		DBOptions:   pointerThresholdDBOpts(64),
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost: %v", err)
+	}
+	defer func() { _ = host.Close() }()
+
+	for i := 1; i <= 6; i++ {
+		k := fmt.Sprintf("k-%d", i)
+		if _, err := host.Propose(ctx, "id-"+k, hybridKVPayload(k, []byte("val-"+k)), nil); err != nil {
+			t.Fatalf("Propose(%s): %v", k, err)
+		}
+	}
+
+	// Case 1: Zero ReplicaSafeWatermark skips WAL pruning while still cutting snapshot.
+	wZero, err := virtuallog.NewMaintenanceWorker(virtuallog.MaintenanceConfig{
+		Host: host,
+		ReplicaSafeWatermark: func(context.Context) (replication.Watermark, error) {
+			return replication.Watermark{}, nil
+		},
+		PruneWAL: func(context.Context, replication.Watermark) error {
+			return errors.New("PruneWAL must not be called when ReplicaSafeWatermark has Epoch==0")
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMaintenanceWorker zero: %v", err)
+	}
+	resZero, err := wZero.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("RunOnce zero replica WM: %v", err)
+	}
+	if resZero.PrunedWAL || resZero.Watermark.Index != 6 {
+		t.Fatalf("unexpected zero-clamp result: %+v", resZero)
+	}
+
+	// Case 2: Replica at index 3 clamps prune watermark from 6 down to 3.
+	var lastPrunedWM replication.Watermark
+	wClamp, err := virtuallog.NewMaintenanceWorker(virtuallog.MaintenanceConfig{
+		Host: host,
+		ReplicaSafeWatermark: func(context.Context) (replication.Watermark, error) {
+			return replication.Watermark{PartitionID: partID, Epoch: 1, Index: 3}, nil
+		},
+		PruneWAL: func(pctx context.Context, wm replication.Watermark) error {
+			lastPrunedWM = wm
+			_, perr := s3cas.PruneWALBefore(pctx, mem, prefix, wm)
+			return perr
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMaintenanceWorker clamp: %v", err)
+	}
+	resClamp, err := wClamp.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("RunOnce clamped: %v", err)
+	}
+	if !resClamp.PrunedWAL || resClamp.PrunedWatermark.Index != 3 || lastPrunedWM.Index != 3 {
+		t.Fatalf("expected pruned watermark clamped to 3, got res=%+v last=%+v", resClamp, lastPrunedWM)
+	}
+
+	// Verify WAL segments 4..6 are still readable for a lagging follower at index 3!
+	ro, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID: partID,
+		Epoch:       1,
+		Prefix:      prefix,
+		Backend:     mem,
+		ReadOnly:    true,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open ReadOnly: %v", err)
+	}
+	defer func() { _ = ro.Close() }()
+
+	recs, err := ro.ReadRange(ctx, 4, 0)
+	if err != nil {
+		t.Fatalf("ReadRange(4) after clamped prune: %v", err)
+	}
+	if len(recs) != 3 || recs[0].Watermark.Index != 4 || recs[2].Watermark.Index != 6 {
+		t.Fatalf("expected records 4..6 retained, got %d records", len(recs))
+	}
+}
+
+func TestPartitionHost_RunRemoteGC_InterruptedAndTransientRefreshRecovery(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("canceled-context-after-gc-mutation", func(t *testing.T) {
+		mem := objstore.NewMemoryBackend()
+		setMonotonicClock(mem)
+		cb := newHybridCountingBackend(mem)
+		const (
+			partID = "p-gc-cancel"
+			prefix = "cluster/p-gc-cancel"
+		)
+
+		l1 := newStubLoglet(virtuallog.TierColdS3CAS, partID, 1)
+		host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID: partID,
+			OwnerID:     "owner-1",
+			DBDir:       filepath.Join(t.TempDir(), "primary"),
+			Backend:     cb,
+			Prefix:      prefix,
+			Loglet:      l1,
+			ApplyFunc:   hybridKVApplyFunc,
+			DBOptions:   pointerThresholdDBOpts(64),
+		})
+		if err != nil {
+			t.Fatalf("OpenPartitionHost: %v", err)
+		}
+		defer func() { _ = host.Close() }()
+
+		for cut := 1; cut <= 3; cut++ {
+			k := fmt.Sprintf("k-%d", cut)
+			if _, err := host.Propose(ctx, "c-"+k, hybridKVPayload(k, bytes.Repeat([]byte("v"), 128)), nil); err != nil {
+				t.Fatalf("Propose %d: %v", cut, err)
+			}
+			if _, _, err := host.CheckpointCut(ctx); err != nil {
+				t.Fatalf("CheckpointCut %d: %v", cut, err)
+			}
+		}
+
+		etagBefore := host.CurrentETag()
+		gcCtx, cancelGC := context.WithCancel(ctx)
+		cb.mu.Lock()
+		cb.onDelete = func(context.Context, string) (error, bool) {
+			cancelGC()
+			return context.Canceled, true
+		}
+		cb.mu.Unlock()
+
+		_, gcErr := host.RunRemoteGC(gcCtx, objstore.GCOptions{KeepRecentSnapshots: 1})
+		if !errors.Is(gcErr, context.Canceled) {
+			t.Fatalf("expected context.Canceled from interrupted GC, got %v", gcErr)
+		}
+		cb.mu.Lock()
+		cb.onDelete = nil
+		cb.mu.Unlock()
+
+		// Even though gcCtx was canceled after GC bumped GCGeneration, the bounded
+		// non-canceled cleanup refresh must have recovered the new ETag!
+		if host.CurrentETag() == etagBefore {
+			t.Fatalf("expected CurrentETag to refresh after interrupted GC (still %q)", etagBefore)
+		}
+		if _, err := host.Propose(ctx, "post-cancel", hybridKVPayload("k-post", bytes.Repeat([]byte("p"), 128)), nil); err != nil {
+			t.Fatalf("Propose after canceled GC: %v", err)
+		}
+		if _, _, err := host.CheckpointCut(ctx); err != nil {
+			t.Fatalf("CheckpointCut after canceled GC self-fenced: %v", err)
+		}
+	})
+
+	t.Run("transient-post-gc-refresh-failure-reconciles-and-competing-owner-fences", func(t *testing.T) {
+		mem := objstore.NewMemoryBackend()
+		setMonotonicClock(mem)
+		cb := newHybridCountingBackend(mem)
+		const (
+			partID = "p-gc-transient"
+			prefix = "cluster/p-gc-transient"
+		)
+
+		l1 := newStubLoglet(virtuallog.TierColdS3CAS, partID, 1)
+		host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID: partID,
+			OwnerID:     "owner-1",
+			DBDir:       filepath.Join(t.TempDir(), "primary"),
+			Backend:     cb,
+			Prefix:      prefix,
+			Loglet:      l1,
+			ApplyFunc:   hybridKVApplyFunc,
+			DBOptions:   pointerThresholdDBOpts(64),
+		})
+		if err != nil {
+			t.Fatalf("OpenPartitionHost: %v", err)
+		}
+		defer func() { _ = host.Close() }()
+
+		for cut := 1; cut <= 3; cut++ {
+			k := fmt.Sprintf("k-%d", cut)
+			if _, err := host.Propose(ctx, "c-"+k, hybridKVPayload(k, bytes.Repeat([]byte("t"), 128)), nil); err != nil {
+				t.Fatalf("Propose %d: %v", cut, err)
+			}
+			if _, _, err := host.CheckpointCut(ctx); err != nil {
+				t.Fatalf("CheckpointCut %d: %v", cut, err)
+			}
+		}
+
+		// Fail the 3rd GetWithETag on manifest.json (1=pre-GC, 2=inside GarbageCollectRemote, 3=post-GC refresh).
+		errTransient := errors.New("transient post-GC 503")
+		var manifestGets atomic.Int32
+		injectThirdGetFailure := func() {
+			manifestGets.Store(0)
+			cb.mu.Lock()
+			cb.onGetWithETag = func(gctx context.Context, key string) ([]byte, string, error, bool) {
+				if strings.HasSuffix(key, "/"+objstore.DefaultManifestFileName) {
+					if manifestGets.Add(1) == 3 {
+						return nil, "", errTransient, true
+					}
+				}
+				return nil, "", nil, false
+			}
+			cb.mu.Unlock()
+		}
+
+		injectThirdGetFailure()
+		if _, err := host.RunRemoteGC(ctx, objstore.GCOptions{KeepRecentSnapshots: 1}); !errors.Is(err, errTransient) {
+			t.Fatalf("expected transient error on post-GC refresh, got %v", err)
+		}
+		cb.mu.Lock()
+		cb.onGetWithETag = nil
+		cb.mu.Unlock()
+
+		// Next CheckpointCut must reconcile pendingGCRefresh cleanly with zero 412!
+		if _, err := host.Propose(ctx, "after-transient", hybridKVPayload("k-4", bytes.Repeat([]byte("q"), 128)), nil); err != nil {
+			t.Fatalf("Propose after transient refresh failure: %v", err)
+		}
+		if _, _, err := host.CheckpointCut(ctx); err != nil {
+			t.Fatalf("CheckpointCut failed to reconcile pending GC refresh: %v", err)
+		}
+
+		// Trigger a second transient post-GC refresh failure, then retry RunRemoteGC directly.
+		injectThirdGetFailure()
+		if _, err := host.RunRemoteGC(ctx, objstore.GCOptions{KeepRecentSnapshots: 1}); !errors.Is(err, errTransient) {
+			t.Fatalf("expected second transient error on post-GC refresh, got %v", err)
+		}
+		cb.mu.Lock()
+		cb.onGetWithETag = nil
+		cb.mu.Unlock()
+		if _, err := host.RunRemoteGC(ctx, objstore.GCOptions{KeepRecentSnapshots: 1}); err != nil {
+			t.Fatalf("RunRemoteGC retry failed to reconcile pending GC refresh: %v", err)
+		}
+
+		// Trigger a third transient post-GC refresh failure, then simulate a competing
+		// owner publishing a different snapshot while pendingGCRefresh is true:
+		// BOTH CheckpointCut and RunRemoteGC MUST fail closed with ErrFenced!
+		injectThirdGetFailure()
+		if _, err := host.RunRemoteGC(ctx, objstore.GCOptions{KeepRecentSnapshots: 1}); !errors.Is(err, errTransient) {
+			t.Fatalf("expected third transient error on post-GC refresh, got %v", err)
+		}
+		cb.mu.Lock()
+		cb.onGetWithETag = nil
+		cb.mu.Unlock()
+
+		manifestKey := prefix + "/" + objstore.DefaultManifestFileName
+		raw, _, err := mem.GetWithETag(ctx, manifestKey)
+		if err != nil {
+			t.Fatalf("GetWithETag: %v", err)
+		}
+		var m objstore.SnapshotManifest
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("Unmarshal: %v", err)
+		}
+		m.SnapshotID += "-competing"
+		m.ConsensusIndex += 50
+		compBytes, _ := json.Marshal(m)
+		if err := mem.Put(ctx, manifestKey, compBytes, "application/json"); err != nil {
+			t.Fatalf("Put competing manifest: %v", err)
+		}
+
+		if _, _, err := host.CheckpointCut(ctx); !errors.Is(err, virtuallog.ErrFenced) {
+			t.Fatalf("expected ErrFenced on CheckpointCut when competing owner published during pendingGCRefresh, got %v", err)
+		}
+		if _, err := host.RunRemoteGC(ctx, objstore.GCOptions{KeepRecentSnapshots: 1}); !errors.Is(err, virtuallog.ErrFenced) {
+			t.Fatalf("expected ErrFenced on RunRemoteGC when competing owner published during pendingGCRefresh, got %v", err)
+		}
+	})
 }

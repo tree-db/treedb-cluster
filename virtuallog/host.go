@@ -21,6 +21,7 @@ import (
 const (
 	defaultReplayBatchSize      = 256
 	defaultReplicationKeyPrefix = "__treedb_repl/"
+	defaultGCRefreshTimeout     = 15 * time.Second
 )
 
 // PartitionHostConfig configures a Phase 0 single-owner PartitionHost.
@@ -84,17 +85,24 @@ type PartitionHost struct {
 
 	opMu sync.Mutex
 
-	partitionID string
-	ownerID     string
-	dbDir       string
-	backend     objstore.Backend
-	prefix      string
-	keyPrefix   string
-	applyFn     replication.ApplyFunc
+	partitionID      string
+	ownerID          string
+	dbDir            string
+	backend          objstore.Backend
+	prefix           string
+	keyPrefix        string
+	applyFn          replication.ApplyFunc
+	applyFuncFactory func(db *treedb.DB) replication.ApplyFunc
+	applierOpts      replication.Options
+	dbOpts           *treedb.Options
+	hybridMount      bool
+	hybridOpenOpts   objstore.OpenOptions
 
 	db                *treedb.DB
 	remoteHandle      *objstore.RemoteHandle
 	lastManifest      *objstore.SnapshotManifest
+	pendingGCRefresh  bool
+	pendingGCManifest *objstore.SnapshotManifest
 	applier           *replication.StateApplier
 	vlog              *VirtualLog
 	vlogPtr           atomic.Pointer[VirtualLog]
@@ -299,23 +307,39 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		applyFn = cfg.ApplyFuncFactory(db)
 	}
 
+	var dbOptsCopy *treedb.Options
+	if cfg.DBOptions != nil {
+		cp := *cfg.DBOptions
+		dbOptsCopy = &cp
+	}
+	hybridOpenOptsCopy := cfg.HybridOpenOpts
+	if hybridOpenOptsCopy.DBOptions != nil {
+		cp := *hybridOpenOptsCopy.DBOptions
+		hybridOpenOptsCopy.DBOptions = &cp
+	}
+
 	host := &PartitionHost{
-		partitionID:  cfg.PartitionID,
-		ownerID:      cfg.OwnerID,
-		dbDir:        cleanDir,
-		backend:      cfg.Backend,
-		prefix:       cfg.Prefix,
-		keyPrefix:    cfg.ApplierOpts.KeyPrefix,
-		applyFn:      applyFn,
-		db:           db,
-		remoteHandle: remoteHandle,
-		lastManifest: lastManifest,
-		applier:      applier,
-		vlog:         vlog,
-		expectedETag: expectedETag,
-		role:         role,
-		closeDone:    make(chan struct{}),
-		tailInterval: defaultReplicaPollInterval,
+		partitionID:      cfg.PartitionID,
+		ownerID:          cfg.OwnerID,
+		dbDir:            cleanDir,
+		backend:          cfg.Backend,
+		prefix:           cfg.Prefix,
+		keyPrefix:        cfg.ApplierOpts.KeyPrefix,
+		applyFn:          applyFn,
+		applyFuncFactory: cfg.ApplyFuncFactory,
+		applierOpts:      cfg.ApplierOpts,
+		dbOpts:           dbOptsCopy,
+		hybridMount:      cfg.HybridMount,
+		hybridOpenOpts:   hybridOpenOptsCopy,
+		db:               db,
+		remoteHandle:     remoteHandle,
+		lastManifest:     lastManifest,
+		applier:          applier,
+		vlog:             vlog,
+		expectedETag:     expectedETag,
+		role:             role,
+		closeDone:        make(chan struct{}),
+		tailInterval:     defaultReplicaPollInterval,
 	}
 	host.vlogPtr.Store(vlog)
 	host.roleCode.Store(roleToCode(role))
@@ -434,7 +458,7 @@ func (h *PartitionHost) Role() Role {
 func (h *PartitionHost) Watermark() (replication.Watermark, error) {
 	h.opMu.Lock()
 	defer h.opMu.Unlock()
-	if h.closed {
+	if h.closed || h.db == nil {
 		return replication.Watermark{}, ErrClosed
 	}
 	return h.applier.AppliedWatermark(h.partitionID)
@@ -563,6 +587,11 @@ func (h *PartitionHost) checkpointCutLocked(ctx context.Context) (*objstore.Snap
 	if h.backend == nil {
 		return nil, "", fmt.Errorf("%w: objstore backend is nil", ErrInvalidConfig)
 	}
+	if h.pendingGCRefresh {
+		if err := h.reconcilePendingGCRefreshLocked(ctx); err != nil {
+			return nil, "", err
+		}
+	}
 	wm, err := h.applier.AppliedWatermark(h.partitionID)
 	if err != nil {
 		return nil, "", err
@@ -599,6 +628,89 @@ func (h *PartitionHost) checkpointCutLocked(ctx context.Context) (*objstore.Snap
 	return cloneSnapshotManifest(manifest), newETag, nil
 }
 
+// reconcilePendingGCRefreshLocked atomically re-reads <prefix>/manifest.json
+// after a previous RunRemoteGC call may have mutated GCGeneration/ETag,
+// verifying that SnapshotID, MetaSHA256, PartitionID, and consensus watermark
+// still match the pre-GC manifest (failing closed with ErrFenced on any
+// competing publication) before refreshing h.expectedETag and clearing
+// h.pendingGCRefresh.
+//
+// Caller MUST hold h.opMu.
+func (h *PartitionHost) reconcilePendingGCRefreshLocked(ctx context.Context) error {
+	if !h.pendingGCRefresh {
+		return nil
+	}
+	if h.backend == nil || !objstore.SupportsConditional(h.backend) {
+		h.pendingGCRefresh = false
+		h.pendingGCManifest = nil
+		return nil
+	}
+	gwe, ok := h.backend.(objstore.GetWithETagBackend)
+	if !ok {
+		return fmt.Errorf("%w: %w: conditional backend does not implement GetWithETagBackend for atomic GC ETag refresh", ErrInvalidConfig, errors.ErrUnsupported)
+	}
+	expected := h.pendingGCManifest
+	if expected == nil {
+		expected = h.lastManifest
+	}
+	if expected == nil {
+		return fmt.Errorf("%w: missing baseline manifest for pending GC ETag reconciliation", ErrFenced)
+	}
+
+	manifestKey := joinObjstoreKey(h.prefix, objstore.DefaultManifestFileName)
+	postRaw, postETag, err := gwe.GetWithETag(ctx, manifestKey)
+	if err != nil {
+		if errors.Is(err, objstore.ErrNotFound) {
+			return fmt.Errorf("%w: remote manifest %q missing during GC ETag reconciliation: %w", ErrFenced, manifestKey, err)
+		}
+		return fmt.Errorf("virtuallog: reconcile post-GC manifest %q: %w", manifestKey, err)
+	}
+	postETag = strings.TrimSpace(postETag)
+	if postETag == "" {
+		return fmt.Errorf("%w: post-GC reconciliation returned empty ETag for %q", ErrInvalidConfig, manifestKey)
+	}
+
+	var postManifest objstore.SnapshotManifest
+	if err := json.Unmarshal(postRaw, &postManifest); err != nil {
+		return fmt.Errorf("virtuallog: post-GC decode manifest %q: %w", manifestKey, err)
+	}
+	if !manifestIdentityMatches(&postManifest, expected) {
+		return fmt.Errorf(
+			"%w: post-GC manifest %q changed concurrently (expected snapshot=%q epoch=%d index=%d; got snapshot=%q epoch=%d index=%d)",
+			ErrFenced, manifestKey,
+			expected.SnapshotID, expected.ConsensusEpoch, expected.ConsensusIndex,
+			postManifest.SnapshotID, postManifest.ConsensusEpoch, postManifest.ConsensusIndex,
+		)
+	}
+	if leaseID := strings.TrimSpace(postManifest.GCLeaseID); leaseID != "" {
+		rawExp := strings.TrimSpace(postManifest.GCLeaseExpiresAtUTC)
+		if rawExp == "" {
+			return fmt.Errorf("%w: post-GC manifest %q still holds active lease %q", ErrFenced, manifestKey, leaseID)
+		}
+		exp, perr := time.Parse(time.RFC3339Nano, rawExp)
+		if perr != nil || time.Now().UTC().Before(exp.UTC()) {
+			return fmt.Errorf("%w: post-GC manifest %q still holds active lease %q until %s", ErrFenced, manifestKey, leaseID, rawExp)
+		}
+	}
+
+	h.expectedETag = postETag
+	etagCopy := postETag
+	h.etagPtr.Store(&etagCopy)
+	if h.vlog != nil {
+		h.vlog.UpdateManifestETag(postETag)
+	}
+	if h.lastManifest != nil && manifestIdentityMatches(h.lastManifest, &postManifest) {
+		h.lastManifest.GCGeneration = postManifest.GCGeneration
+		h.lastManifest.GCLeaseID = ""
+		h.lastManifest.GCLeaseExpiresAtUTC = ""
+	} else {
+		h.lastManifest = cloneSnapshotManifest(&postManifest)
+	}
+	h.pendingGCRefresh = false
+	h.pendingGCManifest = nil
+	return nil
+}
+
 // RunRemoteGC executes reachability-based remote garbage collection
 // (objstore.GarbageCollectRemote) serialized under PartitionHost's operation
 // lock so GC never races with CheckpointCut or epoch switches.
@@ -606,9 +718,10 @@ func (h *PartitionHost) checkpointCutLocked(ctx context.Context) (*objstore.Snap
 // Because objstore.GarbageCollectRemote monotonically bumps GCGeneration on
 // <prefix>/manifest.json (changing its ETag), RunRemoteGC atomically verifies
 // manifest identity before and after GC via GetWithETagBackend and refreshes
-// the host's tracked ExpectedETag so subsequent CheckpointCut/SwitchLoglet
-// calls never self-fence with HTTP 412. If a competing owner published a
-// different snapshot, RunRemoteGC fails closed with ErrFenced.
+// the host's tracked ExpectedETag using a bounded non-canceled cleanup context
+// (retaining a reconcilable pending-GC state if the cleanup fetch fails
+// transiently) so interrupted GC runs never permanently self-fence the owner
+// while competing snapshot publications still fail closed with ErrFenced.
 func (h *PartitionHost) RunRemoteGC(ctx context.Context, opts objstore.GCOptions) (objstore.GCStats, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -632,16 +745,18 @@ func (h *PartitionHost) RunRemoteGC(ctx context.Context, opts objstore.GCOptions
 		return objstore.GCStats{}, fmt.Errorf("%w: GCOptions.ManifestKey %q must be empty or %q", ErrInvalidConfig, mk, objstore.DefaultManifestFileName)
 	}
 
+	if h.pendingGCRefresh {
+		if err := h.reconcilePendingGCRefreshLocked(ctx); err != nil {
+			return objstore.GCStats{}, err
+		}
+	}
+
 	manifestKey := joinObjstoreKey(h.prefix, objstore.DefaultManifestFileName)
 	supportsCond := objstore.SupportsConditional(h.backend)
-	var (
-		gwe         objstore.GetWithETagBackend
-		preManifest *objstore.SnapshotManifest
-	)
+	var preManifest *objstore.SnapshotManifest
 
 	if supportsCond {
-		var ok bool
-		gwe, ok = h.backend.(objstore.GetWithETagBackend)
+		gwe, ok := h.backend.(objstore.GetWithETagBackend)
 		if !ok {
 			return objstore.GCStats{}, fmt.Errorf("%w: %w: conditional backend does not implement GetWithETagBackend for atomic GC ETag refresh", ErrInvalidConfig, errors.ErrUnsupported)
 		}
@@ -667,6 +782,8 @@ func (h *PartitionHost) RunRemoteGC(ctx context.Context, opts objstore.GCOptions
 			return objstore.GCStats{}, fmt.Errorf("%w: pre-GC manifest partition %q != host partition %q", ErrInvalidConfig, decoded.PartitionID, h.partitionID)
 		}
 		preManifest = &decoded
+		h.pendingGCRefresh = true
+		h.pendingGCManifest = cloneSnapshotManifest(preManifest)
 	} else {
 		if _, err := h.backend.Stat(ctx, manifestKey); errors.Is(err, objstore.ErrNotFound) {
 			if h.expectedETag == "" && h.lastManifest == nil {
@@ -683,62 +800,14 @@ func (h *PartitionHost) RunRemoteGC(ctx context.Context, opts objstore.GCOptions
 	stats, gcErr := objstore.GarbageCollectRemote(ctx, h.backend, h.prefix, gcOpts)
 
 	if supportsCond {
-		refreshCtx := ctx
-		if gcErr != nil && ctx.Err() != nil {
+		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultGCRefreshTimeout)
+		defer cancel()
+		refreshErr := h.reconcilePendingGCRefreshLocked(refreshCtx)
+		if gcErr != nil {
 			return stats, gcErr
 		}
-		postRaw, postETag, getErr := gwe.GetWithETag(refreshCtx, manifestKey)
-		if getErr != nil {
-			if gcErr != nil {
-				return stats, gcErr
-			}
-			return stats, fmt.Errorf("virtuallog: post-GC refresh manifest %q: %w", manifestKey, getErr)
-		}
-		postETag = strings.TrimSpace(postETag)
-		if postETag == "" {
-			if gcErr != nil {
-				return stats, gcErr
-			}
-			return stats, fmt.Errorf("%w: post-GC refresh returned empty ETag for %q", ErrInvalidConfig, manifestKey)
-		}
-
-		var postManifest objstore.SnapshotManifest
-		if uerr := json.Unmarshal(postRaw, &postManifest); uerr != nil {
-			if gcErr != nil {
-				return stats, gcErr
-			}
-			return stats, fmt.Errorf("virtuallog: post-GC decode manifest %q: %w", manifestKey, uerr)
-		}
-		if !manifestIdentityMatches(&postManifest, preManifest) {
-			if gcErr != nil {
-				return stats, gcErr
-			}
-			return stats, fmt.Errorf(
-				"%w: post-GC manifest %q changed concurrently (before snapshot=%q epoch=%d index=%d; after snapshot=%q epoch=%d index=%d)",
-				ErrFenced, manifestKey,
-				preManifest.SnapshotID, preManifest.ConsensusEpoch, preManifest.ConsensusIndex,
-				postManifest.SnapshotID, postManifest.ConsensusEpoch, postManifest.ConsensusIndex,
-			)
-		}
-		if strings.TrimSpace(postManifest.GCLeaseID) != "" {
-			if gcErr != nil {
-				return stats, gcErr
-			}
-			return stats, fmt.Errorf("%w: post-GC manifest %q still holds active lease %q", ErrFenced, manifestKey, postManifest.GCLeaseID)
-		}
-
-		h.expectedETag = postETag
-		etagCopy := postETag
-		h.etagPtr.Store(&etagCopy)
-		if h.vlog != nil {
-			h.vlog.UpdateManifestETag(postETag)
-		}
-		if h.lastManifest != nil && manifestIdentityMatches(h.lastManifest, &postManifest) {
-			h.lastManifest.GCGeneration = postManifest.GCGeneration
-			h.lastManifest.GCLeaseID = ""
-			h.lastManifest.GCLeaseExpiresAtUTC = ""
-		} else {
-			h.lastManifest = cloneSnapshotManifest(&postManifest)
+		if refreshErr != nil {
+			return stats, refreshErr
 		}
 	}
 

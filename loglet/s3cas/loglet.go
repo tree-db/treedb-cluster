@@ -1153,6 +1153,9 @@ func (l *Loglet) ReadRange(ctx context.Context, fromIndex uint64, limit int) ([]
 		}
 		rawSeg, err := l.getObjectWithRetry(ctx, seg.Key)
 		if err != nil {
+			if errors.Is(err, objstore.ErrNotFound) {
+				return nil, fmt.Errorf("%w: s3cas segment %q: %w", virtuallog.ErrWALPruned, seg.Key, err)
+			}
 			return nil, fmt.Errorf("s3cas: read segment %q: %w", seg.Key, err)
 		}
 		recs, err := decodeSegment(rawSeg)

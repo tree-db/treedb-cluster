@@ -20,14 +20,15 @@ type SnapshotCutNotifier interface {
 
 // MaintenanceCycleResult summarizes one executed MaintenanceWorker cycle.
 type MaintenanceCycleResult struct {
-	Manifest   *objstore.SnapshotManifest
-	ETag       string
-	Watermark  replication.Watermark
-	GCStats    objstore.GCStats
-	RanGC      bool
-	PrunedWAL  bool
-	Skipped    bool
-	SkipReason string
+	Manifest        *objstore.SnapshotManifest
+	ETag            string
+	Watermark       replication.Watermark
+	PrunedWatermark replication.Watermark
+	GCStats         objstore.GCStats
+	RanGC           bool
+	PrunedWAL       bool
+	Skipped         bool
+	SkipReason      string
 }
 
 // MaintenanceConfig configures a loglet-agnostic background MaintenanceWorker
@@ -47,8 +48,15 @@ type MaintenanceConfig struct {
 
 	// PruneWAL, when non-nil, is invoked after a durable CheckpointCut and
 	// SnapshotCutNotifier notification to delete obsolete remote WAL segments
-	// strictly covered by durableWM (e.g., wrapping s3cas.PruneWALBefore).
+	// strictly covered by the safe prune watermark (e.g., wrapping
+	// s3cas.PruneWALBefore).
 	PruneWAL func(ctx context.Context, durableWM replication.Watermark) error
+
+	// ReplicaSafeWatermark, when non-nil, returns the lowest watermark safely
+	// applied across active replicas so WAL pruning is clamped to
+	// min(durableWM, replicaWM). Returning a zero watermark (Epoch == 0) skips
+	// WAL pruning for that cycle without failing the snapshot cut or remote GC.
+	ReplicaSafeWatermark func(ctx context.Context) (replication.Watermark, error)
 
 	// RunRemoteGC, when true, invokes Host.RunRemoteGC(ctx, GCOptions) after
 	// CheckpointCut (and optional PruneWAL) completes.
@@ -201,10 +209,29 @@ func (w *MaintenanceWorker) RunOnce(ctx context.Context) (MaintenanceCycleResult
 	}
 
 	if w.cfg.PruneWAL != nil {
-		if err := w.cfg.PruneWAL(ctx, durableWM); err != nil {
-			return res, err
+		pruneWM := durableWM
+		shouldPrune := true
+		if w.cfg.ReplicaSafeWatermark != nil {
+			replicaWM, rerr := w.cfg.ReplicaSafeWatermark(ctx)
+			if rerr != nil {
+				return res, fmt.Errorf("virtuallog: query replica safe watermark before WAL prune: %w", rerr)
+			}
+			if replicaWM.PartitionID != "" && replicaWM.PartitionID != durableWM.PartitionID {
+				return res, fmt.Errorf("%w: replica safe watermark partition %q != durable partition %q", ErrInvalidConfig, replicaWM.PartitionID, durableWM.PartitionID)
+			}
+			if replicaWM.Epoch == 0 {
+				shouldPrune = false
+			} else {
+				pruneWM = minWatermark(durableWM, replicaWM)
+			}
 		}
-		res.PrunedWAL = true
+		if shouldPrune {
+			if err := w.cfg.PruneWAL(ctx, pruneWM); err != nil {
+				return res, err
+			}
+			res.PrunedWAL = true
+			res.PrunedWatermark = pruneWM
+		}
 	}
 
 	if w.cfg.RunRemoteGC {
@@ -283,4 +310,15 @@ func (w *MaintenanceWorker) runLoop(ctx context.Context) {
 			w.cfg.OnCycle(res)
 		}
 	}
+}
+
+func minWatermark(a, b replication.Watermark) replication.Watermark {
+	if b.Epoch < a.Epoch || (b.Epoch == a.Epoch && b.Index < a.Index) {
+		out := b
+		if out.PartitionID == "" {
+			out.PartitionID = a.PartitionID
+		}
+		return out
+	}
+	return a
 }
