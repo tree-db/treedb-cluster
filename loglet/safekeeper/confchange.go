@@ -653,6 +653,11 @@ func (l *Loglet) allUpdatersConvergedLocked() bool {
 			return false
 		}
 	}
+	for _, seeds := range l.pendingSeedRoutes {
+		if len(seeds) > 0 {
+			return false
+		}
+	}
 	return true
 }
 
@@ -669,6 +674,7 @@ func (l *Loglet) cleanupNodePeerRoutes(localNodeID uint64) {
 	}
 	l.cleanedRouteNodes[localNodeID] = struct{}{}
 	delete(l.appliedRoutesByNode, localNodeID)
+	delete(l.pendingSeedRoutes, localNodeID)
 	pu := l.scopedUpdaters[localNodeID]
 	delete(l.scopedUpdaters, localNodeID)
 	peers := l.scopedInstalledPeers[localNodeID]
@@ -713,7 +719,14 @@ func (l *Loglet) beginProvisionalPeerRoute(opID uint64, nodeID uint64, addr stri
 			continue
 		}
 		if err := b.updater.AddPeer(nodeID, addr); err != nil {
+			seedAddr := l.seedPeerAddrs[nodeID]
 			for _, prev := range added {
+				if seedAddr != "" {
+					if rerr := prev.updater.AddPeer(nodeID, seedAddr); rerr == nil {
+						l.recordScopedPeerLocked(prev.nodeID, nodeID, prev.updater, prev.isScoped)
+					}
+					continue
+				}
 				_ = prev.updater.RemovePeer(nodeID)
 				if prev.isScoped {
 					l.clearScopedPeerLocked(prev.nodeID, nodeID)
@@ -753,8 +766,15 @@ func (l *Loglet) rollbackProvisionalPeerRoute(opID uint64, nodeID uint64) {
 		return
 	}
 	delete(l.provisionalRoutes, nodeID)
+	seedAddr := l.seedPeerAddrs[nodeID]
 	for _, b := range updaters {
 		if b.nodeID != 0 && b.nodeID == nodeID {
+			continue
+		}
+		if seedAddr != "" {
+			if err := b.updater.AddPeer(nodeID, seedAddr); err == nil {
+				l.recordScopedPeerLocked(b.nodeID, nodeID, b.updater, b.isScoped)
+			}
 			continue
 		}
 		if err := b.updater.RemovePeer(nodeID); err == nil && b.isScoped {
@@ -763,9 +783,19 @@ func (l *Loglet) rollbackProvisionalPeerRoute(opID uint64, nodeID uint64) {
 	}
 }
 
+func (l *Loglet) clearPendingSeedRouteLocked(localNodeID, remoteNodeID uint64) {
+	if seeds := l.pendingSeedRoutes[localNodeID]; seeds != nil {
+		delete(seeds, remoteNodeID)
+		if len(seeds) == 0 {
+			delete(l.pendingSeedRoutes, localNodeID)
+		}
+	}
+}
+
 func (l *Loglet) commitPeerRouteAdd(localNodeID, nodeID uint64, addr string, pu PeerUpdater, isScoped bool) {
 	l.peerRouteMu.Lock()
 	defer l.peerRouteMu.Unlock()
+	l.clearPendingSeedRouteLocked(localNodeID, nodeID)
 	if addr == "" {
 		delete(l.provisionalRoutes, nodeID)
 		if l.allUpdatersConvergedLocked() {
@@ -803,6 +833,7 @@ func (l *Loglet) commitPeerRouteRemove(localNodeID, nodeID uint64, pu PeerUpdate
 	l.peerRouteMu.Lock()
 	defer l.peerRouteMu.Unlock()
 	delete(l.committedRoutes, nodeID)
+	l.clearPendingSeedRouteLocked(localNodeID, nodeID)
 	if _, hasProv := l.provisionalRoutes[nodeID]; hasProv {
 		return
 	}
@@ -867,6 +898,25 @@ func (l *Loglet) reconcileCommittedPeerRoutes(selfNodeID uint64, pu PeerUpdater,
 			if isScoped {
 				l.clearScopedPeerLocked(selfNodeID, id)
 			}
+		}
+	}
+	if seeds := l.pendingSeedRoutes[selfNodeID]; len(seeds) > 0 {
+		for id, addr := range seeds {
+			if id == selfNodeID {
+				delete(seeds, id)
+				continue
+			}
+			if _, committed := l.committedRoutes[id]; committed {
+				delete(seeds, id)
+				continue
+			}
+			if err := pu.AddPeer(id, addr); err == nil {
+				l.recordScopedPeerLocked(selfNodeID, id, pu, isScoped)
+				delete(seeds, id)
+			}
+		}
+		if len(seeds) == 0 {
+			delete(l.pendingSeedRoutes, selfNodeID)
 		}
 	}
 	if l.allUpdatersConvergedLocked() {

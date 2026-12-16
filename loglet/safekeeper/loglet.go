@@ -703,6 +703,7 @@ type Loglet struct {
 	peerRouteMu           sync.Mutex
 	committedRoutes       map[uint64]string
 	appliedRoutesByNode   map[uint64]map[uint64]string
+	pendingSeedRoutes     map[uint64]map[uint64]string
 	scopedUpdaters        map[uint64]PeerUpdater
 	scopedInstalledPeers  map[uint64]map[uint64]struct{}
 	cleanedRouteNodes     map[uint64]struct{}
@@ -929,6 +930,7 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 		confWaiters:              make(map[uint64]*confWaiter),
 		committedRoutes:          make(map[uint64]string),
 		appliedRoutesByNode:      make(map[uint64]map[uint64]string),
+		pendingSeedRoutes:        make(map[uint64]map[uint64]string),
 		scopedUpdaters:           make(map[uint64]PeerUpdater),
 		scopedInstalledPeers:     make(map[uint64]map[uint64]struct{}),
 		cleanedRouteNodes:        make(map[uint64]struct{}),
@@ -2274,6 +2276,15 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 						}
 					} else if inCS {
 						l.peerRouteRetryPending.Store(true)
+					} else {
+						if l.pendingSeedRoutes == nil {
+							l.pendingSeedRoutes = make(map[uint64]map[uint64]string)
+						}
+						if l.pendingSeedRoutes[nodeID] == nil {
+							l.pendingSeedRoutes[nodeID] = make(map[uint64]string)
+						}
+						l.pendingSeedRoutes[nodeID][id] = addr
+						l.peerRouteRetryPending.Store(true)
 					}
 				}
 			}
@@ -2712,11 +2723,11 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 				}
 			}
 			// Enforce MaxTransferSnapshotBytes and stamp TransferFloor on the
-			// Raft leader for follower-forwarded ConfChange proposals so an
-			// uncompacted follower cannot admit an uncatchable joiner and every
-			// potential successor leader builds an identically bounded snapshot.
+			// Raft leader for EVERY follower-forwarded ConfChange adding a new
+			// member (even when g.compactedIndex == 0!) so every compacted or
+			// uncompacted replica is guaranteed a bounded admission snapshot.
 			stepMsg := cmd.msg
-			if stepMsg.GetType() == raftpb.MsgProp && g.compactedIndex > 0 && g.rn.BasicStatus().RaftState == raft.StateLeader && msgHasConfChange(stepMsg) {
+			if stepMsg.GetType() == raftpb.MsgProp && g.rn.BasicStatus().RaftState == raft.StateLeader && msgHasConfChange(stepMsg) {
 				if g.rn.HasReady() {
 					dirty[g.key] = g
 				}
@@ -2788,10 +2799,12 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 			cmd.propErrCh <- fmt.Errorf("%w: %w", virtuallog.ErrInvalidConfig, ErrLastVoter)
 			return
 		}
-		if g.compactedIndex > 0 && addsNewMember(g.confState, cmd.confChange) {
+		if addsNewMember(g.confState, cmd.confChange) && g.rn.BasicStatus().RaftState == raft.StateLeader {
 			// Flush pending Ready state first so queued command proposals in
 			// g.rn's unstable log are persisted into g.storage and accounted for
-			// in checkTransferSnapshotBudget.
+			// in checkTransferSnapshotBudget. Enforce on the leader even when
+			// g.compactedIndex == 0 so every compacted follower's tail
+			// (max(K, M) .. A] <= (M .. A] <= MaxTransferSnapshotBytes.
 			if g.rn.HasReady() {
 				dirty[cmd.groupKey] = g
 			}
@@ -2814,8 +2827,10 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 				cmd.propErrCh <- fmt.Errorf("%w: %w", virtuallog.ErrInvalidConfig, ErrLastVoter)
 				return
 			}
-			if g.compactedIndex > 0 && addsNewMember(g.confState, cmd.confChange) {
-				cmd.confChange = stampConfChangeTransferFloor(cmd.confChange, g.compactedIndex)
+			if addsNewMember(g.confState, cmd.confChange) && g.rn.BasicStatus().RaftState == raft.StateLeader {
+				if g.compactedIndex > 0 {
+					cmd.confChange = stampConfChangeTransferFloor(cmd.confChange, g.compactedIndex)
+				}
 				if err := g.loglet.checkTransferSnapshotBudget(g, cmd.confChange, nil); err != nil {
 					cmd.propErrCh <- err
 					return
@@ -3645,7 +3660,7 @@ func (l *Loglet) projectTransferSnapshotPayload(
 
 func (l *Loglet) checkTransferSnapshotBudget(g *skGroup, cc *raftpb.ConfChangeV2, precedingEntries []*raftpb.Entry) error {
 	limit := l.maxTransferSnapshotBytes
-	if limit <= 0 || g.compactedIndex == 0 {
+	if limit <= 0 {
 		return nil
 	}
 	scanEnd := g.appliedIndex
@@ -3673,7 +3688,7 @@ func (l *Loglet) checkTransferSnapshotBudget(g *skGroup, cc *raftpb.ConfChangeV2
 }
 
 func (l *Loglet) prepareOrRejectForwardedConfChange(g *skGroup, msg *raftpb.Message) (*raftpb.Message, bool) {
-	if msg == nil || g.compactedIndex == 0 {
+	if msg == nil {
 		return msg, false
 	}
 	outMsg := msg

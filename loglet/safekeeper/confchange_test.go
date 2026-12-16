@@ -2636,7 +2636,7 @@ func TestSafekeeper_ConfChange_CompactBeforePreAdmissionFailsClosedWhenTransferS
 	nodeDir := func(id uint64) string {
 		return filepath.Join(baseDir, fmt.Sprintf("n%d", id))
 	}
-	openNode := func(tr *safekeeper.MemoryTransport, id uint64, nodeIDs []uint64, join bool) *safekeeper.Loglet {
+	openNode := func(tr *safekeeper.MemoryTransport, id uint64, nodeIDs []uint64, join bool, capBytes int) *safekeeper.Loglet {
 		t.Helper()
 		w, err := safekeeper.OpenDiskWALStore(nodeDir(id), safekeeper.DiskWALOptions{DisableSync: true})
 		if err != nil {
@@ -2651,7 +2651,7 @@ func TestSafekeeper_ConfChange_CompactBeforePreAdmissionFailsClosedWhenTransferS
 			TickInterval:             10 * time.Millisecond,
 			ElectionTick:             8,
 			HeartbeatTick:            1,
-			MaxTransferSnapshotBytes: snapCap,
+			MaxTransferSnapshotBytes: capBytes,
 			Transport:                tr,
 			WALFactory:               func(uint64) safekeeper.WALStore { return w },
 		})
@@ -2662,29 +2662,27 @@ func TestSafekeeper_ConfChange_CompactBeforePreAdmissionFailsClosedWhenTransferS
 		return sk
 	}
 
+	// Open with default 8 MiB budget first so offline voter 4 can be admitted
+	// with 3 KiB of uncompacted records, then restart with tightened 2 KiB cap
+	// to exercise handleCompact's defensive pre-admission preflight!
 	tr := safekeeper.NewMemoryTransport(813)
-	n1 := openNode(tr, 1, []uint64{1, 2, 3}, false)
-	n2 := openNode(tr, 2, []uint64{1, 2, 3}, false)
-	n3 := openNode(tr, 3, []uint64{1, 2, 3}, false)
-	defer func() {
-		_ = n1.Close()
-		_ = n2.Close()
-		_ = n3.Close()
-	}()
+	n1Init := openNode(tr, 1, []uint64{1, 2, 3}, false, 0)
+	n2Init := openNode(tr, 2, []uint64{1, 2, 3}, false, 0)
+	n3Init := openNode(tr, 3, []uint64{1, 2, 3}, false, 0)
 
-	if _, err := n1.WaitLeader(ctx); err != nil {
+	if _, err := n1Init.WaitLeader(ctx); err != nil {
 		t.Fatalf("WaitLeader: %v", err)
 	}
 
 	// 1. Append 3 small commands (compactC = wmsPre[2].Index), then 6 large
 	// commands (3 KiB raw > 2 KiB snapCap) while compactedIndex == 0.
-	wmsPre := mustAppendRecords(t, ctx, n1, partID, epoch, "pre", 1, 3)
+	wmsPre := mustAppendRecords(t, ctx, n1Init, partID, epoch, "pre", 1, 3)
 	compactC := wmsPre[len(wmsPre)-1].Index
 
 	bigPayload := bytes.Repeat([]byte("M"), 512)
 	wmsMid := make([]replication.Watermark, 0, 6)
 	for i := 1; i <= 6; i++ {
-		wm, err := n1.Append(ctx, replication.CommandEnvelope{
+		wm, err := n1Init.Append(ctx, replication.CommandEnvelope{
 			Watermark:      replication.Watermark{PartitionID: partID, Epoch: epoch},
 			IdempotencyKey: fmt.Sprintf("mid-big-%d", i),
 			Payload:        bigPayload,
@@ -2696,15 +2694,31 @@ func TestSafekeeper_ConfChange_CompactBeforePreAdmissionFailsClosedWhenTransferS
 	}
 	wantAll := append(append([]replication.Watermark(nil), wmsPre...), wmsMid...)
 
-	// 2. Admit OFFLINE voter 4 at index A while compactedIndex == 0 (no snapshot
-	// needed yet since log starts at index 1).
-	if err := n1.AddVoter(ctx, 4, "127.0.0.1:68404"); err != nil {
+	// 2. Admit OFFLINE voter 4 at index A while compactedIndex == 0 under default
+	// 8 MiB budget, then restart {1, 2, 3} with tightened snapCap=2048.
+	if err := n1Init.AddVoter(ctx, 4, "127.0.0.1:68404"); err != nil {
 		t.Fatalf("AddVoter(4) while offline and uncompacted: %v", err)
 	}
-	for _, l := range []*safekeeper.Loglet{n1, n2, n3} {
+	for _, l := range []*safekeeper.Loglet{n1Init, n2Init, n3Init} {
 		if _, err := l.Members(ctx); err != nil {
 			t.Fatalf("Members after AddVoter(4): %v", err)
 		}
+	}
+	_ = n1Init.Close()
+	_ = n2Init.Close()
+	_ = n3Init.Close()
+
+	tr2 := safekeeper.NewMemoryTransport(820)
+	n1 := openNode(tr2, 1, []uint64{1, 2, 3}, false, snapCap)
+	n2 := openNode(tr2, 2, []uint64{1, 2, 3}, false, snapCap)
+	n3 := openNode(tr2, 3, []uint64{1, 2, 3}, false, snapCap)
+	defer func() {
+		_ = n1.Close()
+		_ = n2.Close()
+		_ = n3.Close()
+	}()
+	if _, err := n1.WaitLeader(ctx); err != nil {
+		t.Fatalf("reopened WaitLeader: %v", err)
 	}
 
 	// 3. Attempting CompactBefore(compactC) where (compactC .. A] exceeds
@@ -2728,7 +2742,7 @@ func TestSafekeeper_ConfChange_CompactBeforePreAdmissionFailsClosedWhenTransferS
 
 	// 4. Start offline voter 4: because WAL/storage were never compacted, voter 4
 	// catches up cleanly via MsgApp and reads all records from index 1!
-	n4 := openNode(tr, 4, nil, true)
+	n4 := openNode(tr2, 4, nil, true, snapCap)
 	defer func() { _ = n4.Close() }()
 
 	m4, err := n4.Members(ctx)
@@ -3193,7 +3207,15 @@ func TestSafekeeper_ConfChange_CompactBeforeFailsClosedWithPendingUncommittedAdd
 	)
 	tr := safekeeper.NewMemoryTransport(818)
 	nodes := make(map[uint64]*safekeeper.Loglet, 4)
+	// Node 1 has a generous budget so it accepts proposing AddVoter(4) while
+	// nodes 2 and 3 enforce a tighter 2 KiB cap. When MsgAppResp is dropped,
+	// MsgApp still delivers the uncommitted EntryConfChangeV2 to followers 2/3,
+	// exercising handleCompact's pending uncommitted AddVoter preflight!
 	for _, id := range []uint64{1, 2, 3} {
+		capBytes := snapCap
+		if id == 1 {
+			capBytes = 16384
+		}
 		sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
 			PartitionID:              partID,
 			Epoch:                    epoch,
@@ -3202,7 +3224,7 @@ func TestSafekeeper_ConfChange_CompactBeforeFailsClosedWithPendingUncommittedAdd
 			TickInterval:             10 * time.Millisecond,
 			ElectionTick:             8,
 			HeartbeatTick:            1,
-			MaxTransferSnapshotBytes: snapCap,
+			MaxTransferSnapshotBytes: capBytes,
 			Transport:                tr,
 		})
 		if err != nil {
@@ -3212,20 +3234,40 @@ func TestSafekeeper_ConfChange_CompactBeforeFailsClosedWithPendingUncommittedAdd
 		defer func(l *safekeeper.Loglet) { _ = l.Close() }(sk)
 	}
 
+	// Ensure node 1 (the generous-cap node) is the leader by checking or retrying
+	// if another node won first (node 1 campaigns immediately on startup).
 	leaderID, err := nodes[1].WaitLeader(ctx)
 	if err != nil {
 		t.Fatalf("WaitLeader: %v", err)
 	}
+	if leaderID != 1 {
+		// Isolate current leader briefly so node 1 wins leadership cleanly.
+		tr.SetDropPredicate(func(msg *raftpb.Message) bool {
+			return msg.GetFrom() == leaderID || msg.GetTo() == leaderID
+		})
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if nodes[1].LeaderID() == 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				tr.Heal()
+				t.Fatalf("node 1 did not become leader")
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		tr.Heal()
+	}
 
 	// 1. Append 2 small commands (compactC) + 6 large commands (> 2 KiB cap)
 	// while compactedIndex == 0.
-	wmsPre := mustAppendRecords(t, ctx, nodes[leaderID], partID, epoch, "pre", 1, 2)
+	wmsPre := mustAppendRecords(t, ctx, nodes[1], partID, epoch, "pre", 1, 2)
 	compactC := wmsPre[len(wmsPre)-1].Index
 
 	bigPayload := bytes.Repeat([]byte("Q"), 512)
 	wmsMid := make([]replication.Watermark, 0, 6)
 	for i := 1; i <= 6; i++ {
-		wm, err := nodes[leaderID].Append(ctx, replication.CommandEnvelope{
+		wm, err := nodes[1].Append(ctx, replication.CommandEnvelope{
 			Watermark:      replication.Watermark{PartitionID: partID, Epoch: epoch},
 			IdempotencyKey: fmt.Sprintf("pend-big-%d", i),
 			Payload:        bigPayload,
@@ -3236,33 +3278,34 @@ func TestSafekeeper_ConfChange_CompactBeforeFailsClosedWithPendingUncommittedAdd
 		wmsMid = append(wmsMid, wm)
 	}
 	wantAll := append(append([]replication.Watermark(nil), wmsPre...), wmsMid...)
+	// Ensure follower 2 has applied through compactC + all mid commands.
+	waitReadRangeCount(t, ctx, nodes[2], 1, len(wantAll))
 
-	// 2. Drop MsgAppResp (while allowing heartbeats so leader stays leader and
-	// ReadIndex succeeds) and propose AddVoter(4) so the EntryConfChangeV2 sits
-	// PENDING/UNCOMMITTED in leader's g.storage!
+	// 2. Drop MsgAppResp (while allowing MsgApp + heartbeats so leader 1 stays
+	// leader and delivers the uncommitted EntryConfChangeV2 to follower 2!).
 	tr.SetDropPredicate(func(msg *raftpb.Message) bool {
 		return msg.GetType() == raftpb.MsgAppResp
 	})
 	addDone := make(chan error, 1)
 	go func() {
-		addDone <- nodes[leaderID].AddVoter(ctx, 4, "127.0.0.1:72404")
+		addDone <- nodes[1].AddVoter(ctx, 4, "127.0.0.1:72404")
 	}()
-	// Allow AddVoter's ReadIndex + ProposeConfChange to enter leader's Raft log.
-	time.Sleep(100 * time.Millisecond)
+	// Allow AddVoter's ReadIndex + ProposeConfChange + MsgApp to reach follower 2.
+	time.Sleep(120 * time.Millisecond)
 
-	// 3. CompactBefore(compactC) MUST detect the pending uncommitted AddVoter(4)
-	// in g.storage and fail closed with ErrTransferSnapshotTooLarge BEFORE
-	// mutating WAL or MemoryStorage!
-	compactErr := nodes[leaderID].CompactBefore(ctx, compactC)
+	// 3. CompactBefore(compactC) on follower 2 (cap=2048) MUST detect the
+	// pending uncommitted EntryConfChangeV2 in g.storage and fail closed with
+	// ErrTransferSnapshotTooLarge BEFORE mutating WAL or MemoryStorage!
+	compactErr := nodes[2].CompactBefore(ctx, compactC)
 	tr.Heal()
 	if !errors.Is(compactErr, safekeeper.ErrTransferSnapshotTooLarge) {
-		t.Fatalf("CompactBefore(%d) with pending uncommitted AddVoter(4) err=%v, want ErrTransferSnapshotTooLarge", compactC, compactErr)
+		t.Fatalf("follower 2 CompactBefore(%d) with pending uncommitted AddVoter(4) err=%v, want ErrTransferSnapshotTooLarge", compactC, compactErr)
 	}
 	if err := <-addDone; err != nil {
 		t.Fatalf("pending AddVoter(4) after heal: %v", err)
 	}
 
-	// Verify leader stayed uncompacted and joiner 4 catches up cleanly from index 1.
+	// Verify follower 2 stayed uncompacted and joiner 4 catches up from index 1.
 	n4, err := safekeeper.NewClusterLoglet(safekeeper.Config{
 		PartitionID:              partID,
 		Epoch:                    epoch,
@@ -3386,5 +3429,150 @@ func TestSafekeeper_ConfChange_FailedAddresslessAddVoterPreservesPreconfiguredRo
 	}
 	if addr, ok := recTr1.peerAddr(4); !ok || addr != "127.0.0.1:73404" {
 		t.Fatalf("preconfigured route for peer 4 clobbered on committed addressless AddVoter: (%q, %v)", addr, ok)
+	}
+}
+
+func TestSafekeeper_ConfChange_UncompactedLeaderEnforcesBudgetForCompactedFollower(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const (
+		partID  = "cc-uncompacted-leader-budget"
+		epoch   = uint64(1)
+		snapCap = 2048
+	)
+	tr := safekeeper.NewMemoryTransport(821)
+	nodes := make(map[uint64]*safekeeper.Loglet, 4)
+	for _, id := range []uint64{1, 2, 3} {
+		sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID:              partID,
+			Epoch:                    epoch,
+			NodeIDs:                  []uint64{1, 2, 3},
+			LocalNodeID:              id,
+			TickInterval:             10 * time.Millisecond,
+			ElectionTick:             8,
+			HeartbeatTick:            1,
+			MaxTransferSnapshotBytes: snapCap,
+			Transport:                tr,
+		})
+		if err != nil {
+			t.Fatalf("NewClusterLoglet(%d): %v", id, err)
+		}
+		nodes[id] = sk
+		defer func(l *safekeeper.Loglet) { _ = l.Close() }(sk)
+	}
+
+	leaderID, err := nodes[1].WaitLeader(ctx)
+	if err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+	var followerID uint64
+	for _, id := range []uint64{1, 2, 3} {
+		if id != leaderID {
+			followerID = id
+			break
+		}
+	}
+
+	// Compact ONLY the follower at K; leader stays completely uncompacted (0).
+	wmsPre := mustAppendRecords(t, ctx, nodes[leaderID], partID, epoch, "pre", 1, 2)
+	compactK := wmsPre[len(wmsPre)-1].Index
+	waitCompactBefore(t, ctx, nodes[followerID], compactK)
+
+	// Append 6 large commands (> 2 KiB cap). Even though leader.compactedIndex == 0,
+	// the leader MUST enforce MaxTransferSnapshotBytes so compacted followerID
+	// cannot be stranded with an oversized admission snapshot!
+	bigPayload := bytes.Repeat([]byte("L"), 512)
+	var latestWM replication.Watermark
+	for i := 1; i <= 6; i++ {
+		wm, err := nodes[leaderID].Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: partID, Epoch: epoch},
+			IdempotencyKey: fmt.Sprintf("uncomp-big-%d", i),
+			Payload:        bigPayload,
+		})
+		if err != nil {
+			t.Fatalf("Append uncomp-big-%d: %v", i, err)
+		}
+		latestWM = wm
+	}
+
+	if err := nodes[leaderID].AddVoter(ctx, 4, "127.0.0.1:74404"); !errors.Is(err, safekeeper.ErrTransferSnapshotTooLarge) {
+		t.Fatalf("uncompacted leader AddVoter(4) err=%v, want ErrTransferSnapshotTooLarge", err)
+	}
+
+	// After leader compacts through M = latestWM.Index, AddVoter(4) succeeds
+	// (stamping TransferFloor = M) and voter 4 catches up cleanly!
+	waitCompactBefore(t, ctx, nodes[leaderID], latestWM.Index)
+	n4, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:              partID,
+		Epoch:                    epoch,
+		LocalNodeID:              4,
+		Join:                     true,
+		TickInterval:             10 * time.Millisecond,
+		ElectionTick:             8,
+		HeartbeatTick:            1,
+		MaxTransferSnapshotBytes: snapCap,
+		Transport:                tr,
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet(4): %v", err)
+	}
+	defer func() { _ = n4.Close() }()
+
+	if err := nodes[leaderID].AddVoter(ctx, 4, "127.0.0.1:74404"); err != nil {
+		t.Fatalf("AddVoter(4) after leader CompactBefore: %v", err)
+	}
+	m4, err := n4.Members(ctx)
+	if err != nil {
+		t.Fatalf("n4.Members: %v", err)
+	}
+	assertMembersEqual(t, m4, []safekeeper.Member{
+		{ID: 1},
+		{ID: 2},
+		{ID: 3},
+		{ID: 4, Addr: "127.0.0.1:74404"},
+	})
+}
+
+func TestSafekeeper_ConfChange_JoinerRetriesFailedSeedPeerRoutes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	const (
+		partID = "cc-joiner-seed-retry"
+		epoch  = uint64(1)
+	)
+	baseTr := safekeeper.NewMemoryTransport(822)
+	failTr4 := newFailOncePeerTransport(baseTr, 1)
+
+	// Start a fresh Join: true replica whose PeerUpdater fails the initial
+	// seed AddPeer(1, ...) once at startup. Ticks must automatically retry and
+	// install the seed route for peer 1!
+	n4, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:   partID,
+		Epoch:         epoch,
+		LocalNodeID:   4,
+		Join:          true,
+		PeerAddrs:     map[uint64]string{1: "127.0.0.1:75401", 2: "127.0.0.1:75402"},
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     failTr4,
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet(4): %v", err)
+	}
+	defer func() { _ = n4.Close() }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		addr, ok, attempts := failTr4.peerAddr(1)
+		if ok && addr == "127.0.0.1:75401" && attempts >= 2 {
+			break
+		}
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			t.Fatalf("joiner 4 did not retry failed seed AddPeer(1): ok=%v addr=%q attempts=%d", ok, addr, attempts)
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 }

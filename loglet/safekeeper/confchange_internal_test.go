@@ -881,3 +881,42 @@ func TestSafekeeper_ConfChange_ExactTransferSnapshotBudgetProjection(t *testing.
 		t.Fatalf("checkTransferSnapshotBudget(limit=%d = exactSize) err=%v, want nil", exactSize, err)
 	}
 }
+
+func TestSafekeeper_ConfChange_ProvisionalRollbackRestoresSeedPeerRoute(t *testing.T) {
+	pu := newMockPeerUpdater()
+	const (
+		peerID   = uint64(4)
+		seedAddr = "127.0.0.1:76404"
+		provAddr = "127.0.0.1:76999"
+	)
+	_ = pu.AddPeer(peerID, seedAddr)
+
+	l := &Loglet{
+		peerUpdater:         pu,
+		seedPeerAddrs:       map[uint64]string{peerID: seedAddr},
+		committedRoutes:     make(map[uint64]string),
+		appliedRoutesByNode: make(map[uint64]map[uint64]string),
+		provisionalRoutes:   make(map[uint64]provisionalPeerRoute),
+	}
+
+	added, err := l.beginProvisionalPeerRoute(42, peerID, provAddr)
+	if err != nil || !added {
+		t.Fatalf("beginProvisionalPeerRoute: added=%v err=%v", added, err)
+	}
+	if addr, ok := pu.get(peerID); !ok || addr != provAddr {
+		t.Fatalf("expected provisional addr %q, got (%q, %v)", provAddr, addr, ok)
+	}
+
+	// Rolling back a failed AddVoter MUST restore the preconfigured seed route
+	// via AddPeer rather than deleting it via RemovePeer!
+	l.rollbackProvisionalPeerRoute(42, peerID)
+	if addr, ok := pu.get(peerID); !ok || addr != seedAddr {
+		t.Fatalf("rollback did not restore seed route %q: got (%q, %v)", seedAddr, addr, ok)
+	}
+	pu.mu.Lock()
+	remAttempts := pu.remAttempts
+	pu.mu.Unlock()
+	if remAttempts != 0 {
+		t.Fatalf("expected rollback with seedPeerAddrs to call AddPeer (not RemovePeer), got remAttempts=%d", remAttempts)
+	}
+}
