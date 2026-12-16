@@ -424,15 +424,28 @@ func (h *PartitionHost) syncToIndex(ctx context.Context, targetEpoch, targetInde
 	}
 	activeEpoch := activeLoglet.Epoch()
 	var maxIdx uint64
+	needRealBoundary := false
 	if targetEpoch > 0 && activeEpoch > targetEpoch {
-		// Active loglet has already advanced past targetEpoch; applying the
-		// first committed record on activeEpoch advances curWM.Epoch > targetEpoch
-		// without draining an unbounded successor tail.
-		maxIdx = 1
+		// Active loglet has already advanced past targetEpoch, but sparse Raft
+		// indices mean its first command can have index > 1 (skipping conf/no-op
+		// entries). Capture a real finite committed watermark outside opMu so we
+		// neither reject sparse first commands nor drain an unbounded busy tail.
+		needRealBoundary = true
 	} else if targetIndex > 0 && (targetEpoch == 0 || activeEpoch == targetEpoch) {
 		maxIdx = targetIndex
 	}
 	h.opMu.Unlock()
+
+	if needRealBoundary {
+		wm, err := activeLoglet.Watermark(ctx)
+		if err != nil {
+			return replication.Watermark{}, err
+		}
+		if wm.Index == 0 {
+			return curWM, nil
+		}
+		maxIdx = wm.Index
+	}
 
 	return h.drainLogletUnlocked(ctx, activeLoglet, maxIdx, true)
 }
