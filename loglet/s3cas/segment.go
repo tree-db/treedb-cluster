@@ -55,6 +55,10 @@ type EpochManifest struct {
 	SealedIndex uint64              `json:"sealed_index,omitempty"`
 	LastIndex   uint64              `json:"last_index"`
 	Segments    []SegmentDescriptor `json:"segments"`
+	// PrevSealed embeds the final sealed manifest of an unsealed predecessor
+	// epoch during CAS epoch rollover so sealed_epoch_<prev>.json can self-heal
+	// atomically if the claiming process crashes between PutIfMatch and PutIfAbsent.
+	PrevSealed *EpochManifest `json:"prev_sealed,omitempty"`
 }
 
 func joinPrefix(prefix, rel string) string {

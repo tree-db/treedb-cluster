@@ -22,6 +22,61 @@ const (
 	TierColdS3CAS Tier = "cold-s3cas"
 )
 
+// Role identifies whether a PartitionHost is a writable primary or a read-only
+// streaming follower / warm standby.
+type Role string
+
+const (
+	// RolePrimary is a writable PartitionHost that proposes commands to the
+	// active Loglet and exports snapshots.
+	RolePrimary Role = "primary"
+
+	// RoleFollower is a read-only warm standby / read replica that tails the
+	// active Loglet and serves local reads.
+	RoleFollower Role = "follower"
+)
+
+// ReadConsistency selects the freshness and linearizability guarantee for
+// PartitionHost.Read calls.
+type ReadConsistency int
+
+const (
+	// ReadEventual reads immediately against the host's local TreeDB state
+	// without waiting for remote WAL catch-up.
+	ReadEventual ReadConsistency = iota
+
+	// ReadSession ensures local state has caught up to at least
+	// (ReadOptions.MinEpoch, ReadOptions.MinIndex) before executing the read.
+	ReadSession
+
+	// ReadLinearizable queries the active Loglet's authoritative committed
+	// watermark (linearizable ReadIndex on Safekeeper or authoritative manifest
+	// read on S3 CAS) and catches local state up to at least that watermark
+	// before executing the read.
+	ReadLinearizable
+)
+
+// String returns a human-readable name for the ReadConsistency level.
+func (c ReadConsistency) String() string {
+	switch c {
+	case ReadEventual:
+		return "eventual"
+	case ReadSession:
+		return "session"
+	case ReadLinearizable:
+		return "linearizable"
+	default:
+		return "unknown"
+	}
+}
+
+// ReadOptions configures consistency bounds for PartitionHost.Read.
+type ReadOptions struct {
+	Consistency ReadConsistency
+	MinEpoch    uint64
+	MinIndex    uint64
+}
+
 var (
 	// ErrFenced indicates that the caller or Loglet has been fenced out by a
 	// newer epoch or competing owner (for example via CAS ETag conflict).
@@ -47,6 +102,10 @@ var (
 	// ErrInvalidTierTransition indicates an invalid Promote or Demote tier
 	// transition (e.g., calling Promote when already on TierHotSafekeeper).
 	ErrInvalidTierTransition = errors.New("virtuallog: invalid tier transition")
+
+	// ErrReadOnlyReplica indicates that a write or primary-only lifecycle
+	// operation was attempted on a RoleFollower PartitionHost.
+	ErrReadOnlyReplica = errors.New("virtuallog: host is a read-only replica")
 )
 
 // EpochDescriptor records immutable and lifecycle metadata for a single
@@ -88,6 +147,40 @@ type Loglet interface {
 	Seal(ctx context.Context) (lastIndex uint64, err error)
 	Watermark(ctx context.Context) (replication.Watermark, error)
 	Close() error
+}
+
+// LinearizableWatermarkReader is an optional Loglet capability required for
+// PartitionHost.Read with ReadLinearizable. Unlike Watermark, which may return
+// the frozen watermark of a sealed or superseded epoch for draining,
+// LinearizableWatermark MUST verify with the authoritative epoch fence that
+// the epoch is still active and unsealed, failing closed with ErrEpochSealed
+// or ErrFenced otherwise.
+type LinearizableWatermarkReader interface {
+	LinearizableWatermark(ctx context.Context) (replication.Watermark, error)
+}
+
+// PartitionIDProvider is an optional interface implemented by Loglets that
+// expose their configured partition ID for upfront validation during host
+// mount and epoch transitions (before sealing or mutating host state).
+type PartitionIDProvider interface {
+	PartitionID() string
+}
+
+// ReadOnlyProvider is an optional interface implemented by Loglets that can
+// report whether the handle was opened read-only. PromoteToPrimary checks this
+// upfront before sealing the old epoch so promoting onto a read-only successor
+// fails closed without mutating the old epoch.
+type ReadOnlyProvider interface {
+	IsReadOnly() bool
+}
+
+// WriteEligibleProvider is an optional interface implemented by Loglets that
+// can report whether this specific handle is eligible to accept primary writes
+// (not read-only, not closed, not sealed, and not locally fenced). Promotion
+// checks this alongside LinearizableWatermark so a locally fenced handle on an
+// active epoch is rejected before publishing RolePrimary.
+type WriteEligibleProvider interface {
+	IsWriteEligible() bool
 }
 
 // LogletFactory constructs the Loglet for nextEpoch during an epoch handoff.
