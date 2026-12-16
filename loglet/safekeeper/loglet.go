@@ -87,8 +87,9 @@ type propOutcome struct {
 }
 
 type propWaiter struct {
-	once sync.Once
-	ch   chan propOutcome
+	once   sync.Once
+	ch     chan propOutcome
+	isSeal bool
 }
 
 func (w *propWaiter) resolve(out propOutcome) {
@@ -169,6 +170,7 @@ type pendingRead struct {
 const (
 	safekeeperSnapshotMetaVersion uint32 = 1
 	storageScanBatchBytes         uint64 = 64 << 20
+	maxCompactedSeenProps         int    = 65536
 )
 
 type snapshotPropOutcome struct {
@@ -188,27 +190,68 @@ type safekeeperSnapshotMeta struct {
 	SeenOutcomes     []snapshotPropOutcome `json:"seen_outcomes,omitempty"`
 }
 
+// sortedPropOutcomes returns bounded proposal deduplication metadata for a
+// snapshot. When outcomes carry watermark indices (all current proposals),
+// SeenProps is omitted to avoid duplicating proposal IDs in serialized JSON,
+// and SeenOutcomes is capped to the most recent maxCompactedSeenProps entries
+// ordered by Raft Index.
 func sortedPropOutcomes(seen map[uint64]replication.Watermark) ([]uint64, []snapshotPropOutcome) {
 	if len(seen) == 0 {
 		return nil, nil
 	}
-	ids := make([]uint64, 0, len(seen))
-	for id := range seen {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-	outcomes := make([]snapshotPropOutcome, 0, len(ids))
-	for _, id := range ids {
-		wm := seen[id]
+	var outcomes []snapshotPropOutcome
+	var legacyOnly []uint64
+	for id, wm := range seen {
 		if wm.Index > 0 {
 			outcomes = append(outcomes, snapshotPropOutcome{
 				PropID: id,
 				Term:   wm.Term,
 				Index:  wm.Index,
 			})
+		} else {
+			legacyOnly = append(legacyOnly, id)
 		}
 	}
-	return ids, outcomes
+	if len(outcomes) > maxCompactedSeenProps {
+		// Retain the most recent maxCompactedSeenProps entries by Raft Index.
+		slices.SortFunc(outcomes, func(a, b snapshotPropOutcome) int {
+			if a.Index != b.Index {
+				if a.Index > b.Index {
+					return -1
+				}
+				return 1
+			}
+			if a.PropID > b.PropID {
+				return -1
+			}
+			if a.PropID < b.PropID {
+				return 1
+			}
+			return 0
+		})
+		outcomes = outcomes[:maxCompactedSeenProps]
+	}
+	if len(outcomes) > 0 {
+		slices.SortFunc(outcomes, func(a, b snapshotPropOutcome) int {
+			if a.PropID < b.PropID {
+				return -1
+			}
+			if a.PropID > b.PropID {
+				return 1
+			}
+			return 0
+		})
+	}
+	if len(legacyOnly) > 0 {
+		slices.Sort(legacyOnly)
+		remaining := maxCompactedSeenProps - len(outcomes)
+		if remaining <= 0 {
+			legacyOnly = nil
+		} else if len(legacyOnly) > remaining {
+			legacyOnly = legacyOnly[len(legacyOnly)-remaining:]
+		}
+	}
+	return legacyOnly, outcomes
 }
 
 func propOutcomeMap(meta safekeeperSnapshotMeta, partitionID string, epoch uint64) map[uint64]replication.Watermark {
@@ -718,7 +761,7 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 		return replication.Watermark{}, err
 	}
 
-	waiter := l.registerWaiter(propID)
+	waiter := l.registerWaiter(propID, false)
 	defer l.deleteWaiter(propID)
 
 	if targetNodeID != 0 {
@@ -745,13 +788,31 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 	defer retryTimer.Stop()
 
 	for {
+		// Check waiter.ch BEFORE l.sealed/l.closed so an already-committed
+		// append whose outcome is buffered never falsely returns ErrEpochSealed.
+		select {
+		case out := <-waiter.ch:
+			return out.wm, out.err
+		default:
+		}
+
 		l.stateMu.RLock()
 		if l.sealed || l.sealing {
 			l.stateMu.RUnlock()
+			select {
+			case out := <-waiter.ch:
+				return out.wm, out.err
+			default:
+			}
 			return replication.Watermark{}, virtuallog.ErrEpochSealed
 		}
 		if l.closed {
 			l.stateMu.RUnlock()
+			select {
+			case out := <-waiter.ch:
+				return out.wm, out.err
+			default:
+			}
 			return replication.Watermark{}, virtuallog.ErrClosed
 		}
 		l.stateMu.RUnlock()
@@ -802,7 +863,7 @@ func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
 
 	propID := l.allocPropID()
 	rawFrame := encodeSealFrame(propID, l.epoch)
-	waiter := l.registerWaiter(propID)
+	waiter := l.registerWaiter(propID, true)
 	defer l.deleteWaiter(propID)
 
 	retryInterval := l.tickInterval * time.Duration(l.electionTick)
@@ -1300,8 +1361,11 @@ func (l *Loglet) submitProposalToNode(ctx context.Context, node *skNode, rawFram
 	}
 }
 
-func (l *Loglet) registerWaiter(propID uint64) *propWaiter {
-	w := &propWaiter{ch: make(chan propOutcome, 1)}
+func (l *Loglet) registerWaiter(propID uint64, isSeal bool) *propWaiter {
+	w := &propWaiter{
+		ch:     make(chan propOutcome, 1),
+		isSeal: isSeal,
+	}
 	l.waitersMu.Lock()
 	l.waiters[propID] = w
 	l.waitersMu.Unlock()
@@ -1323,8 +1387,8 @@ func (l *Loglet) notifyWaiter(propID uint64, out propOutcome) {
 	}
 }
 
-func (l *Loglet) resolveSnapshotWaiters(outcomes map[uint64]replication.Watermark) {
-	if len(outcomes) == 0 {
+func (l *Loglet) resolveSnapshotWaiters(outcomes map[uint64]replication.Watermark, snapSealed bool, sealedWM replication.Watermark) {
+	if len(outcomes) == 0 && !snapSealed {
 		return
 	}
 	l.waitersMu.Lock()
@@ -1333,7 +1397,14 @@ func (l *Loglet) resolveSnapshotWaiters(outcomes map[uint64]replication.Watermar
 		return
 	}
 	var resolved []deferredNotification
-	for propID := range l.waiters {
+	for propID, w := range l.waiters {
+		if w.isSeal && snapSealed {
+			resolved = append(resolved, deferredNotification{
+				propID: propID,
+				out:    propOutcome{wm: sealedWM},
+			})
+			continue
+		}
 		wm, ok := outcomes[propID]
 		if !ok {
 			continue
@@ -1950,6 +2021,15 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 	}
 	g.snapMeta = meta
 	g.compactedSeenProps = propOutcomeMap(meta, w.node.loglet.partitionID, w.node.loglet.epoch)
+	if len(g.seenProps) > maxCompactedSeenProps {
+		for id, wm := range g.seenProps {
+			if wm.Index <= upToIndex {
+				if _, kept := g.compactedSeenProps[id]; !kept {
+					delete(g.seenProps, id)
+				}
+			}
+		}
+	}
 
 	if cw, ok := g.wal.(CompactableWALStore); ok {
 		if err := cw.Compact(upToIndex); err != nil {
@@ -2203,8 +2283,8 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 		for _, n := range summary.notifications {
 			w.node.loglet.notifyWaiter(n.propID, n.out)
 		}
-		if len(snapOutcomes) > 0 {
-			w.node.loglet.resolveSnapshotWaiters(snapOutcomes)
+		if hasSnapMeta && (len(snapOutcomes) > 0 || snapMeta.Sealed) {
+			w.node.loglet.resolveSnapshotWaiters(snapOutcomes, snapMeta.Sealed, g.lastCmdWM)
 		}
 
 		if len(g.pendingReads) > 0 {

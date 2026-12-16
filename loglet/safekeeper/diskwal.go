@@ -327,17 +327,13 @@ func (s *DiskWALStore) Load() (WALState, error) {
 	for i, seg := range s.segments {
 		isFirst := i == 0
 		isLast := i == len(s.segments)-1
-		validSize, maxIdx, err := scanSegmentFile(seg.path, seg.seq, isFirst, isLast, isLast, s.disableSync, acc)
+		// Load on an already-open DiskWALStore is strictly read-only: never
+		// truncate or mutate the active segment behind activeFile/activeSize.
+		_, maxIdx, err := scanSegmentFile(seg.path, seg.seq, isFirst, isLast, false, s.disableSync, acc)
 		if err != nil {
 			return WALState{}, err
 		}
 		seg.maxEntryIndex = maxIdx
-		if isLast && s.activeFile != nil && validSize != s.activeSize {
-			if _, seekErr := s.activeFile.Seek(validSize, io.SeekStart); seekErr != nil {
-				return WALState{}, fmt.Errorf("safekeeper diskwal: seek after reload: %w", seekErr)
-			}
-			s.activeSize = validSize
-		}
 	}
 
 	if len(s.segments) > 0 && s.segments[0].seq > 1 && acc.snap == nil && acc.hs == nil {
@@ -997,17 +993,33 @@ func (a *walReplayAcc) toWALState() (WALState, error) {
 	return st, nil
 }
 
+func isAllZero(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func scanSegmentFile(path string, seq uint64, isFirst bool, isLast bool, allowTruncate bool, disableSync bool, acc *walReplayAcc) (int64, uint64, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return 0, 0, fmt.Errorf("safekeeper diskwal: read segment %q: %w", path, err)
 	}
-
-	// Never allow torn-tail truncation at offset 0 of a compacted base segment
-	// (seq > 1 and first surviving segment), because doing so would silently
-	// wipe the sole surviving compaction checkpoint instead of failing closed.
-	canTruncateTailAt := func(off int) bool {
+	if len(data) == 0 {
 		if !isLast {
+			return 0, 0, fmt.Errorf("%w: empty non-final WAL segment %q", ErrCorruptWAL, path)
+		}
+		return 0, 0, nil
+	}
+
+	// Only allow torn-tail truncation during OpenDiskWALStore recovery
+	// (allowTruncate==true) on the last segment, and never at offset 0 of a
+	// compacted base segment (seq > 1 and first surviving segment), because
+	// doing so would silently wipe the sole surviving compaction checkpoint.
+	canTruncateTailAt := func(off int) bool {
+		if !allowTruncate || !isLast {
 			return false
 		}
 		if off == 0 && isFirst && seq > 1 {
@@ -1035,14 +1047,11 @@ func scanSegmentFile(path string, seq uint64, isFirst bool, isLast bool, allowTr
 			(data[off+5] == walFrameKindBatch || data[off+5] == walFrameKindCompactCheckpoint)
 
 		if !validHeader {
-			if !canTruncateTailAt(off) {
-				return 0, 0, fmt.Errorf("%w: invalid frame header in segment %q at offset %d", ErrCorruptWAL, path, off)
+			if canTruncateTailAt(off) && isAllZero(data[off:]) {
+				truncated = true
+				break
 			}
-			if hasSubsequentValidFrame(data, off+1) {
-				return 0, 0, fmt.Errorf("%w: corrupt frame header followed by valid frame in segment %q at offset %d", ErrCorruptWAL, path, off)
-			}
-			truncated = true
-			break
+			return 0, 0, fmt.Errorf("%w: invalid frame header in segment %q at offset %d", ErrCorruptWAL, path, off)
 		}
 
 		kind := data[off+5]
@@ -1066,20 +1075,14 @@ func scanSegmentFile(path string, seq uint64, isFirst bool, isLast bool, allowTr
 		wantCRC := binary.BigEndian.Uint32(data[payloadEnd:frameEnd])
 		gotCRC := crc32.Checksum(data[off:payloadEnd], walCRC32CTable)
 		if gotCRC != wantCRC {
-			if !canTruncateTailAt(off) || frameEnd < len(data) || hasSubsequentValidFrame(data, off+4) {
-				return 0, 0, fmt.Errorf("%w: crc32c mismatch in segment %q at offset %d (got 0x%08x, want 0x%08x)", ErrCorruptWAL, path, off, gotCRC, wantCRC)
-			}
-			truncated = true
-			break
+			// Complete frame with bad CRC must fail closed (never silently roll
+			// back a potentially synced HardState vote/term frame).
+			return 0, 0, fmt.Errorf("%w: crc32c mismatch in segment %q at offset %d (got 0x%08x, want 0x%08x)", ErrCorruptWAL, path, off, gotCRC, wantCRC)
 		}
 
 		decoded, err := decodeWALPayload(kind, data[payloadStart:payloadEnd])
 		if err != nil {
-			if !canTruncateTailAt(off) || frameEnd < len(data) || hasSubsequentValidFrame(data, off+4) {
-				return 0, 0, fmt.Errorf("%w: decode frame in segment %q at offset %d: %v", ErrCorruptWAL, path, off, err)
-			}
-			truncated = true
-			break
+			return 0, 0, fmt.Errorf("%w: decode frame in segment %q at offset %d: %v", ErrCorruptWAL, path, off, err)
 		}
 
 		acc.apply(decoded)

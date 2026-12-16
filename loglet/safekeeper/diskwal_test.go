@@ -195,17 +195,10 @@ func TestDiskWALStore_TornTailTruncationAtEOF(t *testing.T) {
 			},
 		},
 		{
-			name: "corrupt_trailing_crc_at_eof",
+			name: "zero_padded_tail_at_eof",
 			mutateEOF: func(raw []byte, frame2Start int) []byte {
-				out := append([]byte(nil), raw...)
-				out[len(out)-1] ^= 0xff
-				return out
-			},
-		},
-		{
-			name: "garbage_bytes_appended_at_eof",
-			mutateEOF: func(raw []byte, frame2Start int) []byte {
-				return append(append([]byte(nil), raw[:frame2Start]...), []byte("PARTIAL_GARBAGE")...)
+				// Trailing zero-filled preallocated tail bytes after frame 1.
+				return append(append([]byte(nil), raw[:frame2Start]...), make([]byte, 32)...)
 			},
 		},
 	}
@@ -539,6 +532,76 @@ func TestDiskWALStore_MidFileAndEarlierSegmentCorruptionFailsClosed(t *testing.T
 
 		if _, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{MaxSegmentBytes: 1024}); !errors.Is(err, safekeeper.ErrCorruptWAL) {
 			t.Fatalf("expected ErrCorruptWAL when middle segment %s is truncated to 0 bytes, got %v", segs[1], err)
+		}
+	})
+
+	t.Run("empty_interior_hardstate_segment_fails_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		wal, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{MaxSegmentBytes: 16})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+		// Segment 1 contains only a HardState vote/term frame (no entries).
+		if err := wal.Save(makeHS(1, 2, 0), nil, nil); err != nil {
+			t.Fatalf("Save HardState seg 1: %v", err)
+		}
+		// Segment 2 rotates and stores entry 1 + commit 1.
+		if err := wal.Save(makeHS(1, 2, 1), nil, []*raftpb.Entry{makeEntry(1, 1, []byte("e1"))}); err != nil {
+			t.Fatalf("Save entry seg 2: %v", err)
+		}
+		if err := wal.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		segs := listSegFiles(t, dir)
+		if len(segs) != 2 {
+			t.Fatalf("expected 2 segments, got %v", segs)
+		}
+		if err := os.Truncate(filepath.Join(dir, segs[0]), 0); err != nil {
+			t.Fatalf("Truncate interior HardState segment %s: %v", segs[0], err)
+		}
+
+		if _, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{MaxSegmentBytes: 16}); !errors.Is(err, safekeeper.ErrCorruptWAL) {
+			t.Fatalf("expected ErrCorruptWAL for 0-byte interior HardState segment, got %v", err)
+		}
+	})
+
+	t.Run("complete_final_frame_bad_crc_fails_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		wal, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+		if err := wal.Save(makeHS(1, 1, 1), nil, []*raftpb.Entry{makeEntry(1, 1, []byte("e1"))}); err != nil {
+			t.Fatalf("Save 1: %v", err)
+		}
+		if err := wal.Save(makeHS(2, 2, 1), nil, nil); err != nil {
+			t.Fatalf("Save 2 (HardState vote): %v", err)
+		}
+		if err := wal.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		segPath := filepath.Join(dir, listSegFiles(t, dir)[0])
+		raw, err := os.ReadFile(segPath)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		origSize := len(raw)
+		raw[len(raw)-1] ^= 0xff // Flip CRC byte of complete final frame.
+		if err := os.WriteFile(segPath, raw, 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		if _, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{}); !errors.Is(err, safekeeper.ErrCorruptWAL) {
+			t.Fatalf("expected ErrCorruptWAL for complete final frame with invalid CRC, got %v", err)
+		}
+		fi, err := os.Stat(segPath)
+		if err != nil {
+			t.Fatalf("Stat: %v", err)
+		}
+		if fi.Size() != int64(origSize) {
+			t.Fatalf("complete final frame with bad CRC was truncated: size=%d want=%d", fi.Size(), origSize)
 		}
 	})
 
