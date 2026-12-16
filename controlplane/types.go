@@ -282,15 +282,16 @@ type PartitionDescriptor struct {
 
 	// Crash-recovery and execution-claim metadata populated only while
 	// State == PartitionMigrating.
-	MigrationOwner      string     `json:"migration_owner,omitempty"`
-	MigrationAttempt    uint64     `json:"migration_attempt,omitempty"`
-	MigrationLeaseUntil time.Time  `json:"migration_lease_until,omitempty"`
-	PendingAction       ActionType `json:"pending_action,omitempty"`
-	PendingEpoch        uint64     `json:"pending_epoch,omitempty"`
-	PendingOldNodeID    string     `json:"pending_old_node_id,omitempty"`
-	PendingNewNodeID    string     `json:"pending_new_node_id,omitempty"`
-	TargetSafekeeperIDs []string   `json:"target_safekeeper_ids,omitempty"`
-	TargetReplicaIDs    []string   `json:"target_replica_ids,omitempty"`
+	MigrationOwner        string     `json:"migration_owner,omitempty"`
+	MigrationAttempt      uint64     `json:"migration_attempt,omitempty"`
+	MigrationLeaseUntil   time.Time  `json:"migration_lease_until,omitempty"`
+	MigrationIrreversible bool       `json:"migration_irreversible,omitempty"`
+	PendingAction         ActionType `json:"pending_action,omitempty"`
+	PendingEpoch          uint64     `json:"pending_epoch,omitempty"`
+	PendingOldNodeID      string     `json:"pending_old_node_id,omitempty"`
+	PendingNewNodeID      string     `json:"pending_new_node_id,omitempty"`
+	TargetSafekeeperIDs   []string   `json:"target_safekeeper_ids,omitempty"`
+	TargetReplicaIDs      []string   `json:"target_replica_ids,omitempty"`
 }
 
 // Clone returns a deep copy of p.
@@ -320,6 +321,7 @@ func (p *PartitionDescriptor) clearPending() {
 	p.MigrationOwner = ""
 	p.MigrationAttempt = 0
 	p.MigrationLeaseUntil = time.Time{}
+	p.MigrationIrreversible = false
 	p.PendingAction = ""
 	p.PendingEpoch = 0
 	p.PendingOldNodeID = ""

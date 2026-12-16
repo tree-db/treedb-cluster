@@ -78,17 +78,32 @@ type LocalVirtualLogExecutorConfig struct {
 }
 
 type localPartitionRuntime struct {
-	partID              string
-	primaryNodeID       string
-	primary             *virtuallog.PartitionHost
-	replicas            map[string]*virtuallog.PartitionHost
-	activeLoglet        virtuallog.Loglet
-	safekeeperIDs       []string
-	pendingCutEpoch     uint64
-	pendingRetireLoglet virtuallog.Loglet
-	lastPromoteEpoch    uint64
-	lastPromotePrimary  string
-	lastDroppedReplicas []string
+	partID                string
+	primaryNodeID         string
+	primary               *virtuallog.PartitionHost
+	replicas              map[string]*virtuallog.PartitionHost
+	activeLoglet          virtuallog.Loglet
+	safekeeperIDs         []string
+	addedSafekeeperVoters map[string]bool
+	lastMigrationID       string
+	lastMigrationAttempt  uint64
+	pendingCutEpoch       uint64
+	pendingRetireLoglet   virtuallog.Loglet
+	lastPromoteEpoch      uint64
+	lastPromotePrimary    string
+	lastDroppedReplicas   []string
+}
+
+func checkAndRecordMigrationAttemptLocked(rt *localPartitionRuntime, part *PartitionDescriptor) error {
+	if rt == nil || part == nil || part.MigrationID == "" || part.MigrationAttempt == 0 {
+		return nil
+	}
+	if rt.lastMigrationID == part.MigrationID && part.MigrationAttempt < rt.lastMigrationAttempt {
+		return fmt.Errorf("%w: stale migration attempt %d < %d for migration %q", ErrConflict, part.MigrationAttempt, rt.lastMigrationAttempt, part.MigrationID)
+	}
+	rt.lastMigrationID = part.MigrationID
+	rt.lastMigrationAttempt = part.MigrationAttempt
+	return nil
 }
 
 // LocalVirtualLogExecutor is a reusable in-process ClusterExecutor backed by
@@ -318,6 +333,10 @@ func (e *LocalVirtualLogExecutor) DemoteToCold(ctx context.Context, part *Partit
 		e.mu.Unlock()
 		return fmt.Errorf("%w: partition %q not mounted", ErrNotFound, part.PartitionID)
 	}
+	if err := checkAndRecordMigrationAttemptLocked(rt, part); err != nil {
+		e.mu.Unlock()
+		return err
+	}
 	primary := rt.primary
 	var reps []*virtuallog.PartitionHost
 	for _, r := range rt.replicas {
@@ -387,6 +406,10 @@ func (e *LocalVirtualLogExecutor) PromoteToHot(ctx context.Context, part *Partit
 		e.mu.Unlock()
 		return fmt.Errorf("%w: partition %q not mounted", ErrNotFound, part.PartitionID)
 	}
+	if err := checkAndRecordMigrationAttemptLocked(rt, part); err != nil {
+		e.mu.Unlock()
+		return err
+	}
 	primary := rt.primary
 	e.mu.Unlock()
 
@@ -450,6 +473,10 @@ func (e *LocalVirtualLogExecutor) PromoteReplicaWithReport(
 	if !ok {
 		e.mu.Unlock()
 		return PromoteReplicaResult{}, fmt.Errorf("%w: partition %q not mounted", ErrNotFound, part.PartitionID)
+	}
+	if err := checkAndRecordMigrationAttemptLocked(rt, part); err != nil {
+		e.mu.Unlock()
+		return PromoteReplicaResult{}, err
 	}
 	if rt.primaryNodeID == newPrimaryNodeID && rt.primary != nil {
 		if vl := rt.primary.VirtualLog(); vl != nil && vl.Epoch() >= nextEpoch {
@@ -890,6 +917,10 @@ func (e *LocalVirtualLogExecutor) AddReplica(ctx context.Context, part *Partitio
 		e.mu.Unlock()
 		return fmt.Errorf("%w: partition %q not mounted", ErrNotFound, part.PartitionID)
 	}
+	if err := checkAndRecordMigrationAttemptLocked(rt, part); err != nil {
+		e.mu.Unlock()
+		return err
+	}
 	if _, exists := rt.replicas[nodeID]; exists {
 		e.mu.Unlock()
 		return nil
@@ -953,6 +984,10 @@ func (e *LocalVirtualLogExecutor) RemoveReplica(_ context.Context, part *Partiti
 		e.mu.Unlock()
 		return nil
 	}
+	if err := checkAndRecordMigrationAttemptLocked(rt, part); err != nil {
+		e.mu.Unlock()
+		return err
+	}
 	rep, exists := rt.replicas[nodeID]
 	delete(rt.replicas, nodeID)
 	e.mu.Unlock()
@@ -992,7 +1027,12 @@ func (e *LocalVirtualLogExecutor) ReplaceSafekeeper(ctx context.Context, part *P
 		e.mu.Unlock()
 		return fmt.Errorf("%w: partition %q not mounted", ErrNotFound, part.PartitionID)
 	}
+	if err := checkAndRecordMigrationAttemptLocked(rt, part); err != nil {
+		e.mu.Unlock()
+		return err
+	}
 	activeLoglet := rt.activeLoglet
+	alreadyAdded := rt.addedSafekeeperVoters != nil && rt.addedSafekeeperVoters[newNodeID]
 	e.mu.Unlock()
 
 	if activeLoglet.Tier() != virtuallog.TierHotSafekeeper {
@@ -1013,11 +1053,24 @@ func (e *LocalVirtualLogExecutor) ReplaceSafekeeper(ctx context.Context, part *P
 			}
 		}
 		// Add voter BEFORE removing the old member so quorum is preserved throughout.
-		if err := vc.AddVoter(ctx, newNodeID, addr); err != nil {
-			return fmt.Errorf("controlplane: add safekeeper voter %q: %w", newNodeID, err)
+		// Once AddVoter succeeds, record it so retries skip AddVoter and wrap any
+		// subsequent RemoveNode failure with WrapIrreversible so Controller preserves
+		// PartitionMigrating instead of rolling back while newNodeID is live in quorum.
+		if !alreadyAdded {
+			if err := vc.AddVoter(ctx, newNodeID, addr); err != nil {
+				return fmt.Errorf("controlplane: add safekeeper voter %q: %w", newNodeID, err)
+			}
+			e.mu.Lock()
+			if cur, exists := e.parts[part.PartitionID]; exists {
+				if cur.addedSafekeeperVoters == nil {
+					cur.addedSafekeeperVoters = make(map[string]bool)
+				}
+				cur.addedSafekeeperVoters[newNodeID] = true
+			}
+			e.mu.Unlock()
 		}
 		if err := vc.RemoveNode(ctx, oldNodeID); err != nil {
-			return fmt.Errorf("controlplane: remove safekeeper node %q: %w", oldNodeID, err)
+			return WrapIrreversible(fmt.Errorf("controlplane: remove safekeeper node %q: %w", oldNodeID, err))
 		}
 	default:
 		return fmt.Errorf("%w: active loglet for partition %q does not support live safekeeper membership changes", ErrUnsupportedOperation, part.PartitionID)
@@ -1025,6 +1078,7 @@ func (e *LocalVirtualLogExecutor) ReplaceSafekeeper(ctx context.Context, part *P
 
 	e.mu.Lock()
 	if cur, exists := e.parts[part.PartitionID]; exists {
+		delete(cur.addedSafekeeperVoters, newNodeID)
 		replaced := false
 		for i, id := range cur.safekeeperIDs {
 			if id == oldNodeID {

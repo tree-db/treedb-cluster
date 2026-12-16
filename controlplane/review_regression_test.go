@@ -640,11 +640,12 @@ func TestController_StalePlannedActionSkippedOnConcurrentStateChange(t *testing.
 // =============================================================================
 
 type voterChangingLoglet struct {
-	mu      sync.Mutex
-	partID  string
-	epoch   uint64
-	ops     []string
-	failAdd bool
+	mu             sync.Mutex
+	partID         string
+	epoch          uint64
+	ops            []string
+	failAdd        bool
+	failNextRemove bool
 }
 
 func (v *voterChangingLoglet) Tier() virtuallog.Tier { return virtuallog.TierHotSafekeeper }
@@ -675,6 +676,10 @@ func (v *voterChangingLoglet) AddVoter(_ context.Context, nodeID, addr string) e
 func (v *voterChangingLoglet) RemoveNode(_ context.Context, nodeID string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.failNextRemove {
+		v.failNextRemove = false
+		return errors.New("injected transient RemoveNode failure")
+	}
 	v.ops = append(v.ops, "remove:"+nodeID)
 	return nil
 }
@@ -1411,5 +1416,596 @@ func TestLocalExecutor_DroppedReplicasPreservedAcrossPromotionRetry(t *testing.T
 	}
 	if _, mounted := exec.ReplicaHost(partID, brokenRep); !mounted {
 		t.Fatalf("expected healed replica %s to be mounted on executor", brokenRep)
+	}
+}
+
+// =============================================================================
+// Edge-case Fix #1: CAS-retry loser in resumeInterruptedMigration must reset
+// claimed=nil so it never invokes completePreparedMigration after losing claim.
+// =============================================================================
+
+type conflictOnceClaimStore struct {
+	controlplane.MetadataStore
+	mu          sync.Mutex
+	injected    bool
+	winnerOwner string
+	leaseUntil  time.Time
+}
+
+func (s *conflictOnceClaimStore) CompareAndSwap(ctx context.Context, expectedToken string, next *controlplane.ClusterState) (string, error) {
+	s.mu.Lock()
+	inject := !s.injected
+	if inject {
+		s.injected = true
+	}
+	owner := s.winnerOwner
+	leaseUntil := s.leaseUntil
+	s.mu.Unlock()
+
+	if inject {
+		// Simulate competing controller winning the claim CAS right before this caller.
+		st, tok, err := s.MetadataStore.Load(ctx)
+		if err != nil {
+			return "", err
+		}
+		if p := st.Partitions["p-cas-lose"]; p != nil {
+			p.MigrationOwner = owner
+			p.MigrationAttempt++
+			p.MigrationLeaseUntil = leaseUntil
+			p.Version++
+		}
+		st.Version++
+		if _, err := s.MetadataStore.CompareAndSwap(ctx, tok, st); err != nil {
+			return "", err
+		}
+		return "", controlplane.ErrConflict
+	}
+	return s.MetadataStore.CompareAndSwap(ctx, expectedToken, next)
+}
+
+func TestController_ResumeInterruptedMigrationCASLoserDoesNotExecute(t *testing.T) {
+	ctx := context.Background()
+	clk := newTestClock(time.Date(2026, 12, 16, 23, 45, 0, 0, time.UTC))
+	baseStore := controlplane.NewMemoryStore()
+
+	setupCtrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store: baseStore,
+		Clock: clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewController setup: %v", err)
+	}
+	register3AZNodes(t, ctx, setupCtrl)
+	if _, err := setupCtrl.CreatePartition(ctx, "p-cas-lose", controlplane.TierHot); err != nil {
+		t.Fatalf("CreatePartition: %v", err)
+	}
+
+	// Inject an unowned PartitionMigrating state into store.
+	st, tok, err := baseStore.Load(ctx)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	p := st.Partitions["p-cas-lose"]
+	p.State = controlplane.PartitionMigrating
+	p.TargetTier = controlplane.TierCold
+	p.PendingAction = controlplane.ActionMigrateTier
+	p.PendingEpoch = 2
+	p.MigrationID = "mig-cas-race"
+	p.Version++
+	st.Version++
+	if _, err := baseStore.CompareAndSwap(ctx, tok, st); err != nil {
+		t.Fatalf("inject migrating state: %v", err)
+	}
+
+	loserExec := &recordingExecutor{}
+	racingStore := &conflictOnceClaimStore{
+		MetadataStore: baseStore,
+		winnerOwner:   "ctrl-winner",
+		leaseUntil:    clk.Now().Add(30 * time.Second),
+	}
+	loserCtrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store:        racingStore,
+		Executor:     loserExec,
+		ControllerID: "ctrl-loser",
+		Clock:        clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewController loser: %v", err)
+	}
+
+	actions, err := loserCtrl.ReconcileOnce(ctx)
+	if err != nil {
+		t.Fatalf("loserCtrl.ReconcileOnce: %v", err)
+	}
+	if len(actions) != 0 {
+		t.Fatalf("expected CAS-retry loser to execute 0 actions, got %+v", actions)
+	}
+	if loserExec.demoteCalls != 0 {
+		t.Fatalf("CAS-retry loser must NOT invoke executor after losing claim, got %d demote calls", loserExec.demoteCalls)
+	}
+}
+
+// =============================================================================
+// Edge-case Fix #2: Background lease renewer keeps migration lease alive during
+// long execution, and LocalVirtualLogExecutor rejects stale MigrationAttempt.
+// =============================================================================
+
+type slowDemoteExecutor struct {
+	controlplane.NoopExecutor
+	delay   time.Duration
+	started chan struct{}
+	once    sync.Once
+	calls   atomic.Int32
+}
+
+func (s *slowDemoteExecutor) DemoteToCold(ctx context.Context, _ *controlplane.PartitionDescriptor, _ uint64) error {
+	s.calls.Add(1)
+	s.once.Do(func() { close(s.started) })
+	timer := time.NewTimer(s.delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestController_MigrationLeaseRenewalAndStaleAttemptFencing(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("BackgroundRenewerPreventsPrematureTakeover", func(t *testing.T) {
+		store := controlplane.NewMemoryStore()
+		slowExec := &slowDemoteExecutor{
+			delay:   180 * time.Millisecond,
+			started: make(chan struct{}),
+		}
+		peerExec := &recordingExecutor{}
+
+		ctrlA, err := controlplane.NewController(controlplane.ControllerConfig{
+			Store:             store,
+			Executor:          slowExec,
+			ControllerID:      "ctrl-slow-A",
+			MigrationLeaseTTL: 60 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewController A: %v", err)
+		}
+		ctrlB, err := controlplane.NewController(controlplane.ControllerConfig{
+			Store:             store,
+			Executor:          peerExec,
+			ControllerID:      "ctrl-peer-B",
+			MigrationLeaseTTL: 60 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewController B: %v", err)
+		}
+		register3AZNodes(t, ctx, ctrlA)
+		if _, err := ctrlA.CreatePartition(ctx, "p-renew", controlplane.TierHot); err != nil {
+			t.Fatalf("CreatePartition: %v", err)
+		}
+
+		doneA := make(chan error, 1)
+		go func() {
+			_, merr := ctrlA.MigrateTier(ctx, "p-renew", controlplane.TierCold)
+			doneA <- merr
+		}()
+
+		<-slowExec.started
+		// Sleep past initial 60ms TTL; background renewer must keep lease alive!
+		time.Sleep(100 * time.Millisecond)
+
+		actionsB, err := ctrlB.ReconcileOnce(ctx)
+		if err != nil {
+			t.Fatalf("ctrlB.ReconcileOnce: %v", err)
+		}
+		if len(actionsB) != 0 || peerExec.demoteCalls != 0 {
+			t.Fatalf("peer took over live renewed lease: actions=%+v calls=%d", actionsB, peerExec.demoteCalls)
+		}
+
+		if err := <-doneA; err != nil {
+			t.Fatalf("ctrlA.MigrateTier failed despite lease renewal: %v", err)
+		}
+		if slowExec.calls.Load() != 1 {
+			t.Fatalf("expected 1 executor call, got %d", slowExec.calls.Load())
+		}
+		part, err := ctrlA.GetPartition(ctx, "p-renew")
+		if err != nil || part.State != controlplane.PartitionActive || part.Tier != controlplane.TierCold || part.Epoch != 2 {
+			t.Fatalf("unexpected final partition state: %+v err=%v", part, err)
+		}
+	})
+
+	t.Run("LocalExecutorRejectsStaleMigrationAttempt", func(t *testing.T) {
+		backend := objstore.NewMemoryBackend()
+		exec := newLiveLocalExecutor(t, backend, "stale-attempt")
+		desc := &controlplane.PartitionDescriptor{
+			PartitionID:       "p-att",
+			Tier:              controlplane.TierHot,
+			Epoch:             1,
+			PrimaryNodeID:     "node-a",
+			SafekeeperNodeIDs: []string{"node-a", "node-b", "node-c"},
+		}
+		if _, err := exec.MountPartition(ctx, desc); err != nil {
+			t.Fatalf("MountPartition: %v", err)
+		}
+
+		// Record attempt 2 on mig-1 via AddReplica.
+		att2 := desc.Clone()
+		att2.MigrationID = "mig-1"
+		att2.MigrationAttempt = 2
+		if err := exec.AddReplica(ctx, att2, "node-b"); err != nil {
+			t.Fatalf("AddReplica attempt 2: %v", err)
+		}
+
+		// Stale worker with attempt 1 on the same MigrationID MUST be rejected with ErrConflict!
+		att1 := desc.Clone()
+		att1.MigrationID = "mig-1"
+		att1.MigrationAttempt = 1
+		if err := exec.AddReplica(ctx, att1, "node-c"); !errors.Is(err, controlplane.ErrConflict) {
+			t.Fatalf("expected ErrConflict for stale attempt 1 on AddReplica, got %v", err)
+		}
+		if err := exec.DemoteToCold(ctx, att1, 2); !errors.Is(err, controlplane.ErrConflict) {
+			t.Fatalf("expected ErrConflict for stale attempt 1 on DemoteToCold, got %v", err)
+		}
+		if err := exec.PromoteReplica(ctx, att1, "node-b", 2); !errors.Is(err, controlplane.ErrConflict) {
+			t.Fatalf("expected ErrConflict for stale attempt 1 on PromoteReplica, got %v", err)
+		}
+	})
+}
+
+// =============================================================================
+// Edge-case Fix #3: MigrationIrreversible prohibits rollback even when a later
+// recovery attempt fails with a non-irreversible error like ErrNotFound.
+// =============================================================================
+
+type scriptedDemoteExecutor struct {
+	controlplane.NoopExecutor
+	mu     sync.Mutex
+	errors []error
+}
+
+func (s *scriptedDemoteExecutor) DemoteToCold(_ context.Context, _ *controlplane.PartitionDescriptor, _ uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.errors) == 0 {
+		return nil
+	}
+	err := s.errors[0]
+	s.errors = s.errors[1:]
+	return err
+}
+
+func TestController_MigrationIrreversibleProhibitsRollbackOnSubsequentOrdinaryError(t *testing.T) {
+	ctx := context.Background()
+	clk := newTestClock(time.Date(2026, 12, 16, 23, 50, 0, 0, time.UTC))
+	store := controlplane.NewMemoryStore()
+	exec := &scriptedDemoteExecutor{
+		errors: []error{
+			controlplane.WrapIrreversible(errors.New("sealed epoch 1 then failed")),
+			controlplane.ErrNotFound, // ordinary non-irreversible error on recovery attempt 2!
+			nil,                      // succeeds on attempt 3
+		},
+	}
+
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store:    store,
+		Executor: exec,
+		Clock:    clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	register3AZNodes(t, ctx, ctrl)
+	if _, err := ctrl.CreatePartition(ctx, "p-sticky-irrev", controlplane.TierHot); err != nil {
+		t.Fatalf("CreatePartition: %v", err)
+	}
+
+	// Attempt 1: irreversible error -> keeps PartitionMigrating + sets MigrationIrreversible=true.
+	if _, err := ctrl.MigrateTier(ctx, "p-sticky-irrev", controlplane.TierCold); !controlplane.IsIrreversibleTransition(err) {
+		t.Fatalf("expected ErrIrreversibleTransition on attempt 1, got %v", err)
+	}
+	p1, err := ctrl.GetPartition(ctx, "p-sticky-irrev")
+	if err != nil {
+		t.Fatalf("GetPartition after attempt 1: %v", err)
+	}
+	if p1.State != controlplane.PartitionMigrating || !p1.MigrationIrreversible {
+		t.Fatalf("expected PartitionMigrating with MigrationIrreversible=true, got %+v", p1)
+	}
+
+	// Attempt 2: fails with ordinary ErrNotFound -> MUST NOT roll back to PartitionActive!
+	if _, err := ctrl.ReconcileOnce(ctx); !errors.Is(err, controlplane.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on attempt 2, got %v", err)
+	}
+	p2, err := ctrl.GetPartition(ctx, "p-sticky-irrev")
+	if err != nil {
+		t.Fatalf("GetPartition after attempt 2: %v", err)
+	}
+	if p2.State != controlplane.PartitionMigrating || !p2.MigrationIrreversible {
+		t.Fatalf("irreversible migration was illegally rolled back on ordinary error: %+v", p2)
+	}
+
+	// Attempt 3: succeeds -> commits PartitionActive and clears MigrationIrreversible.
+	if _, err := ctrl.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("ReconcileOnce attempt 3: %v", err)
+	}
+	p3, err := ctrl.GetPartition(ctx, "p-sticky-irrev")
+	if err != nil {
+		t.Fatalf("GetPartition after attempt 3: %v", err)
+	}
+	if p3.State != controlplane.PartitionActive || p3.Tier != controlplane.TierCold || p3.MigrationIrreversible {
+		t.Fatalf("expected clean committed TierCold active state, got %+v", p3)
+	}
+}
+
+// =============================================================================
+// Edge-case Fix #4: ReplaceSafekeeper wraps RemoveNode failure after AddVoter
+// with ErrIrreversibleTransition and retries RemoveNode idempotently.
+// =============================================================================
+
+func TestLocalExecutor_ReplaceSafekeeper_RemoveNodeFailureIsIrreversibleAndRetriesIdempotently(t *testing.T) {
+	ctx := context.Background()
+	clk := newTestClock(time.Date(2026, 12, 16, 23, 55, 0, 0, time.UTC))
+	backend := objstore.NewMemoryBackend()
+	store := controlplane.NewMemoryStore()
+
+	stub := &voterChangingLoglet{
+		partID:         "p-sk-irrev",
+		epoch:          1,
+		failNextRemove: true,
+	}
+	exec, err := controlplane.NewLocalVirtualLogExecutor(controlplane.LocalVirtualLogExecutorConfig{
+		BaseDir:     t.TempDir(),
+		Backend:     backend,
+		Prefix:      "sk-irrev",
+		ApplyFunc:   kvApplyFunc,
+		ApplierOpts: replication.Options{Sync: true},
+		OpenHotLoglet: func(_ context.Context, _ string, _ uint64, _ []string) (virtuallog.Loglet, error) {
+			return stub, nil
+		},
+		SafekeeperAddrResolver: func(nodeID string) string { return nodeID + ":7100" },
+	})
+	if err != nil {
+		t.Fatalf("NewLocalVirtualLogExecutor: %v", err)
+	}
+	t.Cleanup(func() { _ = exec.Close() })
+
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store:          store,
+		Executor:       exec,
+		SuspectTimeout: 10 * time.Second,
+		DeadTimeout:    30 * time.Second,
+		Clock:          clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	register3AZNodes(t, ctx, ctrl)
+	if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+		NodeID: "sk-spare", AZ: "az-a", SafekeeperAddr: "10.0.1.9:7100",
+		Role: controlplane.NodeRoleSafekeeper, DiskCapacityBytes: 1000,
+	}); err != nil {
+		t.Fatalf("RegisterNode sk-spare: %v", err)
+	}
+
+	desc, err := ctrl.CreatePartition(ctx, "p-sk-irrev", controlplane.TierHot)
+	if err != nil {
+		t.Fatalf("CreatePartition: %v", err)
+	}
+	if _, err := exec.MountPartition(ctx, desc); err != nil {
+		t.Fatalf("MountPartition: %v", err)
+	}
+
+	deadSK := ""
+	for _, id := range desc.SafekeeperNodeIDs {
+		if id != desc.PrimaryNodeID {
+			deadSK = id
+			break
+		}
+	}
+	clk.Advance(40 * time.Second)
+	for _, nid := range []string{"node-a", "node-b", "node-c", "sk-spare"} {
+		if nid == deadSK {
+			continue
+		}
+		_, _ = ctrl.Heartbeat(ctx, controlplane.HeartbeatRequest{NodeID: nid})
+	}
+
+	// Attempt 1: AddVoter succeeds, RemoveNode fails -> MUST return ErrIrreversibleTransition
+	// and preserve PartitionMigrating with MigrationIrreversible=true!
+	_, rerr := ctrl.ReconcileOnce(ctx)
+	if !controlplane.IsIrreversibleTransition(rerr) {
+		t.Fatalf("expected ErrIrreversibleTransition when RemoveNode fails after AddVoter, got %v", rerr)
+	}
+	mid, err := ctrl.GetPartition(ctx, "p-sk-irrev")
+	if err != nil {
+		t.Fatalf("GetPartition mid: %v", err)
+	}
+	if mid.State != controlplane.PartitionMigrating || !mid.MigrationIrreversible {
+		t.Fatalf("expected PartitionMigrating + MigrationIrreversible=true after RemoveNode failure, got %+v", mid)
+	}
+
+	// Attempt 2: Retry skips already-added AddVoter and completes RemoveNode cleanly!
+	if _, err := ctrl.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("retry ReconcileOnce: %v", err)
+	}
+	done, err := ctrl.GetPartition(ctx, "p-sk-irrev")
+	if err != nil {
+		t.Fatalf("GetPartition done: %v", err)
+	}
+	if done.State != controlplane.PartitionActive {
+		t.Fatalf("expected PartitionActive after retry, got %+v", done)
+	}
+
+	stub.mu.Lock()
+	ops := append([]string(nil), stub.ops...)
+	stub.mu.Unlock()
+	if len(ops) != 2 || ops[0] != "add:sk-spare@sk-spare:7100" || ops[1] != "remove:"+deadSK {
+		t.Fatalf("expected exactly 1 AddVoter + 1 RemoveNode across retry, got %v", ops)
+	}
+}
+
+// =============================================================================
+// Edge-case Fix #5: validatePlannedActionLocked enforces destination
+// CapacityPartitions inside CAS prepare (skipping stale actions onto full nodes).
+// =============================================================================
+
+func TestController_ValidatePlannedActionEnforcesDestinationCapacity(t *testing.T) {
+	ctx := context.Background()
+	clk := newTestClock(time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC))
+	baseStore := controlplane.NewMemoryStore()
+	exec := &recordingExecutor{}
+
+	ctrlSetup, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store:          baseStore,
+		Executor:       exec,
+		SuspectTimeout: 10 * time.Second,
+		DeadTimeout:    30 * time.Second,
+		Clock:          clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewController setup: %v", err)
+	}
+	// Register 2 compute nodes each with CapacityPartitions=1.
+	for _, n := range []controlplane.NodeInfo{
+		{NodeID: "node-a", AZ: "az-a", Role: controlplane.NodeRoleCompute, CapacityPartitions: 1, DiskCapacityBytes: 1000},
+		{NodeID: "node-b", AZ: "az-b", Role: controlplane.NodeRoleCompute, CapacityPartitions: 1, DiskCapacityBytes: 1000},
+	} {
+		if _, err := ctrlSetup.RegisterNode(ctx, n); err != nil {
+			t.Fatalf("RegisterNode(%s): %v", n.NodeID, err)
+		}
+	}
+
+	// Place Cold partition p-cap on node-a, then mark node-a dead so node-b is planned
+	// as the cold-mount failover destination.
+	desc, err := ctrlSetup.CreatePartition(ctx, "p-cap", controlplane.TierCold)
+	if err != nil {
+		t.Fatalf("CreatePartition: %v", err)
+	}
+	origPrimary := desc.PrimaryNodeID
+	otherNode := "node-b"
+	if origPrimary == "node-b" {
+		otherNode = "node-a"
+	}
+
+	clk.Advance(40 * time.Second)
+	_, _ = ctrlSetup.Heartbeat(ctx, controlplane.HeartbeatRequest{NodeID: otherNode})
+	if _, err := ctrlSetup.EvaluateHealth(ctx, clk.Now()); err != nil {
+		t.Fatalf("EvaluateHealth: %v", err)
+	}
+
+	// Right before executePlannedAction CAS prepare (Load #4), fill otherNode's sole
+	// capacity slot (1/1) by placing another partition p-fill on it!
+	hooked := &hookOnNthLoadStore{
+		MetadataStore: baseStore,
+		hookAt:        4,
+		hookFunc: func() {
+			_, _ = ctrlSetup.CreatePartition(ctx, "p-fill", controlplane.TierCold)
+		},
+	}
+
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store:          hooked,
+		Executor:       exec,
+		SuspectTimeout: 10 * time.Second,
+		DeadTimeout:    30 * time.Second,
+		Clock:          clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewController hooked: %v", err)
+	}
+
+	actions, err := ctrl.ReconcileOnce(ctx)
+	if err != nil {
+		t.Fatalf("ReconcileOnce: %v", err)
+	}
+	if len(actions) != 0 || exec.failoverCalls != 0 {
+		t.Fatalf("expected stale failover onto now-full node %s to be skipped, got actions=%+v calls=%d", otherNode, actions, exec.failoverCalls)
+	}
+}
+
+// =============================================================================
+// Edge-case Fix #6: validatePlannedActionLocked re-checks tiering thresholds
+// so fresh writes arriving between Plan and CAS prepare prevent stale demotion.
+// =============================================================================
+
+func TestController_ValidatePlannedActionRechecksTieringThresholds(t *testing.T) {
+	ctx := context.Background()
+	clk := newTestClock(time.Date(2026, 12, 17, 1, 0, 0, 0, time.UTC))
+	baseStore := controlplane.NewMemoryStore()
+	exec := &recordingExecutor{}
+
+	plannerCfg := controlplane.DefaultPlannerConfig()
+	plannerCfg.ColdIdleThreshold = 15 * time.Minute
+	plannerCfg.MoveCooldown = 5 * time.Minute
+	plannerCfg.HotPromoteQPS = 10.0
+
+	ctrlSetup, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store:          baseStore,
+		Executor:       exec,
+		PlannerConfig:  plannerCfg,
+		SuspectTimeout: 60 * time.Minute,
+		DeadTimeout:    120 * time.Minute,
+		Clock:          clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewController setup: %v", err)
+	}
+	register3AZNodes(t, ctx, ctrlSetup)
+
+	desc, err := ctrlSetup.CreatePartition(ctx, "p-tier-stale", controlplane.TierHot)
+	if err != nil {
+		t.Fatalf("CreatePartition: %v", err)
+	}
+
+	// Advance past ColdIdleThreshold (20m) so PlanReconcile plans Hot -> Cold demotion.
+	clk.Advance(20 * time.Minute)
+	for _, nid := range []string{"node-a", "node-b", "node-c"} {
+		_, _ = ctrlSetup.Heartbeat(ctx, controlplane.HeartbeatRequest{NodeID: nid})
+	}
+
+	// Right before migrateTier CAS prepare (Load #4), deliver a fresh Heartbeat
+	// reporting recent writes on p-tier-stale (Heartbeat updates LastWriteAt and
+	// WriteOpsPerSec WITHOUT changing part.Version!).
+	hooked := &hookOnNthLoadStore{
+		MetadataStore: baseStore,
+		hookAt:        4,
+		hookFunc: func() {
+			_, _ = ctrlSetup.Heartbeat(ctx, controlplane.HeartbeatRequest{
+				NodeID: desc.PrimaryNodeID,
+				PartitionMetrics: map[string]controlplane.PartitionMetrics{
+					"p-tier-stale": {
+						LastWriteAt:    clk.Now(),
+						WriteOpsPerSec: 12.0,
+					},
+				},
+			})
+		},
+	}
+
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store:          hooked,
+		Executor:       exec,
+		PlannerConfig:  plannerCfg,
+		SuspectTimeout: 60 * time.Minute,
+		DeadTimeout:    120 * time.Minute,
+		Clock:          clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewController hooked: %v", err)
+	}
+
+	actions, err := ctrl.ReconcileOnce(ctx)
+	if err != nil {
+		t.Fatalf("ReconcileOnce: %v", err)
+	}
+	if len(actions) != 0 || exec.demoteCalls != 0 {
+		t.Fatalf("expected stale Hot->Cold demotion to be skipped after fresh heartbeat writes, got actions=%+v demoteCalls=%d", actions, exec.demoteCalls)
+	}
+	after, err := ctrlSetup.GetPartition(ctx, "p-tier-stale")
+	if err != nil {
+		t.Fatalf("GetPartition: %v", err)
+	}
+	if after.Tier != controlplane.TierHot || after.State != controlplane.PartitionActive {
+		t.Fatalf("partition must remain Active TierHot, got %+v", after)
 	}
 }
