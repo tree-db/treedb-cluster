@@ -618,6 +618,11 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 	if err := n.saveMountMeta(req.PartitionID, prefix); err != nil {
 		return AdminPartitionStatus{}, err
 	}
+	latestSnap, hasLatestSnap, snapErr := n.loadSnapshotManifest(ctx, prefix)
+	if snapErr != nil {
+		return AdminPartitionStatus{}, fmt.Errorf("read latest snapshot manifest before promote: %w", snapErr)
+	}
+	successorSnapExists := hasLatestSnap && latestSnap.ConsensusEpoch >= req.NextEpoch
 	var nextLoglet virtuallog.Loglet
 
 	if req.Tier == controlplane.TierCold {
@@ -627,7 +632,7 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 
 		// Check before fencing whether a predecessor Cold epoch manifest exists.
 		hasPrevManifest := false
-		if req.PrevEpoch > 0 && req.PrevEpoch < req.NextEpoch {
+		if !successorSnapExists && req.PrevEpoch > 0 && req.PrevEpoch < req.NextEpoch {
 			if _, statErr := n.objBackend.Stat(ctx, s3cas.EpochManifestKey(prefix)); statErr == nil {
 				hasPrevManifest = true
 			} else if !errors.Is(statErr, objstore.ErrNotFound) {
@@ -655,7 +660,7 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 		}
 
 		// From this point on, PrevEpoch is irreversibly fenced by NextEpoch.
-		if req.PrevEpoch > 0 && req.PrevEpoch < req.NextEpoch && hasPrevManifest {
+		if !successorSnapExists && req.PrevEpoch > 0 && req.PrevEpoch < req.NextEpoch && hasPrevManifest {
 			archivedLoglet, aerr := openArchivedS3CASLoglet(ctx, n.objBackend, prefix, req.PartitionID, req.PrevEpoch)
 			if aerr != nil {
 				_ = nextLoglet.Close()
@@ -677,7 +682,7 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 			_ = archivedLoglet.Close()
 		}
 	} else {
-		if req.PrevEpoch > 0 && req.PrevEpoch < req.NextEpoch {
+		if !successorSnapExists && req.PrevEpoch > 0 && req.PrevEpoch < req.NextEpoch {
 			prevAddrs := req.PrevSafekeeperAddrs
 			if len(prevAddrs) == 0 {
 				prevAddrs = req.SafekeeperAddrs
@@ -773,6 +778,24 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 	return status, nil
 }
 
+func (n *Node) loadSnapshotManifest(ctx context.Context, prefix string) (*objstore.SnapshotManifest, bool, error) {
+	if n.objBackend == nil {
+		return nil, false, nil
+	}
+	raw, err := n.objBackend.Get(ctx, path.Join(prefix, objstore.DefaultManifestFileName))
+	if err != nil {
+		if errors.Is(err, objstore.ErrNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	var snap objstore.SnapshotManifest
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return nil, false, fmt.Errorf("decode snapshot manifest: %w", err)
+	}
+	return &snap, true, nil
+}
+
 func (n *Node) exportSealedRecoverySnapshot(
 	ctx context.Context,
 	partID string,
@@ -780,6 +803,11 @@ func (n *Node) exportSealedRecoverySnapshot(
 	sealedLoglet virtuallog.Loglet,
 	sealedWM replication.Watermark,
 ) error {
+	if snap, ok, err := n.loadSnapshotManifest(ctx, prefix); err != nil {
+		return fmt.Errorf("read snapshot manifest before sealed recovery: %w", err)
+	} else if ok && (snap.ConsensusEpoch > sealedWM.Epoch || (snap.ConsensusEpoch == sealedWM.Epoch && snap.ConsensusIndex >= sealedWM.Index)) {
+		return nil
+	}
 	recDir, err := n.nextPartitionDir(partID)
 	if err != nil {
 		return err

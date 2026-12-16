@@ -2102,3 +2102,208 @@ func TestReplaceSafekeeper_PrimaryRestartWhileMigrating_RestoresAndCompletes(t *
 		t.Fatalf("removed standby %q should NOT be restored during ActionReplaceReplica", standbyID)
 	}
 }
+
+// Regression test for Round-6 Codex P1 (PRRT_kwDOWU5c2M7E-7RF):
+// When a successor-epoch snapshot manifest (ConsensusEpoch >= NextEpoch) has
+// already been published before a crash prior to metadata commit, retrying
+// AdminPromoteReplica on an unmounted node must skip PrevEpoch seal and
+// exportSealedRecoverySnapshot completely and mount directly on NextEpoch
+// without hitting ErrStaleEpoch.
+func TestAdminPromoteReplica_SkipsPrevEpochRecoveryWhenSuccessorSnapshotExists(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	baseDir := t.TempDir()
+	objDir := filepath.Join(baseDir, "objstore")
+
+	cpStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/partitions" && r.Method == http.MethodGet {
+			writeJSON(w, http.StatusOK, map[string]any{"partitions": []any{}})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	}))
+	defer cpStub.Close()
+
+	newDynamicNode := func(nodeID, dir string) *Node {
+		n, err := NewNode(ctx, NodeConfig{
+			ControlPlaneURL:    cpStub.URL,
+			ControlPlaneNodeID: nodeID,
+			OwnerID:            nodeID,
+			AZ:                 "az-1",
+			DataDir:            dir,
+			HTTPAddr:           "127.0.0.1:0",
+			S3:                 S3Config{FSDir: objDir},
+			HeartbeatInterval:  time.Hour,
+			DisableWALSync:     true,
+		})
+		if err != nil {
+			t.Fatalf("NewNode(%s): %v", nodeID, err)
+		}
+		return n
+	}
+
+	// 1. Hot tier: publish Epoch 2 snapshot, then call AdminPromoteReplica(PrevEpoch=1, NextEpoch=2)
+	// on a fresh unmounted node with intentionally unreachable PrevSafekeeperAddrs to prove
+	// PrevEpoch seal + recovery is completely skipped!
+	raftAddrs := []string{reserveLoopbackAddr(t), reserveLoopbackAddr(t), reserveLoopbackAddr(t)}
+	peers := map[uint64]string{1: raftAddrs[0], 2: raftAddrs[1], 3: raftAddrs[2]}
+	skURLs := make([]string, 3)
+	for i := 0; i < 3; i++ {
+		srv, err := NewSafekeeperServer(SafekeeperServerConfig{
+			NodeID:         uint64(i + 1),
+			HTTPAddr:       "127.0.0.1:0",
+			RaftAddr:       raftAddrs[i],
+			DataDir:        filepath.Join(baseDir, fmt.Sprintf("sk-%d", i+1)),
+			Peers:          peers,
+			DisableWALSync: true,
+		})
+		if err != nil {
+			t.Fatalf("NewSafekeeperServer %d: %v", i+1, err)
+		}
+		skURLs[i] = srv.HTTPURL()
+		t.Cleanup(func() { _ = srv.Close(context.Background()) })
+	}
+
+	const hotPart = "p-succ-snap-hot"
+	const hotPrefix = "succ-snap/" + hotPart
+
+	nodeA := newDynamicNode("node-a", filepath.Join(baseDir, "node-a"))
+	if _, err := nodeA.AdminMount(ctx, AdminMountRequest{
+		PartitionID:     hotPart,
+		Epoch:           1,
+		Tier:            controlplane.TierHot,
+		Role:            virtuallog.RolePrimary,
+		SafekeeperAddrs: skURLs,
+		Prefix:          hotPrefix,
+	}); err != nil {
+		_ = nodeA.Close(context.Background())
+		t.Fatalf("nodeA AdminMount epoch 1: %v", err)
+	}
+	jepsenWriteMust(t, nodeA.HTTPURL(), 0, hotPart, "k1", "v1-e1")
+	if err := nodeA.Close(ctx); err != nil {
+		t.Fatalf("close nodeA: %v", err)
+	}
+
+	// Promote on nodeA2 (Epoch 1 -> Epoch 2), write k2, publish Epoch 2 snapshot, then crash/close!
+	nodeA2 := newDynamicNode("node-a2", filepath.Join(baseDir, "node-a2"))
+	if _, err := nodeA2.AdminPromoteReplica(ctx, AdminPromoteReplicaRequest{
+		PartitionID:         hotPart,
+		PrevEpoch:           1,
+		NextEpoch:           2,
+		Tier:                controlplane.TierHot,
+		SafekeeperAddrs:     skURLs,
+		PrevSafekeeperAddrs: skURLs,
+		Prefix:              hotPrefix,
+	}); err != nil {
+		_ = nodeA2.Close(context.Background())
+		t.Fatalf("nodeA2 AdminPromoteReplica -> epoch 2: %v", err)
+	}
+	jepsenWriteMust(t, nodeA2.HTTPURL(), 0, hotPart, "k2", "v2-e2")
+	// Publish a successor-epoch snapshot (ConsensusEpoch == 2)!
+	if _, _, err := nodeA2.getPartition(hotPart).host.CheckpointCut(ctx); err != nil {
+		_ = nodeA2.Close(context.Background())
+		t.Fatalf("nodeA2 CheckpointCut epoch 2: %v", err)
+	}
+	if err := nodeA2.Close(ctx); err != nil {
+		t.Fatalf("close nodeA2: %v", err)
+	}
+
+	// Retry AdminPromoteReplica(PrevEpoch=1, NextEpoch=2) on fresh unmounted nodeB
+	// with unreachable PrevSafekeeperAddrs: must skip PrevEpoch recovery cleanly!
+	nodeB := newDynamicNode("node-b", filepath.Join(baseDir, "node-b"))
+	t.Cleanup(func() { _ = nodeB.Close(context.Background()) })
+
+	stHot, err := nodeB.AdminPromoteReplica(ctx, AdminPromoteReplicaRequest{
+		PartitionID:         hotPart,
+		PrevEpoch:           1,
+		NextEpoch:           2,
+		Tier:                controlplane.TierHot,
+		SafekeeperAddrs:     skURLs,
+		PrevSafekeeperAddrs: []string{"http://127.0.0.1:1"},
+		Prefix:              hotPrefix,
+	})
+	if err != nil {
+		t.Fatalf("nodeB AdminPromoteReplica with existing Epoch 2 snapshot failed: %v", err)
+	}
+	if stHot.Epoch != 2 || stHot.Tier != controlplane.TierHot {
+		t.Fatalf("unexpected nodeB promoted status: %+v", stHot)
+	}
+	for k, want := range map[string]string{"k1": "v1-e1", "k2": "v2-e2"} {
+		if got := jepsenReadMust(t, nodeB.HTTPURL(), 0, hotPart, k, "linearizable"); !got.Found || got.Value != want {
+			t.Fatalf("nodeB read %s: got %+v, want %q", k, got, want)
+		}
+	}
+	jepsenWriteMust(t, nodeB.HTTPURL(), 0, hotPart, "k3", "v3-e2")
+	if got := jepsenReadMust(t, nodeB.HTTPURL(), 0, hotPart, "k3", "linearizable"); !got.Found || got.Value != "v3-e2" {
+		t.Fatalf("nodeB read k3: got %+v, want v3-e2", got)
+	}
+
+	// 2. Cold tier: publish Epoch 2 snapshot, close, then retry AdminPromoteReplica(PrevEpoch=1, NextEpoch=2)
+	// on an unmounted node with the same OwnerID -> must skip PrevEpoch recovery without ErrStaleEpoch!
+	const coldPart = "p-succ-snap-cold"
+	const coldPrefix = "succ-snap/" + coldPart
+
+	cold1 := newDynamicNode("cold-owner-1", filepath.Join(baseDir, "cold-1"))
+	if _, err := cold1.AdminMount(ctx, AdminMountRequest{
+		PartitionID: coldPart,
+		Epoch:       1,
+		Tier:        controlplane.TierCold,
+		Role:        virtuallog.RolePrimary,
+		Prefix:      coldPrefix,
+	}); err != nil {
+		_ = cold1.Close(context.Background())
+		t.Fatalf("cold1 AdminMount epoch 1: %v", err)
+	}
+	jepsenWriteMust(t, cold1.HTTPURL(), 0, coldPart, "c1", "cv1-e1")
+	if err := cold1.Close(ctx); err != nil {
+		t.Fatalf("close cold1: %v", err)
+	}
+
+	cold2 := newDynamicNode("cold-owner-2", filepath.Join(baseDir, "cold-2"))
+	if _, err := cold2.AdminPromoteReplica(ctx, AdminPromoteReplicaRequest{
+		PartitionID: coldPart,
+		PrevEpoch:   1,
+		NextEpoch:   2,
+		Tier:        controlplane.TierCold,
+		Prefix:      coldPrefix,
+	}); err != nil {
+		_ = cold2.Close(context.Background())
+		t.Fatalf("cold2 AdminPromoteReplica -> epoch 2: %v", err)
+	}
+	jepsenWriteMust(t, cold2.HTTPURL(), 0, coldPart, "c2", "cv2-e2")
+	if _, _, err := cold2.getPartition(coldPart).host.CheckpointCut(ctx); err != nil {
+		_ = cold2.Close(context.Background())
+		t.Fatalf("cold2 CheckpointCut epoch 2: %v", err)
+	}
+	if err := cold2.Close(ctx); err != nil {
+		t.Fatalf("close cold2: %v", err)
+	}
+
+	// Retry AdminPromoteReplica(PrevEpoch=1, NextEpoch=2) on fresh unmounted cold2Retry!
+	cold2Retry := newDynamicNode("cold-owner-2", filepath.Join(baseDir, "cold-2-retry"))
+	t.Cleanup(func() { _ = cold2Retry.Close(context.Background()) })
+
+	stCold, err := cold2Retry.AdminPromoteReplica(ctx, AdminPromoteReplicaRequest{
+		PartitionID: coldPart,
+		PrevEpoch:   1,
+		NextEpoch:   2,
+		Tier:        controlplane.TierCold,
+		Prefix:      coldPrefix,
+	})
+	if err != nil {
+		t.Fatalf("cold2Retry AdminPromoteReplica with existing Epoch 2 snapshot failed: %v", err)
+	}
+	if stCold.Epoch != 2 || stCold.Tier != controlplane.TierCold {
+		t.Fatalf("unexpected cold2Retry promoted status: %+v", stCold)
+	}
+	for k, want := range map[string]string{"c1": "cv1-e1", "c2": "cv2-e2"} {
+		if got := jepsenReadMust(t, cold2Retry.HTTPURL(), 0, coldPart, k, "linearizable"); !got.Found || got.Value != want {
+			t.Fatalf("cold2Retry read %s: got %+v, want %q", k, got, want)
+		}
+	}
+	jepsenWriteMust(t, cold2Retry.HTTPURL(), 0, coldPart, "c3", "cv3-e2")
+	if got := jepsenReadMust(t, cold2Retry.HTTPURL(), 0, coldPart, "c3", "linearizable"); !got.Found || got.Value != "cv3-e2" {
+		t.Fatalf("cold2Retry read c3: got %+v, want cv3-e2", got)
+	}
+}
