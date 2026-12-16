@@ -283,6 +283,7 @@ func (e *RemoteClusterExecutor) openSafekeeperGroup(
 	}
 	targets := make([]skTarget, 0, len(safekeeperIDs))
 	peers := make(map[uint64]string, len(safekeeperIDs))
+	peerOwners := make(map[uint64]string, len(safekeeperIDs))
 	nodeIDs := make([]uint64, 0, len(safekeeperIDs))
 
 	for _, id := range safekeeperIDs {
@@ -298,6 +299,10 @@ func (e *RemoteClusterExecutor) openSafekeeperGroup(
 		if raftID == 0 {
 			return nil, fmt.Errorf("%w: safekeeper %q resolved raft_id 0", controlplane.ErrInvalidArgument, id)
 		}
+		if prevOwner, dup := peerOwners[raftID]; dup && prevOwner != id {
+			return nil, fmt.Errorf("%w: duplicate raft_id %d for safekeepers %q and %q", controlplane.ErrInvalidArgument, raftID, prevOwner, id)
+		}
+		peerOwners[raftID] = id
 		targets = append(targets, skTarget{
 			cpID:     id,
 			httpURL:  httpURL,
@@ -724,6 +729,7 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 	}
 	var survivors []survivingSK
 	seedPeers := map[uint64]string{newRaftID: newRaftAddr}
+	seedOwners := map[uint64]string{newRaftID: newNodeID}
 	for _, skID := range part.SafekeeperNodeIDs {
 		if skID == oldNodeID || skID == newNodeID {
 			continue
@@ -733,9 +739,13 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 			continue
 		}
 		rID := e.resolveSafekeeperRaftID(ctx, u, skID)
+		if prevOwner, dup := seedOwners[rID]; rID > 0 && dup && prevOwner != skID {
+			return fmt.Errorf("%w: duplicate raft_id %d for safekeepers %q and %q", controlplane.ErrInvalidArgument, rID, prevOwner, skID)
+		}
 		rAddr := strings.TrimSpace(nd.SafekeeperAddr)
 		if rID > 0 && rAddr != "" {
 			seedPeers[rID] = rAddr
+			seedOwners[rID] = skID
 		}
 		survivors = append(survivors, survivingSK{
 			cpID:     skID,
@@ -748,19 +758,8 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 		return fmt.Errorf("replace safekeeper %q -> %q: no surviving safekeepers in %v", oldNodeID, newNodeID, part.SafekeeperNodeIDs)
 	}
 
-	// Step 1: Open the group on the replacement Safekeeper in join mode (pre-ConfChange).
-	joinTrue := true
-	if _, err := e.postJSON(ctx, newHTTP, "/v1/safekeeper/open-group", SafekeeperOpenGroupRequest{
-		PartitionID: part.PartitionID,
-		Epoch:       part.Epoch,
-		Peers:       seedPeers,
-		Join:        &joinTrue,
-	}, nil); err != nil {
-		return fmt.Errorf("open join group on replacement safekeeper %q: %w", newNodeID, err)
-	}
-
-	// Step 2: Query current members from a surviving Safekeeper to resolve
-	// oldRaftID and detect idempotent completion.
+	// Step 1: Query current members from a surviving Safekeeper first so we
+	// resolve oldRaftID and reject raft_id collisions BEFORE mutating any node.
 	var (
 		membersResp SafekeeperMembersResponse
 		haveMembers bool
@@ -781,6 +780,20 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 	if oldRaftID == 0 {
 		return fmt.Errorf("%w: could not resolve raft_id for old safekeeper %q", controlplane.ErrInvalidArgument, oldNodeID)
 	}
+	if newRaftID == oldRaftID {
+		return fmt.Errorf("%w: new safekeeper %q collides with old safekeeper %q on raft_id %d", controlplane.ErrInvalidArgument, newNodeID, oldNodeID, newRaftID)
+	}
+
+	// Step 2: Open the group on the replacement Safekeeper in join mode (pre-ConfChange).
+	joinTrue := true
+	if _, err := e.postJSON(ctx, newHTTP, "/v1/safekeeper/open-group", SafekeeperOpenGroupRequest{
+		PartitionID: part.PartitionID,
+		Epoch:       part.Epoch,
+		Peers:       seedPeers,
+		Join:        &joinTrue,
+	}, nil); err != nil {
+		return fmt.Errorf("open join group on replacement safekeeper %q: %w", newNodeID, err)
+	}
 
 	hasNew := false
 	hasOld := true
@@ -797,11 +810,19 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 	}
 
 	// Step 3: AddVoter(newRaftID, newRaftAddr) on surviving Safekeepers.
+	// Track whether any AddVoter attempt reached a remote Safekeeper with an
+	// indeterminate outcome (timeout/EOF/5xx/irreversible): if AddVoter cannot
+	// be confirmed to have succeeded, fail closed with WrapIrreversible so the
+	// controller never rolls back metadata while Raft membership may have changed.
 	if !hasNew {
-		var addErr error
-		added := false
+		var (
+			addErr                error
+			added                 bool
+			anyIrreversibleOrSent bool
+		)
 		for _, s := range survivors {
-			_, addErr = e.postJSON(ctx, s.httpURL, "/v1/safekeeper/add-voter", SafekeeperAddVoterRequest{
+			var sent bool
+			sent, addErr = e.postJSON(ctx, s.httpURL, "/v1/safekeeper/add-voter", SafekeeperAddVoterRequest{
 				PartitionID: part.PartitionID,
 				Epoch:       part.Epoch,
 				NodeID:      newRaftID,
@@ -811,9 +832,45 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 				added = true
 				break
 			}
+			var httpErr *remoteHTTPError
+			if controlplane.IsIrreversibleTransition(addErr) ||
+				(sent && (!errors.As(addErr, &httpErr) || httpErr.StatusCode >= 500)) {
+				anyIrreversibleOrSent = true
+			}
 		}
 		if !added {
-			return fmt.Errorf("safekeeper add-voter %q (raft_id=%d): %w", newNodeID, newRaftID, addErr)
+			// Best-effort check if newRaftID actually committed on a survivor
+			// despite an earlier ambiguous response. Note that absence in
+			// Members() does NOT prove an in-flight Raft ConfChangeV2 was
+			// abandoned, so any ambiguous post-send attempt still fails closed
+			// as irreversible.
+			confirmedPresent := false
+			for _, s := range survivors {
+				var checkResp SafekeeperMembersResponse
+				checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultExecutorBestEffortTimeout)
+				_, cerr := e.getJSON(checkCtx, s.httpURL+"/v1/safekeeper/members?"+q.Encode(), &checkResp)
+				cancel()
+				if cerr == nil {
+					for _, m := range checkResp.Members {
+						if m.ID == newRaftID {
+							confirmedPresent = true
+							break
+						}
+					}
+					if confirmedPresent {
+						break
+					}
+				}
+			}
+			if confirmedPresent {
+				added = true
+			} else {
+				wrapped := fmt.Errorf("safekeeper add-voter %q (raft_id=%d): %w", newNodeID, newRaftID, addErr)
+				if anyIrreversibleOrSent {
+					return controlplane.WrapIrreversible(wrapped)
+				}
+				return wrapped
+			}
 		}
 	}
 

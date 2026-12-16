@@ -20,7 +20,16 @@ import (
 const (
 	kvCommandVersionV1 byte = 1
 	kvCommandHeaderLen      = 1 + 1 + 4 // version + op + keyLen
+	listKeyPrefix           = "list/"
 )
+
+// txnAppendApplyEnvelope wraps either a successful list-append transaction
+// result or a deterministic logical rejection (so malformed payloads or
+// corrupt list bytes never wedge replication.StateApplier log replay).
+type txnAppendApplyEnvelope struct {
+	Ops   []JepsenTxnAppendOpResponse `json:"ops,omitempty"`
+	Error string                      `json:"error,omitempty"`
+}
 
 type kvOp byte
 
@@ -181,6 +190,43 @@ func makeKVDBKey(key string) []byte {
 	return dbKey
 }
 
+func makeListDBKey(key string) []byte {
+	dbKey := make([]byte, len(listKeyPrefix)+len(key))
+	copy(dbKey, listKeyPrefix)
+	copy(dbKey[len(listKeyPrefix):], key)
+	return dbKey
+}
+
+func encodeTxnApplyRejection(msg string) []byte {
+	raw, err := json.Marshal(txnAppendApplyEnvelope{Error: msg})
+	if err != nil {
+		return []byte(`{"error":"txn apply rejected"}`)
+	}
+	return raw
+}
+
+func decodeTxnApplyResponse(raw []byte) ([]JepsenTxnAppendOpResponse, string, error) {
+	if len(raw) == 0 {
+		return nil, "", errors.New("empty txn append apply response")
+	}
+	// Support both wrapped envelope (current) and bare JSON array (legacy).
+	if raw[0] == '{' {
+		var env txnAppendApplyEnvelope
+		if err := json.Unmarshal(raw, &env); err != nil {
+			return nil, "", err
+		}
+		if env.Error != "" {
+			return nil, env.Error, nil
+		}
+		return env.Ops, "", nil
+	}
+	var ops []JepsenTxnAppendOpResponse
+	if err := json.Unmarshal(raw, &ops); err != nil {
+		return nil, "", err
+	}
+	return ops, "", nil
+}
+
 func makeKVApplyFunc(db *treedb.DB) replication.ApplyFunc {
 	return func(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
 		raw := env.Payload
@@ -249,34 +295,42 @@ func makeKVApplyFunc(db *treedb.DB) replication.ApplyFunc {
 			}
 			var cmd txnAppendCmdPayload
 			if err := json.Unmarshal(raw[2:], &cmd); err != nil {
-				return nil, fmt.Errorf("kv apply: decode txn append payload: %w", err)
+				// Logical decode error: return deterministic rejection response
+				// with nil error so committed log replay never wedges.
+				return encodeTxnApplyRejection(fmt.Sprintf("decode txn append payload: %v", err)), nil
 			}
 			out := make([]JepsenTxnAppendOpResponse, len(cmd.Ops))
 			lists := make(map[string][]int64)
 			dirtyKeys := make(map[string]struct{})
-			loadList := func(k string) ([]int64, error) {
+			loadList := func(k string) ([]int64, string, error) {
 				if cached, ok := lists[k]; ok {
-					return cached, nil
+					return cached, "", nil
 				}
-				curRaw, gerr := db.GetAppend(makeKVDBKey(k), nil)
+				curRaw, gerr := db.GetAppend(makeListDBKey(k), nil)
 				if gerr != nil {
 					if errors.Is(gerr, treedb.ErrKeyNotFound) {
 						lists[k] = nil
-						return nil, nil
+						return nil, "", nil
 					}
-					return nil, gerr
+					return nil, "", gerr
 				}
 				vals, derr := decodeInt64List(curRaw)
 				if derr != nil {
-					return nil, derr
+					return nil, derr.Error(), nil
 				}
 				lists[k] = vals
-				return vals, nil
+				return vals, "", nil
 			}
 			for i, op := range cmd.Ops {
-				cur, err := loadList(op.Key)
+				if op.Key == "" || !utf8.ValidString(op.Key) {
+					return encodeTxnApplyRejection(fmt.Sprintf("op[%d]: invalid key", i)), nil
+				}
+				cur, rejectMsg, err := loadList(op.Key)
 				if err != nil {
 					return nil, err
+				}
+				if rejectMsg != "" {
+					return encodeTxnApplyRejection(rejectMsg), nil
 				}
 				switch strings.ToLower(strings.TrimSpace(op.Type)) {
 				case "r", "read":
@@ -300,7 +354,7 @@ func makeKVApplyFunc(db *treedb.DB) replication.ApplyFunc {
 						Value: &v,
 					}
 				default:
-					return nil, fmt.Errorf("kv apply: unsupported txn op type %q", op.Type)
+					return encodeTxnApplyRejection(fmt.Sprintf("unsupported txn op type %q", op.Type)), nil
 				}
 			}
 			sortedDirty := make([]string, 0, len(dirtyKeys))
@@ -309,11 +363,11 @@ func makeKVApplyFunc(db *treedb.DB) replication.ApplyFunc {
 			}
 			sort.Strings(sortedDirty)
 			for _, k := range sortedDirty {
-				if err := batch.Set(makeKVDBKey(k), encodeInt64List(lists[k])); err != nil {
+				if err := batch.Set(makeListDBKey(k), encodeInt64List(lists[k])); err != nil {
 					return nil, err
 				}
 			}
-			respBytes, err := json.Marshal(out)
+			respBytes, err := json.Marshal(txnAppendApplyEnvelope{Ops: out})
 			if err != nil {
 				return nil, fmt.Errorf("kv apply: marshal txn append response: %w", err)
 			}

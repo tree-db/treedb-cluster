@@ -58,10 +58,11 @@ const (
 )
 
 // ParseRaftNodeID maps a control-plane or CLI node identifier string to a
-// deterministic non-zero uint64 Raft node ID.
-//   - Pure positive integers ("1", "42") parse directly.
-//   - Suffixed identifiers ("sk-1", "node-4", "n2") parse their trailing digits.
-//   - Arbitrary identifiers fall back to a non-zero FNV-1a 64-bit hash.
+// deterministic non-zero 63-bit uint64 Raft node ID.
+//   - Pure positive decimal integers ("1", "42") parse directly.
+//   - Any non-numeric identifier ("sk-east-1", "sk-west-1", "node-1") is hashed
+//     over its full string via FNV-1a masked to 63 bits (clamped non-zero) so
+//     distinct names with matching numeric suffixes never collide.
 func ParseRaftNodeID(raw string) uint64 {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -70,18 +71,9 @@ func ParseRaftNodeID(raw string) uint64 {
 	if u, err := strconv.ParseUint(s, 10, 64); err == nil && u > 0 {
 		return u
 	}
-	i := len(s)
-	for i > 0 && s[i-1] >= '0' && s[i-1] <= '9' {
-		i--
-	}
-	if i < len(s) {
-		if u, err := strconv.ParseUint(s[i:], 10, 64); err == nil && u > 0 {
-			return u
-		}
-	}
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(s))
-	v := h.Sum64()
+	v := h.Sum64() & ((1 << 63) - 1)
 	if v == 0 {
 		return 1
 	}

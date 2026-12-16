@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"treedb.dev/objstore"
 	"treedb.dev/replication"
 
 	"github.com/tree-db/treedb-cluster/controlplane"
@@ -109,14 +110,26 @@ func (n *Node) nextPartitionDir(partID string) (string, error) {
 	if err := ValidatePartitionID(partID); err != nil {
 		return "", err
 	}
-	seq := n.mountSeq.Add(1)
 	root := filepath.Join(n.cfg.DataDir, "partitions")
-	dir := filepath.Clean(filepath.Join(root, partID, fmt.Sprintf("m%d", seq)))
-	rel, err := filepath.Rel(root, dir)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", fmt.Errorf("%w: partition dir %q escapes root", virtuallog.ErrInvalidConfig, dir)
+	partBaseDir := filepath.Clean(filepath.Join(root, partID))
+	relBase, err := filepath.Rel(root, partBaseDir)
+	if err != nil || relBase == "." || relBase == ".." || strings.HasPrefix(relBase, ".."+string(filepath.Separator)) || filepath.IsAbs(relBase) {
+		return "", fmt.Errorf("%w: partition base dir %q escapes root", virtuallog.ErrInvalidConfig, partBaseDir)
 	}
-	return dir, nil
+	if err := os.MkdirAll(partBaseDir, 0o755); err != nil {
+		return "", fmt.Errorf("create partition dir %q: %w", partBaseDir, err)
+	}
+	dir, err := os.MkdirTemp(partBaseDir, "mount-*")
+	if err != nil {
+		return "", fmt.Errorf("create unique mount dir under %q: %w", partBaseDir, err)
+	}
+	cleanDir := filepath.Clean(dir)
+	rel, err := filepath.Rel(root, cleanDir)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		_ = os.RemoveAll(cleanDir)
+		return "", fmt.Errorf("%w: partition dir %q escapes root", virtuallog.ErrInvalidConfig, cleanDir)
+	}
+	return cleanDir, nil
 }
 
 func (n *Node) reclaimPartitionDir(dir string) {
@@ -296,6 +309,7 @@ func (n *Node) AdminMount(ctx context.Context, req AdminMountRequest) (AdminPart
 
 	loglet, err := n.openTierLoglet(ctx, req.PartitionID, req.Tier, req.Epoch, role == virtuallog.RoleFollower, req.SafekeeperAddrs, prefix)
 	if err != nil {
+		n.reclaimPartitionDir(dbDir)
 		return AdminPartitionStatus{}, err
 	}
 
@@ -337,6 +351,7 @@ func (n *Node) AdminMount(ctx context.Context, req AdminMountRequest) (AdminPart
 		safekeeperNodeIDs: append([]string(nil), req.SafekeeperNodeIDs...),
 		lastReportTime:    time.Now(),
 	}
+	status := n.statusForManaged(mp)
 
 	n.partsMu.Lock()
 	delete(n.mounting, req.PartitionID)
@@ -350,7 +365,7 @@ func (n *Node) AdminMount(ctx context.Context, req AdminMountRequest) (AdminPart
 	mounted = true
 	n.partsMu.Unlock()
 
-	return n.statusForManaged(mp), nil
+	return status, nil
 }
 
 func (n *Node) handleV1AdminPromoteReplica(w http.ResponseWriter, r *http.Request) {
@@ -479,6 +494,16 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 	}
 
 	// Cold-mount failover (partition was NOT mounted as a warm standby on this node).
+	// Fail closed BEFORE sealing any predecessor epoch when no object-store
+	// backend is configured, because an unmounted cold-mount cannot export or
+	// restore predecessor state without a shared snapshot backend.
+	if req.PrevEpoch > 0 && req.PrevEpoch < req.NextEpoch && n.objBackend == nil {
+		return AdminPartitionStatus{}, fmt.Errorf(
+			"%w: unmounted failover for partition %q (epoch %d -> %d) requires an object-store backend",
+			virtuallog.ErrInvalidConfig, req.PartitionID, req.PrevEpoch, req.NextEpoch,
+		)
+	}
+
 	n.partsMu.Lock()
 	if n.closed {
 		n.partsMu.Unlock()
@@ -501,80 +526,114 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 	}()
 
 	prefix := n.partitionPrefix(req.PartitionID, req.Prefix)
-	if req.PrevEpoch > 0 && req.PrevEpoch < req.NextEpoch {
-		prevAddrs := req.PrevSafekeeperAddrs
-		if len(prevAddrs) == 0 {
-			prevAddrs = req.SafekeeperAddrs
+	var nextLoglet virtuallog.Loglet
+
+	if req.Tier == controlplane.TierCold {
+		if n.objBackend == nil {
+			return AdminPartitionStatus{}, fmt.Errorf("%w: cold tier requires object-store backend on node %q", virtuallog.ErrInvalidConfig, n.cfg.ControlPlaneNodeID)
 		}
-		oldLoglet, err := n.openTierLoglet(ctx, req.PartitionID, req.Tier, req.PrevEpoch, false, prevAddrs, prefix)
+
+		// Check before fencing whether a predecessor Cold epoch manifest exists.
+		hasPrevManifest := false
+		if req.PrevEpoch > 0 && req.PrevEpoch < req.NextEpoch {
+			if _, statErr := n.objBackend.Stat(ctx, s3cas.EpochManifestKey(prefix)); statErr == nil {
+				hasPrevManifest = true
+			} else if !errors.Is(statErr, objstore.ErrNotFound) {
+				return AdminPartitionStatus{}, fmt.Errorf("stat predecessor cold epoch manifest: %w", statErr)
+			} else if _, sStatErr := n.objBackend.Stat(ctx, s3cas.SealedEpochManifestKey(prefix, req.PrevEpoch)); sStatErr == nil {
+				hasPrevManifest = true
+			} else if !errors.Is(sStatErr, objstore.ErrNotFound) {
+				return AdminPartitionStatus{}, fmt.Errorf("stat sealed predecessor cold epoch %d manifest: %w", req.PrevEpoch, sStatErr)
+			}
+		}
+
+		// Opening NextEpoch via s3cas.Open atomically CAS-fences an unsealed
+		// predecessor epoch owned by a crashed primary (different OwnerID) and
+		// archives it into sealed_epoch_<PrevEpoch>.json + PrevSealed.
+		var err error
+		nextLoglet, err = s3cas.Open(ctx, s3cas.Config{
+			PartitionID: req.PartitionID,
+			Epoch:       req.NextEpoch,
+			OwnerID:     n.cfg.OwnerID,
+			Prefix:      prefix,
+			Backend:     n.objBackend,
+		})
 		if err != nil {
-			return AdminPartitionStatus{}, fmt.Errorf("open predecessor epoch %d loglet: %w", req.PrevEpoch, err)
+			return AdminPartitionStatus{}, fmt.Errorf("open successor cold epoch %d loglet: %w", req.NextEpoch, err)
 		}
-		sealedIdx, sealErr := oldLoglet.Seal(ctx)
-		if sealErr != nil && !errors.Is(sealErr, virtuallog.ErrEpochSealed) {
-			fenced := isLogletSealedOrFencedCheck(ctx, oldLoglet)
+
+		// From this point on, PrevEpoch is irreversibly fenced by NextEpoch.
+		if req.PrevEpoch > 0 && req.PrevEpoch < req.NextEpoch && hasPrevManifest {
+			archivedLoglet, aerr := openArchivedS3CASLoglet(ctx, n.objBackend, prefix, req.PartitionID, req.PrevEpoch)
+			if aerr != nil {
+				_ = nextLoglet.Close()
+				return AdminPartitionStatus{}, controlplane.WrapIrreversible(fmt.Errorf("open archived predecessor cold epoch %d: %w", req.PrevEpoch, aerr))
+			}
+			sealedWM, wmErr := archivedLoglet.Watermark(ctx)
+			if wmErr != nil {
+				_ = archivedLoglet.Close()
+				_ = nextLoglet.Close()
+				return AdminPartitionStatus{}, controlplane.WrapIrreversible(fmt.Errorf("read archived cold epoch %d watermark: %w", req.PrevEpoch, wmErr))
+			}
+			if sealedWM.Index > 0 {
+				if recErr := n.exportSealedRecoverySnapshot(ctx, req.PartitionID, prefix, archivedLoglet, sealedWM); recErr != nil {
+					_ = archivedLoglet.Close()
+					_ = nextLoglet.Close()
+					return AdminPartitionStatus{}, controlplane.WrapIrreversible(recErr)
+				}
+			}
+			_ = archivedLoglet.Close()
+		}
+	} else {
+		if req.PrevEpoch > 0 && req.PrevEpoch < req.NextEpoch {
+			prevAddrs := req.PrevSafekeeperAddrs
+			if len(prevAddrs) == 0 {
+				prevAddrs = req.SafekeeperAddrs
+			}
+			oldLoglet, err := n.openTierLoglet(ctx, req.PartitionID, req.Tier, req.PrevEpoch, false, prevAddrs, prefix)
+			if err != nil {
+				return AdminPartitionStatus{}, fmt.Errorf("open predecessor epoch %d loglet: %w", req.PrevEpoch, err)
+			}
+			sealedIdx, sealErr := oldLoglet.Seal(ctx)
+			if sealErr != nil && !errors.Is(sealErr, virtuallog.ErrEpochSealed) {
+				fenced := isLogletSealedOrFencedCheck(ctx, oldLoglet)
+				_ = oldLoglet.Close()
+				wrapped := fmt.Errorf("seal predecessor epoch %d before cold-mount failover: %w", req.PrevEpoch, sealErr)
+				if fenced {
+					return AdminPartitionStatus{}, controlplane.WrapIrreversible(wrapped)
+				}
+				return AdminPartitionStatus{}, wrapped
+			}
+			sealedWM, wmErr := oldLoglet.Watermark(ctx)
+			if wmErr != nil {
+				_ = oldLoglet.Close()
+				return AdminPartitionStatus{}, controlplane.WrapIrreversible(fmt.Errorf("read sealed watermark epoch %d: %w", req.PrevEpoch, wmErr))
+			}
+			if sealedWM.Epoch == 0 {
+				sealedWM.Epoch = req.PrevEpoch
+			}
+			if sealedIdx > sealedWM.Index {
+				sealedWM.Index = sealedIdx
+			}
+			if sealedWM.Index > 0 {
+				if recErr := n.exportSealedRecoverySnapshot(ctx, req.PartitionID, prefix, oldLoglet, sealedWM); recErr != nil {
+					_ = oldLoglet.Close()
+					return AdminPartitionStatus{}, controlplane.WrapIrreversible(recErr)
+				}
+			}
 			_ = oldLoglet.Close()
-			wrapped := fmt.Errorf("seal predecessor epoch %d before cold-mount failover: %w", req.PrevEpoch, sealErr)
-			if fenced {
-				return AdminPartitionStatus{}, controlplane.WrapIrreversible(wrapped)
-			}
-			return AdminPartitionStatus{}, wrapped
 		}
-		sealedWM, wmErr := oldLoglet.Watermark(ctx)
-		if wmErr != nil {
-			_ = oldLoglet.Close()
-			return AdminPartitionStatus{}, controlplane.WrapIrreversible(fmt.Errorf("read sealed watermark epoch %d: %w", req.PrevEpoch, wmErr))
+
+		var err error
+		nextLoglet, err = n.openTierLoglet(ctx, req.PartitionID, req.Tier, req.NextEpoch, false, req.SafekeeperAddrs, prefix)
+		if err != nil {
+			return AdminPartitionStatus{}, controlplane.WrapIrreversible(err)
 		}
-		if sealedWM.Epoch == 0 {
-			sealedWM.Epoch = req.PrevEpoch
-		}
-		if sealedIdx > sealedWM.Index {
-			sealedWM.Index = sealedIdx
-		}
-		if sealedWM.Index > 0 && n.objBackend != nil {
-			recDir, derr := n.nextPartitionDir(req.PartitionID)
-			if derr != nil {
-				_ = oldLoglet.Close()
-				return AdminPartitionStatus{}, controlplane.WrapIrreversible(derr)
-			}
-			recHost, rerr := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
-				PartitionID:      req.PartitionID,
-				OwnerID:          n.cfg.OwnerID,
-				DBDir:            recDir,
-				Backend:          n.objBackend,
-				Prefix:           prefix,
-				Loglet:           oldLoglet,
-				ApplyFuncFactory: makeKVApplyFunc,
-			})
-			if rerr != nil {
-				_ = oldLoglet.Close()
-				n.reclaimPartitionDir(recDir)
-				return AdminPartitionStatus{}, controlplane.WrapIrreversible(fmt.Errorf("open cold recovery host epoch %d: %w", req.PrevEpoch, rerr))
-			}
-			recWM, werr := recHost.Watermark()
-			if werr == nil && (recWM.Epoch < sealedWM.Epoch || (recWM.Epoch == sealedWM.Epoch && recWM.Index < sealedWM.Index)) {
-				werr = fmt.Errorf("incomplete predecessor recovery: applied %+v < sealed %+v", recWM, sealedWM)
-			}
-			if werr == nil {
-				_, _, werr = recHost.CheckpointCut(ctx)
-			}
-			_ = recHost.CloseLocalOnly()
-			n.reclaimPartitionDir(recDir)
-			if werr != nil {
-				_ = oldLoglet.Close()
-				return AdminPartitionStatus{}, controlplane.WrapIrreversible(werr)
-			}
-		}
-		_ = oldLoglet.Close()
 	}
 
 	dbDir, err := n.nextPartitionDir(req.PartitionID)
 	if err != nil {
-		return AdminPartitionStatus{}, controlplane.WrapIrreversible(err)
-	}
-	nextLoglet, err := n.openTierLoglet(ctx, req.PartitionID, req.Tier, req.NextEpoch, false, req.SafekeeperAddrs, prefix)
-	if err != nil {
-		n.reclaimPartitionDir(dbDir)
+		_ = nextLoglet.Close()
 		return AdminPartitionStatus{}, controlplane.WrapIrreversible(err)
 	}
 	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
@@ -605,6 +664,7 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 		safekeeperNodeIDs: append([]string(nil), req.SafekeeperNodeIDs...),
 		lastReportTime:    time.Now(),
 	}
+	status := n.statusForManaged(mp)
 
 	n.partsMu.Lock()
 	delete(n.mounting, req.PartitionID)
@@ -618,7 +678,43 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 	mounted = true
 	n.partsMu.Unlock()
 
-	return n.statusForManaged(mp), nil
+	return status, nil
+}
+
+func (n *Node) exportSealedRecoverySnapshot(
+	ctx context.Context,
+	partID string,
+	prefix string,
+	sealedLoglet virtuallog.Loglet,
+	sealedWM replication.Watermark,
+) error {
+	recDir, err := n.nextPartitionDir(partID)
+	if err != nil {
+		return err
+	}
+	recHost, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:      partID,
+		OwnerID:          n.cfg.OwnerID,
+		DBDir:            recDir,
+		Backend:          n.objBackend,
+		Prefix:           prefix,
+		Loglet:           sealedLoglet,
+		ApplyFuncFactory: makeKVApplyFunc,
+	})
+	if err != nil {
+		n.reclaimPartitionDir(recDir)
+		return fmt.Errorf("open cold recovery host epoch %d: %w", sealedWM.Epoch, err)
+	}
+	recWM, werr := recHost.Watermark()
+	if werr == nil && (recWM.Epoch < sealedWM.Epoch || (recWM.Epoch == sealedWM.Epoch && recWM.Index < sealedWM.Index)) {
+		werr = fmt.Errorf("incomplete predecessor recovery: applied %+v < sealed %+v", recWM, sealedWM)
+	}
+	if werr == nil {
+		_, _, werr = recHost.CheckpointCut(ctx)
+	}
+	_ = recHost.CloseLocalOnly()
+	n.reclaimPartitionDir(recDir)
+	return werr
 }
 
 func exportNodePostPromoteCut(ctx context.Context, primary *virtuallog.PartitionHost) error {

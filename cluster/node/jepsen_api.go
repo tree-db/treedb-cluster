@@ -787,13 +787,13 @@ func (n *Node) handleJepsenTxnAppend(w http.ResponseWriter, r *http.Request) {
 		writeJepsenOpError(w, err, true)
 		return
 	}
-	if len(res.Response) == 0 {
-		writeJepsenError(w, http.StatusGatewayTimeout, "ambiguous_write", "missing txn append apply response", true)
+	outOps, rejectMsg, err := decodeTxnApplyResponse(res.Response)
+	if err != nil {
+		writeJepsenError(w, http.StatusGatewayTimeout, "ambiguous_write", fmt.Sprintf("decode txn append apply response: %v", err), true)
 		return
 	}
-	var outOps []JepsenTxnAppendOpResponse
-	if err := json.Unmarshal(res.Response, &outOps); err != nil {
-		writeJepsenError(w, http.StatusGatewayTimeout, "ambiguous_write", fmt.Sprintf("decode txn append apply response: %v", err), true)
+	if rejectMsg != "" {
+		writeJepsenError(w, http.StatusConflict, "txn_rejected", rejectMsg, false)
 		return
 	}
 	mp.recordWrite()

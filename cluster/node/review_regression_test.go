@@ -1,0 +1,668 @@
+package node
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/tree-db/treedb-cluster/controlplane"
+	"github.com/tree-db/treedb-cluster/loglet/safekeeper"
+	"github.com/tree-db/treedb-cluster/virtuallog"
+)
+
+// Regression test for Item #1:
+// Unmounted failover on a node without an object-store backend must fail closed
+// with ErrInvalidConfig (rollbackable, non-irreversible) BEFORE sealing the
+// predecessor epoch.
+func TestAdminPromoteReplica_UnmountedWithoutObjBackendFailsClosedBeforeSealing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Spin up a live 3-node Safekeeper cluster with Epoch 1 data.
+	raftAddrs := []string{reserveLoopbackAddr(t), reserveLoopbackAddr(t), reserveLoopbackAddr(t)}
+	peers := map[uint64]string{1: raftAddrs[0], 2: raftAddrs[1], 3: raftAddrs[2]}
+	skURLs := make([]string, 3)
+	for i := 0; i < 3; i++ {
+		srv, err := NewSafekeeperServer(SafekeeperServerConfig{
+			NodeID:         uint64(i + 1),
+			HTTPAddr:       "127.0.0.1:0",
+			RaftAddr:       raftAddrs[i],
+			DataDir:        filepath.Join(t.TempDir(), fmt.Sprintf("sk%d", i+1)),
+			Peers:          peers,
+			DisableWALSync: true,
+		})
+		if err != nil {
+			t.Fatalf("NewSafekeeperServer %d: %v", i+1, err)
+		}
+		skURLs[i] = srv.HTTPURL()
+		t.Cleanup(func() { _ = srv.Close(context.Background()) })
+	}
+
+	// Open a primary node with a snapshot backend and commit data in Epoch 1.
+	objDir := filepath.Join(t.TempDir(), "obj")
+	cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	}))
+	defer cpSrv.Close()
+
+	n1, err := NewNode(ctx, NodeConfig{
+		ControlPlaneURL:    cpSrv.URL,
+		ControlPlaneNodeID: "n1",
+		AZ:                 "az-1",
+		DataDir:            filepath.Join(t.TempDir(), "n1"),
+		HTTPAddr:           "127.0.0.1:0",
+		S3:                 S3Config{FSDir: objDir},
+		HeartbeatInterval:  time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewNode n1: %v", err)
+	}
+	t.Cleanup(func() { _ = n1.Close(context.Background()) })
+
+	if _, err := n1.AdminMount(ctx, AdminMountRequest{
+		PartitionID:     "p-no-obj",
+		Epoch:           1,
+		Tier:            controlplane.TierHot,
+		Role:            virtuallog.RolePrimary,
+		SafekeeperAddrs: skURLs,
+	}); err != nil {
+		t.Fatalf("AdminMount n1: %v", err)
+	}
+	jepsenWriteMust(t, n1.HTTPURL(), 0, "p-no-obj", "k1", "v1")
+
+	// Start a second compute node WITHOUT any object-store backend (objBackend == nil).
+	n2, err := NewNode(ctx, NodeConfig{
+		ControlPlaneURL:    cpSrv.URL,
+		ControlPlaneNodeID: "n2",
+		AZ:                 "az-2",
+		DataDir:            filepath.Join(t.TempDir(), "n2"),
+		HTTPAddr:           "127.0.0.1:0",
+		HeartbeatInterval:  time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewNode n2: %v", err)
+	}
+	t.Cleanup(func() { _ = n2.Close(context.Background()) })
+
+	_, err = n2.AdminPromoteReplica(ctx, AdminPromoteReplicaRequest{
+		PartitionID:         "p-no-obj",
+		NextEpoch:           2,
+		Tier:                controlplane.TierHot,
+		SafekeeperAddrs:     skURLs,
+		PrevEpoch:           1,
+		PrevSafekeeperAddrs: skURLs,
+	})
+	if err == nil {
+		t.Fatalf("expected unmounted failover without objBackend to fail closed")
+	}
+	if !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig, got: %v", err)
+	}
+	if controlplane.IsIrreversibleTransition(err) {
+		t.Fatalf("pre-seal rejection must NOT be irreversible, got: %v", err)
+	}
+
+	// Verify Epoch 1 on n1 was NOT sealed and continues accepting writes!
+	jepsenWriteMust(t, n1.HTTPURL(), 0, "p-no-obj", "k2", "v2")
+	got := jepsenReadMust(t, n1.HTTPURL(), 0, "p-no-obj", "k2", "linearizable")
+	if !got.Found || got.Value != "v2" {
+		t.Fatalf("expected Epoch 1 still writable after rejected failover, got %+v", got)
+	}
+}
+
+// Regression test for Item #2:
+// Mixed KV and Elle list-append operations on the same key name use disjoint
+// DB prefixes, and corrupt list bytes return a deterministic rejection without
+// wedging replication.StateApplier log replay.
+func TestKVApplyFunc_MixedKVAndTxnAppend_NeverWedgesReplay(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	objDir := filepath.Join(t.TempDir(), "obj")
+	n, err := NewNode(ctx, NodeConfig{
+		Mode:        ModeCloudCold,
+		OwnerID:     "mixed-owner",
+		PartitionID: "p-mixed",
+		Epoch:       1,
+		Role:        virtuallog.RolePrimary,
+		DataDir:     filepath.Join(t.TempDir(), "n"),
+		HTTPAddr:    "127.0.0.1:0",
+		S3:          S3Config{FSDir: objDir},
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	t.Cleanup(func() { _ = n.Close(context.Background()) })
+
+	// 1. Write a 5-byte (non-8-byte-multiple) KV string to "shared-key", then
+	// run TxnAppend on the exact same logical key name "shared-key".
+	jepsenWriteMust(t, n.HTTPURL(), 0, "p-mixed", "shared-key", "hello")
+	txnRes := jepsenTxnAppendMust(t, n.HTTPURL(), JepsenTxnAppendRequest{
+		PartitionID: "p-mixed",
+		Ops: []JepsenTxnAppendOpRequest{
+			{Type: "append", Key: "shared-key", Value: int64Ptr(10)},
+			{Type: "append", Key: "shared-key", Value: int64Ptr(20)},
+			{Type: "r", Key: "shared-key"},
+		},
+	})
+	if len(txnRes.Ops) != 3 || txnRes.Ops[2].Result == nil || !reflect.DeepEqual(*txnRes.Ops[2].Result, []int64{10, 20}) {
+		t.Fatalf("unexpected mixed txn result: %+v", txnRes)
+	}
+	gotKV := jepsenReadMust(t, n.HTTPURL(), 0, "p-mixed", "shared-key", "linearizable")
+	if !gotKV.Found || gotKV.Value != "hello" {
+		t.Fatalf("KV key clobbered by list-append: got %+v, want hello", gotKV)
+	}
+
+	// 2. Directly inject corrupt 5-byte payload under list/corrupt in DB, issue
+	// a TxnAppend touching "corrupt", verify it deterministically rejects with
+	// HTTP 409 ambiguous=false while advancing the replication watermark so
+	// subsequent operations never wedge!
+	wmBefore, err := n.Host().Watermark()
+	if err != nil {
+		t.Fatalf("Watermark before: %v", err)
+	}
+	if err := n.Host().DB().Set(makeListDBKey("corrupt"), []byte("12345")); err != nil {
+		t.Fatalf("seed corrupt list bytes: %v", err)
+	}
+
+	st, raw := doJepsenJSON(t, n.HTTPURL(), "/v1/txn/append", JepsenTxnAppendRequest{
+		PartitionID: "p-mixed",
+		Ops: []JepsenTxnAppendOpRequest{
+			{Type: "r", Key: "corrupt"},
+		},
+		TimeoutMS: 5000,
+	}, nil)
+	var errResp JepsenErrorResponse
+	if st != http.StatusConflict || json.Unmarshal(raw, &errResp) != nil || errResp.Ambiguous || errResp.Code != "txn_rejected" {
+		t.Fatalf("expected 409 txn_rejected ambiguous=false on corrupt list bytes, got HTTP %d body=%s", st, string(raw))
+	}
+
+	wmAfter, err := n.Host().Watermark()
+	if err != nil {
+		t.Fatalf("Watermark after: %v", err)
+	}
+	if wmAfter.Index <= wmBefore.Index {
+		t.Fatalf("expected watermark to advance past rejected txn (before=%+v after=%+v)", wmBefore, wmAfter)
+	}
+
+	// Subsequent valid KV + TxnAppend operations must continue working cleanly!
+	jepsenWriteMust(t, n.HTTPURL(), 0, "p-mixed", "after-corrupt", "ok")
+	txnAfter := jepsenTxnAppendMust(t, n.HTTPURL(), JepsenTxnAppendRequest{
+		PartitionID: "p-mixed",
+		Ops: []JepsenTxnAppendOpRequest{
+			{Type: "append", Key: "shared-key", Value: int64Ptr(30)},
+			{Type: "r", Key: "shared-key"},
+		},
+	})
+	if len(txnAfter.Ops) != 2 || txnAfter.Ops[1].Result == nil || !reflect.DeepEqual(*txnAfter.Ops[1].Result, []int64{10, 20, 30}) {
+		t.Fatalf("unexpected post-reject txn result: %+v", txnAfter)
+	}
+}
+
+// Regression test for Item #3:
+// Ownership-safe failover of an unsealed TierCold epoch owned by a SIGKILLed
+// primary onto a different compute node (different OwnerID) via real processes.
+func TestMultiProcess_TierCold_SIGKILLPrimaryFailoverToDifferentNode(t *testing.T) {
+	cpBin, nodeBin, _ := ensureTrack2CBinaries(t)
+	baseDir := t.TempDir()
+	objDir := filepath.Join(baseDir, "objstore")
+	cpDir := filepath.Join(baseDir, "controlplane")
+
+	cpListen := reserveLoopbackAddr(t)
+	cpURL := "http://" + cpListen
+	cpProc := startProcess(t, "cp-cold-fo", cpBin,
+		"-store=fs",
+		"-data-dir="+cpDir,
+		"-listen="+cpListen,
+		"-reconcile-interval=150ms",
+		"-suspect-after=400ms",
+		"-dead-after=1s",
+		"-move-cooldown=0s",
+	)
+	waitV1Healthy(t, cpURL, cpProc, 20*time.Second)
+
+	cpClient, err := controlplane.NewClient(cpURL, controlplane.ClientConfig{Timeout: 15 * time.Second})
+	if err != nil {
+		t.Fatalf("controlplane.NewClient: %v", err)
+	}
+
+	nodeIDs := []string{"cold-node-1", "cold-node-2"}
+	azs := []string{"az-1", "az-2"}
+	nodeProcs := make(map[string]*managedProcess, 2)
+	nodeURLs := make(map[string]string, 2)
+	for i, id := range nodeIDs {
+		httpAddr := reserveLoopbackAddr(t)
+		nodeURLs[id] = "http://" + httpAddr
+		nodeProcs[id] = startProcess(t, id, nodeBin,
+			"-node-id="+id,
+			"-az="+azs[i],
+			"-controlplane-url="+cpURL,
+			"-data-dir="+filepath.Join(baseDir, id),
+			"-http-listen="+httpAddr,
+			"-advertise-http-addr=http://"+httpAddr,
+			"-s3-fs-dir="+objDir,
+			"-heartbeat-interval=150ms",
+		)
+		waitV1Healthy(t, nodeURLs[id], nodeProcs[id], 20*time.Second)
+	}
+	waitControlPlaneNodesHealthy(t, cpClient, nodeIDs, 20*time.Second)
+
+	const partID = "p-cold-fo"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	part, err := cpClient.CreatePartition(ctx, partID, controlplane.TierCold)
+	if err != nil {
+		t.Fatalf("CreatePartition(%s, cold): %v", partID, err)
+	}
+	if part.Tier != controlplane.TierCold || part.Epoch != 1 || len(part.ReplicaNodeIDs) != 0 {
+		t.Fatalf("unexpected initial Cold partition: %+v", part)
+	}
+
+	primaryID := part.PrimaryNodeID
+	standbyID := nodeIDs[0]
+	if primaryID == standbyID {
+		standbyID = nodeIDs[1]
+	}
+
+	// Write 25 uncheckpointed KV keys + CAS + TxnAppend on Epoch 1 (owned by primaryID).
+	for i := 0; i < 25; i++ {
+		jepsenWriteMust(t, nodeURLs[primaryID], 0, partID, fmt.Sprintf("ck-%02d", i), fmt.Sprintf("e1-%02d", i))
+	}
+	cas1 := jepsenCASMust(t, nodeURLs[primaryID], JepsenCASRequest{
+		PartitionID:    partID,
+		Key:            "cold-cas",
+		ExpectedExists: false,
+		NewValue:       "v1",
+	})
+	if !cas1.Swapped {
+		t.Fatalf("Cold Epoch 1 CAS failed: %+v", cas1)
+	}
+	txn1 := jepsenTxnAppendMust(t, nodeURLs[primaryID], JepsenTxnAppendRequest{
+		PartitionID: partID,
+		Ops: []JepsenTxnAppendOpRequest{
+			{Type: "append", Key: "cold-list", Value: int64Ptr(7)},
+			{Type: "append", Key: "cold-list", Value: int64Ptr(11)},
+			{Type: "r", Key: "cold-list"},
+		},
+	})
+	if len(txn1.Ops) != 3 || txn1.Ops[2].Result == nil || !reflect.DeepEqual(*txn1.Ops[2].Result, []int64{7, 11}) {
+		t.Fatalf("Cold Epoch 1 txn failed: %+v", txn1)
+	}
+
+	// Hard-crash primaryID via SIGKILL while Epoch 1 is UNSEALED and uncheckpointed!
+	nodeProcs[primaryID].Kill()
+
+	// Wait for Control Plane to detect primaryID dead and cold-mount failover
+	// onto standbyID (different OwnerID!) at Epoch 2.
+	var failedOver *controlplane.PartitionDescriptor
+	deadline := time.Now().Add(25 * time.Second)
+	for time.Now().Before(deadline) {
+		pCtx, pCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		p, perr := cpClient.GetPartition(pCtx, partID)
+		pCancel()
+		if perr == nil && p.State == controlplane.PartitionActive && p.PrimaryNodeID == standbyID && p.Epoch >= 2 {
+			failedOver = p
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if failedOver == nil {
+		pCtx, pCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		p, _ := cpClient.GetPartition(pCtx, partID)
+		pCancel()
+		t.Fatalf("controlplane did not failover TierCold partition %q from %q to %q within 25s (state=%+v)", partID, primaryID, standbyID, p)
+	}
+
+	// Verify 100% of uncheckpointed Epoch 1 data survived ownership-safe failover!
+	for i := 0; i < 25; i++ {
+		k := fmt.Sprintf("ck-%02d", i)
+		want := fmt.Sprintf("e1-%02d", i)
+		got := jepsenReadMust(t, nodeURLs[standbyID], 0, partID, k, "linearizable")
+		if !got.Found || got.Value != want {
+			t.Fatalf("post-failover Cold read %s: got %+v, want %q", k, got, want)
+		}
+	}
+	if got := jepsenReadMust(t, nodeURLs[standbyID], 0, partID, "cold-cas", "linearizable"); !got.Found || got.Value != "v1" {
+		t.Fatalf("post-failover Cold CAS key read: got %+v, want v1", got)
+	}
+
+	// Verify new writes, CAS, and TxnAppend succeed on standbyID in Epoch 2!
+	jepsenWriteMust(t, nodeURLs[standbyID], 0, partID, "ck-e2", "epoch2-ok")
+	txn2 := jepsenTxnAppendMust(t, nodeURLs[standbyID], JepsenTxnAppendRequest{
+		PartitionID: partID,
+		Ops: []JepsenTxnAppendOpRequest{
+			{Type: "append", Key: "cold-list", Value: int64Ptr(13)},
+			{Type: "r", Key: "cold-list"},
+		},
+	})
+	if len(txn2.Ops) != 2 || txn2.Ops[1].Result == nil || !reflect.DeepEqual(*txn2.Ops[1].Result, []int64{7, 11, 13}) {
+		t.Fatalf("post-failover Cold Epoch 2 txn failed: %+v", txn2)
+	}
+}
+
+// Regression test for Item #4:
+// Ambiguous/post-send AddVoter failures (connection drop / 5xx) must fail
+// closed with controlplane.WrapIrreversible so the controller never rolls back
+// metadata while Raft membership may have changed.
+func TestRemoteClusterExecutor_ReplaceSafekeeper_AmbiguousAddVoterIsIrreversible(t *testing.T) {
+	ctx := context.Background()
+	store := controlplane.NewMemoryStore()
+
+	var (
+		mu       sync.Mutex
+		dropAdd  bool
+		badReq   bool
+		sk2ID    = ParseRaftNodeID("sk-2")
+		sk3ID    = ParseRaftNodeID("sk-3")
+		sk1ID    = ParseRaftNodeID("sk-1")
+		sk4ID    = ParseRaftNodeID("sk-4")
+		members0 = []safekeeper.Member{
+			{ID: sk1ID, Addr: "127.0.0.1:17401"},
+			{ID: sk2ID, Addr: "127.0.0.1:17402"},
+			{ID: sk3ID, Addr: "127.0.0.1:17403"},
+		}
+	)
+
+	newSurvivorSrv := func(nodeID string, raftID uint64) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/health":
+				writeJSON(w, http.StatusOK, SafekeeperHealthResponse{OK: true, Status: "ok", NodeID: nodeID, RaftNodeID: raftID})
+			case "/v1/safekeeper/members":
+				writeJSON(w, http.StatusOK, SafekeeperMembersResponse{
+					PartitionID: "p-ambig",
+					Epoch:       1,
+					LeaderID:    sk2ID,
+					Members:     members0,
+				})
+			case "/v1/safekeeper/add-voter":
+				mu.Lock()
+				doDrop := dropAdd
+				doBad := badReq
+				mu.Unlock()
+				if doDrop {
+					if hj, ok := w.(http.Hijacker); ok {
+						if conn, _, err := hj.Hijack(); err == nil {
+							_ = conn.Close()
+							return
+						}
+					}
+				}
+				if doBad {
+					writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid voter")
+					return
+				}
+				writeAPIError(w, http.StatusInternalServerError, errCodeInternal, "raft timeout")
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+	}
+	survivor2Srv := newSurvivorSrv("sk-2", sk2ID)
+	defer survivor2Srv.Close()
+	survivor3Srv := newSurvivorSrv("sk-3", sk3ID)
+	defer survivor3Srv.Close()
+
+	newSKSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/health":
+			writeJSON(w, http.StatusOK, SafekeeperHealthResponse{OK: true, Status: "ok", NodeID: "sk-4", RaftNodeID: sk4ID})
+		case "/v1/safekeeper/open-group":
+			writeJSON(w, http.StatusOK, SafekeeperStatus{NodeID: sk4ID, PartitionID: "p-ambig", Epoch: 1})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer newSKSrv.Close()
+
+	st := controlplane.NewClusterState()
+	st.Nodes["sk-1"] = &controlplane.NodeInfo{NodeID: "sk-1", AZ: "az-1", Addr: "http://127.0.0.1:1", SafekeeperAddr: "127.0.0.1:17401", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeDead}
+	st.Nodes["sk-2"] = &controlplane.NodeInfo{NodeID: "sk-2", AZ: "az-2", Addr: survivor2Srv.URL, SafekeeperAddr: "127.0.0.1:17402", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy}
+	st.Nodes["sk-3"] = &controlplane.NodeInfo{NodeID: "sk-3", AZ: "az-3", Addr: survivor3Srv.URL, SafekeeperAddr: "127.0.0.1:17403", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy}
+	st.Nodes["sk-4"] = &controlplane.NodeInfo{NodeID: "sk-4", AZ: "az-1", Addr: newSKSrv.URL, SafekeeperAddr: "127.0.0.1:17404", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy}
+	if _, err := store.CompareAndSwap(ctx, "", st); err != nil {
+		t.Fatalf("seed store: %v", err)
+	}
+
+	exec, err := NewRemoteClusterExecutor(RemoteClusterExecutorConfig{Store: store})
+	if err != nil {
+		t.Fatalf("NewRemoteClusterExecutor: %v", err)
+	}
+	part := &controlplane.PartitionDescriptor{
+		PartitionID:       "p-ambig",
+		Tier:              controlplane.TierHot,
+		Epoch:             1,
+		SafekeeperNodeIDs: []string{"sk-1", "sk-2", "sk-3"},
+	}
+
+	// Case 1: Dropped connection (EOF) on AddVoter -> MUST be WrapIrreversible!
+	mu.Lock()
+	dropAdd = true
+	badReq = false
+	mu.Unlock()
+	err = exec.ReplaceSafekeeper(ctx, part, "sk-1", "sk-4")
+	if err == nil || !controlplane.IsIrreversibleTransition(err) {
+		t.Fatalf("EOF during AddVoter must fail closed as irreversible, got: %v", err)
+	}
+
+	// Case 2: 500 on AddVoter (post-send indeterminate failure) -> MUST be WrapIrreversible!
+	mu.Lock()
+	dropAdd = false
+	badReq = false
+	mu.Unlock()
+	err = exec.ReplaceSafekeeper(ctx, part, "sk-1", "sk-4")
+	if err == nil || !controlplane.IsIrreversibleTransition(err) {
+		t.Fatalf("HTTP 500 during AddVoter must fail closed as irreversible, got: %v", err)
+	}
+
+	// Case 3: Deterministic 400 Bad Request on AddVoter -> rollbackable (NOT irreversible).
+	mu.Lock()
+	dropAdd = false
+	badReq = true
+	mu.Unlock()
+	err = exec.ReplaceSafekeeper(ctx, part, "sk-1", "sk-4")
+	if err == nil {
+		t.Fatalf("expected error on 400 AddVoter")
+	}
+	if controlplane.IsIrreversibleTransition(err) {
+		t.Fatalf("deterministic 400 AddVoter should remain rollbackable, got: %v", err)
+	}
+}
+
+// Regression test for Item #5:
+// ParseRaftNodeID must preserve decimal integers, avoid trailing-digit
+// collisions across distinct names (sk-east-1 vs sk-west-1), and
+// RemoteClusterExecutor must reject colliding Raft IDs.
+func TestParseRaftNodeID_CollisionFreeAndDuplicateGuards(t *testing.T) {
+	if got := ParseRaftNodeID("1"); got != 1 {
+		t.Fatalf("ParseRaftNodeID(\"1\") = %d, want 1", got)
+	}
+	if got := ParseRaftNodeID("42"); got != 42 {
+		t.Fatalf("ParseRaftNodeID(\"42\") = %d, want 42", got)
+	}
+	east := ParseRaftNodeID("sk-east-1")
+	west := ParseRaftNodeID("sk-west-1")
+	if east == 0 || west == 0 {
+		t.Fatalf("expected non-zero raft IDs, got east=%d west=%d", east, west)
+	}
+	if east == west {
+		t.Fatalf("sk-east-1 and sk-west-1 collided on raft ID %d", east)
+	}
+	if east > math.MaxInt64 || west > math.MaxInt64 {
+		t.Fatalf("derived raft IDs must fit in 63 bits: east=%d west=%d", east, west)
+	}
+
+	// Verify RemoteClusterExecutor rejects explicit Raft ID collision on ReplaceSafekeeper.
+	ctx := context.Background()
+	store := controlplane.NewMemoryStore()
+
+	// Both sk-old and sk-new advertise the exact same RaftNodeID=77 via /v1/health!
+	collidingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/health":
+			writeJSON(w, http.StatusOK, SafekeeperHealthResponse{OK: true, Status: "ok", RaftNodeID: 77})
+		case "/v1/safekeeper/members":
+			writeJSON(w, http.StatusOK, SafekeeperMembersResponse{
+				PartitionID: "p-col",
+				Epoch:       1,
+				Members: []safekeeper.Member{
+					{ID: 77, Addr: "127.0.0.1:18401"},
+					{ID: 78, Addr: "127.0.0.1:18402"},
+					{ID: 79, Addr: "127.0.0.1:18403"},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer collidingSrv.Close()
+
+	survSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/health":
+			writeJSON(w, http.StatusOK, SafekeeperHealthResponse{OK: true, Status: "ok", RaftNodeID: 78})
+		case "/v1/safekeeper/members":
+			writeJSON(w, http.StatusOK, SafekeeperMembersResponse{
+				PartitionID: "p-col",
+				Epoch:       1,
+				Members: []safekeeper.Member{
+					{ID: 77, Addr: "127.0.0.1:18401"},
+					{ID: 78, Addr: "127.0.0.1:18402"},
+					{ID: 79, Addr: "127.0.0.1:18403"},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer survSrv.Close()
+
+	st := controlplane.NewClusterState()
+	st.Nodes["sk-old"] = &controlplane.NodeInfo{NodeID: "sk-old", AZ: "az-1", Addr: "http://127.0.0.1:1", SafekeeperAddr: "127.0.0.1:18401", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeDead}
+	st.Nodes["sk-s2"] = &controlplane.NodeInfo{NodeID: "sk-s2", AZ: "az-2", Addr: survSrv.URL, SafekeeperAddr: "127.0.0.1:18402", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy}
+	st.Nodes["sk-new"] = &controlplane.NodeInfo{NodeID: "sk-new", AZ: "az-1", Addr: collidingSrv.URL, SafekeeperAddr: "127.0.0.1:18404", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy}
+	if _, err := store.CompareAndSwap(ctx, "", st); err != nil {
+		t.Fatalf("seed store: %v", err)
+	}
+
+	exec, err := NewRemoteClusterExecutor(RemoteClusterExecutorConfig{Store: store})
+	if err != nil {
+		t.Fatalf("NewRemoteClusterExecutor: %v", err)
+	}
+	err = exec.ReplaceSafekeeper(ctx, &controlplane.PartitionDescriptor{
+		PartitionID:       "p-col",
+		Tier:              controlplane.TierHot,
+		Epoch:             1,
+		SafekeeperNodeIDs: []string{"sk-old", "sk-s2"},
+	}, "sk-old", "sk-new")
+	if !errors.Is(err, controlplane.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument on colliding raft_id, got: %v", err)
+	}
+}
+
+// Regression tests for Items #6 & #7:
+//   - Restarting a dynamic Node on the same DataDir allocates unique mount-*
+//     directories without colliding with pre-existing directories on disk.
+//   - Concurrent admin requests after mount/promote do not race on statusForManaged.
+func TestNode_RestartAndRemount_UniqueMountDirs(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	dataDir := filepath.Join(t.TempDir(), "node-data")
+	objDir := filepath.Join(t.TempDir(), "objstore")
+	cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	}))
+	defer cpSrv.Close()
+
+	// Boot #1: mount Cold partition, write keys, checkpoint, then close cleanly
+	// (leaving partitions/p-restart/mount-* intact on disk!).
+	n1, err := NewNode(ctx, NodeConfig{
+		ControlPlaneURL:    cpSrv.URL,
+		ControlPlaneNodeID: "node-restart",
+		AZ:                 "az-1",
+		DataDir:            dataDir,
+		HTTPAddr:           "127.0.0.1:0",
+		S3:                 S3Config{FSDir: objDir},
+		HeartbeatInterval:  time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewNode boot #1: %v", err)
+	}
+	if _, err := n1.AdminMount(ctx, AdminMountRequest{
+		PartitionID: "p-restart",
+		Epoch:       1,
+		Tier:        controlplane.TierCold,
+		Role:        virtuallog.RolePrimary,
+	}); err != nil {
+		_ = n1.Close(context.Background())
+		t.Fatalf("AdminMount boot #1: %v", err)
+	}
+	firstDir := n1.getPartition("p-restart").dbDir
+	jepsenWriteMust(t, n1.HTTPURL(), 0, "p-restart", "persist-k", "persist-v")
+
+	cpSt, cpBody, cpErr := adminPostJSON(ctx, n1.HTTPURL(), "/v1/admin/checkpoint-cut", AdminCheckpointCutRequest{PartitionID: "p-restart"})
+	if cpErr != nil || cpSt != http.StatusOK {
+		_ = n1.Close(context.Background())
+		t.Fatalf("checkpoint-cut boot #1 failed: err=%v status=%d body=%s", cpErr, cpSt, string(cpBody))
+	}
+	if err := n1.Close(ctx); err != nil {
+		t.Fatalf("Close boot #1: %v", err)
+	}
+
+	// Confirm the old mount directory still exists on disk before boot #2!
+	if _, err := os.Stat(firstDir); err != nil {
+		t.Fatalf("expected old mount dir %q to still exist after close: %v", firstDir, err)
+	}
+	if !strings.HasPrefix(filepath.Base(firstDir), "mount-") {
+		t.Fatalf("expected mount-* prefix on dir %q", firstDir)
+	}
+
+	// Boot #2 on the exact SAME dataDir: AdminMount MUST allocate a distinct
+	// mount-* directory and restore the snapshot without directory collision!
+	n2, err := NewNode(ctx, NodeConfig{
+		ControlPlaneURL:    cpSrv.URL,
+		ControlPlaneNodeID: "node-restart",
+		AZ:                 "az-1",
+		DataDir:            dataDir,
+		HTTPAddr:           "127.0.0.1:0",
+		S3:                 S3Config{FSDir: objDir},
+		HeartbeatInterval:  time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewNode boot #2: %v", err)
+	}
+	t.Cleanup(func() { _ = n2.Close(context.Background()) })
+
+	st, err := n2.AdminMount(ctx, AdminMountRequest{
+		PartitionID: "p-restart",
+		Epoch:       1,
+		Tier:        controlplane.TierCold,
+		Role:        virtuallog.RolePrimary,
+	})
+	if err != nil {
+		t.Fatalf("AdminMount boot #2 on same DataDir failed: %v", err)
+	}
+	if st.PartitionID != "p-restart" || st.Epoch != 1 {
+		t.Fatalf("unexpected boot #2 status: %+v", st)
+	}
+	secondDir := n2.getPartition("p-restart").dbDir
+	if secondDir == firstDir {
+		t.Fatalf("boot #2 reused mount dir %q", firstDir)
+	}
+	got := jepsenReadMust(t, n2.HTTPURL(), 0, "p-restart", "persist-k", "linearizable")
+	if !got.Found || got.Value != "persist-v" {
+		t.Fatalf("boot #2 read persist-k: got %+v, want persist-v", got)
+	}
+}

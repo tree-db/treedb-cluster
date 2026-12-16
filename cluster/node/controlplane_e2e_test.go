@@ -787,8 +787,9 @@ func TestMultiProcess_Safekeeper_RollingConfChangeReplacement(t *testing.T) {
 		t.Fatalf("controlplane did not replace dead safekeeper sk-1 with sk-4 within 30s (state=%+v)", p)
 	}
 
-	// Verify GET /v1/safekeeper/members reflects exact new 3-member quorum {2, 3, 4}!
-	wantIDs := []uint64{2, 3, 4}
+	// Verify GET /v1/safekeeper/members reflects exact new 3-member quorum {sk-2, sk-3, sk-4}!
+	wantIDs := []uint64{ParseRaftNodeID("sk-2"), ParseRaftNodeID("sk-3"), ParseRaftNodeID("sk-4")}
+	slices.Sort(wantIDs)
 	for _, u := range []string{"http://" + skAdmin[1], "http://" + skAdmin[2], "http://" + sk4Admin} {
 		mResp := getSafekeeperMembers(t, u, partID, 1)
 		gotIDs := make([]uint64, len(mResp.Members))

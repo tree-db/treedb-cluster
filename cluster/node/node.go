@@ -113,7 +113,6 @@ type Node struct {
 	dataLock      *os.File
 	bootNonce     string
 	reqSeq        atomic.Uint64
-	mountSeq      atomic.Uint64
 	raftTransport *tcp.TCPTransport
 	p2pSrv        *tcp.P2PSnapshotServer
 	objBackend    objstore.Backend
