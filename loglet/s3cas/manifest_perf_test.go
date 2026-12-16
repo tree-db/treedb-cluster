@@ -547,6 +547,235 @@ func TestS3CAS_CompactSegmentsAfterPruneWALBefore(t *testing.T) {
 	})
 }
 
+func TestS3CAS_AutoCompactPreservesSnapshotPruningBoundary(t *testing.T) {
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name               string
+		useRemoteManifest  bool
+		callNotifySnapshot bool
+	}{
+		{name: "notify-snapshot-cut", callNotifySnapshot: true},
+		{name: "remote-snapshot-manifest-only", useRemoteManifest: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := objstore.NewMemoryBackend()
+			const partID = "p-boundary"
+			prefix := "tenant/p-boundary-" + tc.name
+
+			l, err := Open(ctx, Config{
+				PartitionID:         partID,
+				Epoch:               1,
+				OwnerID:             "owner-1",
+				Prefix:              prefix,
+				Backend:             backend,
+				AutoCompactSegments: 2,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer func() { _ = l.Close() }()
+
+			// Write indices 1..4 (auto-compacts into a segment covering 1..4).
+			for i := 1; i <= 4; i++ {
+				if _, err := l.Append(ctx, replication.CommandEnvelope{
+					Watermark: replication.Watermark{PartitionID: partID, Epoch: 1},
+					Payload:   []byte(fmt.Sprintf("pre-%02d", i)),
+				}); err != nil {
+					t.Fatalf("Append(%d): %v", i, err)
+				}
+			}
+
+			// Record durable snapshot boundary at K=4.
+			if tc.callNotifySnapshot {
+				l.NotifySnapshotCut(4)
+			}
+			if tc.useRemoteManifest {
+				snapRaw, err := json.Marshal(objstore.SnapshotManifest{
+					SnapshotID:     "snap-k4",
+					PartitionID:    partID,
+					ConsensusEpoch: 1,
+					ConsensusIndex: 4,
+				})
+				if err != nil {
+					t.Fatalf("marshal snap: %v", err)
+				}
+				if err := backend.Put(ctx, joinPrefix(prefix, objstore.DefaultManifestFileName), snapRaw, "application/json"); err != nil {
+					t.Fatalf("Put snap manifest: %v", err)
+				}
+			}
+
+			// Write indices 5..8 with AutoCompactSegments=2 active.
+			for i := 5; i <= 8; i++ {
+				if _, err := l.Append(ctx, replication.CommandEnvelope{
+					Watermark: replication.Watermark{PartitionID: partID, Epoch: 1},
+					Payload:   []byte(fmt.Sprintf("post-%02d", i)),
+				}); err != nil {
+					t.Fatalf("Append(%d): %v", i, err)
+				}
+			}
+
+			// Verify NO segment in epoch_manifest.json spans across K=4!
+			rawManifest, err := backend.Get(ctx, EpochManifestKey(prefix))
+			if err != nil {
+				t.Fatalf("Get manifest: %v", err)
+			}
+			var em EpochManifest
+			if err := json.Unmarshal(rawManifest, &em); err != nil {
+				t.Fatalf("Unmarshal manifest: %v", err)
+			}
+			for _, seg := range em.Segments {
+				if seg.FirstIndex <= 4 && seg.LastIndex > 4 {
+					t.Fatalf("compaction merged across snapshot pruning boundary K=4: %+v", em.Segments)
+				}
+			}
+			if len(em.Segments) != 2 || em.Segments[0].LastIndex != 4 || em.Segments[1].FirstIndex != 5 || em.Segments[1].LastIndex != 8 {
+				t.Fatalf("expected 2 boundary-separated segments [1..4] and [5..8], got %+v", em.Segments)
+			}
+			coveredKey := em.Segments[0].Key
+
+			// PruneWALBefore(K=4) MUST cleanly delete the 1..4 segment while keeping 5..8 intact.
+			gcStats, err := PruneWALBefore(ctx, backend, prefix, replication.Watermark{
+				PartitionID: partID,
+				Epoch:       1,
+				Index:       4,
+			})
+			if err != nil {
+				t.Fatalf("PruneWALBefore: %v", err)
+			}
+			if gcStats.Deleted == 0 {
+				t.Fatalf("expected PruneWALBefore(K=4) to delete covered segments, got %+v", gcStats)
+			}
+			if _, statErr := backend.Stat(ctx, coveredKey); !errors.Is(statErr, objstore.ErrNotFound) {
+				t.Fatalf("expected covered segment %q to be deleted, stat err=%v", coveredKey, statErr)
+			}
+
+			// Tail records 5..8 MUST remain intact and readable.
+			recs, err := l.ReadRange(ctx, 5, 0)
+			if err != nil || len(recs) != 4 {
+				t.Fatalf("ReadRange(5, 0) = %d recs (err=%v), want 4", len(recs), err)
+			}
+			for i, rec := range recs {
+				wantIdx := uint64(5 + i)
+				if rec.Watermark.Index != wantIdx || string(rec.Payload) != fmt.Sprintf("post-%02d", wantIdx) {
+					t.Fatalf("rec[%d] = (idx=%d payload=%q)", i, rec.Watermark.Index, string(rec.Payload))
+				}
+			}
+
+			// Further writes (9..10) auto-compact cleanly, drop dead 1..4 descriptor, and advance PrunedThrough=4.
+			for i := 9; i <= 10; i++ {
+				if _, err := l.Append(ctx, replication.CommandEnvelope{
+					Watermark: replication.Watermark{PartitionID: partID, Epoch: 1},
+					Payload:   []byte(fmt.Sprintf("post-%02d", i)),
+				}); err != nil {
+					t.Fatalf("Append(%d): %v", i, err)
+				}
+			}
+			rawAfter, err := backend.Get(ctx, EpochManifestKey(prefix))
+			if err != nil {
+				t.Fatalf("Get manifest after 9..10: %v", err)
+			}
+			var emAfter EpochManifest
+			if err := json.Unmarshal(rawAfter, &emAfter); err != nil {
+				t.Fatalf("Unmarshal manifest after 9..10: %v", err)
+			}
+			if emAfter.PrunedThrough != 4 || len(emAfter.Segments) != 1 || emAfter.Segments[0].FirstIndex != 5 || emAfter.Segments[0].LastIndex != 10 {
+				t.Fatalf("expected PrunedThrough=4 and single tail [5..10], got %+v", emAfter)
+			}
+		})
+	}
+}
+
+func TestS3CAS_MaxCompactedSegmentBytesAvoidsRecopyingFullSegments(t *testing.T) {
+	ctx := context.Background()
+	backend := objstore.NewMemoryBackend()
+	const (
+		partID = "p-bounded-compact"
+		prefix = "tenant/p-bounded-compact"
+	)
+
+	// Each 220-byte payload produces a ~270-byte single-record WAL segment.
+	// With MaxCompactedSegmentBytes=600, 2 records merge to ~540 bytes (<= 600),
+	// while adding a 3rd record would exceed 600 bytes — so once 1..2 is merged,
+	// subsequent auto-compactions MUST leave 1..2 untouched without re-copying it.
+	l, err := Open(ctx, Config{
+		PartitionID:              partID,
+		Epoch:                    1,
+		OwnerID:                  "owner-1",
+		Prefix:                   prefix,
+		Backend:                  backend,
+		AutoCompactSegments:      2,
+		MaxCompactedSegmentBytes: 600,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = l.Close() }()
+
+	payloadFor := func(i int) []byte {
+		body := bytes.Repeat([]byte{byte('a' + (i % 26))}, 212)
+		return append([]byte(fmt.Sprintf("rec-%03d-", i)), body...)
+	}
+
+	for i := 1; i <= 2; i++ {
+		if _, err := l.Append(ctx, replication.CommandEnvelope{
+			Watermark: replication.Watermark{PartitionID: partID, Epoch: 1},
+			Payload:   payloadFor(i),
+		}); err != nil {
+			t.Fatalf("Append(%d): %v", i, err)
+		}
+	}
+
+	l.stateMu.RLock()
+	if len(l.manifest.Segments) != 1 {
+		l.stateMu.RUnlock()
+		t.Fatalf("expected 1 compacted segment after 2 writes, got %d", len(l.manifest.Segments))
+	}
+	firstCompacted := l.manifest.Segments[0]
+	l.stateMu.RUnlock()
+
+	for i := 3; i <= 8; i++ {
+		if _, err := l.Append(ctx, replication.CommandEnvelope{
+			Watermark: replication.Watermark{PartitionID: partID, Epoch: 1},
+			Payload:   payloadFor(i),
+		}); err != nil {
+			t.Fatalf("Append(%d): %v", i, err)
+		}
+	}
+
+	l.stateMu.RLock()
+	segs := append([]SegmentDescriptor(nil), l.manifest.Segments...)
+	l.stateMu.RUnlock()
+
+	if len(segs) != 4 {
+		t.Fatalf("expected 4 bounded segments (1..2, 3..4, 5..6, 7..8), got %d: %+v", len(segs), segs)
+	}
+	if segs[0].Key != firstCompacted.Key || segs[0].FirstIndex != 1 || segs[0].LastIndex != 2 {
+		t.Fatalf("first compacted segment was unexpectedly re-copied: got %+v want key=%q (1..2)", segs[0], firstCompacted.Key)
+	}
+	for i, seg := range segs {
+		wantFirst := uint64(i*2 + 1)
+		wantLast := uint64(i*2 + 2)
+		if seg.FirstIndex != wantFirst || seg.LastIndex != wantLast {
+			t.Fatalf("seg[%d] = %d..%d, want %d..%d", i, seg.FirstIndex, seg.LastIndex, wantFirst, wantLast)
+		}
+		if seg.SizeBytes > 600 {
+			t.Fatalf("seg[%d] size %d exceeds MaxCompactedSegmentBytes=600", i, seg.SizeBytes)
+		}
+	}
+
+	recs, err := l.ReadRange(ctx, 1, 0)
+	if err != nil || len(recs) != 8 {
+		t.Fatalf("ReadRange(1, 0) = %d recs (err=%v), want 8", len(recs), err)
+	}
+	for i, rec := range recs {
+		wantIdx := uint64(i + 1)
+		if rec.Watermark.Index != wantIdx || !bytes.Equal(rec.Payload, payloadFor(i+1)) {
+			t.Fatalf("rec[%d] mismatch at idx %d", i, rec.Watermark.Index)
+		}
+	}
+}
+
 func makeBenchManifest(n int) EpochManifest {
 	segs := make([]SegmentDescriptor, n)
 	for i := range segs {
