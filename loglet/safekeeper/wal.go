@@ -331,3 +331,12 @@ func decodeFrame(raw []byte) (decodedFrame, error) {
 		return decodedFrame{}, fmt.Errorf("safekeeper: unknown frame kind 0x%02x", raw[0])
 	}
 }
+
+// peekCommandPropID extracts propID from a command frame header without
+// decoding the inner CommandEnvelope payload.
+func peekCommandPropID(raw []byte) (uint64, bool) {
+	if len(raw) <= commandFrameHeaderBytes || raw[0] != frameKindCommand {
+		return 0, false
+	}
+	return binary.BigEndian.Uint64(raw[1:9]), true
+}

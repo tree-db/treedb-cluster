@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
@@ -52,8 +53,11 @@ type DiskWALOptions struct {
 	MaxSegmentBytes int64
 
 	// DisableSync disables per-Save and per-Compact fsync calls when true.
-	// By default (false), every Save and CompactCheckpoint calls file.Sync()
-	// and segment creation, rotation, and deletion fsync the parent directory.
+	// By default (false), Save enforces Raft MustSync durability semantics
+	// (calling file.Sync() when entries, snapshots, or HardState Term/Vote
+	// change, while eliding fsync on commit-index-only HardState updates),
+	// CompactCheckpoint calls file.Sync(), and segment creation, rotation,
+	// and deletion fsync the parent directory.
 	DisableSync bool
 }
 
@@ -80,6 +84,10 @@ type DiskWALStore struct {
 	activeFile            *os.File
 	activeSize            int64
 	latestHS              []byte
+	hasHS                 bool
+	lastHSTerm            uint64
+	lastHSVote            uint64
+	lastHSCommit          uint64
 	latestSnap            []byte
 	latestSnapIndex       uint64
 	lastCheckpointValid   bool
@@ -87,6 +95,15 @@ type DiskWALStore struct {
 	lastCheckpointHS      []byte
 	lastCheckpointSnap    []byte
 	pendingCompactDirSync bool
+	unsynced              bool
+	fsyncCount            atomic.Int64
+}
+
+// FsyncCount returns the number of successful os.File.Sync() syscalls
+// performed on WAL segment files during steady-state operations after open.
+// Always 0 when DisableSync is true.
+func (s *DiskWALStore) FsyncCount() int64 {
+	return s.fsyncCount.Load()
 }
 
 var (
@@ -220,7 +237,18 @@ func OpenDiskWALStore(dir string, opts DiskWALOptions) (*DiskWALStore, error) {
 	s.lastSeq = lastSeg.seq
 	s.activeFile = f
 	s.activeSize = lastValidSize
+	if lastValidSize > 0 && !s.disableSync {
+		// Mark reopened non-empty active segment unsynced so a clean Close or
+		// rotation flushes any previously unsynced commit-only tail frame.
+		s.unsynced = true
+	}
 	s.latestHS = append([]byte(nil), acc.hsRaw...)
+	if acc.hs != nil && !raft.IsEmptyHardState(acc.hs) {
+		s.hasHS = true
+		s.lastHSTerm = acc.hs.GetTerm()
+		s.lastHSVote = acc.hs.GetVote()
+		s.lastHSCommit = acc.hs.GetCommit()
+	}
 	s.latestSnap = append([]byte(nil), acc.snapRaw...)
 	if acc.snap != nil {
 		s.latestSnapIndex = acc.snap.GetMetadata().GetIndex()
@@ -230,15 +258,48 @@ func OpenDiskWALStore(dir string, opts DiskWALOptions) (*DiskWALStore, error) {
 }
 
 // Save atomically persists hs, snap, and entries in a single CRC32C-checksummed
-// batch frame, followed by file.Sync() when sync is enabled.
+// batch frame. Following Raft MustSync durability semantics, os.File.Sync() is
+// executed only when entries, snapshot, or HardState Term/Vote changed; identical
+// HardState-only calls are a no-op and commit-index-only HardState updates write
+// to the OS page cache without calling os.File.Sync().
 func (s *DiskWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entries []*raftpb.Entry) error {
+	hasSnap := !raft.IsEmptySnap(snap)
+	hasEntries := len(entries) > 0
+	hasNewHS := !raft.IsEmptyHardState(hs)
+
+	if !hasSnap && !hasEntries && !hasNewHS {
+		return nil
+	}
+
+	// Fast no-op check for identical HardState-only updates before marshaling.
+	if !hasSnap && !hasEntries && hasNewHS {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return virtuallog.ErrClosed
+		}
+		if s.poisoned != nil {
+			err := s.poisoned
+			s.mu.Unlock()
+			return err
+		}
+		if s.hasHS &&
+			hs.GetTerm() == s.lastHSTerm &&
+			hs.GetVote() == s.lastHSVote &&
+			hs.GetCommit() == s.lastHSCommit {
+			s.mu.Unlock()
+			return nil
+		}
+		s.mu.Unlock()
+	}
+
 	var hsRaw []byte
 	var snapRaw []byte
 	var snapIdx uint64
 	var entryRaws [][]byte
 	var batchMaxEntryIdx uint64
 
-	if !raft.IsEmptySnap(snap) {
+	if hasSnap {
 		raw, err := proto.Marshal(snap)
 		if err != nil {
 			return fmt.Errorf("safekeeper diskwal: marshal snapshot: %w", err)
@@ -246,7 +307,7 @@ func (s *DiskWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entries
 		snapRaw = raw
 		snapIdx = snap.GetMetadata().GetIndex()
 	}
-	if len(entries) > 0 {
+	if hasEntries {
 		entryRaws = make([][]byte, len(entries))
 		for i, e := range entries {
 			raw, err := proto.Marshal(e)
@@ -259,16 +320,12 @@ func (s *DiskWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entries
 			}
 		}
 	}
-	if !raft.IsEmptyHardState(hs) {
+	if hasNewHS {
 		raw, err := proto.Marshal(hs)
 		if err != nil {
 			return fmt.Errorf("safekeeper diskwal: marshal hardstate: %w", err)
 		}
 		hsRaw = raw
-	}
-
-	if len(hsRaw) == 0 && len(snapRaw) == 0 && len(entryRaws) == 0 {
-		return nil
 	}
 
 	payload, err := encodeBatchPayload(hsRaw, snapRaw, entryRaws)
@@ -289,13 +346,24 @@ func (s *DiskWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entries
 		return s.poisoned
 	}
 
+	if !hasSnap && !hasEntries && hasNewHS &&
+		s.hasHS &&
+		hs.GetTerm() == s.lastHSTerm &&
+		hs.GetVote() == s.lastHSVote &&
+		hs.GetCommit() == s.lastHSCommit {
+		return nil
+	}
+
+	mustSync := hasSnap || hasEntries || !s.hasHS ||
+		(hasNewHS && (hs.GetTerm() != s.lastHSTerm || hs.GetVote() != s.lastHSVote))
+
 	if s.activeFile == nil || (s.activeSize > 0 && s.activeSize+int64(len(frame)) > s.maxSegmentBytes) {
 		if err := s.rotateLocked(); err != nil {
 			return err
 		}
 	}
 
-	if err := s.appendFrameLocked(frame); err != nil {
+	if err := s.appendFrameLocked(frame, mustSync); err != nil {
 		return err
 	}
 
@@ -309,6 +377,10 @@ func (s *DiskWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entries
 	}
 	if len(hsRaw) > 0 {
 		s.latestHS = hsRaw
+		s.hasHS = true
+		s.lastHSTerm = hs.GetTerm()
+		s.lastHSVote = hs.GetVote()
+		s.lastHSCommit = hs.GetCommit()
 	}
 	s.lastCheckpointValid = false
 	return nil
@@ -345,6 +417,17 @@ func (s *DiskWALStore) Load() (WALState, error) {
 		return WALState{}, err
 	}
 	s.latestHS = append([]byte(nil), acc.hsRaw...)
+	if acc.hs != nil && !raft.IsEmptyHardState(acc.hs) {
+		s.hasHS = true
+		s.lastHSTerm = acc.hs.GetTerm()
+		s.lastHSVote = acc.hs.GetVote()
+		s.lastHSCommit = acc.hs.GetCommit()
+	} else {
+		s.hasHS = false
+		s.lastHSTerm = 0
+		s.lastHSVote = 0
+		s.lastHSCommit = 0
+	}
 	s.latestSnap = append([]byte(nil), acc.snapRaw...)
 	if acc.snap != nil {
 		s.latestSnapIndex = acc.snap.GetMetadata().GetIndex()
@@ -404,7 +487,7 @@ func (s *DiskWALStore) SaveCompactSnapshot(hs *raftpb.HardState, snap *raftpb.Sn
 			return err
 		}
 	}
-	if err := s.appendFrameLocked(frame); err != nil {
+	if err := s.appendFrameLocked(frame, true); err != nil {
 		return err
 	}
 	if len(snapRaw) > 0 {
@@ -413,6 +496,10 @@ func (s *DiskWALStore) SaveCompactSnapshot(hs *raftpb.HardState, snap *raftpb.Sn
 	}
 	if len(hsRaw) > 0 {
 		s.latestHS = hsRaw
+		s.hasHS = true
+		s.lastHSTerm = hs.GetTerm()
+		s.lastHSVote = hs.GetVote()
+		s.lastHSCommit = hs.GetCommit()
 	}
 	s.lastCheckpointValid = false
 	return nil
@@ -465,7 +552,7 @@ func (s *DiskWALStore) Compact(upToIndex uint64) error {
 				return err
 			}
 		}
-		if err := s.appendFrameLocked(frame); err != nil {
+		if err := s.appendFrameLocked(frame, true); err != nil {
 			return err
 		}
 
@@ -519,9 +606,12 @@ func (s *DiskWALStore) Close() error {
 	if s.activeFile != nil {
 		f := s.activeFile
 		s.activeFile = nil
-		if !s.disableSync {
+		if !s.disableSync && s.unsynced {
 			if err := f.Sync(); err != nil && firstErr == nil {
 				firstErr = err
+			} else if err == nil {
+				s.fsyncCount.Add(1)
+				s.unsynced = false
 			}
 		}
 		if err := f.Close(); err != nil && firstErr == nil {
@@ -546,16 +636,20 @@ func (s *DiskWALStore) rollbackActiveLocked(cause error) {
 	}
 }
 
-func (s *DiskWALStore) appendFrameLocked(frame []byte) error {
+func (s *DiskWALStore) appendFrameLocked(frame []byte, mustSync bool) error {
 	if err := writeFull(s.activeFile, frame); err != nil {
 		s.rollbackActiveLocked(err)
 		return fmt.Errorf("safekeeper diskwal: write frame: %w", err)
 	}
-	if !s.disableSync {
+	if mustSync && !s.disableSync {
 		if err := s.activeFile.Sync(); err != nil {
 			s.rollbackActiveLocked(err)
 			return fmt.Errorf("safekeeper diskwal: sync frame: %w", err)
 		}
+		s.fsyncCount.Add(1)
+		s.unsynced = false
+	} else {
+		s.unsynced = true
 	}
 	s.activeSize += int64(len(frame))
 	return nil
@@ -563,10 +657,12 @@ func (s *DiskWALStore) appendFrameLocked(frame []byte) error {
 
 func (s *DiskWALStore) rotateLocked() error {
 	if s.activeFile != nil {
-		if !s.disableSync {
+		if !s.disableSync && s.unsynced {
 			if err := s.activeFile.Sync(); err != nil {
 				return fmt.Errorf("safekeeper diskwal: sync closing segment: %w", err)
 			}
+			s.fsyncCount.Add(1)
+			s.unsynced = false
 		}
 		if err := s.activeFile.Close(); err != nil {
 			return fmt.Errorf("safekeeper diskwal: close rotating segment: %w", err)
@@ -593,6 +689,7 @@ func (s *DiskWALStore) rotateLocked() error {
 	s.lastSeq = nextSeq
 	s.activeFile = f
 	s.activeSize = 0
+	s.unsynced = false
 	s.lastCheckpointValid = false
 	s.segments = append(s.segments, &diskWALSegment{
 		seq:  nextSeq,
