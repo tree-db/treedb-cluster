@@ -337,6 +337,22 @@ func (l *Loglet) claimOrLoadManifest(ctx context.Context) error {
 		if perr != nil {
 			return perr
 		}
+		// If the superseded epoch was unsealed, PutIfMatch atomically fenced it
+		// at existing's exact final state; archive existing as sealed_epoch_<E>.json
+		// via PutIfAbsent so followers and pre-opened PromoteToPrimary can drain
+		// the retired epoch's complete tail.
+		if !existing.Sealed {
+			archived := cloneManifest(existing)
+			archived.Sealed = true
+			archived.SealedIndex = archived.LastIndex
+			archBytes, aerr := json.Marshal(archived)
+			if aerr != nil {
+				return aerr
+			}
+			if err := l.persistSealedEpochManifest(ctx, SealedEpochManifestKey(l.prefix, existing.Epoch), archBytes); err != nil {
+				return fmt.Errorf("s3cas: archive superseded unsealed epoch %d manifest: %w", existing.Epoch, err)
+			}
+		}
 		l.manifest = next
 		l.manifestETag = newETag
 		return nil

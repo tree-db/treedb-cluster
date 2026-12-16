@@ -2197,3 +2197,100 @@ func TestReplica_PromoteToPrimaryRejectsReadOnlySuccessorBeforeSealAndNonAtomicC
 		t.Fatalf("replicaNonCond Role() = %q, want RolePrimary", replicaNonCond.Role())
 	}
 }
+
+func TestReplica_ReadSessionAndLinearizableBoundedByTargetWatermark(t *testing.T) {
+	ctx := context.Background()
+	l1 := newInstrumentedLoglet(virtuallog.TierHotSafekeeper, "p-bounded-read", 1)
+
+	replica, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            "p-bounded-read",
+		OwnerID:                "replica",
+		DBDir:                  filepath.Join(t.TempDir(), "replica"),
+		AllowNoSnapshotBackend: true,
+		Loglet:                 l1,
+		ApplyFunc:              kvApplyFunc,
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	if err != nil {
+		t.Fatalf("OpenReplicaHost: %v", err)
+	}
+	defer func() { _ = replica.CloseLocalOnly() }()
+
+	// Commit 20 records directly to l1 while replica sits at index 0.
+	for i := 1; i <= 20; i++ {
+		if _, err := l1.Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: "p-bounded-read", Epoch: 1},
+			IdempotencyKey: fmt.Sprintf("k%d", i),
+			Payload:        []byte(fmt.Sprintf("v%d", i)),
+		}); err != nil {
+			t.Fatalf("Append %d: %v", i, err)
+		}
+	}
+
+	// 1. ReadSession(MinEpoch: 1, MinIndex: 3) MUST stop at index 3 rather than
+	//    draining all 20 records.
+	if err := replica.Read(ctx, virtuallog.ReadOptions{
+		Consistency: virtuallog.ReadSession,
+		MinEpoch:    1,
+		MinIndex:    3,
+	}, func(db *treedb.DB) error {
+		got, err := db.Get([]byte("k/k3"))
+		if err != nil {
+			return err
+		}
+		if string(got) != "v3" {
+			return fmt.Errorf("k3 = %q, want v3", string(got))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("ReadSession(MinIndex=3): %v", err)
+	}
+	wm, err := replica.Watermark()
+	if err != nil {
+		t.Fatalf("Watermark: %v", err)
+	}
+	if wm.Index != 3 {
+		t.Fatalf("ReadSession drained past target index: applied Index=%d, want 3", wm.Index)
+	}
+
+	// 2. ReadLinearizable captures target watermark (20) and MUST complete promptly
+	//    even if new records (>20) keep arriving on every ReadRange call!
+	var nextExtra atomic.Int64
+	nextExtra.Store(21)
+	l1.hookMu.Lock()
+	l1.onReadRange = func(rctx context.Context) error {
+		n := nextExtra.Add(1) - 1
+		if n <= 300 {
+			_, _ = l1.Append(rctx, replication.CommandEnvelope{
+				Watermark:      replication.Watermark{PartitionID: "p-bounded-read", Epoch: 1},
+				IdempotencyKey: fmt.Sprintf("k%d", n),
+				Payload:        []byte(fmt.Sprintf("v%d", n)),
+			})
+		}
+		return nil
+	}
+	l1.hookMu.Unlock()
+
+	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := replica.Read(readCtx, virtuallog.ReadOptions{
+		Consistency: virtuallog.ReadLinearizable,
+	}, func(db *treedb.DB) error {
+		got, err := db.Get([]byte("k/k20"))
+		if err != nil {
+			return err
+		}
+		if string(got) != "v20" {
+			return fmt.Errorf("k20 = %q, want v20", string(got))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("ReadLinearizable under continuous writes: %v", err)
+	}
+	wmAfter, err := replica.Watermark()
+	if err != nil {
+		t.Fatalf("Watermark after ReadLinearizable: %v", err)
+	}
+	if wmAfter.Index != 20 {
+		t.Fatalf("ReadLinearizable drained past captured target watermark 20: got Index=%d", wmAfter.Index)
+	}
+}

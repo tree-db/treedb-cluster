@@ -1155,3 +1155,296 @@ func TestSim_S3CASSealPutIfAbsentNoStaleOverwriteAndReadOnlyIdempotentSeal(t *te
 		t.Fatalf("standbyRO VerifyDB after PromoteToPrimary: %v", err)
 	}
 }
+
+// TestSim_S3CASPromoteUnsealedEpochPreOpenedAndWithFactory verifies both ways
+// to promote a warm standby off an unsealed S3CAS Epoch 1:
+//  1. Pre-opened s3cas.Open(Epoch: 2) before PromoteToPrimary (archiving
+//     unsealed Epoch 1 into sealed_epoch_1.json via PutIfAbsent, draining its
+//     complete tail, and failing closed with ErrFenced if Epoch 3 already won).
+//  2. PromoteToPrimaryWithFactory sealing & draining Epoch 1 BEFORE opening
+//     s3cas.Open(Epoch: 2).
+func TestSim_S3CASPromoteUnsealedEpochPreOpenedAndWithFactory(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	t.Run("PreOpenedEpoch2DrainsUnsealedTail", func(t *testing.T) {
+		const (
+			partID = "sim-s3cas-unsealed-pre"
+			prefix = "cluster/sim-s3cas-unsealed-pre"
+		)
+		backend := sim.NewFaultyBackend(2026121506)
+		model := sim.NewKVModel()
+
+		s3E1, err := s3cas.Open(ctx, s3cas.Config{
+			PartitionID: partID,
+			Epoch:       1,
+			OwnerID:     "primary-e1",
+			Prefix:      prefix,
+			Backend:     backend,
+		})
+		if err != nil {
+			t.Fatalf("s3cas.Open e1: %v", err)
+		}
+		defer func() { _ = s3E1.Close() }()
+
+		primary, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID:      partID,
+			OwnerID:          "primary-e1",
+			DBDir:            filepath.Join(t.TempDir(), "primary"),
+			Backend:          backend,
+			Prefix:           prefix,
+			Loglet:           s3E1,
+			ApplyFuncFactory: sim.NewKVApplyFunc,
+			ApplierOpts:      replication.Options{Sync: true},
+		})
+		if err != nil {
+			t.Fatalf("OpenPartitionHost primary: %v", err)
+		}
+		defer func() { _ = primary.CloseLocalOnly() }()
+
+		for i := 1; i <= 2; i++ {
+			op := sim.KVOp{Op: "put", Key: fmt.Sprintf("k%d", i), Value: fmt.Sprintf("v%d", i)}
+			if _, err := primary.Propose(ctx, fmt.Sprintf("e1-%d", i), sim.EncodeKVOp(op), nil); err != nil {
+				t.Fatalf("Propose e1-%d: %v", i, err)
+			}
+			model.Apply(op)
+		}
+		if _, _, err := primary.CheckpointCut(ctx); err != nil {
+			t.Fatalf("CheckpointCut: %v", err)
+		}
+
+		// Standby mounts Cut A on unsealed Epoch 1 BEFORE k3 is written.
+		standby, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID:      partID,
+			OwnerID:          "standby-1",
+			DBDir:            filepath.Join(t.TempDir(), "standby"),
+			Backend:          backend,
+			Prefix:           prefix,
+			Loglet:           s3E1,
+			ApplyFuncFactory: sim.NewKVApplyFunc,
+			ApplierOpts:      replication.Options{Sync: true},
+		}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+		if err != nil {
+			t.Fatalf("OpenReplicaHost standby: %v", err)
+		}
+		defer func() { _ = standby.CloseLocalOnly() }()
+
+		// Primary commits WAL-only k3 on unsealed Epoch 1 and crashes locally.
+		op3 := sim.KVOp{Op: "put", Key: "k3", Value: "v3-unsealed-tail"}
+		if _, err := primary.Propose(ctx, "e1-3", sim.EncodeKVOp(op3), nil); err != nil {
+			t.Fatalf("Propose e1-3: %v", err)
+		}
+		model.Apply(op3)
+		if err := primary.CloseLocalOnly(); err != nil {
+			t.Fatalf("primary.CloseLocalOnly: %v", err)
+		}
+
+		// Caller opens s3cas Epoch 2 BEFORE PromoteToPrimary (without sealing E1 first!).
+		s3E2, err := s3cas.Open(ctx, s3cas.Config{
+			PartitionID: partID,
+			Epoch:       2,
+			OwnerID:     "standby-1",
+			Prefix:      prefix,
+			Backend:     backend,
+		})
+		if err != nil {
+			t.Fatalf("s3cas.Open e2 over unsealed e1: %v", err)
+		}
+		defer func() { _ = s3E2.Close() }()
+
+		if err := standby.PromoteToPrimary(ctx, s3E2); err != nil {
+			t.Fatalf("standby.PromoteToPrimary(pre-opened s3E2): %v", err)
+		}
+		if standby.Role() != virtuallog.RolePrimary || standby.VirtualLog().Epoch() != 2 {
+			t.Fatalf("post-promote state: role=%q epoch=%d", standby.Role(), standby.VirtualLog().Epoch())
+		}
+
+		// Verify unsealed Epoch 1 tail (k3) was drained completely + Epoch 2 writes succeed!
+		op4 := sim.KVOp{Op: "put", Key: "k4", Value: "v4-e2"}
+		if _, err := standby.Propose(ctx, "e2-1", sim.EncodeKVOp(op4), nil); err != nil {
+			t.Fatalf("standby Propose e2-1: %v", err)
+		}
+		model.Apply(op4)
+
+		if err := standby.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, model.VerifyDB); err != nil {
+			t.Fatalf("promoted standby VerifyDB failed: %v", err)
+		}
+	})
+
+	t.Run("PreOpenedEpoch2SupersededByEpoch3FailsClosed", func(t *testing.T) {
+		const (
+			partID = "sim-s3cas-unsealed-fenced"
+			prefix = "cluster/sim-s3cas-unsealed-fenced"
+		)
+		backend := sim.NewFaultyBackend(2026121507)
+
+		s3E1, err := s3cas.Open(ctx, s3cas.Config{
+			PartitionID: partID,
+			Epoch:       1,
+			OwnerID:     "primary-e1",
+			Prefix:      prefix,
+			Backend:     backend,
+		})
+		if err != nil {
+			t.Fatalf("s3cas.Open e1: %v", err)
+		}
+		defer func() { _ = s3E1.Close() }()
+
+		standby, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID:      partID,
+			OwnerID:          "standby-e2",
+			DBDir:            filepath.Join(t.TempDir(), "standby"),
+			Backend:          backend,
+			Prefix:           prefix,
+			Loglet:           s3E1,
+			ApplyFuncFactory: sim.NewKVApplyFunc,
+			ApplierOpts:      replication.Options{Sync: true},
+		}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+		if err != nil {
+			t.Fatalf("OpenReplicaHost standby: %v", err)
+		}
+		defer func() { _ = standby.CloseLocalOnly() }()
+
+		// Pre-open Epoch 2, then a competing owner claims Epoch 3 before PromoteToPrimary(s3E2).
+		s3E2, err := s3cas.Open(ctx, s3cas.Config{
+			PartitionID: partID,
+			Epoch:       2,
+			OwnerID:     "standby-e2",
+			Prefix:      prefix,
+			Backend:     backend,
+		})
+		if err != nil {
+			t.Fatalf("s3cas.Open e2: %v", err)
+		}
+		defer func() { _ = s3E2.Close() }()
+
+		s3E3, err := s3cas.Open(ctx, s3cas.Config{
+			PartitionID: partID,
+			Epoch:       3,
+			OwnerID:     "competing-e3",
+			Prefix:      prefix,
+			Backend:     backend,
+		})
+		if err != nil {
+			t.Fatalf("s3cas.Open e3: %v", err)
+		}
+		defer func() { _ = s3E3.Close() }()
+
+		if err := standby.PromoteToPrimary(ctx, s3E2); !errors.Is(err, virtuallog.ErrFenced) {
+			t.Fatalf("expected PromoteToPrimary(superseded s3E2) to fail closed with ErrFenced, got %v", err)
+		}
+		if standby.Role() != virtuallog.RoleFollower {
+			t.Fatalf("standby Role() = %q, want RoleFollower", standby.Role())
+		}
+	})
+
+	t.Run("PromoteToPrimaryWithFactorySealsBeforeClaiming", func(t *testing.T) {
+		const (
+			partID = "sim-s3cas-factory"
+			prefix = "cluster/sim-s3cas-factory"
+		)
+		backend := sim.NewFaultyBackend(2026121508)
+		model := sim.NewKVModel()
+
+		s3E1, err := s3cas.Open(ctx, s3cas.Config{
+			PartitionID: partID,
+			Epoch:       1,
+			OwnerID:     "primary-e1",
+			Prefix:      prefix,
+			Backend:     backend,
+		})
+		if err != nil {
+			t.Fatalf("s3cas.Open e1: %v", err)
+		}
+		defer func() { _ = s3E1.Close() }()
+
+		primary, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID:      partID,
+			OwnerID:          "primary-e1",
+			DBDir:            filepath.Join(t.TempDir(), "primary"),
+			Backend:          backend,
+			Prefix:           prefix,
+			Loglet:           s3E1,
+			ApplyFuncFactory: sim.NewKVApplyFunc,
+			ApplierOpts:      replication.Options{Sync: true},
+		})
+		if err != nil {
+			t.Fatalf("OpenPartitionHost primary: %v", err)
+		}
+		defer func() { _ = primary.CloseLocalOnly() }()
+
+		op1 := sim.KVOp{Op: "put", Key: "k1", Value: "v1"}
+		if _, err := primary.Propose(ctx, "e1-1", sim.EncodeKVOp(op1), nil); err != nil {
+			t.Fatalf("Propose e1-1: %v", err)
+		}
+		model.Apply(op1)
+		if _, _, err := primary.CheckpointCut(ctx); err != nil {
+			t.Fatalf("CheckpointCut: %v", err)
+		}
+
+		standby, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID:      partID,
+			OwnerID:          "standby-factory",
+			DBDir:            filepath.Join(t.TempDir(), "standby"),
+			Backend:          backend,
+			Prefix:           prefix,
+			Loglet:           s3E1,
+			ApplyFuncFactory: sim.NewKVApplyFunc,
+			ApplierOpts:      replication.Options{Sync: true},
+		}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+		if err != nil {
+			t.Fatalf("OpenReplicaHost standby: %v", err)
+		}
+		defer func() { _ = standby.CloseLocalOnly() }()
+
+		op2 := sim.KVOp{Op: "put", Key: "k2", Value: "v2-unsealed"}
+		if _, err := primary.Propose(ctx, "e1-2", sim.EncodeKVOp(op2), nil); err != nil {
+			t.Fatalf("Propose e1-2: %v", err)
+		}
+		model.Apply(op2)
+		if err := primary.CloseLocalOnly(); err != nil {
+			t.Fatalf("primary.CloseLocalOnly: %v", err)
+		}
+
+		var s3E2 *s3cas.Loglet
+		if err := standby.PromoteToPrimaryWithFactory(ctx, func(fctx context.Context) (virtuallog.Loglet, error) {
+			// Verify Epoch 1 is ALREADY sealed BEFORE openNext runs!
+			if _, aerr := s3E1.Append(fctx, replication.CommandEnvelope{
+				Watermark:      replication.Watermark{PartitionID: partID, Epoch: 1},
+				IdempotencyKey: "must-be-sealed",
+				Payload:        sim.EncodeKVOp(sim.KVOp{Op: "put", Key: "bad", Value: "bad"}),
+			}); !errors.Is(aerr, virtuallog.ErrEpochSealed) {
+				return nil, fmt.Errorf("expected s3E1 to be sealed before openNext, got %v", aerr)
+			}
+			var oerr error
+			s3E2, oerr = s3cas.Open(fctx, s3cas.Config{
+				PartitionID: partID,
+				Epoch:       2,
+				OwnerID:     "standby-factory",
+				Prefix:      prefix,
+				Backend:     backend,
+			})
+			return s3E2, oerr
+		}); err != nil {
+			t.Fatalf("PromoteToPrimaryWithFactory: %v", err)
+		}
+		defer func() {
+			if s3E2 != nil {
+				_ = s3E2.Close()
+			}
+		}()
+
+		op3 := sim.KVOp{Op: "put", Key: "k3", Value: "v3-e2"}
+		if _, err := standby.Propose(ctx, "e2-1", sim.EncodeKVOp(op3), nil); err != nil {
+			t.Fatalf("standby Propose e2-1: %v", err)
+		}
+		model.Apply(op3)
+
+		if _, _, err := standby.CheckpointCut(ctx); err != nil {
+			t.Fatalf("promoted standby CheckpointCut: %v", err)
+		}
+		if err := standby.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, model.VerifyDB); err != nil {
+			t.Fatalf("promoted standby VerifyDB: %v", err)
+		}
+	})
+}
