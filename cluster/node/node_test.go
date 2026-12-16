@@ -735,3 +735,79 @@ func TestRemoteSafekeeper_ReadPaginationAndLargePayloadLimits(t *testing.T) {
 		t.Fatalf("expected halved page (1..5 records), got %d", len(recs))
 	}
 }
+
+// Regression test for Codex P2 #4940355724:
+// Starting a second Node with the same dataDir while the first Node is still
+// running MUST fail closed with ErrDataDirLocked BEFORE prepareCloudDBDir can
+// delete the live node's db/ directory.
+func TestNode_DataDirLockPreventsConcurrentDeletion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	s3Srv := newTestS3HTTPServer()
+	defer s3Srv.Close()
+
+	sharedDir := filepath.Join(t.TempDir(), "shared-node")
+	cfg := NodeConfig{
+		Mode:        ModeCloudCold,
+		OwnerID:     "lock-owner-1",
+		PartitionID: "p-lock",
+		Epoch:       1,
+		Role:        virtuallog.RolePrimary,
+		DataDir:     sharedDir,
+		HTTPAddr:    "127.0.0.1:0",
+		S3: S3Config{
+			Endpoint: s3Srv.URL(),
+			Prefix:   "cluster/p-lock",
+		},
+	}
+
+	n1, err := NewNode(ctx, cfg)
+	if err != nil {
+		t.Fatalf("NewNode n1: %v", err)
+	}
+	kvPutHTTP(t, n1.HTTPURL(), "k1", "v1")
+	if _, _, _, err := n1.Checkpoint(ctx); err != nil {
+		t.Fatalf("n1 Checkpoint: %v", err)
+	}
+
+	// Attempt to start a second Node on the exact same DataDir while n1 is live.
+	n2, err := NewNode(ctx, cfg)
+	if !errors.Is(err, ErrDataDirLocked) {
+		if n2 != nil {
+			_ = n2.Close(ctx)
+		}
+		_ = n1.Close(ctx)
+		t.Fatalf("concurrent NewNode on same DataDir = %v, want ErrDataDirLocked", err)
+	}
+
+	// Verify n1's db/ directory was NOT deleted and n1 continues serving reads & writes.
+	empty, err := isDirMissingOrEmpty(filepath.Join(sharedDir, "db"))
+	if err != nil || empty {
+		_ = n1.Close(ctx)
+		t.Fatalf("live node db/ directory corrupted or deleted: empty=%v err=%v", empty, err)
+	}
+	if got, status := kvGetHTTP(t, n1.HTTPURL(), "k1", "consistency=linearizable"); status != http.StatusOK || got != "v1" {
+		_ = n1.Close(ctx)
+		t.Fatalf("live node GET k1 after rejected second open: status=%d got=%q, want 200 v1", status, got)
+	}
+	kvPutHTTP(t, n1.HTTPURL(), "k2", "v2")
+
+	// Closing n1 releases the lock so a clean restart on the same DataDir succeeds.
+	if err := n1.Close(ctx); err != nil {
+		t.Fatalf("Close n1: %v", err)
+	}
+
+	n3, err := NewNode(ctx, cfg)
+	if err != nil {
+		t.Fatalf("NewNode n3 after n1 Close: %v", err)
+	}
+	defer func() { _ = n3.Close(context.Background()) }()
+
+	for k, want := range map[string]string{"k1": "v1", "k2": "v2"} {
+		got, status := kvGetHTTP(t, n3.HTTPURL(), k, "consistency=linearizable")
+		if status != http.StatusOK || got != want {
+			t.Fatalf("restarted node GET %s: status=%d got=%q, want 200 %q", k, status, got, want)
+		}
+	}
+}

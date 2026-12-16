@@ -145,11 +145,16 @@ type epochTransitionRequest struct {
 	WaitForSeal *bool  `json:"wait_for_seal,omitempty"`
 }
 
+// ErrDataDirLocked is returned when another live Node already holds the
+// exclusive data-directory lock (<data-dir>/NODE.LOCK).
+var ErrDataDirLocked = errors.New("node: data directory is already locked")
+
 // Node is a runnable TreeDB cluster daemon supporting ModeSelfHosted (zero S3),
 // ModeCloudHot (disaggregated Safekeeper pool + S3), and ModeCloudCold (S3 CAS).
 type Node struct {
 	cfg           NodeConfig
 	dbDir         string
+	dataLock      *os.File
 	bootNonce     string
 	reqSeq        atomic.Uint64
 	raftTransport *tcp.TCPTransport
@@ -189,14 +194,24 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		return nil, fmt.Errorf("node: create data dir %q: %w", normCfg.DataDir, err)
 	}
 
+	// Acquire an exclusive non-blocking lock on <data-dir>/NODE.LOCK BEFORE
+	// inspecting or resetting <data-dir>/db so a second daemon started against
+	// the same data directory fails immediately without touching live state.
+	dataLock, err := lockDataDir(normCfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
+
 	var nonceBuf [8]byte
 	if _, err := rand.Read(nonceBuf[:]); err != nil {
+		_ = unlockDataDir(dataLock)
 		return nil, fmt.Errorf("node: generate boot nonce: %w", err)
 	}
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	n := &Node{
 		cfg:        normCfg,
+		dataLock:   dataLock,
 		bootNonce:  hex.EncodeToString(nonceBuf[:]),
 		baseCtx:    baseCtx,
 		baseCancel: baseCancel,
@@ -217,6 +232,10 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 			}
 			if n.raftTransport != nil {
 				_ = n.raftTransport.Close()
+			}
+			if n.dataLock != nil {
+				_ = unlockDataDir(n.dataLock)
+				n.dataLock = nil
 			}
 		}
 	}()
@@ -591,6 +610,12 @@ func (n *Node) Close(ctx context.Context) error {
 			if err := n.raftTransport.Close(); err != nil && n.closeErr == nil {
 				n.closeErr = err
 			}
+		}
+		if n.dataLock != nil {
+			if err := unlockDataDir(n.dataLock); err != nil && n.closeErr == nil {
+				n.closeErr = err
+			}
+			n.dataLock = nil
 		}
 	})
 	return n.closeErr
