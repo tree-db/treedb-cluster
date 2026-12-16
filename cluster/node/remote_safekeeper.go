@@ -18,6 +18,7 @@ import (
 
 	"treedb.dev/replication"
 
+	"github.com/tree-db/treedb-cluster/loglet/safekeeper"
 	"github.com/tree-db/treedb-cluster/virtuallog"
 )
 
@@ -49,6 +50,7 @@ type RemoteSafekeeperConfig struct {
 type RemoteSafekeeperLoglet struct {
 	partitionID      string
 	epoch            uint64
+	addrsMu          sync.RWMutex
 	addrs            []string
 	client           *http.Client
 	maxResponseBytes int64
@@ -147,6 +149,29 @@ func (r *RemoteSafekeeperLoglet) PartitionID() string {
 func (r *RemoteSafekeeperLoglet) Close() error {
 	r.closed.Store(true)
 	return nil
+}
+
+// SetAddrs atomically replaces the remote Safekeeper HTTP base URLs (e.g.
+// after an online ConfChangeV2 quorum replacement).
+func (r *RemoteSafekeeperLoglet) SetAddrs(addrs []string) error {
+	norm, err := normalizeHTTPURLList(addrs)
+	if err != nil {
+		return err
+	}
+	if len(norm) == 0 {
+		return fmt.Errorf("%w: safekeeper addrs is empty", virtuallog.ErrInvalidConfig)
+	}
+	r.addrsMu.Lock()
+	r.addrs = norm
+	r.addrsMu.Unlock()
+	return nil
+}
+
+func (r *RemoteSafekeeperLoglet) snapshotAddrs() []string {
+	r.addrsMu.RLock()
+	out := append([]string(nil), r.addrs...)
+	r.addrsMu.RUnlock()
+	return out
 }
 
 // Append submits env to a healthy Safekeeper daemon, preserving IdempotencyKey
@@ -280,8 +305,9 @@ func (r *RemoteSafekeeperLoglet) ensurePeers(ctx context.Context) {
 	ensureCtx, cancel := context.WithTimeout(ctx, defaultEnsurePeerTimeout)
 	defer cancel()
 
+	addrs := r.snapshotAddrs()
 	var wg sync.WaitGroup
-	for _, baseURL := range r.addrs {
+	for _, baseURL := range addrs {
 		wg.Add(1)
 		go func(addr string) {
 			defer wg.Done()
@@ -318,7 +344,11 @@ func (r *RemoteSafekeeperLoglet) doWithFailover(
 		return err
 	}
 
-	n := len(r.addrs)
+	addrs := r.snapshotAddrs()
+	n := len(addrs)
+	if n == 0 {
+		return errors.New("remote safekeeper: no peer addresses configured")
+	}
 	start := int(r.preferredIdx.Load() % uint64(n))
 	var lastErr error
 
@@ -332,6 +362,12 @@ func (r *RemoteSafekeeperLoglet) doWithFailover(
 			case <-timer.C:
 			}
 			r.ensurePeers(ctx)
+			addrs = r.snapshotAddrs()
+			n = len(addrs)
+			if n == 0 {
+				return errors.New("remote safekeeper: no peer addresses configured")
+			}
+			start = int(r.preferredIdx.Load() % uint64(n))
 		}
 
 		for offset := 0; offset < n; offset++ {
@@ -342,7 +378,7 @@ func (r *RemoteSafekeeperLoglet) doWithFailover(
 				return err
 			}
 			idx := (start + offset) % n
-			retryable, err := r.doOnce(ctx, r.addrs[idx], method, action, rawQuery, reqBody, out)
+			retryable, err := r.doOnce(ctx, addrs[idx], method, action, rawQuery, reqBody, out)
 			if err == nil {
 				r.preferredIdx.Store(uint64(idx))
 				return nil
@@ -420,6 +456,10 @@ func (r *RemoteSafekeeperLoglet) doOnce(
 	}
 
 	switch {
+	case resp.StatusCode == http.StatusConflict && apiErr.Code == errCodeNodeEvicted:
+		// This Safekeeper peer was evicted via ConfChangeV2; fail over to a
+		// surviving voter and rotate preferredIdx away from the evicted peer.
+		return true, fmt.Errorf("%w (%s): %s", safekeeper.ErrNodeEvicted, baseURL, msg)
 	case resp.StatusCode == http.StatusConflict && apiErr.Code == errCodeEpochSealed:
 		return false, fmt.Errorf("%w: %s", virtuallog.ErrEpochSealed, msg)
 	case resp.StatusCode == http.StatusConflict && apiErr.Code == errCodeStaleEpoch:

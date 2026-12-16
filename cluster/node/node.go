@@ -3,13 +3,11 @@ package node
 import (
 	"context"
 	"crypto/rand"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"os"
@@ -25,6 +23,7 @@ import (
 	"treedb.dev/objstore"
 	"treedb.dev/replication"
 
+	"github.com/tree-db/treedb-cluster/controlplane"
 	"github.com/tree-db/treedb-cluster/loglet/s3cas"
 	"github.com/tree-db/treedb-cluster/loglet/safekeeper"
 	"github.com/tree-db/treedb-cluster/transport/tcp"
@@ -39,77 +38,39 @@ const (
 	defaultObjHeaderTimeout = 30 * time.Second
 )
 
-const (
-	kvCommandVersionV1 byte = 1
-	kvCommandHeaderLen      = 1 + 1 + 4 // version + op + keyLen
-)
+type managedPartition struct {
+	mu                sync.Mutex
+	partID            string
+	tier              controlplane.Tier
+	epoch             uint64
+	role              virtuallog.Role
+	dbDir             string
+	prefix            string
+	host              *virtuallog.PartitionHost
+	safekeeperAddrs   []string
+	safekeeperNodeIDs []string
+	pendingNextLoglet virtuallog.Loglet
+	pendingNextEpoch  uint64
+	pendingCutEpoch   uint64
+	pendingReplay     bool
+	retiredLoglets    []virtuallog.Loglet
 
-type kvOp byte
-
-const (
-	kvOpPut    kvOp = 1
-	kvOpDelete kvOp = 2
-)
-
-// encodeKVCommand serializes a KV mutation in compact binary form
-// ([version:1B][op:1B][keyLen:4B big-endian][key][value]) to avoid base64 JSON
-// payload inflation before envelope and Safekeeper framing.
-func encodeKVCommand(op kvOp, key string, val []byte) ([]byte, error) {
-	if key == "" {
-		return nil, fmt.Errorf("%w: kv command key is empty", virtuallog.ErrInvalidConfig)
-	}
-	if uint64(len(key)) > math.MaxUint32 {
-		return nil, fmt.Errorf("%w: kv command key length %d exceeds uint32", virtuallog.ErrInvalidConfig, len(key))
-	}
-	buf := make([]byte, kvCommandHeaderLen+len(key)+len(val))
-	buf[0] = kvCommandVersionV1
-	buf[1] = byte(op)
-	binary.BigEndian.PutUint32(buf[2:6], uint32(len(key)))
-	copy(buf[6:6+len(key)], key)
-	copy(buf[6+len(key):], val)
-	return buf, nil
+	// Heartbeat metrics are strictly isolated from mp.mu so long-running admin
+	// operations (CheckpointCut, DemoteToCold, PromoteToHot) never stall node
+	// heartbeats.
+	writeCount        atomic.Uint64
+	lastWriteUnixNano atomic.Int64
+	metricsMu         sync.Mutex
+	lastReportWrites  uint64
+	lastReportTime    time.Time
 }
 
-func decodeKVCommand(raw []byte) (kvOp, string, []byte, error) {
-	if len(raw) < kvCommandHeaderLen {
-		return 0, "", nil, fmt.Errorf("kv apply: truncated command (%d bytes)", len(raw))
+func (mp *managedPartition) recordWrite() {
+	if mp == nil {
+		return
 	}
-	if raw[0] != kvCommandVersionV1 {
-		return 0, "", nil, fmt.Errorf("kv apply: unsupported command version %d", raw[0])
-	}
-	op := kvOp(raw[1])
-	keyLen := int(binary.BigEndian.Uint32(raw[2:6]))
-	if keyLen <= 0 || kvCommandHeaderLen+keyLen > len(raw) {
-		return 0, "", nil, fmt.Errorf("kv apply: invalid key length %d for payload size %d", keyLen, len(raw))
-	}
-	key := string(raw[kvCommandHeaderLen : kvCommandHeaderLen+keyLen])
-	val := raw[kvCommandHeaderLen+keyLen:]
-	return op, key, val, nil
-}
-
-func kvApplyFunc(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
-	op, key, val, err := decodeKVCommand(env.Payload)
-	if err != nil {
-		return nil, err
-	}
-	dbKey := make([]byte, len(kvKeyPrefix)+len(key))
-	copy(dbKey, kvKeyPrefix)
-	copy(dbKey[len(kvKeyPrefix):], key)
-
-	switch op {
-	case kvOpPut:
-		if err := batch.Set(dbKey, val); err != nil {
-			return nil, err
-		}
-		return nil, nil
-	case kvOpDelete:
-		if err := batch.Delete(dbKey); err != nil {
-			return nil, err
-		}
-		return nil, nil
-	default:
-		return nil, fmt.Errorf("%w: unsupported kv op %d", virtuallog.ErrInvalidConfig, op)
-	}
+	mp.writeCount.Add(1)
+	mp.lastWriteUnixNano.Store(time.Now().UTC().UnixNano())
 }
 
 // KVWriteResponse is returned by PUT /kv/{key} and DELETE /kv/{key}.
@@ -163,10 +124,21 @@ type Node struct {
 	host          *virtuallog.PartitionHost
 	p2pRestoredWM *replication.Watermark
 
+	cpClient            *controlplane.Client
+	forwardClient       *http.Client
+	maxForwardRespBytes int64
+	routeMu             sync.RWMutex
+	routeCache          map[string]cachedRoute
+
+	partsMu    sync.RWMutex
+	partitions map[string]*managedPartition
+	mounting   map[string]bool
+
 	httpLn     net.Listener
 	httpSrv    *http.Server
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
+	bgWG       sync.WaitGroup
 
 	adminMu        sync.Mutex
 	closed         bool
@@ -209,12 +181,29 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	}
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
+	var cpClient *controlplane.Client
+	if normCfg.ControlPlaneURL != "" {
+		cpClient, err = controlplane.NewClient(normCfg.ControlPlaneURL, controlplane.ClientConfig{
+			Timeout: 5 * time.Second,
+		})
+		if err != nil {
+			baseCancel()
+			_ = unlockDataDir(dataLock)
+			return nil, fmt.Errorf("node: init controlplane client: %w", err)
+		}
+	}
+
 	n := &Node{
-		cfg:        normCfg,
-		dataLock:   dataLock,
-		bootNonce:  hex.EncodeToString(nonceBuf[:]),
-		baseCtx:    baseCtx,
-		baseCancel: baseCancel,
+		cfg:           normCfg,
+		dataLock:      dataLock,
+		bootNonce:     hex.EncodeToString(nonceBuf[:]),
+		cpClient:      cpClient,
+		forwardClient: newBoundedHTTPClient(2*time.Second, 30*time.Second),
+		routeCache:    make(map[string]cachedRoute),
+		partitions:    make(map[string]*managedPartition),
+		mounting:      make(map[string]bool),
+		baseCtx:       baseCtx,
+		baseCancel:    baseCancel,
 	}
 
 	cleanup := true
@@ -240,114 +229,193 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		}
 	}()
 
-	dbDir := filepath.Join(normCfg.DataDir, "db")
-	n.dbDir = dbDir
-
-	switch normCfg.Mode {
-	case ModeSelfHosted:
-		transport, err := tcp.NewTCPTransport(tcp.TCPConfig{
-			ListenAddr: normCfg.RaftAddr,
-			Peers:      filterRemotePeers(normCfg.NodeID, normCfg.Peers),
-		})
-		if err != nil {
-			return nil, fmt.Errorf("node: start tcp raft transport: %w", err)
-		}
-		n.raftTransport = transport
-
-		if !normCfg.DisableP2PSnapshot {
-			fsBackend, err := objstore.NewFSBackend(normCfg.SnapshotDir)
+	if normCfg.isDynamicControlPlane() {
+		if normCfg.S3.Endpoint != "" || normCfg.S3.FSDir != "" {
+			backend, err := buildObjstoreBackend(normCfg.S3)
 			if err != nil {
-				return nil, fmt.Errorf("node: open local snapshot dir %q: %w", normCfg.SnapshotDir, err)
+				return nil, err
 			}
-			n.objBackend = fsBackend
+			n.objBackend = backend
+		}
+	} else {
+		dbDir := filepath.Join(normCfg.DataDir, "db")
+		n.dbDir = dbDir
 
-			p2pSrv, err := tcp.NewP2PSnapshotServer(tcp.P2PSnapshotServerConfig{
-				ListenAddr:  normCfg.P2PAddr,
-				Backend:     fsBackend,
-				AllowWrites: false,
+		switch normCfg.Mode {
+		case ModeSelfHosted:
+			transport, err := tcp.NewTCPTransport(tcp.TCPConfig{
+				ListenAddr: normCfg.RaftAddr,
+				Peers:      filterRemotePeers(normCfg.NodeID, normCfg.Peers),
 			})
 			if err != nil {
-				return nil, fmt.Errorf("node: start p2p snapshot server: %w", err)
+				return nil, fmt.Errorf("node: start tcp raft transport: %w", err)
 			}
-			n.p2pSrv = p2pSrv
-		}
+			n.raftTransport = transport
 
-		if normCfg.P2PSnapshotURL != "" {
-			empty, err := isDirMissingOrEmpty(dbDir)
-			if err != nil {
-				return nil, fmt.Errorf("node: inspect db dir %q: %w", dbDir, err)
-			}
-			if empty {
-				wm, restored, err := bootstrapFromP2PSnapshot(ctx, normCfg.P2PSnapshotURL, normCfg.S3.Prefix, dbDir, n.objBackend)
+			if !normCfg.DisableP2PSnapshot {
+				fsBackend, err := objstore.NewFSBackend(normCfg.SnapshotDir)
 				if err != nil {
-					return nil, err
+					return nil, fmt.Errorf("node: open local snapshot dir %q: %w", normCfg.SnapshotDir, err)
 				}
-				if restored {
-					wmCopy := wm
-					n.p2pRestoredWM = &wmCopy
+				n.objBackend = fsBackend
+
+				p2pSrv, err := tcp.NewP2PSnapshotServer(tcp.P2PSnapshotServerConfig{
+					ListenAddr:  normCfg.P2PAddr,
+					Backend:     fsBackend,
+					AllowWrites: false,
+				})
+				if err != nil {
+					return nil, fmt.Errorf("node: start p2p snapshot server: %w", err)
 				}
+				n.p2pSrv = p2pSrv
+			}
+
+			if normCfg.P2PSnapshotURL != "" {
+				empty, err := isDirMissingOrEmpty(dbDir)
+				if err != nil {
+					return nil, fmt.Errorf("node: inspect db dir %q: %w", dbDir, err)
+				}
+				if empty {
+					wm, restored, err := bootstrapFromP2PSnapshot(ctx, normCfg.P2PSnapshotURL, normCfg.S3.Prefix, dbDir, n.objBackend)
+					if err != nil {
+						return nil, err
+					}
+					if restored {
+						wmCopy := wm
+						n.p2pRestoredWM = &wmCopy
+					}
+				}
+			}
+
+		case ModeCloudHot, ModeCloudCold:
+			backend, err := buildObjstoreBackend(normCfg.S3)
+			if err != nil {
+				return nil, err
+			}
+			n.objBackend = backend
+		}
+
+		// In ModeSelfHosted, PartitionHost opens the local dbDir directly
+		// (AllowNoSnapshotBackend: true) so restarts with existing local state and
+		// P2P-bootstrapped directories work seamlessly without InstallSnapshotCut
+		// rejecting a non-empty dbDir; Checkpoint exports directly to n.objBackend
+		// served by the local P2PSnapshotServer.
+		hostBackend := n.objBackend
+		allowNoSnap := n.objBackend == nil
+		if normCfg.Mode == ModeSelfHosted {
+			hostBackend = nil
+			allowNoSnap = true
+		}
+
+		// Determine whether the restored snapshot or existing local DB sits at a
+		// predecessor epoch (< normCfg.Epoch) BEFORE clearing any stale cloud-mode
+		// dbDir cache.
+		baseEpoch, err := detectBaseEpoch(ctx, normCfg, dbDir, hostBackend)
+		if err != nil {
+			return nil, fmt.Errorf("node: detect base epoch: %w", err)
+		}
+
+		// In cloud modes (ModeCloudHot / ModeCloudCold), dbDir is a disposable local
+		// cache materialized from the remote snapshot + durable WAL. Clear any
+		// pre-existing non-empty dbDir before OpenPartitionHost/OpenReplicaHost so
+		// InstallSnapshotCutWithPrefix (which requires an empty target directory)
+		// cleanly restores the authoritative remote snapshot + ETag fence (or starts
+		// fresh for full WAL replay when no manifest exists yet).
+		if hostBackend != nil {
+			if err := prepareCloudDBDir(ctx, hostBackend, normCfg.S3.Prefix, dbDir); err != nil {
+				return nil, err
 			}
 		}
 
-	case ModeCloudHot, ModeCloudCold:
-		backend, err := buildObjstoreBackend(normCfg.S3)
+		host, err := n.openHostWithRecovery(ctx, normCfg, dbDir, hostBackend, allowNoSnap, baseEpoch)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("node: open partition host: %w", err)
 		}
-		n.objBackend = backend
-	}
+		n.host = host
 
-	// In ModeSelfHosted, PartitionHost opens the local dbDir directly
-	// (AllowNoSnapshotBackend: true) so restarts with existing local state and
-	// P2P-bootstrapped directories work seamlessly without InstallSnapshotCut
-	// rejecting a non-empty dbDir; Checkpoint exports directly to n.objBackend
-	// served by the local P2PSnapshotServer.
-	hostBackend := n.objBackend
-	allowNoSnap := n.objBackend == nil
-	if normCfg.Mode == ModeSelfHosted {
-		hostBackend = nil
-		allowNoSnap = true
-	}
-
-	// Determine whether the restored snapshot or existing local DB sits at a
-	// predecessor epoch (< normCfg.Epoch) BEFORE clearing any stale cloud-mode
-	// dbDir cache.
-	baseEpoch, err := detectBaseEpoch(ctx, normCfg, dbDir, hostBackend)
-	if err != nil {
-		return nil, fmt.Errorf("node: detect base epoch: %w", err)
-	}
-
-	// In cloud modes (ModeCloudHot / ModeCloudCold), dbDir is a disposable local
-	// cache materialized from the remote snapshot + durable WAL. Clear any
-	// pre-existing non-empty dbDir before OpenPartitionHost/OpenReplicaHost so
-	// InstallSnapshotCutWithPrefix (which requires an empty target directory)
-	// cleanly restores the authoritative remote snapshot + ETag fence (or starts
-	// fresh for full WAL replay when no manifest exists yet).
-	if hostBackend != nil {
-		if err := prepareCloudDBDir(ctx, hostBackend, normCfg.S3.Prefix, dbDir); err != nil {
-			return nil, err
+		initialTier := controlplane.TierSelfHosted
+		switch normCfg.Mode {
+		case ModeCloudHot:
+			initialTier = controlplane.TierHot
+		case ModeCloudCold:
+			initialTier = controlplane.TierCold
+		}
+		n.partitions[normCfg.PartitionID] = &managedPartition{
+			partID:          normCfg.PartitionID,
+			tier:            initialTier,
+			epoch:           normCfg.Epoch,
+			role:            normCfg.Role,
+			dbDir:           dbDir,
+			prefix:          normCfg.S3.Prefix,
+			host:            host,
+			safekeeperAddrs: append([]string(nil), normCfg.SafekeeperAddrs...),
+			lastReportTime:  time.Now(),
 		}
 	}
 
-	host, err := n.openHostWithRecovery(ctx, normCfg, dbDir, hostBackend, allowNoSnap, baseEpoch)
-	if err != nil {
-		return nil, fmt.Errorf("node: open partition host: %w", err)
+	// For dynamic control-plane compute nodes, reclaim any orphaned mount-*
+	// directories left behind by a prior crash/SIGKILL (while preserving
+	// mount_meta.json) under NODE.LOCK before restoring assigned partitions.
+	if normCfg.isDynamicControlPlane() {
+		n.reclaimStaleMountDirs()
 	}
-	n.host = host
+
+	// For dynamic control-plane compute nodes, restore any already-assigned
+	// active partitions BEFORE listening/registering as healthy so a fast
+	// restart after SIGKILL never revives an empty node while still primary or
+	// warm standby in control-plane metadata.
+	initialRestored := true
+	if normCfg.isDynamicControlPlane() && n.cpClient != nil {
+		restoreCtx, restoreCancel := context.WithTimeout(ctx, 10*time.Second)
+		reachable, rerr := n.restoreAssignedPartitions(restoreCtx)
+		restoreCancel()
+		if rerr != nil {
+			if reachable {
+				// Control plane was reachable and explicitly listed partitions
+				// assigned to this node that could not be restored: fail closed
+				// so the node does not revive healthy without its assigned data.
+				n.closeManagedPartitions()
+				return nil, fmt.Errorf("node: restore assigned partitions on startup: %w", rerr)
+			}
+			// Control plane was not reachable yet (e.g. startup ordering race):
+			// defer registration/heartbeats until restore succeeds.
+			initialRestored = false
+		}
+	}
 
 	httpLn, err := net.Listen("tcp", normCfg.HTTPAddr)
 	if err != nil {
+		n.closeManagedPartitions()
 		return nil, fmt.Errorf("node: listen http %q: %w", normCfg.HTTPAddr, err)
 	}
 	n.httpLn = httpLn
 
 	mux := http.NewServeMux()
+	// Phase 1 KV & Admin routes
 	mux.HandleFunc("/healthz", n.handleHealthz)
 	mux.HandleFunc("/kv/", n.handleKV)
 	mux.HandleFunc("/admin/promote", n.handleAdminPromote)
 	mux.HandleFunc("/admin/follow-epoch", n.handleAdminFollowEpoch)
 	mux.HandleFunc("/admin/checkpoint", n.handleAdminCheckpoint)
 	mux.HandleFunc("/admin/status", n.handleAdminStatus)
+
+	// Phase 2 Jepsen-wire-compatible HTTP/JSON data API
+	mux.HandleFunc("/v1/health", n.handleV1Health)
+	mux.HandleFunc("/v1/kv/read", n.handleJepsenRead)
+	mux.HandleFunc("/v1/kv/write", n.handleJepsenWrite)
+	mux.HandleFunc("/v1/kv/delete", n.handleJepsenDelete)
+	mux.HandleFunc("/v1/kv/cas", n.handleJepsenCAS)
+	mux.HandleFunc("/v1/txn/append", n.handleJepsenTxnAppend)
+
+	// Phase 2 Control Plane Node Admin API
+	mux.HandleFunc("/v1/admin/mount", n.handleV1AdminMount)
+	mux.HandleFunc("/v1/admin/promote-replica", n.handleV1AdminPromoteReplica)
+	mux.HandleFunc("/v1/admin/follow-epoch", n.handleV1AdminFollowEpoch)
+	mux.HandleFunc("/v1/admin/demote-to-cold", n.handleV1AdminDemoteToCold)
+	mux.HandleFunc("/v1/admin/promote-to-hot", n.handleV1AdminPromoteToHot)
+	mux.HandleFunc("/v1/admin/remove-replica", n.handleV1AdminRemoveReplica)
+	mux.HandleFunc("/v1/admin/checkpoint-cut", n.handleV1AdminCheckpointCut)
+	mux.HandleFunc("/v1/admin/update-safekeepers", n.handleV1AdminUpdateSafekeepers)
 
 	n.httpSrv = &http.Server{
 		Handler:           mux,
@@ -359,8 +427,460 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		_ = n.httpSrv.Serve(httpLn)
 	}()
 
+	if n.cpClient != nil {
+		n.startControlPlaneHeartbeat(initialRestored)
+	}
+
 	cleanup = false
 	return n, nil
+}
+
+func (n *Node) closeManagedPartitions() {
+	n.partsMu.Lock()
+	managed := make([]*managedPartition, 0, len(n.partitions))
+	for k, mp := range n.partitions {
+		if mp != nil {
+			managed = append(managed, mp)
+		}
+		delete(n.partitions, k)
+	}
+	n.partsMu.Unlock()
+	for _, mp := range managed {
+		mp.mu.Lock()
+		var closeErr error
+		if mp.host != nil {
+			mp.host.StopTailing()
+			closeErr = mp.host.Close()
+		}
+		for _, l := range mp.retiredLoglets {
+			if l != nil {
+				_ = l.Close()
+			}
+		}
+		mp.retiredLoglets = nil
+		if mp.pendingNextLoglet != nil {
+			_ = mp.pendingNextLoglet.Close()
+			mp.pendingNextLoglet = nil
+		}
+		if n.cfg.isDynamicControlPlane() &&
+			(closeErr == nil || errors.Is(closeErr, virtuallog.ErrClosed)) &&
+			strings.HasPrefix(filepath.Base(mp.dbDir), "mount-") {
+			n.reclaimPartitionDir(mp.dbDir)
+		}
+		mp.mu.Unlock()
+	}
+}
+
+// restoreAssignedPartitions queries Control Plane for active partitions
+// currently assigned to this node (as Primary or Warm Standby) and mounts each
+// before the node registers/heartbeats as healthy. Returns reachable=true once
+// ListPartitions contacted Control Plane successfully.
+func (n *Node) restoreAssignedPartitions(ctx context.Context) (reachable bool, err error) {
+	if n.cpClient == nil {
+		return false, nil
+	}
+	parts, err := n.cpClient.ListPartitions(ctx)
+	if err != nil {
+		if errors.Is(err, controlplane.ErrNotFound) {
+			return true, nil
+		}
+		return false, err
+	}
+	selfID := n.cfg.ControlPlaneNodeID
+	for _, p := range parts {
+		if p == nil {
+			continue
+		}
+
+		// Handle restarted primary during an in-flight tier migration so
+		// ReconcileOnce can resume cleanly instead of looping on ErrNotFound.
+		if p.State == controlplane.PartitionMigrating &&
+			(p.PendingAction == controlplane.ActionMigrateTier || (p.PendingAction == "" && p.TargetTier != "")) &&
+			p.PrimaryNodeID == selfID {
+			meta, _, metaErr := n.loadMountMeta(p.PartitionID)
+			if metaErr != nil {
+				return true, fmt.Errorf("load mount meta for migrating partition %q: %w", p.PartitionID, metaErr)
+			}
+			prefix := n.partitionPrefix(p.PartitionID, meta.ObjstorePrefix)
+			targetEpoch := p.PendingEpoch
+			if targetEpoch <= p.Epoch {
+				targetEpoch = p.Epoch + 1
+			}
+
+			switch p.TargetTier {
+			case controlplane.TierCold:
+				coldReady, cerr := n.isColdEpochActiveInObjStore(ctx, prefix, targetEpoch)
+				if cerr != nil {
+					return true, fmt.Errorf("check cold target epoch %d for migrating partition %q: %w", targetEpoch, p.PartitionID, cerr)
+				}
+				if coldReady {
+					if _, merr := n.AdminMount(ctx, AdminMountRequest{
+						PartitionID: p.PartitionID,
+						Epoch:       targetEpoch,
+						Tier:        controlplane.TierCold,
+						Role:        virtuallog.RolePrimary,
+						Prefix:      prefix,
+					}); merr != nil {
+						return true, fmt.Errorf("restore migrated cold partition %q at epoch %d: %w", p.PartitionID, targetEpoch, merr)
+					}
+					continue
+				}
+				// Target cold epoch not created yet: mount source Hot epoch so
+				// ReconcileOnce can complete DemoteToCold cleanly.
+				skAddrs, rerr := n.resolvePartitionSafekeeperURLs(ctx, p.PartitionID)
+				if rerr != nil {
+					return true, fmt.Errorf("resolve safekeepers for migrating hot partition %q: %w", p.PartitionID, rerr)
+				}
+				if _, merr := n.AdminMount(ctx, AdminMountRequest{
+					PartitionID:       p.PartitionID,
+					Epoch:             p.Epoch,
+					Tier:              p.Tier,
+					Role:              virtuallog.RolePrimary,
+					SafekeeperAddrs:   skAddrs,
+					SafekeeperNodeIDs: append([]string(nil), p.SafekeeperNodeIDs...),
+					Prefix:            prefix,
+				}); merr != nil {
+					return true, fmt.Errorf("restore migrating hot partition %q at epoch %d: %w", p.PartitionID, p.Epoch, merr)
+				}
+				continue
+
+			case controlplane.TierHot:
+				handoffDone, herr := n.isColdToHotHandoffCutComplete(ctx, prefix, p.Epoch)
+				if herr != nil {
+					return true, fmt.Errorf("check cold->hot handoff for migrating partition %q: %w", p.PartitionID, herr)
+				}
+				if handoffDone && len(p.TargetSafekeeperIDs) > 0 {
+					targetSKAddrs, terr := n.resolveNodeIDsToHTTPURLs(ctx, p.TargetSafekeeperIDs)
+					if terr == nil && len(targetSKAddrs) > 0 {
+						if _, merr := n.AdminMount(ctx, AdminMountRequest{
+							PartitionID:       p.PartitionID,
+							Epoch:             targetEpoch,
+							Tier:              controlplane.TierHot,
+							Role:              virtuallog.RolePrimary,
+							SafekeeperAddrs:   targetSKAddrs,
+							SafekeeperNodeIDs: append([]string(nil), p.TargetSafekeeperIDs...),
+							Prefix:            prefix,
+						}); merr != nil {
+							return true, fmt.Errorf("restore migrated hot partition %q at epoch %d: %w", p.PartitionID, targetEpoch, merr)
+						}
+						continue
+					}
+				}
+				// Handoff not yet completed: mount source Cold epoch so
+				// ReconcileOnce can finish PromoteToHot cleanly.
+				if _, merr := n.AdminMount(ctx, AdminMountRequest{
+					PartitionID: p.PartitionID,
+					Epoch:       p.Epoch,
+					Tier:        controlplane.TierCold,
+					Role:        virtuallog.RolePrimary,
+					Prefix:      prefix,
+				}); merr != nil {
+					return true, fmt.Errorf("restore migrating cold partition %q at epoch %d: %w", p.PartitionID, p.Epoch, merr)
+				}
+				continue
+			}
+		}
+
+		isInPlaceMigration := p.State == controlplane.PartitionMigrating &&
+			(p.PendingAction == controlplane.ActionReplaceSafekeeper ||
+				p.PendingAction == controlplane.ActionReplaceReplica)
+		if p.State != controlplane.PartitionActive && !isInPlaceMigration {
+			continue
+		}
+		var role virtuallog.Role
+		switch {
+		case p.PrimaryNodeID == selfID:
+			role = virtuallog.RolePrimary
+		default:
+			for _, repID := range p.ReplicaNodeIDs {
+				if repID == selfID {
+					if isInPlaceMigration && p.PendingAction == controlplane.ActionReplaceReplica && p.PendingOldNodeID == selfID {
+						break
+					}
+					role = virtuallog.RoleFollower
+					break
+				}
+			}
+		}
+		if role == "" {
+			continue
+		}
+
+		var skAddrs []string
+		skNodeIDs := append([]string(nil), p.SafekeeperNodeIDs...)
+		if p.Tier == controlplane.TierHot || p.Tier == controlplane.TierSelfHosted {
+			var rerr error
+			if isInPlaceMigration && p.PendingAction == controlplane.ActionReplaceSafekeeper {
+				skNodeIDs, skAddrs, rerr = n.resolveSafekeeperUnionURLs(ctx, p.SafekeeperNodeIDs, p.PendingOldNodeID, p.PendingNewNodeID)
+			} else {
+				skAddrs, rerr = n.resolvePartitionSafekeeperURLs(ctx, p.PartitionID)
+			}
+			if rerr != nil {
+				return true, rerr
+			}
+		}
+
+		meta, _, metaErr := n.loadMountMeta(p.PartitionID)
+		if metaErr != nil {
+			return true, fmt.Errorf("load mount meta for partition %q during restore: %w", p.PartitionID, metaErr)
+		}
+
+		if _, merr := n.AdminMount(ctx, AdminMountRequest{
+			PartitionID:       p.PartitionID,
+			Epoch:             p.Epoch,
+			Tier:              p.Tier,
+			Role:              role,
+			SafekeeperAddrs:   skAddrs,
+			SafekeeperNodeIDs: skNodeIDs,
+			Prefix:            meta.ObjstorePrefix,
+		}); merr != nil {
+			return true, fmt.Errorf("mount assigned partition %q (epoch=%d role=%s tier=%s): %w", p.PartitionID, p.Epoch, role, p.Tier, merr)
+		}
+	}
+	return true, nil
+}
+
+func (n *Node) resolvePartitionSafekeeperURLs(ctx context.Context, partID string) ([]string, error) {
+	route, rerr := n.cpClient.RoutePartition(ctx, partID)
+	if rerr != nil {
+		return nil, fmt.Errorf("route partition %q during restore: %w", partID, rerr)
+	}
+	var skAddrs []string
+	for _, sk := range route.Safekeepers {
+		if u, uerr := NormalizeHTTPURL(sk.Addr); uerr == nil && u != "" {
+			skAddrs = append(skAddrs, u)
+		}
+	}
+	if len(skAddrs) == 0 {
+		return nil, fmt.Errorf("partition %q has no resolved safekeeper endpoints during restore", partID)
+	}
+	return skAddrs, nil
+}
+
+func (n *Node) resolveNodeIDsToHTTPURLs(ctx context.Context, nodeIDs []string) ([]string, error) {
+	nodes, err := n.cpClient.ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]*controlplane.NodeInfo, len(nodes))
+	for _, nd := range nodes {
+		if nd != nil {
+			byID[nd.NodeID] = nd
+		}
+	}
+	out := make([]string, 0, len(nodeIDs))
+	for _, id := range nodeIDs {
+		nd := byID[id]
+		if nd == nil {
+			return nil, fmt.Errorf("node %q not found in controlplane", id)
+		}
+		u, uerr := NormalizeHTTPURL(nd.Addr)
+		if uerr != nil || u == "" {
+			return nil, fmt.Errorf("node %q has invalid addr %q", id, nd.Addr)
+		}
+		out = append(out, u)
+	}
+	return out, nil
+}
+
+// resolveSafekeeperUnionURLs resolves the deduplicated union of current
+// SafekeeperNodeIDs and pendingNewID during an in-flight ActionReplaceSafekeeper,
+// ordering healthy surviving/replacement voters first so a restarted primary or
+// standby immediately connects to the live quorum even if pendingOldID is dead.
+func (n *Node) resolveSafekeeperUnionURLs(ctx context.Context, currentIDs []string, pendingOldID, pendingNewID string) ([]string, []string, error) {
+	nodes, err := n.cpClient.ListNodes(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	byID := make(map[string]*controlplane.NodeInfo, len(nodes))
+	for _, nd := range nodes {
+		if nd != nil {
+			byID[nd.NodeID] = nd
+		}
+	}
+
+	seen := make(map[string]struct{}, len(currentIDs)+1)
+	var unionIDs []string
+	for _, id := range currentIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unionIDs = append(unionIDs, id)
+	}
+	if id := strings.TrimSpace(pendingNewID); id != "" {
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			unionIDs = append(unionIDs, id)
+		}
+	}
+
+	var prefIDs, prefAddrs []string
+	var fallIDs, fallAddrs []string
+	for _, id := range unionIDs {
+		nd := byID[id]
+		if nd == nil {
+			continue
+		}
+		u, uerr := NormalizeHTTPURL(nd.Addr)
+		if uerr != nil || u == "" {
+			continue
+		}
+		if nd.Health == controlplane.NodeHealthy && id != pendingOldID {
+			prefIDs = append(prefIDs, id)
+			prefAddrs = append(prefAddrs, u)
+		} else {
+			fallIDs = append(fallIDs, id)
+			fallAddrs = append(fallAddrs, u)
+		}
+	}
+	ids := append(prefIDs, fallIDs...)
+	addrs := append(prefAddrs, fallAddrs...)
+	if len(addrs) == 0 {
+		return nil, nil, fmt.Errorf("no resolved safekeeper endpoints for safekeeper union %v", unionIDs)
+	}
+	return ids, addrs, nil
+}
+
+// AdvertiseHTTPURL returns the advertised HTTP base URL registered with the
+// control plane.
+func (n *Node) AdvertiseHTTPURL() string {
+	if n.cfg.AdvertiseHTTPAddr != "" {
+		return n.cfg.AdvertiseHTTPAddr
+	}
+	return n.HTTPURL()
+}
+
+// ControlPlaneNodeID returns the string node ID used with the control plane.
+func (n *Node) ControlPlaneNodeID() string {
+	return n.cfg.ControlPlaneNodeID
+}
+
+func (n *Node) getPartition(partID string) *managedPartition {
+	n.partsMu.RLock()
+	mp := n.partitions[partID]
+	n.partsMu.RUnlock()
+	return mp
+}
+
+func (n *Node) isClosed() bool {
+	n.partsMu.RLock()
+	c := n.closed
+	n.partsMu.RUnlock()
+	return c
+}
+
+func (n *Node) startControlPlaneHeartbeat(restored bool) {
+	regInfo := controlplane.NodeInfo{
+		NodeID:             n.cfg.ControlPlaneNodeID,
+		AZ:                 n.cfg.AZ,
+		Addr:               n.AdvertiseHTTPURL(),
+		Role:               controlplane.NodeRoleCompute,
+		CapacityPartitions: n.cfg.CapacityPartitions,
+	}
+
+	registered := false
+	if restored {
+		regCtx, cancel := context.WithTimeout(n.baseCtx, 2*time.Second)
+		if _, err := n.cpClient.RegisterNode(regCtx, regInfo); err == nil {
+			registered = true
+		}
+		cancel()
+	}
+
+	n.bgWG.Add(1)
+	go func() {
+		defer n.bgWG.Done()
+		ticker := time.NewTicker(n.cfg.HeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-n.baseCtx.Done():
+				return
+			case <-ticker.C:
+				hbCtx, hbCancel := context.WithTimeout(n.baseCtx, 5*time.Second)
+				if !restored && n.cfg.isDynamicControlPlane() {
+					if _, rerr := n.restoreAssignedPartitions(hbCtx); rerr != nil {
+						hbCancel()
+						continue
+					}
+					restored = true
+				}
+				if !registered {
+					if _, err := n.cpClient.RegisterNode(hbCtx, regInfo); err == nil {
+						registered = true
+					}
+					hbCancel()
+					continue
+				}
+				req := n.buildHeartbeatRequest()
+				_, err := n.cpClient.Heartbeat(hbCtx, req)
+				if errors.Is(err, controlplane.ErrNotFound) {
+					if _, rerr := n.cpClient.RegisterNode(hbCtx, regInfo); rerr == nil {
+						registered = true
+					} else {
+						registered = false
+					}
+				}
+				hbCancel()
+			}
+		}
+	}()
+}
+
+func (n *Node) buildHeartbeatRequest() controlplane.HeartbeatRequest {
+	now := time.Now().UTC()
+	n.partsMu.RLock()
+	activeCount := len(n.partitions)
+	mps := make([]*managedPartition, 0, activeCount)
+	for _, mp := range n.partitions {
+		if mp != nil {
+			mps = append(mps, mp)
+		}
+	}
+	n.partsMu.RUnlock()
+
+	metrics := make(map[string]controlplane.PartitionMetrics)
+	for _, mp := range mps {
+		// PartitionHost.Role() is atomic (no locks), and mp.metricsMu is
+		// strictly isolated from mp.mu so long-running admin/checkpoint calls
+		// can never block heartbeat emission.
+		if mp.host == nil || mp.host.Role() != virtuallog.RolePrimary {
+			continue
+		}
+		curWrites := mp.writeCount.Load()
+		lastWriteNano := mp.lastWriteUnixNano.Load()
+
+		mp.metricsMu.Lock()
+		elapsed := now.Sub(mp.lastReportTime).Seconds()
+		var qps float64
+		if elapsed > 0 && curWrites >= mp.lastReportWrites {
+			qps = float64(curWrites-mp.lastReportWrites) / elapsed
+		}
+		mp.lastReportWrites = curWrites
+		mp.lastReportTime = now
+		mp.metricsMu.Unlock()
+
+		pm := controlplane.PartitionMetrics{
+			WriteOpsPerSec: qps,
+		}
+		if lastWriteNano > 0 {
+			pm.LastWriteAt = time.Unix(0, lastWriteNano).UTC()
+		}
+		metrics[mp.partID] = pm
+	}
+	if len(metrics) == 0 {
+		metrics = nil
+	}
+	return controlplane.HeartbeatRequest{
+		NodeID:           n.cfg.ControlPlaneNodeID,
+		ActivePartitions: &activeCount,
+		PartitionMetrics: metrics,
+	}
 }
 
 // HTTPAddr returns the bound HTTP listener address (host:port).
@@ -396,6 +916,17 @@ func (n *Node) Host() *virtuallog.PartitionHost {
 
 // Status returns a snapshot of the node's current role, epoch, watermark, and endpoints.
 func (n *Node) Status() (NodeStatus, error) {
+	if n.host == nil {
+		return NodeStatus{
+			NodeID:         n.cfg.NodeID,
+			OwnerID:        n.cfg.OwnerID,
+			Mode:           n.cfg.Mode,
+			PartitionID:    n.cfg.PartitionID,
+			HTTPAddr:       n.HTTPAddr(),
+			RaftAddr:       n.RaftAddr(),
+			P2PSnapshotURL: n.P2PSnapshotURL(),
+		}, nil
+	}
 	wm, err := n.host.Watermark()
 	if err != nil {
 		return NodeStatus{}, err
@@ -578,6 +1109,7 @@ func (n *Node) Close(ctx context.Context) error {
 	}
 	n.closeOnce.Do(func() {
 		n.baseCancel()
+		n.bgWG.Wait()
 		if n.httpSrv != nil {
 			if err := n.httpSrv.Shutdown(ctx); err != nil {
 				n.closeErr = err
@@ -590,13 +1122,55 @@ func (n *Node) Close(ctx context.Context) error {
 			}
 		}
 
-		n.adminMu.Lock()
+		n.partsMu.Lock()
 		n.closed = true
+		managed := make([]*managedPartition, 0, len(n.partitions))
+		for k, mp := range n.partitions {
+			if mp != nil {
+				managed = append(managed, mp)
+			}
+			delete(n.partitions, k)
+		}
+		n.partsMu.Unlock()
+
+		n.adminMu.Lock()
 		retired := append([]virtuallog.Loglet(nil), n.retiredLoglets...)
 		n.retiredLoglets = nil
 		n.adminMu.Unlock()
 
-		if n.host != nil {
+		closedInitial := false
+		for _, mp := range managed {
+			mp.mu.Lock()
+			var closeErr error
+			if mp.host != nil {
+				if mp.host == n.host {
+					closedInitial = true
+				}
+				mp.host.StopTailing()
+				closeErr = mp.host.Close()
+				if closeErr != nil && !errors.Is(closeErr, virtuallog.ErrClosed) && n.closeErr == nil {
+					n.closeErr = closeErr
+				}
+			}
+			for _, l := range mp.retiredLoglets {
+				if l != nil {
+					_ = l.Close()
+				}
+			}
+			mp.retiredLoglets = nil
+			if mp.pendingNextLoglet != nil {
+				_ = mp.pendingNextLoglet.Close()
+				mp.pendingNextLoglet = nil
+			}
+			if n.cfg.isDynamicControlPlane() &&
+				(closeErr == nil || errors.Is(closeErr, virtuallog.ErrClosed)) &&
+				strings.HasPrefix(filepath.Base(mp.dbDir), "mount-") {
+				n.reclaimPartitionDir(mp.dbDir)
+			}
+			mp.mu.Unlock()
+		}
+
+		if n.host != nil && !closedInitial {
 			if err := n.host.Close(); err != nil && n.closeErr == nil {
 				n.closeErr = err
 			}
@@ -656,7 +1230,7 @@ func (n *Node) openHostWithRecovery(
 			Backend:                hostBackend,
 			Prefix:                 normCfg.S3.Prefix,
 			Loglet:                 initialLoglet,
-			ApplyFunc:              kvApplyFunc,
+			ApplyFuncFactory:       makeKVApplyFunc,
 			AllowNoSnapshotBackend: allowNoSnap,
 		}
 		var host *virtuallog.PartitionHost
@@ -689,7 +1263,7 @@ func (n *Node) openHostWithRecovery(
 		Backend:                hostBackend,
 		Prefix:                 normCfg.S3.Prefix,
 		Loglet:                 baseLoglet,
-		ApplyFunc:              kvApplyFunc,
+		ApplyFuncFactory:       makeKVApplyFunc,
 		AllowNoSnapshotBackend: allowNoSnap,
 	}
 	host, err := virtuallog.OpenReplicaHost(ctx, hostCfg, virtuallog.ReplicaOptions{
@@ -964,6 +1538,10 @@ func (n *Node) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (n *Node) handleKV(w http.ResponseWriter, r *http.Request) {
+	if n.host == nil {
+		writeAPIError(w, http.StatusNotFound, errCodeNotFound, "no default partition mounted on this node; use /v1/kv/*")
+		return
+	}
 	key := strings.TrimPrefix(r.URL.Path, "/kv/")
 	if key == "" {
 		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, "kv key is empty")
@@ -1097,6 +1675,9 @@ func (n *Node) proposeKV(w http.ResponseWriter, r *http.Request, payload []byte)
 		writeMappedError(w, err)
 		return
 	}
+	if mp := n.getPartition(n.cfg.PartitionID); mp != nil {
+		mp.recordWrite()
+	}
 	writeJSON(w, http.StatusOK, KVWriteResponse{
 		Watermark: res.Watermark,
 		Duplicate: res.Duplicate,
@@ -1156,6 +1737,9 @@ func (n *Node) Checkpoint(ctx context.Context) (*objstore.SnapshotManifest, stri
 		return nil, "", replication.Watermark{}, err
 	}
 
+	if n.host == nil {
+		return nil, "", replication.Watermark{}, fmt.Errorf("%w: no default partition mounted on this node", controlplane.ErrNotFound)
+	}
 	if n.cfg.Mode != ModeSelfHosted {
 		manifest, etag, err := n.host.CheckpointCut(ctx)
 		if err != nil {

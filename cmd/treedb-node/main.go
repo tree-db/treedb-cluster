@@ -2,6 +2,8 @@
 //   - selfhosted (Mode A): embedded Safekeeper Raft + P2P snapshots, zero S3
 //   - cloud-hot  (Mode B): remote treedb-safekeeper pool + S3-compatible snapshots
 //   - cloud-cold (Mode C): serverless S3 CAS WAL + snapshots, zero Raft
+//   - Control Plane mode (-controlplane-url): dynamic multi-partition compute
+//     node with heartbeats, admin lifecycle endpoints, and Jepsen-compatible HTTP API.
 package main
 
 import (
@@ -11,6 +13,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -26,34 +29,40 @@ func main() {
 func run(args []string) error {
 	fs := flag.NewFlagSet("treedb-node", flag.ContinueOnError)
 	var (
-		configPath     = fs.String("config", "", "path to optional JSON config file")
-		modeFlag       = fs.String("mode", string(node.ModeSelfHosted), "deployment mode: selfhosted, cloud-hot, or cloud-cold")
-		nodeID         = fs.Uint64("node-id", 0, "node ID (>= 1 required for selfhosted)")
-		ownerID        = fs.String("owner-id", "", "logical owner identifier (optional)")
-		partition      = fs.String("partition", "p0", "partition identifier")
-		epoch          = fs.Uint64("epoch", 1, "initial epoch number (>= 1)")
-		roleFlag       = fs.String("role", "primary", "initial host role: primary or follower")
-		dataDir        = fs.String("data-dir", "", "local data directory")
-		httpAddr       = fs.String("http-addr", "127.0.0.1:8080", "HTTP/JSON KV & admin listen address")
-		raftAddr       = fs.String("raft-addr", "127.0.0.1:7400", "TCP Raft transport listen address (selfhosted)")
-		p2pAddr        = fs.String("p2p-addr", "127.0.0.1:0", "P2P snapshot HTTP server listen address (selfhosted)")
-		peersFlag      = fs.String("peers", "", "comma-separated Raft peers (id=host:port,...) for selfhosted")
-		skAddrsFlag    = fs.String("safekeeper-addrs", "", "comma-separated Safekeeper HTTP URLs for cloud-hot")
-		snapshotDir    = fs.String("snapshot-dir", "", "local snapshot directory (selfhosted P2P server or FS backend)")
-		disableP2P     = fs.Bool("disable-p2p-snapshot", false, "disable local P2P snapshot server in selfhosted mode")
-		p2pSnapshotURL = fs.String("p2p-snapshot-url", "", "remote peer P2P snapshot URL for zero-S3 initial bootstrap")
-		s3Endpoint     = fs.String("s3-endpoint", "", "S3-compatible HTTP endpoint base URL (cloud-hot / cloud-cold)")
-		s3Prefix       = fs.String("s3-prefix", "", "object-store key prefix (defaults to partitions/<partition>)")
-		s3FSDir        = fs.String("s3-fs-dir", "", "local filesystem object-store directory alternative to --s3-endpoint")
-		s3Region       = fs.String("s3-region", "", "AWS SigV4 signing region (optional)")
-		s3AccessKey    = fs.String("s3-access-key", "", "AWS SigV4 access key ID (optional)")
-		s3SecretKey    = fs.String("s3-secret-key", "", "AWS SigV4 secret access key (optional)")
-		s3SessionToken = fs.String("s3-session-token", "", "AWS SigV4 session token (optional)")
-		pollInterval   = fs.Duration("poll-interval", 10*time.Millisecond, "follower background tail poll interval")
-		tickInterval   = fs.Duration("tick-interval", 10*time.Millisecond, "Raft tick interval")
-		electionTick   = fs.Int("election-tick", 10, "Raft election timeout in ticks")
-		heartbeatTick  = fs.Int("heartbeat-tick", 1, "Raft heartbeat interval in ticks")
-		disableWALSync = fs.Bool("disable-wal-sync", false, "disable per-batch WAL fsync (testing only)")
+		configPath         = fs.String("config", "", "path to optional JSON config file")
+		modeFlag           = fs.String("mode", string(node.ModeSelfHosted), "deployment mode: selfhosted, cloud-hot, or cloud-cold")
+		nodeIDFlag         = fs.String("node-id", "", "node ID (numeric ID for selfhosted, or control-plane string ID like node-1)")
+		controlPlaneURL    = fs.String("controlplane-url", "", "Control Plane base HTTP URL for node registration & heartbeats")
+		azFlag             = fs.String("az", "", "availability zone label registered with Control Plane")
+		ownerID            = fs.String("owner-id", "", "logical owner identifier (optional)")
+		partition          = fs.String("partition", "p0", "partition identifier (optional when -controlplane-url is set)")
+		epoch              = fs.Uint64("epoch", 1, "initial epoch number (>= 1)")
+		roleFlag           = fs.String("role", "primary", "initial host role: primary or follower")
+		dataDir            = fs.String("data-dir", "", "local data directory")
+		httpAddr           = fs.String("http-addr", "127.0.0.1:8080", "HTTP/JSON KV & admin listen address")
+		httpListen         = fs.String("http-listen", "", "HTTP/JSON listen address (alias for -http-addr)")
+		advertiseHTTPAddr  = fs.String("advertise-http-addr", "", "advertised HTTP base URL registered with Control Plane")
+		heartbeatInterval  = fs.Duration("heartbeat-interval", 2*time.Second, "Control Plane heartbeat interval")
+		capacityPartitions = fs.Int("capacity-partitions", 0, "optional compute partition capacity bound (0 = unbounded)")
+		raftAddr           = fs.String("raft-addr", "127.0.0.1:7400", "TCP Raft transport listen address (selfhosted)")
+		p2pAddr            = fs.String("p2p-addr", "127.0.0.1:0", "P2P snapshot HTTP server listen address (selfhosted)")
+		peersFlag          = fs.String("peers", "", "comma-separated Raft peers (id=host:port,...) for selfhosted")
+		skAddrsFlag        = fs.String("safekeeper-addrs", "", "comma-separated Safekeeper HTTP URLs for cloud-hot")
+		snapshotDir        = fs.String("snapshot-dir", "", "local snapshot directory (selfhosted P2P server or FS backend)")
+		disableP2P         = fs.Bool("disable-p2p-snapshot", false, "disable local P2P snapshot server in selfhosted mode")
+		p2pSnapshotURL     = fs.String("p2p-snapshot-url", "", "remote peer P2P snapshot URL for zero-S3 initial bootstrap")
+		s3Endpoint         = fs.String("s3-endpoint", "", "S3-compatible HTTP endpoint base URL (cloud-hot / cloud-cold)")
+		s3Prefix           = fs.String("s3-prefix", "", "object-store key prefix (defaults to partitions/<partition>)")
+		s3FSDir            = fs.String("s3-fs-dir", "", "local filesystem object-store directory alternative to --s3-endpoint")
+		s3Region           = fs.String("s3-region", "", "AWS SigV4 signing region (optional)")
+		s3AccessKey        = fs.String("s3-access-key", "", "AWS SigV4 access key ID (optional)")
+		s3SecretKey        = fs.String("s3-secret-key", "", "AWS SigV4 secret access key (optional)")
+		s3SessionToken     = fs.String("s3-session-token", "", "AWS SigV4 session token (optional)")
+		pollInterval       = fs.Duration("poll-interval", 10*time.Millisecond, "follower background tail poll interval")
+		tickInterval       = fs.Duration("tick-interval", 10*time.Millisecond, "Raft tick interval")
+		electionTick       = fs.Int("election-tick", 10, "Raft election timeout in ticks")
+		heartbeatTick      = fs.Int("heartbeat-tick", 1, "Raft heartbeat interval in ticks")
+		disableWALSync     = fs.Bool("disable-wal-sync", false, "disable per-batch WAL fsync (testing only)")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -71,20 +80,42 @@ func run(args []string) error {
 		}
 	}
 
-	if setFlags["mode"] || cfg.Mode == "" {
+	if setFlags["controlplane-url"] {
+		cfg.ControlPlaneURL = *controlPlaneURL
+	}
+	if setFlags["az"] {
+		cfg.AZ = *azFlag
+	}
+	if setFlags["mode"] {
 		m, err := node.ParseMode(*modeFlag)
 		if err != nil {
 			return err
 		}
 		cfg.Mode = m
+	} else if cfg.Mode == "" {
+		if cfg.ControlPlaneURL != "" {
+			cfg.Mode = node.ModeCloudHot
+		} else {
+			m, err := node.ParseMode(*modeFlag)
+			if err != nil {
+				return err
+			}
+			cfg.Mode = m
+		}
 	}
-	if setFlags["node-id"] || cfg.NodeID == 0 {
-		cfg.NodeID = *nodeID
+	if setFlags["node-id"] {
+		rawID := strings.TrimSpace(*nodeIDFlag)
+		cfg.ControlPlaneNodeID = rawID
+		if rawID != "" {
+			cfg.NodeID = node.ParseRaftNodeID(rawID)
+		}
 	}
 	if setFlags["owner-id"] {
 		cfg.OwnerID = *ownerID
 	}
-	if setFlags["partition"] || cfg.PartitionID == "" {
+	if setFlags["partition"] {
+		cfg.PartitionID = *partition
+	} else if cfg.PartitionID == "" && cfg.ControlPlaneURL == "" {
 		cfg.PartitionID = *partition
 	}
 	if setFlags["epoch"] || cfg.Epoch == 0 {
@@ -100,8 +131,19 @@ func run(args []string) error {
 	if setFlags["data-dir"] || cfg.DataDir == "" {
 		cfg.DataDir = *dataDir
 	}
-	if setFlags["http-addr"] || cfg.HTTPAddr == "" {
+	if setFlags["http-listen"] {
+		cfg.HTTPAddr = *httpListen
+	} else if setFlags["http-addr"] || cfg.HTTPAddr == "" {
 		cfg.HTTPAddr = *httpAddr
+	}
+	if setFlags["advertise-http-addr"] {
+		cfg.AdvertiseHTTPAddr = *advertiseHTTPAddr
+	}
+	if setFlags["heartbeat-interval"] || cfg.HeartbeatInterval == 0 {
+		cfg.HeartbeatInterval = *heartbeatInterval
+	}
+	if setFlags["capacity-partitions"] {
+		cfg.CapacityPartitions = *capacityPartitions
 	}
 	if setFlags["raft-addr"] || cfg.RaftAddr == "" {
 		cfg.RaftAddr = *raftAddr
@@ -173,11 +215,11 @@ func run(args []string) error {
 		return err
 	}
 
-	log.Printf("treedb-node listening mode=%s role=%s node_id=%d partition=%s epoch=%d http=%s raft=%s p2p=%s",
-		cfg.Mode, cfg.Role, cfg.NodeID, cfg.PartitionID, cfg.Epoch, n.HTTPAddr(), n.RaftAddr(), n.P2PSnapshotURL())
+	log.Printf("treedb-node listening mode=%s role=%s node_id=%s az=%s partition=%s epoch=%d http=%s raft=%s p2p=%s",
+		cfg.Mode, cfg.Role, n.ControlPlaneNodeID(), cfg.AZ, cfg.PartitionID, cfg.Epoch, n.HTTPAddr(), n.RaftAddr(), n.P2PSnapshotURL())
 
 	<-sigCtx.Done()
-	log.Printf("treedb-node shutting down mode=%s node_id=%d partition=%s", cfg.Mode, cfg.NodeID, cfg.PartitionID)
+	log.Printf("treedb-node shutting down mode=%s node_id=%s partition=%s", cfg.Mode, n.ControlPlaneNodeID(), cfg.PartitionID)
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

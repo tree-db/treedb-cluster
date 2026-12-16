@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"net/url"
 	"os"
 	"path"
@@ -51,8 +52,49 @@ const (
 	defaultElectionTick           = 10
 	defaultHeartbeatTick          = 1
 	defaultPollInterval           = 10 * time.Millisecond
+	defaultHeartbeatInterval      = 2 * time.Second
+	defaultAdminMaxBodyBytes      = 1 << 20 // 1 MiB max admin HTTP JSON body
 	maxPartitionIDPathBytes       = 256
 )
+
+// ParseRaftNodeID maps a control-plane or CLI node identifier string to a
+// deterministic non-zero 63-bit uint64 Raft node ID.
+//   - Pure positive decimal integers ("1", "42") parse directly.
+//   - Any non-numeric identifier ("sk-east-1", "sk-west-1", "node-1") is hashed
+//     over its full string via FNV-1a masked to 63 bits (clamped non-zero) so
+//     distinct names with matching numeric suffixes never collide.
+func ParseRaftNodeID(raw string) uint64 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if u, err := strconv.ParseUint(s, 10, 64); err == nil && u > 0 {
+		return u
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(s))
+	v := h.Sum64() & ((1 << 63) - 1)
+	if v == 0 {
+		return 1
+	}
+	return v
+}
+
+// NormalizeHTTPURL ensures raw is a clean http(s) base URL without trailing
+// slashes, prepending "http://" when no scheme is supplied.
+func NormalizeHTTPURL(raw string) (string, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return "", nil
+	}
+	if !strings.Contains(trimmed, "://") {
+		trimmed = "http://" + trimmed
+	}
+	if err := validateHTTPBaseURL(trimmed); err != nil {
+		return "", err
+	}
+	return trimmed, nil
+}
 
 // ParseMode parses a case-insensitive deployment mode string.
 func ParseMode(raw string) (Mode, error) {
@@ -127,11 +169,20 @@ type S3Config struct {
 // WAL daemon (cmd/treedb-safekeeper) for Mode B cloud-hot pools.
 type SafekeeperServerConfig struct {
 	NodeID               uint64            `json:"node_id"`
+	ControlPlaneURL      string            `json:"controlplane_url,omitempty"`
+	ControlPlaneNodeID   string            `json:"controlplane_node_id,omitempty"`
+	AZ                   string            `json:"az,omitempty"`
 	HTTPAddr             string            `json:"http_addr"`
 	RaftAddr             string            `json:"raft_addr"`
+	AdvertiseRaftAddr    string            `json:"advertise_raft_addr,omitempty"`
+	AdminAddr            string            `json:"admin_addr,omitempty"`
+	AdvertiseAdminAddr   string            `json:"advertise_admin_addr,omitempty"`
+	AdminBearerToken     string            `json:"admin_bearer_token,omitempty"`
 	DataDir              string            `json:"data_dir"`
 	Peers                map[uint64]string `json:"peers"`
 	NodeIDs              []uint64          `json:"node_ids,omitempty"`
+	Join                 bool              `json:"join,omitempty"`
+	HeartbeatInterval    time.Duration     `json:"heartbeat_interval,omitempty"`
 	TickInterval         time.Duration     `json:"tick_interval,omitempty"`
 	ElectionTick         int               `json:"election_tick,omitempty"`
 	HeartbeatTick        int               `json:"heartbeat_tick,omitempty"`
@@ -144,8 +195,39 @@ type SafekeeperServerConfig struct {
 // Validate checks cfg and fills in safe defaults on a returned copy.
 func (cfg SafekeeperServerConfig) withDefaultsAndValidate() (SafekeeperServerConfig, error) {
 	out := cfg
+	out.ControlPlaneNodeID = strings.TrimSpace(out.ControlPlaneNodeID)
+	if out.NodeID == 0 && out.ControlPlaneNodeID != "" {
+		out.NodeID = ParseRaftNodeID(out.ControlPlaneNodeID)
+	}
 	if out.NodeID == 0 {
 		return SafekeeperServerConfig{}, fmt.Errorf("%w: safekeeper node_id must be >= 1", virtuallog.ErrInvalidConfig)
+	}
+	if out.ControlPlaneNodeID == "" {
+		out.ControlPlaneNodeID = strconv.FormatUint(out.NodeID, 10)
+	}
+	if strings.TrimSpace(out.ControlPlaneURL) != "" {
+		u, err := NormalizeHTTPURL(out.ControlPlaneURL)
+		if err != nil {
+			return SafekeeperServerConfig{}, fmt.Errorf("%w: invalid controlplane_url: %v", virtuallog.ErrInvalidConfig, err)
+		}
+		out.ControlPlaneURL = u
+	}
+	out.AZ = strings.TrimSpace(out.AZ)
+	if out.ControlPlaneURL != "" && out.AZ == "" {
+		out.AZ = "az-1"
+	}
+	if out.HeartbeatInterval <= 0 {
+		out.HeartbeatInterval = defaultHeartbeatInterval
+	}
+	out.AdvertiseRaftAddr = strings.TrimSpace(out.AdvertiseRaftAddr)
+	out.AdminAddr = strings.TrimSpace(out.AdminAddr)
+	out.AdminBearerToken = strings.TrimSpace(out.AdminBearerToken)
+	if strings.TrimSpace(out.AdvertiseAdminAddr) != "" {
+		u, err := NormalizeHTTPURL(out.AdvertiseAdminAddr)
+		if err != nil {
+			return SafekeeperServerConfig{}, fmt.Errorf("%w: invalid advertise_admin_addr: %v", virtuallog.ErrInvalidConfig, err)
+		}
+		out.AdvertiseAdminAddr = u
 	}
 	if strings.TrimSpace(out.DataDir) == "" {
 		return SafekeeperServerConfig{}, fmt.Errorf("%w: safekeeper data_dir is empty", virtuallog.ErrInvalidConfig)
@@ -205,6 +287,12 @@ func (cfg SafekeeperServerConfig) withDefaultsAndValidate() (SafekeeperServerCon
 type NodeConfig struct {
 	Mode               Mode              `json:"mode"`
 	NodeID             uint64            `json:"node_id,omitempty"`
+	ControlPlaneURL    string            `json:"controlplane_url,omitempty"`
+	ControlPlaneNodeID string            `json:"controlplane_node_id,omitempty"`
+	AZ                 string            `json:"az,omitempty"`
+	AdvertiseHTTPAddr  string            `json:"advertise_http_addr,omitempty"`
+	HeartbeatInterval  time.Duration     `json:"heartbeat_interval,omitempty"`
+	CapacityPartitions int               `json:"capacity_partitions,omitempty"`
 	OwnerID            string            `json:"owner_id,omitempty"`
 	PartitionID        string            `json:"partition_id"`
 	Epoch              uint64            `json:"epoch"`
@@ -229,10 +317,43 @@ type NodeConfig struct {
 	MaxBodyBytes       int64             `json:"max_body_bytes,omitempty"`
 }
 
+func (cfg NodeConfig) isDynamicControlPlane() bool {
+	return strings.TrimSpace(cfg.ControlPlaneURL) != "" && strings.TrimSpace(cfg.PartitionID) == ""
+}
+
 func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 	out := cfg
+	if strings.TrimSpace(out.ControlPlaneURL) != "" {
+		u, err := NormalizeHTTPURL(out.ControlPlaneURL)
+		if err != nil {
+			return NodeConfig{}, fmt.Errorf("%w: invalid controlplane_url: %v", virtuallog.ErrInvalidConfig, err)
+		}
+		out.ControlPlaneURL = u
+	}
+	out.ControlPlaneNodeID = strings.TrimSpace(out.ControlPlaneNodeID)
+	if out.ControlPlaneURL != "" && out.ControlPlaneNodeID == "" {
+		return NodeConfig{}, fmt.Errorf("%w: controlplane_node_id (-node-id) is required when controlplane_url is set", virtuallog.ErrInvalidConfig)
+	}
+	out.AZ = strings.TrimSpace(out.AZ)
+	if out.ControlPlaneURL != "" && out.AZ == "" {
+		out.AZ = "az-1"
+	}
+	if out.HeartbeatInterval <= 0 {
+		out.HeartbeatInterval = defaultHeartbeatInterval
+	}
+	if strings.TrimSpace(out.AdvertiseHTTPAddr) != "" {
+		u, err := NormalizeHTTPURL(out.AdvertiseHTTPAddr)
+		if err != nil {
+			return NodeConfig{}, fmt.Errorf("%w: invalid advertise_http_addr: %v", virtuallog.ErrInvalidConfig, err)
+		}
+		out.AdvertiseHTTPAddr = u
+	}
 	if out.Mode == "" {
-		out.Mode = ModeSelfHosted
+		if out.ControlPlaneURL != "" {
+			out.Mode = ModeCloudHot
+		} else {
+			out.Mode = ModeSelfHosted
+		}
 	}
 	mode, err := ParseMode(string(out.Mode))
 	if err != nil {
@@ -240,8 +361,11 @@ func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 	}
 	out.Mode = mode
 
-	if err := ValidatePartitionID(out.PartitionID); err != nil {
-		return NodeConfig{}, err
+	dynamicCP := out.isDynamicControlPlane()
+	if !dynamicCP {
+		if err := ValidatePartitionID(out.PartitionID); err != nil {
+			return NodeConfig{}, err
+		}
 	}
 	if out.Epoch == 0 {
 		out.Epoch = 1
@@ -284,14 +408,39 @@ func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 
 	out.OwnerID = strings.TrimSpace(out.OwnerID)
 	if out.OwnerID == "" {
-		if out.NodeID > 0 {
+		switch {
+		case out.ControlPlaneNodeID != "":
+			out.OwnerID = out.ControlPlaneNodeID
+		case out.NodeID > 0:
 			out.OwnerID = fmt.Sprintf("node-%d", out.NodeID)
-		} else {
+		default:
 			out.OwnerID = fmt.Sprintf("%s-%s", out.Mode, out.PartitionID)
 		}
 	}
+	if out.ControlPlaneNodeID == "" {
+		out.ControlPlaneNodeID = out.OwnerID
+	}
+	if out.NodeID == 0 && out.ControlPlaneNodeID != "" {
+		out.NodeID = ParseRaftNodeID(out.ControlPlaneNodeID)
+	}
 
-	out.S3.Prefix = normalizeObjstorePrefix(out.S3.Prefix, out.PartitionID)
+	if !dynamicCP {
+		out.S3.Prefix = normalizeObjstorePrefix(out.S3.Prefix, out.PartitionID)
+	} else {
+		out.S3.Prefix = strings.Trim(strings.ReplaceAll(strings.TrimSpace(out.S3.Prefix), "\\", "/"), "/")
+	}
+
+	if dynamicCP {
+		// Dynamic control-plane-managed compute node: validate optional object
+		// store config if provided, and allow mounting both Hot and Cold
+		// partitions on demand via /v1/admin/mount.
+		if strings.TrimSpace(out.S3.Endpoint) != "" || strings.TrimSpace(out.S3.FSDir) != "" || strings.TrimSpace(out.SnapshotDir) != "" {
+			if err := validateObjectStoreConfig(&out); err != nil {
+				return NodeConfig{}, err
+			}
+		}
+		return out, nil
+	}
 
 	switch out.Mode {
 	case ModeSelfHosted:
