@@ -1964,6 +1964,15 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 			sealBarrierIndex: g.sealBarrierIndex,
 		}
 	case skCmdCompact:
+		// Flush any pending Raft Ready state (including unstable entries from
+		// earlier skCmdStep/skCmdPropose commands in the same drain batch) into
+		// g.storage before collecting suffix compaction pins and snapshotting.
+		if g.rn.HasReady() {
+			dirty[cmd.groupKey] = g
+		}
+		if len(dirty) > 0 {
+			w.flushDirty(dirty)
+		}
 		cmd.compactErrCh <- w.handleCompact(g, cmd.compactIndex)
 	case skCmdCancelRead:
 		delete(g.pendingReads, cmd.readCtx)
