@@ -23,7 +23,6 @@ const (
 	defaultReplicationKeyPrefix = "__treedb_repl/"
 	defaultGCRefreshTimeout     = 15 * time.Second
 	proposeApplyFallbackTimeout = 2 * time.Millisecond
-	maxRecentApplyResults       = 512
 )
 
 // PartitionHostConfig configures a Phase 0 single-owner PartitionHost.
@@ -122,10 +121,11 @@ type PartitionHost struct {
 
 	// Pipelined Propose local-apply coordination (guarded by opMu).
 	inFlightAppends int
+	nextAppendSeq   uint64
+	activeAppends   map[uint64]uint64
 	readyApplies    map[uint64]*proposeApplyReq
 	recentEpoch     uint64
 	recentResults   map[uint64]AppendResult
-	recentOrder     []uint64
 
 	partitionID      string
 	ownerID          string
@@ -414,6 +414,7 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		role:              role,
 		closeDone:         make(chan struct{}),
 		tailInterval:      defaultReplicaPollInterval,
+		activeAppends:     make(map[uint64]uint64),
 		readyApplies:      make(map[uint64]*proposeApplyReq),
 		recentResults:     make(map[uint64]AppendResult),
 	}
@@ -621,8 +622,30 @@ func (h *PartitionHost) Propose(
 	vlog := h.vlog
 	activeLoglet := vlog.ActiveLoglet()
 	epoch := vlog.Epoch()
+	appliedWM, werr := h.applier.AppliedWatermark(h.partitionID)
+	if werr != nil {
+		h.opMu.Unlock()
+		return AppendResult{}, werr
+	}
+	startFloor := uint64(0)
+	if appliedWM.Epoch == epoch {
+		startFloor = appliedWM.Index
+	}
+	h.nextAppendSeq++
+	callerSeq := h.nextAppendSeq
+	if h.activeAppends == nil {
+		h.activeAppends = make(map[uint64]uint64)
+	}
+	h.activeAppends[callerSeq] = startFloor
 	h.inFlightAppends++
 	h.opMu.Unlock()
+
+	defer func() {
+		h.opMu.Lock()
+		delete(h.activeAppends, callerSeq)
+		h.pruneRecentResultsLocked()
+		h.opMu.Unlock()
+	}()
 
 	payloadCopy := make([]byte, len(payload))
 	copy(payloadCopy, payload)
@@ -732,7 +755,6 @@ func (h *PartitionHost) proposeSerialized(
 		Response:  res.Response,
 		Duplicate: res.Duplicate,
 	}
-	h.recordRecentResultLocked(env.Watermark.Epoch, env.Watermark.Index, out)
 	return out, nil
 }
 
@@ -764,7 +786,7 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 		return AppendResult{}, fmt.Errorf("%w: DB applied epoch %d > committed epoch %d", ErrStaleEpoch, appliedWM.Epoch, epoch)
 	}
 	if appliedWM.Epoch == epoch && idx <= appliedWM.Index {
-		if cached, ok := h.lookupRecentResultLocked(epoch, idx); ok {
+		if cached, ok := h.consumeRecentResultLocked(epoch, idx); ok {
 			if h.inFlightAppends == 0 {
 				h.pokeLowestReadyApplyLocked()
 			}
@@ -882,7 +904,7 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 			if cur, ok := h.readyApplies[idx]; ok && cur == req {
 				delete(h.readyApplies, idx)
 			}
-			if cached, ok := h.lookupRecentResultLocked(epoch, idx); ok {
+			if cached, ok := h.consumeRecentResultLocked(epoch, idx); ok {
 				if h.inFlightAppends == 0 {
 					h.pokeLowestReadyApplyLocked()
 				}
@@ -957,7 +979,6 @@ func (h *PartitionHost) applyNowAndDrainLocked(
 		Response:  res.Response,
 		Duplicate: res.Duplicate,
 	}
-	h.recordRecentResultLocked(env.Watermark.Epoch, env.Watermark.Index, out)
 	h.drainContiguousReadyAppliesLocked(env.Watermark.Epoch, env.Watermark.Index)
 	if h.inFlightAppends == 0 {
 		h.pokeLowestReadyApplyLocked()
@@ -993,7 +1014,6 @@ func (h *PartitionHost) drainContiguousReadyAppliesLocked(epoch, lastAppliedIdx 
 			Response:  res.Response,
 			Duplicate: res.Duplicate,
 		}
-		h.recordRecentResultLocked(epoch, nextIdx, out)
 		req.done <- readyApplyOutcome{res: out}
 		nextIdx++
 	}
@@ -1034,8 +1054,22 @@ func (h *PartitionHost) abortReadyAppliesLocked(err error) {
 	}
 }
 
+// recordRecentResultLocked retains the exact ApplyResult for an entry replayed
+// ahead of an in-flight pipelined Propose caller so that caller never loses its
+// original Response or Duplicate=false outcome even if hundreds/thousands of
+// subsequent records apply before its Loglet.Append acknowledgement returns.
+// Entries are only retained while at least one active Propose caller has a
+// startFloor strictly below idx, and are pruned immediately as callers finish.
 func (h *PartitionHost) recordRecentResultLocked(epoch, idx uint64, res AppendResult) {
 	if epoch == 0 || idx == 0 {
+		return
+	}
+	if len(h.activeAppends) == 0 {
+		clear(h.recentResults)
+		return
+	}
+	minFloor, hasActive := h.minActiveAppendFloorLocked()
+	if !hasActive || idx <= minFloor {
 		return
 	}
 	if h.recentResults == nil {
@@ -1043,17 +1077,7 @@ func (h *PartitionHost) recordRecentResultLocked(epoch, idx uint64, res AppendRe
 	}
 	if h.recentEpoch != epoch {
 		clear(h.recentResults)
-		h.recentOrder = h.recentOrder[:0]
 		h.recentEpoch = epoch
-	}
-	if _, exists := h.recentResults[idx]; !exists {
-		h.recentOrder = append(h.recentOrder, idx)
-		if len(h.recentOrder) > maxRecentApplyResults {
-			evict := h.recentOrder[0]
-			copy(h.recentOrder, h.recentOrder[1:])
-			h.recentOrder = h.recentOrder[:len(h.recentOrder)-1]
-			delete(h.recentResults, evict)
-		}
 	}
 	cp := res
 	if len(res.Response) > 0 {
@@ -1062,7 +1086,7 @@ func (h *PartitionHost) recordRecentResultLocked(epoch, idx uint64, res AppendRe
 	h.recentResults[idx] = cp
 }
 
-func (h *PartitionHost) lookupRecentResultLocked(epoch, idx uint64) (AppendResult, bool) {
+func (h *PartitionHost) consumeRecentResultLocked(epoch, idx uint64) (AppendResult, bool) {
 	if h.recentEpoch != epoch || h.recentResults == nil {
 		return AppendResult{}, false
 	}
@@ -1070,10 +1094,44 @@ func (h *PartitionHost) lookupRecentResultLocked(epoch, idx uint64) (AppendResul
 	if !ok {
 		return AppendResult{}, false
 	}
+	delete(h.recentResults, idx)
 	if len(res.Response) > 0 {
 		res.Response = append([]byte(nil), res.Response...)
 	}
 	return res, true
+}
+
+func (h *PartitionHost) minActiveAppendFloorLocked() (uint64, bool) {
+	if len(h.activeAppends) == 0 {
+		return 0, false
+	}
+	var (
+		minFloor uint64
+		first    = true
+	)
+	for _, floor := range h.activeAppends {
+		if first || floor < minFloor {
+			minFloor = floor
+			first = false
+		}
+	}
+	return minFloor, true
+}
+
+func (h *PartitionHost) pruneRecentResultsLocked() {
+	if len(h.recentResults) == 0 {
+		return
+	}
+	minFloor, hasActive := h.minActiveAppendFloorLocked()
+	if !hasActive {
+		clear(h.recentResults)
+		return
+	}
+	for idx := range h.recentResults {
+		if idx <= minFloor {
+			delete(h.recentResults, idx)
+		}
+	}
 }
 
 // applyEnvelopeLocked serializes StateApplier mutations against concurrent

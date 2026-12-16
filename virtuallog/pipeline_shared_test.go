@@ -865,3 +865,79 @@ func TestMaintenanceWorker_NotifiesWALPruneAndBoundsS3CASManifest(t *testing.T) 
 		t.Fatalf("expected final PrunedThrough=8 and 1 segment [9..9], got %+v", emFinal)
 	}
 }
+
+func TestPartitionHost_PipelinedProposeDelayedAckBeyond512RetainsOriginalResult(t *testing.T) {
+	ctx := context.Background()
+	l := &outOfOrderLoglet{
+		stubLoglet:    newStubLoglet(virtuallog.TierHotSafekeeper, "p-delayed-600", 1),
+		holdIdx1:      make(chan struct{}),
+		idx1Committed: make(chan struct{}, 1),
+	}
+
+	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            "p-delayed-600",
+		OwnerID:                "owner-1",
+		DBDir:                  filepath.Join(t.TempDir(), "db"),
+		Loglet:                 l,
+		AllowNoSnapshotBackend: true,
+		ApplyFunc:              testKVApplyFn("kv/"),
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost: %v", err)
+	}
+	defer func() { _ = host.Close() }()
+
+	// Launch an early Propose with EMPTY idempotencyKey whose Loglet.Append
+	// acknowledgement is delayed until >600 subsequent records have been
+	// replayed and applied ahead of it.
+	type outcome struct {
+		res virtuallog.AppendResult
+		err error
+	}
+	delayedCh := make(chan outcome, 1)
+	go func() {
+		res, perr := host.Propose(ctx, "", encodeTestKV("delayed-k1", "secret-v1"), nil)
+		delayedCh <- outcome{res: res, err: perr}
+	}()
+	<-l.idx1Committed
+
+	// Replay >600 subsequent records via SyncOnce/drainLogletUnlocked (putting
+	// >600 replayed results into recentResults while index 1 is still pending)
+	// plus a follow-up Propose, well beyond the old 512 cap!
+	const followCount = 620
+	for i := 2; i <= followCount; i++ {
+		k := fmt.Sprintf("k-%04d", i)
+		v := fmt.Sprintf("v-%04d", i)
+		if _, aerr := l.stubLoglet.Append(ctx, replication.CommandEnvelope{
+			Version:   replication.EnvelopeVersionV1,
+			Watermark: replication.Watermark{PartitionID: "p-delayed-600", Epoch: 1},
+			Payload:   encodeTestKV(k, v),
+		}); aerr != nil {
+			t.Fatalf("direct Append(%d): %v", i, aerr)
+		}
+	}
+	if wm, err := host.SyncOnce(ctx); err != nil || wm.Index != followCount {
+		t.Fatalf("SyncOnce: wm=%+v err=%v (want index %d)", wm, err, followCount)
+	}
+	resTail, perr := host.Propose(ctx, "", encodeTestKV("tail-key", "tail-val"), nil)
+	if perr != nil || resTail.Duplicate || string(resTail.Response) != "resp:tail-key=tail-val" || resTail.Watermark.Index != followCount+1 {
+		t.Fatalf("tail Propose unexpected res=%+v err=%v", resTail, perr)
+	}
+
+	// Release the delayed Append ack for index 1 and verify it STILL receives
+	// its exact original Response, Watermark.Index=1, and Duplicate=false!
+	close(l.holdIdx1)
+	got := <-delayedCh
+	if got.err != nil {
+		t.Fatalf("delayed Propose error: %v", got.err)
+	}
+	if got.res.Duplicate {
+		t.Fatalf("delayed Propose falsely marked Duplicate=true: %+v", got.res)
+	}
+	if got.res.Watermark.Epoch != 1 || got.res.Watermark.Index != 1 {
+		t.Fatalf("delayed Propose watermark = %+v, want epoch=1 index=1", got.res.Watermark)
+	}
+	if string(got.res.Response) != "resp:delayed-k1=secret-v1" {
+		t.Fatalf("delayed Propose response = %q, want %q", string(got.res.Response), "resp:delayed-k1=secret-v1")
+	}
+}
