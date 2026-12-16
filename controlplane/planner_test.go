@@ -391,3 +391,120 @@ func TestPlanner_RebalancePreserves3AZCoverage(t *testing.T) {
 		}
 	})
 }
+
+func TestPlanner_MigratingDestinationsCountAsCapacityReservations(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	planner := controlplane.NewPlanner(controlplane.DefaultPlannerConfig())
+
+	t.Run("PendingNewNodeIDReservesComputeCapacity", func(t *testing.T) {
+		st := controlplane.NewClusterState()
+		st.Nodes["n1"] = &controlplane.NodeInfo{NodeID: "n1", AZ: "az-a", Role: controlplane.NodeRoleCompute, CapacityPartitions: 2, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+		st.Nodes["n2"] = &controlplane.NodeInfo{NodeID: "n2", AZ: "az-b", Role: controlplane.NodeRoleCompute, CapacityPartitions: 1, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+
+		// n1 hosts p1 (active) + p2 (migrating to n2). n2's sole slot is reserved
+		// by p2's PendingNewNodeID -> both n1 (2/2) and n2 (1/1) are at capacity.
+		st.Partitions["p1"] = &controlplane.PartitionDescriptor{
+			PartitionID:   "p1",
+			Tier:          controlplane.TierCold,
+			PrimaryNodeID: "n1",
+			State:         controlplane.PartitionActive,
+		}
+		st.Partitions["p2"] = &controlplane.PartitionDescriptor{
+			PartitionID:      "p2",
+			Tier:             controlplane.TierCold,
+			PrimaryNodeID:    "n1",
+			State:            controlplane.PartitionMigrating,
+			PendingAction:    controlplane.ActionRebalancePrimary,
+			PendingNewNodeID: "n2",
+		}
+
+		if _, err := planner.PlaceNewPartition(st, "p3", controlplane.TierCold); !errors.Is(err, controlplane.ErrNoCapacity) {
+			t.Fatalf("expected ErrNoCapacity because n2's capacity is reserved by migrating p2, got %v", err)
+		}
+	})
+
+	t.Run("TargetReplicaIDsReserveComputeCapacity", func(t *testing.T) {
+		st := controlplane.NewClusterState()
+		st.Nodes["n1"] = &controlplane.NodeInfo{NodeID: "n1", AZ: "az-a", Role: controlplane.NodeRoleCombined, CapacityPartitions: 1, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+		st.Nodes["n2"] = &controlplane.NodeInfo{NodeID: "n2", AZ: "az-b", Role: controlplane.NodeRoleCombined, CapacityPartitions: 1, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+		st.Nodes["n3"] = &controlplane.NodeInfo{NodeID: "n3", AZ: "az-c", Role: controlplane.NodeRoleCombined, CapacityPartitions: 2, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+
+		// p1 is promoting Cold->Hot with TargetReplicaIDs=[n2, n3], reserving n2's
+		// sole compute slot (1/1) while n3 still has 1 free slot (1/2).
+		st.Partitions["p1"] = &controlplane.PartitionDescriptor{
+			PartitionID:         "p1",
+			Tier:                controlplane.TierCold,
+			TargetTier:          controlplane.TierHot,
+			PrimaryNodeID:       "n1",
+			State:               controlplane.PartitionMigrating,
+			PendingAction:       controlplane.ActionMigrateTier,
+			TargetReplicaIDs:    []string{"n2", "n3"},
+			TargetSafekeeperIDs: []string{"n1", "n2", "n3"},
+		}
+
+		desc, err := planner.PlaceNewPartition(st, "p2", controlplane.TierCold)
+		if err != nil {
+			t.Fatalf("PlaceNewPartition p2: %v", err)
+		}
+		if desc.PrimaryNodeID != "n3" {
+			t.Fatalf("expected p2 placed on n3 (only node with unreserved capacity), got %s", desc.PrimaryNodeID)
+		}
+	})
+}
+
+func TestPlanner_StandbySwapRebalancePreservesProjectedComputeCapacity(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	cfg := controlplane.DefaultPlannerConfig()
+	cfg.MinImbalanceDelta = 2
+	cfg.MoveCooldown = 5 * time.Minute
+	cfg.MaxMovesPerCycle = 4
+	planner := controlplane.NewPlanner(cfg)
+
+	st := controlplane.NewClusterState()
+	// n-a1 is AT CAPACITY (5/5) hosting Hot partitions p1..p5 as primary (with
+	// standbys on n-b1 and n-c1). n-b1 has 0 primaries (5/10 compute). n-c1 has
+	// 5 Cold primaries c1..c5 + 5 replicas (10/20 compute).
+	// When p1 & p2 swap primary from n-a1 onto existing standby n-b1, n-a1
+	// retains them as standbys so computeLoad[n-a1] MUST remain 5 (FULL) — a
+	// subsequent move in the same cycle MUST NOT place an unhosted Cold partition
+	// from n-c1 onto n-a1!
+	st.Nodes["n-a1"] = &controlplane.NodeInfo{NodeID: "n-a1", AZ: "az-a", Role: controlplane.NodeRoleCombined, CapacityPartitions: 5, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+	st.Nodes["n-b1"] = &controlplane.NodeInfo{NodeID: "n-b1", AZ: "az-b", Role: controlplane.NodeRoleCombined, CapacityPartitions: 10, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+	st.Nodes["n-c1"] = &controlplane.NodeInfo{NodeID: "n-c1", AZ: "az-c", Role: controlplane.NodeRoleCombined, CapacityPartitions: 20, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+
+	past := now.Add(-20 * time.Minute)
+	for _, id := range []string{"p1", "p2", "p3", "p4", "p5"} {
+		st.Partitions[id] = &controlplane.PartitionDescriptor{
+			PartitionID:       id,
+			Tier:              controlplane.TierHot,
+			Epoch:             1,
+			PrimaryNodeID:     "n-a1",
+			ReplicaNodeIDs:    []string{"n-b1", "n-c1"},
+			SafekeeperNodeIDs: []string{"n-a1", "n-b1", "n-c1"},
+			State:             controlplane.PartitionActive,
+			LastMovedAt:       past,
+			LastWriteAt:       now,
+		}
+	}
+	for _, id := range []string{"c1", "c2", "c3", "c4", "c5"} {
+		st.Partitions[id] = &controlplane.PartitionDescriptor{
+			PartitionID:   id,
+			Tier:          controlplane.TierCold,
+			Epoch:         1,
+			PrimaryNodeID: "n-c1",
+			State:         controlplane.PartitionActive,
+			LastMovedAt:   past,
+			LastWriteAt:   now,
+		}
+	}
+
+	actions := planner.PlanReconcile(st, now)
+	if len(actions) == 0 {
+		t.Fatalf("expected rebalance actions, got 0")
+	}
+	for _, act := range actions {
+		if act.NewNodeID == "n-a1" {
+			t.Fatalf("planner oversubscribed full node n-a1 after standby-swap rebalance: %+v (all=%+v)", act, actions)
+		}
+	}
+}

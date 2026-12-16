@@ -1121,3 +1121,295 @@ func TestSafeIDAndPathContainmentValidation(t *testing.T) {
 		}
 	}
 }
+
+// =============================================================================
+// Follow-up Codex P1: Warm-standby promotion must export a durable snapshot cut
+// covering all drained post-checkpoint predecessor writes BEFORE retiring
+// oldLoglet so subsequently added fresh standbys retain full history.
+// =============================================================================
+
+func TestLocalExecutor_WarmStandbyPromotionExportsSnapshotForNewReplica(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	clk := newTestClock(time.Date(2026, 12, 16, 23, 0, 0, 0, time.UTC))
+	backend := objstore.NewMemoryBackend()
+	store := controlplane.NewMemoryStore()
+	exec := newLiveLocalExecutor(t, backend, "post-promote-snap")
+
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store:          store,
+		Executor:       exec,
+		SuspectTimeout: 10 * time.Second,
+		DeadTimeout:    30 * time.Second,
+		Clock:          clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	register3AZNodes(t, ctx, ctrl)
+
+	const partID = "p-post-cut"
+	desc1, err := ctrl.CreatePartition(ctx, partID, controlplane.TierHot)
+	if err != nil {
+		t.Fatalf("CreatePartition: %v", err)
+	}
+	origPrimary, err := exec.MountPartition(ctx, desc1)
+	if err != nil {
+		t.Fatalf("MountPartition: %v", err)
+	}
+
+	// 1. Write pre-checkpoint keys and publish an earlier snapshot cut.
+	for i := 0; i < 3; i++ {
+		if _, err := origPrimary.Propose(ctx, fmt.Sprintf("pre-%d", i), []byte(fmt.Sprintf("k/pre-%d=preval-%d", i, i)), nil); err != nil {
+			t.Fatalf("Propose pre/%d: %v", i, err)
+		}
+	}
+	if _, _, err := origPrimary.CheckpointCut(ctx); err != nil {
+		t.Fatalf("initial CheckpointCut: %v", err)
+	}
+
+	// 2. Write post-checkpoint keys on Epoch 1 WITHOUT exporting another snapshot.
+	for i := 0; i < 4; i++ {
+		if _, err := origPrimary.Propose(ctx, fmt.Sprintf("post-%d", i), []byte(fmt.Sprintf("k/post-%d=postval-%d", i, i)), nil); err != nil {
+			t.Fatalf("Propose post/%d: %v", i, err)
+		}
+	}
+
+	// 3. Fail over off Epoch 1 primary onto a warm standby (Epoch 2).
+	clk.Advance(40 * time.Second)
+	for _, nid := range []string{"node-a", "node-b", "node-c"} {
+		if nid == desc1.PrimaryNodeID {
+			continue
+		}
+		_, _ = ctrl.Heartbeat(ctx, controlplane.HeartbeatRequest{NodeID: nid})
+	}
+	actions, err := ctrl.ReconcileOnce(ctx)
+	if err != nil {
+		t.Fatalf("ReconcileOnce failover: %v", err)
+	}
+	if len(actions) == 0 || actions[0].Type != controlplane.ActionFailoverPrimary {
+		t.Fatalf("expected ActionFailoverPrimary, got %+v", actions)
+	}
+
+	desc2, err := ctrl.GetPartition(ctx, partID)
+	if err != nil {
+		t.Fatalf("GetPartition desc2: %v", err)
+	}
+	promotedPrimary, ok := exec.PrimaryHost(partID)
+	if !ok {
+		t.Fatalf("promoted primary missing")
+	}
+	if _, err := promotedPrimary.Propose(ctx, "e2-0", []byte("k/e2-0=e2val-0"), nil); err != nil {
+		t.Fatalf("Propose e2-0: %v", err)
+	}
+
+	// 4. Add a brand-new replica on fresh node-d (cold-mounts from Backend snapshot
+	// + Epoch 2 Loglet). Because promotion published a durable snapshot cut before
+	// retiring Epoch 1's WAL, node-d MUST have ALL pre- AND post-checkpoint Epoch 1
+	// keys as well as Epoch 2 writes!
+	if err := exec.AddReplica(ctx, desc2, "node-d"); err != nil {
+		t.Fatalf("AddReplica node-d: %v", err)
+	}
+	freshRep, ok := exec.ReplicaHost(partID, "node-d")
+	if !ok {
+		t.Fatalf("fresh replica node-d missing")
+	}
+	if _, err := freshRep.SyncOnce(ctx); err != nil {
+		t.Fatalf("freshRep.SyncOnce: %v", err)
+	}
+
+	verifyAllKeys := func(host *virtuallog.PartitionHost, consistency virtuallog.ReadConsistency) error {
+		return host.Read(ctx, virtuallog.ReadOptions{Consistency: consistency}, func(db *treedb.DB) error {
+			for i := 0; i < 3; i++ {
+				got, err := db.Get([]byte(fmt.Sprintf("k/pre-%d", i)))
+				if err != nil || string(got) != fmt.Sprintf("preval-%d", i) {
+					return fmt.Errorf("k/pre-%d = %q err=%v", i, string(got), err)
+				}
+			}
+			for i := 0; i < 4; i++ {
+				got, err := db.Get([]byte(fmt.Sprintf("k/post-%d", i)))
+				if err != nil || string(got) != fmt.Sprintf("postval-%d", i) {
+					return fmt.Errorf("k/post-%d = %q err=%v", i, string(got), err)
+				}
+			}
+			got, err := db.Get([]byte("k/e2-0"))
+			if err != nil || string(got) != "e2val-0" {
+				return fmt.Errorf("k/e2-0 = %q err=%v", string(got), err)
+			}
+			return nil
+		})
+	}
+
+	if err := verifyAllKeys(freshRep, virtuallog.ReadEventual); err != nil {
+		t.Fatalf("fresh replica missing post-checkpoint predecessor writes: %v", err)
+	}
+
+	// 5. Promote fresh node-d to Primary (Epoch 3) and confirm all history is retained!
+	desc2WithFresh := desc2.Clone()
+	desc2WithFresh.ReplicaNodeIDs = append(desc2WithFresh.ReplicaNodeIDs, "node-d")
+	if err := exec.PromoteReplica(ctx, desc2WithFresh, "node-d", 3); err != nil {
+		t.Fatalf("PromoteReplica node-d epoch 3: %v", err)
+	}
+	nodeDPrimary, ok := exec.PrimaryHost(partID)
+	if !ok {
+		t.Fatalf("node-d primary missing after Epoch 3 promotion")
+	}
+	if err := verifyAllKeys(nodeDPrimary, virtuallog.ReadLinearizable); err != nil {
+		t.Fatalf("promoted fresh node-d lost predecessor history: %v", err)
+	}
+}
+
+// =============================================================================
+// Follow-up Codex P2: Preserve dropped-replica reports across promotion retries
+// when the metadata CAS commit fails transiently after promotion succeeded.
+// =============================================================================
+
+type failCommitOnceStore struct {
+	controlplane.MetadataStore
+	mu           sync.Mutex
+	armed        bool
+	failedCommit bool
+}
+
+func (s *failCommitOnceStore) ArmFailNextActiveCommit() {
+	s.mu.Lock()
+	s.armed = true
+	s.mu.Unlock()
+}
+
+func (s *failCommitOnceStore) CompareAndSwap(ctx context.Context, expectedToken string, next *controlplane.ClusterState) (string, error) {
+	s.mu.Lock()
+	shouldFail := false
+	if s.armed && !s.failedCommit && next != nil {
+		if p, ok := next.Partitions["p-retry-drop"]; ok && p != nil && p.State == controlplane.PartitionActive && p.Epoch == 2 {
+			s.failedCommit = true
+			shouldFail = true
+		}
+	}
+	s.mu.Unlock()
+	if shouldFail {
+		return "", errors.New("injected transient metadata commit failure")
+	}
+	return s.MetadataStore.CompareAndSwap(ctx, expectedToken, next)
+}
+
+func TestLocalExecutor_DroppedReplicasPreservedAcrossPromotionRetry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	clk := newTestClock(time.Date(2026, 12, 16, 23, 30, 0, 0, time.UTC))
+	backend := objstore.NewMemoryBackend()
+	store := &failCommitOnceStore{MetadataStore: controlplane.NewMemoryStore()}
+	exec := newLiveLocalExecutor(t, backend, "retry-drop")
+
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store:             store,
+		Executor:          exec,
+		MigrationLeaseTTL: 10 * time.Second,
+		SuspectTimeout:    10 * time.Second,
+		DeadTimeout:       30 * time.Second,
+		Clock:             clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	register3AZNodes(t, ctx, ctrl)
+
+	const partID = "p-retry-drop"
+	desc1, err := ctrl.CreatePartition(ctx, partID, controlplane.TierHot)
+	if err != nil {
+		t.Fatalf("CreatePartition: %v", err)
+	}
+	origPrimary, err := exec.MountPartition(ctx, desc1)
+	if err != nil {
+		t.Fatalf("MountPartition: %v", err)
+	}
+	if _, err := origPrimary.Propose(ctx, "rd-1", []byte("k/1=v1"), nil); err != nil {
+		t.Fatalf("Propose: %v", err)
+	}
+
+	// Sabotage the lexicographically larger replica so its FollowEpoch fails
+	// while the smaller replica is promoted to Primary (Epoch 2).
+	promoteRep, brokenRep := desc1.ReplicaNodeIDs[0], desc1.ReplicaNodeIDs[1]
+	if brokenRep < promoteRep {
+		promoteRep, brokenRep = brokenRep, promoteRep
+	}
+	brokenHost, ok := exec.ReplicaHost(partID, brokenRep)
+	if !ok {
+		t.Fatalf("missing replica %s", brokenRep)
+	}
+	brokenHost.StopTailing()
+	if err := brokenHost.CloseLocalOnly(); err != nil {
+		t.Fatalf("CloseLocalOnly(%s): %v", brokenRep, err)
+	}
+
+	// Mark original primary dead while standbys stay healthy.
+	clk.Advance(40 * time.Second)
+	for _, nid := range []string{"node-a", "node-b", "node-c"} {
+		if nid == desc1.PrimaryNodeID {
+			continue
+		}
+		_, _ = ctrl.Heartbeat(ctx, controlplane.HeartbeatRequest{NodeID: nid})
+	}
+
+	// Fail the metadata commit CAS ONCE after PromoteReplicaWithReport succeeds!
+	store.ArmFailNextActiveCommit()
+	_, firstErr := ctrl.ReconcileOnce(ctx)
+	if firstErr == nil {
+		t.Fatalf("expected injected transient metadata commit failure on first ReconcileOnce")
+	}
+
+	// Verify partition is still PartitionMigrating in metadata while executor
+	// already promoted promoteRep to Epoch 2 and dropped brokenRep.
+	mid, err := ctrl.GetPartition(ctx, partID)
+	if err != nil {
+		t.Fatalf("GetPartition mid: %v", err)
+	}
+	if mid.State != controlplane.PartitionMigrating {
+		t.Fatalf("expected PartitionMigrating after commit failure, got %+v", mid)
+	}
+
+	// Expire the failed worker's migration lease and run a retry ReconcileOnce.
+	// Keep promoteRep heartbeating while brokenRep stays silent (Suspect) so Step 3
+	// does not immediately re-add a fresh replica on brokenRep in the same call.
+	// PromoteReplicaWithReport hits its idempotent early-success branch and MUST
+	// still report brokenRep as dropped so Controller removes it from ReplicaNodeIDs!
+	clk.Advance(15 * time.Second)
+	_, _ = ctrl.Heartbeat(ctx, controlplane.HeartbeatRequest{NodeID: promoteRep})
+
+	actions, err := ctrl.ReconcileOnce(ctx)
+	if err != nil {
+		t.Fatalf("retry ReconcileOnce: %v", err)
+	}
+	if len(actions) != 1 || actions[0].Type != controlplane.ActionFailoverPrimary {
+		t.Fatalf("expected 1 resumed ActionFailoverPrimary on retry, got %+v", actions)
+	}
+
+	after, err := ctrl.GetPartition(ctx, partID)
+	if err != nil {
+		t.Fatalf("GetPartition after retry: %v", err)
+	}
+	if after.State != controlplane.PartitionActive || after.PrimaryNodeID != promoteRep || after.Epoch != 2 {
+		t.Fatalf("unexpected partition after retry: %+v", after)
+	}
+	for _, r := range after.ReplicaNodeIDs {
+		if r == brokenRep {
+			t.Fatalf("dropped broken replica %s leaked back into ReplicaNodeIDs on retry: %+v", brokenRep, after.ReplicaNodeIDs)
+		}
+	}
+
+	// Once brokenRep recovers (fresh Heartbeat -> Healthy), the next ReconcileOnce
+	// repairs under-replication by mounting a brand-new standby on brokenRep.
+	_, _ = ctrl.Heartbeat(ctx, controlplane.HeartbeatRequest{NodeID: brokenRep})
+	healActions, err := ctrl.ReconcileOnce(ctx)
+	if err != nil {
+		t.Fatalf("heal ReconcileOnce: %v", err)
+	}
+	if len(healActions) != 1 || healActions[0].Type != controlplane.ActionReplaceReplica || healActions[0].NewNodeID != brokenRep {
+		t.Fatalf("expected ActionReplaceReplica healing %s, got %+v", brokenRep, healActions)
+	}
+	if _, mounted := exec.ReplicaHost(partID, brokenRep); !mounted {
+		t.Fatalf("expected healed replica %s to be mounted on executor", brokenRep)
+	}
+}

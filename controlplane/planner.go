@@ -521,18 +521,11 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 		rebalanceMoves := 0
 
 		for rebalanceMoves < p.cfg.MaxMovesPerCycle && len(actions) < p.cfg.MaxMovesPerCycle {
-			// Build eligible destination nodes sorted by ascending primary load, then NodeID.
-			var dests []string
-			for _, nid := range rebalanceCandidates {
-				n := state.Nodes[nid]
-				if n.CapacityPartitions > 0 && computeLoad[nid] >= n.CapacityPartitions {
-					continue
-				}
-				dests = append(dests, nid)
-			}
-			if len(dests) == 0 {
-				break
-			}
+			// Sort candidate destinations by ascending primary load, then NodeID.
+			// Capacity is verified per (partition, destination) below so a standby
+			// swap onto an existing replica (which adds 0 hosted partitions) is
+			// allowed while moving an unhosted partition onto a full node is blocked.
+			dests := append([]string(nil), rebalanceCandidates...)
 			sort.Slice(dests, func(i, j int) bool {
 				li, lj := primaryLoad[dests[i]], primaryLoad[dests[j]]
 				if li != lj {
@@ -560,7 +553,7 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 			}
 
 			// Pick the lowest-loaded eligible destination and partition on maxNode
-			// satisfying MoveCooldown, MinImbalanceDelta, and AZ anti-affinity.
+			// satisfying capacity, MoveCooldown, MinImbalanceDelta, and AZ safety.
 			chosen := ""
 			chosenDest := ""
 			for _, destID := range dests {
@@ -570,12 +563,17 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 				if maxLoad-primaryLoad[destID] < p.cfg.MinImbalanceDelta {
 					break
 				}
+				destNode := state.Nodes[destID]
+				destAtCap := destNode != nil && destNode.CapacityPartitions > 0 && computeLoad[destID] >= destNode.CapacityPartitions
 				for _, partID := range partIDs {
 					if plannedPart[partID] {
 						continue
 					}
 					part := state.Partitions[partID]
 					if part == nil || part.State != PartitionActive || part.PrimaryNodeID != maxNode {
+						continue
+					}
+					if destAtCap && !containsString(part.ReplicaNodeIDs, destID) {
 						continue
 					}
 					if !p.cooldownElapsed(part, now) {
@@ -616,8 +614,30 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 			plannedPart[chosen] = true
 			primaryLoad[maxNode]--
 			primaryLoad[chosenDest]++
-			computeLoad[chosenDest]++
-			if computeLoad[maxNode] > 0 {
+
+			// Update projected total hosted compute loads accurately:
+			//  - Swapping onto an existing warm standby does NOT increase
+			//    chosenDest's hosted compute count.
+			//  - Retaining the former primary as a warm standby does NOT decrement
+			//    maxNode's hosted compute count.
+			destAlreadyHosted := containsString(chosenPart.ReplicaNodeIDs, chosenDest)
+			if !destAlreadyHosted {
+				computeLoad[chosenDest]++
+			}
+			oldRetainedAsStandby := false
+			if chosenPart.Tier == TierHot || chosenPart.Tier == TierSelfHosted {
+				remainingReplicas := len(chosenPart.ReplicaNodeIDs)
+				if destAlreadyHosted {
+					remainingReplicas--
+				}
+				if remainingReplicas < p.cfg.warmStandbysForTier(chosenPart.Tier) {
+					if oldNode := state.Nodes[maxNode]; oldNode != nil &&
+						oldNode.Health == NodeHealthy && oldNode.DiskUtilization() < p.cfg.MaxDiskUtilization {
+						oldRetainedAsStandby = true
+					}
+				}
+			}
+			if !oldRetainedAsStandby && computeLoad[maxNode] > 0 {
 				computeLoad[maxNode]--
 			}
 			rebalanceMoves++
@@ -1004,18 +1024,51 @@ func computeEffectiveLoads(state *ClusterState) (computeLoad map[string]int, skL
 		if part == nil {
 			continue
 		}
+		computeSet := make(map[string]struct{}, 1+len(part.ReplicaNodeIDs)+len(part.TargetReplicaIDs)+1)
 		if part.PrimaryNodeID != "" {
-			computeLoad[part.PrimaryNodeID]++
+			computeSet[part.PrimaryNodeID] = struct{}{}
 		}
 		for _, repID := range part.ReplicaNodeIDs {
-			if repID != "" && repID != part.PrimaryNodeID {
-				computeLoad[repID]++
+			if repID != "" {
+				computeSet[repID] = struct{}{}
 			}
 		}
+
+		skSet := make(map[string]struct{}, len(part.SafekeeperNodeIDs)+len(part.TargetSafekeeperIDs)+1)
 		for _, skID := range part.SafekeeperNodeIDs {
 			if skID != "" {
-				skLoad[skID]++
+				skSet[skID] = struct{}{}
 			}
+		}
+
+		// Count prepared migration destinations as capacity reservations (deduplicated
+		// per partition) so concurrent placement cannot oversubscribe a node.
+		if part.State == PartitionMigrating {
+			for _, repID := range part.TargetReplicaIDs {
+				if repID != "" {
+					computeSet[repID] = struct{}{}
+				}
+			}
+			for _, skID := range part.TargetSafekeeperIDs {
+				if skID != "" {
+					skSet[skID] = struct{}{}
+				}
+			}
+			if part.PendingNewNodeID != "" {
+				switch part.PendingAction {
+				case ActionReplaceSafekeeper:
+					skSet[part.PendingNewNodeID] = struct{}{}
+				default:
+					computeSet[part.PendingNewNodeID] = struct{}{}
+				}
+			}
+		}
+
+		for id := range computeSet {
+			computeLoad[id]++
+		}
+		for id := range skSet {
+			skLoad[id]++
 		}
 	}
 

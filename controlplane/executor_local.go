@@ -78,12 +78,17 @@ type LocalVirtualLogExecutorConfig struct {
 }
 
 type localPartitionRuntime struct {
-	partID        string
-	primaryNodeID string
-	primary       *virtuallog.PartitionHost
-	replicas      map[string]*virtuallog.PartitionHost
-	activeLoglet  virtuallog.Loglet
-	safekeeperIDs []string
+	partID              string
+	primaryNodeID       string
+	primary             *virtuallog.PartitionHost
+	replicas            map[string]*virtuallog.PartitionHost
+	activeLoglet        virtuallog.Loglet
+	safekeeperIDs       []string
+	pendingCutEpoch     uint64
+	pendingRetireLoglet virtuallog.Loglet
+	lastPromoteEpoch    uint64
+	lastPromotePrimary  string
+	lastDroppedReplicas []string
 }
 
 // LocalVirtualLogExecutor is a reusable in-process ClusterExecutor backed by
@@ -448,8 +453,59 @@ func (e *LocalVirtualLogExecutor) PromoteReplicaWithReport(
 	}
 	if rt.primaryNodeID == newPrimaryNodeID && rt.primary != nil {
 		if vl := rt.primary.VirtualLog(); vl != nil && vl.Epoch() >= nextEpoch {
+			primary := rt.primary
+			pendingCut := rt.pendingCutEpoch == nextEpoch
+			pendingOld := rt.pendingRetireLoglet
+			var cachedDropped []string
+			if rt.lastPromoteEpoch == nextEpoch && rt.lastPromotePrimary == newPrimaryNodeID {
+				cachedDropped = append([]string(nil), rt.lastDroppedReplicas...)
+			}
+			pendingFollowers := make(map[string]*virtuallog.PartitionHost)
+			if pendingCut || pendingOld != nil {
+				for nid, h := range rt.replicas {
+					if h != nil {
+						if fvl := h.VirtualLog(); fvl == nil || fvl.Epoch() < nextEpoch {
+							pendingFollowers[nid] = h
+						}
+					}
+				}
+			}
+			nextLoglet := vl.ActiveLoglet()
 			e.mu.Unlock()
-			return PromoteReplicaResult{}, nil
+
+			// Finish any incomplete post-promote snapshot cut or follower
+			// transition before retiring the predecessor Loglet.
+			if pendingCut {
+				if err := exportPostPromoteSnapshotCut(ctx, primary); err != nil {
+					return PromoteReplicaResult{}, WrapIrreversible(err)
+				}
+			}
+			var newlyDropped []string
+			if len(pendingFollowers) > 0 && nextLoglet != nil {
+				newlyDropped = e.transitionFollowers(ctx, part.PartitionID, pendingFollowers, nextLoglet)
+			}
+			if pendingOld != nil && pendingOld != nextLoglet {
+				_ = pendingOld.Close()
+			}
+
+			e.mu.Lock()
+			var dropped []string
+			if cur, exists := e.parts[part.PartitionID]; exists {
+				if pendingCut && cur.pendingCutEpoch == nextEpoch {
+					cur.pendingCutEpoch = 0
+				}
+				if pendingOld != nil && cur.pendingRetireLoglet == pendingOld {
+					cur.pendingRetireLoglet = nil
+				}
+				dropped = mergeDroppedReplicas(part.ReplicaNodeIDs, newPrimaryNodeID, cur.replicas, cachedDropped, newlyDropped)
+				cur.lastPromoteEpoch = nextEpoch
+				cur.lastPromotePrimary = newPrimaryNodeID
+				cur.lastDroppedReplicas = append([]string(nil), dropped...)
+			} else {
+				dropped = mergeDroppedReplicas(part.ReplicaNodeIDs, newPrimaryNodeID, nil, cachedDropped, newlyDropped)
+			}
+			e.mu.Unlock()
+			return PromoteReplicaResult{DroppedReplicaIDs: dropped}, nil
 		}
 	}
 	oldPrimary := rt.primary
@@ -483,6 +539,29 @@ func (e *LocalVirtualLogExecutor) PromoteReplicaWithReport(
 			_ = oldPrimary.CloseLocalOnly()
 		}
 
+		// Record the promoted primary immediately while marking the post-promote
+		// snapshot cut and oldLoglet retirement pending so an irreversible retry
+		// resumes cleanly on this exact promoted host.
+		e.mu.Lock()
+		if cur, exists := e.parts[part.PartitionID]; exists {
+			cur.primary = targetRep
+			cur.primaryNodeID = newPrimaryNodeID
+			delete(cur.replicas, newPrimaryNodeID)
+			cur.activeLoglet = nextLoglet
+			cur.pendingCutEpoch = nextEpoch
+			if oldLoglet != nil && oldLoglet != nextLoglet {
+				cur.pendingRetireLoglet = oldLoglet
+			}
+		}
+		e.mu.Unlock()
+
+		// Publish a durable CAS-fenced snapshot cut covering all drained
+		// predecessor-epoch writes BEFORE retiring oldLoglet so newly added
+		// standbys cold-mounting from Backend receive the full predecessor state.
+		if err := exportPostPromoteSnapshotCut(ctx, targetRep); err != nil {
+			return PromoteReplicaResult{}, WrapIrreversible(err)
+		}
+
 		// Transition surviving followers while oldLoglet is STILL OPEN so each
 		// follower can drain any sealed tail before oldLoglet is closed.
 		dropped := e.transitionFollowers(ctx, part.PartitionID, otherReps, nextLoglet)
@@ -492,10 +571,13 @@ func (e *LocalVirtualLogExecutor) PromoteReplicaWithReport(
 
 		e.mu.Lock()
 		if cur, exists := e.parts[part.PartitionID]; exists {
-			cur.primary = targetRep
-			cur.primaryNodeID = newPrimaryNodeID
-			delete(cur.replicas, newPrimaryNodeID)
-			cur.activeLoglet = nextLoglet
+			cur.pendingCutEpoch = 0
+			if cur.pendingRetireLoglet == oldLoglet {
+				cur.pendingRetireLoglet = nil
+			}
+			cur.lastPromoteEpoch = nextEpoch
+			cur.lastPromotePrimary = newPrimaryNodeID
+			cur.lastDroppedReplicas = append([]string(nil), dropped...)
 		}
 		e.mu.Unlock()
 		return PromoteReplicaResult{DroppedReplicaIDs: dropped}, nil
@@ -576,9 +658,59 @@ func (e *LocalVirtualLogExecutor) PromoteReplicaWithReport(
 		cur.primary = newPrimary
 		cur.primaryNodeID = newPrimaryNodeID
 		cur.activeLoglet = nextLoglet
+		cur.lastPromoteEpoch = nextEpoch
+		cur.lastPromotePrimary = newPrimaryNodeID
+		cur.lastDroppedReplicas = append([]string(nil), dropped...)
 	}
 	e.mu.Unlock()
 	return PromoteReplicaResult{DroppedReplicaIDs: dropped}, nil
+}
+
+func exportPostPromoteSnapshotCut(ctx context.Context, primary *virtuallog.PartitionHost) error {
+	wm, err := primary.Watermark()
+	if err != nil {
+		return fmt.Errorf("controlplane: read promoted primary watermark before snapshot cut: %w", err)
+	}
+	if wm.Index == 0 {
+		return nil
+	}
+	if _, _, err := primary.CheckpointCut(ctx); err != nil {
+		return fmt.Errorf("controlplane: export post-promote snapshot cut: %w", err)
+	}
+	return nil
+}
+
+func mergeDroppedReplicas(
+	expectedReplicas []string,
+	newPrimaryNodeID string,
+	liveReplicas map[string]*virtuallog.PartitionHost,
+	extraSlices ...[]string,
+) []string {
+	droppedSet := make(map[string]struct{})
+	for _, repID := range expectedReplicas {
+		if repID == "" || repID == newPrimaryNodeID {
+			continue
+		}
+		if liveReplicas == nil || liveReplicas[repID] == nil {
+			droppedSet[repID] = struct{}{}
+		}
+	}
+	for _, sl := range extraSlices {
+		for _, id := range sl {
+			if id != "" && id != newPrimaryNodeID {
+				droppedSet[id] = struct{}{}
+			}
+		}
+	}
+	if len(droppedSet) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(droppedSet))
+	for id := range droppedSet {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // captureSealedPredecessorSnapshot guarantees that every committed command in
@@ -933,6 +1065,11 @@ func (e *LocalVirtualLogExecutor) Close() error {
 			}
 		} else if rt.activeLoglet != nil {
 			if err := rt.activeLoglet.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if rt.pendingRetireLoglet != nil && rt.pendingRetireLoglet != rt.activeLoglet {
+			if err := rt.pendingRetireLoglet.Close(); err != nil {
 				errs = append(errs, err)
 			}
 		}
