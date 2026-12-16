@@ -1017,6 +1017,8 @@ func betterPlacementNode(a, b *NodeInfo, azUsed map[string]int, loads map[string
 }
 
 func computeEffectiveLoads(state *ClusterState) (computeLoad map[string]int, skLoad map[string]int) {
+	committedCompute := make(map[string]int, len(state.Nodes))
+	pendingNewCompute := make(map[string]int, len(state.Nodes))
 	computeLoad = make(map[string]int, len(state.Nodes))
 	skLoad = make(map[string]int, len(state.Nodes))
 
@@ -1024,13 +1026,13 @@ func computeEffectiveLoads(state *ClusterState) (computeLoad map[string]int, skL
 		if part == nil {
 			continue
 		}
-		computeSet := make(map[string]struct{}, 1+len(part.ReplicaNodeIDs)+len(part.TargetReplicaIDs)+1)
+		committedSet := make(map[string]struct{}, 1+len(part.ReplicaNodeIDs))
 		if part.PrimaryNodeID != "" {
-			computeSet[part.PrimaryNodeID] = struct{}{}
+			committedSet[part.PrimaryNodeID] = struct{}{}
 		}
 		for _, repID := range part.ReplicaNodeIDs {
 			if repID != "" {
-				computeSet[repID] = struct{}{}
+				committedSet[repID] = struct{}{}
 			}
 		}
 
@@ -1041,12 +1043,16 @@ func computeEffectiveLoads(state *ClusterState) (computeLoad map[string]int, skL
 			}
 		}
 
-		// Count prepared migration destinations as capacity reservations (deduplicated
-		// per partition) so concurrent placement cannot oversubscribe a node.
+		// Count newly prepared migration destination slots (NOT already in
+		// committed PrimaryNodeID/ReplicaNodeIDs) separately so reservations add on
+		// top of max(committed, ReportedActivePartitions) against CapacityPartitions.
+		pendingNewSet := make(map[string]struct{})
 		if part.State == PartitionMigrating {
 			for _, repID := range part.TargetReplicaIDs {
 				if repID != "" {
-					computeSet[repID] = struct{}{}
+					if _, already := committedSet[repID]; !already {
+						pendingNewSet[repID] = struct{}{}
+					}
 				}
 			}
 			for _, skID := range part.TargetSafekeeperIDs {
@@ -1059,29 +1065,42 @@ func computeEffectiveLoads(state *ClusterState) (computeLoad map[string]int, skL
 				case ActionReplaceSafekeeper:
 					skSet[part.PendingNewNodeID] = struct{}{}
 				default:
-					computeSet[part.PendingNewNodeID] = struct{}{}
+					if _, already := committedSet[part.PendingNewNodeID]; !already {
+						pendingNewSet[part.PendingNewNodeID] = struct{}{}
+					}
 				}
 			}
 		}
 
-		for id := range computeSet {
-			computeLoad[id]++
+		for id := range committedSet {
+			committedCompute[id]++
+		}
+		for id := range pendingNewSet {
+			pendingNewCompute[id]++
 		}
 		for id := range skSet {
 			skLoad[id]++
 		}
 	}
 
+	for id, c := range committedCompute {
+		computeLoad[id] = c
+	}
 	for id, n := range state.Nodes {
 		if n == nil {
 			continue
 		}
-		if n.ActivePartitions > computeLoad[id] {
-			computeLoad[id] = n.ActivePartitions
+		base := computeLoad[id]
+		if n.ActivePartitions > base {
+			base = n.ActivePartitions
 		}
-		if n.ReportedActivePartitions > computeLoad[id] {
-			computeLoad[id] = n.ReportedActivePartitions
+		if n.ReportedActivePartitions > base {
+			base = n.ReportedActivePartitions
 		}
+		computeLoad[id] = base
+	}
+	for id, pending := range pendingNewCompute {
+		computeLoad[id] += pending
 	}
 	return computeLoad, skLoad
 }

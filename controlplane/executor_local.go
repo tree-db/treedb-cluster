@@ -802,7 +802,11 @@ func (e *LocalVirtualLogExecutor) PromoteReplicaWithReport(
 	if oldLoglet != nil {
 		sealedIdx, sealErr := oldLoglet.Seal(ctx)
 		if sealErr != nil && !errors.Is(sealErr, virtuallog.ErrEpochSealed) {
-			return PromoteReplicaResult{}, fmt.Errorf("controlplane: seal predecessor epoch %d before cold-mount failover: %w", oldLoglet.Epoch(), sealErr)
+			wrapped := fmt.Errorf("controlplane: seal predecessor epoch %d before cold-mount failover: %w", oldLoglet.Epoch(), sealErr)
+			if isLogletSealedOrFenced(ctx, oldLoglet) {
+				return PromoteReplicaResult{}, WrapIrreversible(wrapped)
+			}
+			return PromoteReplicaResult{}, wrapped
 		}
 		var wmErr error
 		sealedWM, wmErr = oldLoglet.Watermark(ctx)

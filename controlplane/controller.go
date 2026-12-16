@@ -254,11 +254,14 @@ func (c *Controller) Heartbeat(ctx context.Context, req HeartbeatRequest) (*Node
 		}
 		for partID, metrics := range req.PartitionMetrics {
 			part, exists := st.Partitions[partID]
-			if !exists || part == nil {
+			if !exists || part == nil || part.PrimaryNodeID != req.NodeID {
 				continue
 			}
 			if !metrics.LastWriteAt.IsZero() {
-				part.LastWriteAt = metrics.LastWriteAt.UTC()
+				ts := metrics.LastWriteAt.UTC()
+				if ts.After(part.LastWriteAt) {
+					part.LastWriteAt = ts
+				}
 			}
 			if metrics.WriteOpsPerSec >= 0 {
 				part.WriteOpsPerSec = metrics.WriteOpsPerSec

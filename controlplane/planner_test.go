@@ -508,3 +508,42 @@ func TestPlanner_StandbySwapRebalancePreservesProjectedComputeCapacity(t *testin
 		}
 	}
 }
+
+func TestPlanner_ReportedLoadPlusPendingNewReservationsRespectsCapacity(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	planner := controlplane.NewPlanner(controlplane.DefaultPlannerConfig())
+
+	st := controlplane.NewClusterState()
+	// n1 has Capacity=10, ReportedActivePartitions=9, and 1 new pending placement
+	// targeting n1 (not already committed on n1) -> effective load = 9 + 1 = 10 (FULL!).
+	// n2 is also full (Capacity=1, Active=1).
+	st.Nodes["n1"] = &controlplane.NodeInfo{
+		NodeID:                   "n1",
+		AZ:                       "az-a",
+		Role:                     controlplane.NodeRoleCompute,
+		CapacityPartitions:       10,
+		ReportedActivePartitions: 9,
+		Health:                   controlplane.NodeHealthy,
+		LastHeartbeat:            now,
+	}
+	st.Nodes["n2"] = &controlplane.NodeInfo{
+		NodeID:             "n2",
+		AZ:                 "az-b",
+		Role:               controlplane.NodeRoleCompute,
+		CapacityPartitions: 1,
+		Health:             controlplane.NodeHealthy,
+		LastHeartbeat:      now,
+	}
+	st.Partitions["p-mig"] = &controlplane.PartitionDescriptor{
+		PartitionID:      "p-mig",
+		Tier:             controlplane.TierCold,
+		PrimaryNodeID:    "n2",
+		State:            controlplane.PartitionMigrating,
+		PendingAction:    controlplane.ActionRebalancePrimary,
+		PendingNewNodeID: "n1",
+	}
+
+	if _, err := planner.PlaceNewPartition(st, "p-overflow", controlplane.TierCold); !errors.Is(err, controlplane.ErrNoCapacity) {
+		t.Fatalf("expected ErrNoCapacity (n1 effective load 9+1=10 == Capacity 10), got %v", err)
+	}
+}

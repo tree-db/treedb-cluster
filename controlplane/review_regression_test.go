@@ -3166,3 +3166,165 @@ func TestController_DemoteToColdRemoveReplicaFailureIsIrreversibleAndRetries(t *
 		t.Fatalf("expected failed RemoveReplica + 2 successful retries (>=3 calls), got %d", exec.removeCalls)
 	}
 }
+
+// =============================================================================
+// Final Polish Fix #1 (Codex P1): Cold-mount failover Seal error after sealing
+// the underlying loglet is wrapped with ErrIrreversibleTransition.
+// =============================================================================
+
+type failAfterSealLoglet struct {
+	virtuallog.Loglet
+}
+
+func (f *failAfterSealLoglet) PartitionID() string {
+	if p, ok := f.Loglet.(virtuallog.PartitionIDProvider); ok {
+		return p.PartitionID()
+	}
+	return ""
+}
+
+func (f *failAfterSealLoglet) LinearizableWatermark(ctx context.Context) (replication.Watermark, error) {
+	if lwr, ok := f.Loglet.(virtuallog.LinearizableWatermarkReader); ok {
+		return lwr.LinearizableWatermark(ctx)
+	}
+	return f.Loglet.Watermark(ctx)
+}
+
+func (f *failAfterSealLoglet) IsWriteEligible() bool {
+	if wep, ok := f.Loglet.(virtuallog.WriteEligibleProvider); ok {
+		return wep.IsWriteEligible()
+	}
+	return true
+}
+
+func (f *failAfterSealLoglet) Seal(ctx context.Context) (uint64, error) {
+	// Durably seal the underlying S3CAS loglet, then simulate a post-seal error
+	// (such as persisting sealed_epoch_<E>.json failing).
+	_, err := f.Loglet.Seal(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return 0, errors.New("injected post-seal archive error")
+}
+
+func TestLocalExecutor_ColdMountFailoverSealErrorAfterSealingIsIrreversible(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	backend := objstore.NewMemoryBackend()
+	exec, err := controlplane.NewLocalVirtualLogExecutor(controlplane.LocalVirtualLogExecutorConfig{
+		BaseDir:     t.TempDir(),
+		Backend:     backend,
+		Prefix:      "cold-seal-irrev",
+		ApplyFunc:   kvApplyFunc,
+		ApplierOpts: replication.Options{Sync: true},
+		OpenColdLoglet: func(ctx context.Context, partID string, epoch uint64, ownerID string, b objstore.Backend, pfx string) (virtuallog.Loglet, error) {
+			l, oerr := s3cas.Open(ctx, s3cas.Config{
+				PartitionID: partID,
+				Epoch:       epoch,
+				OwnerID:     ownerID,
+				Prefix:      pfx,
+				Backend:     b,
+			})
+			if oerr != nil {
+				return nil, oerr
+			}
+			if epoch == 1 {
+				return &failAfterSealLoglet{Loglet: l}, nil
+			}
+			return l, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewLocalVirtualLogExecutor: %v", err)
+	}
+	t.Cleanup(func() { _ = exec.Close() })
+
+	desc := &controlplane.PartitionDescriptor{
+		PartitionID:   "p-cold-seal-err",
+		Tier:          controlplane.TierCold,
+		Epoch:         1,
+		PrimaryNodeID: "node-a",
+	}
+	if _, err := exec.MountPartition(ctx, desc); err != nil {
+		t.Fatalf("MountPartition: %v", err)
+	}
+
+	// Cold-mount failover onto node-b: Seal durably seals epoch 1 then returns an error.
+	// MUST be wrapped with ErrIrreversibleTransition so Controller does NOT roll back!
+	_, perr := exec.PromoteReplicaWithReport(ctx, desc, "node-b", 2)
+	if !controlplane.IsIrreversibleTransition(perr) {
+		t.Fatalf("expected ErrIrreversibleTransition when Seal fails after sealing underlying loglet, got %v", perr)
+	}
+}
+
+// =============================================================================
+// Final Polish Fix #3: Heartbeat applies PartitionMetrics ONLY from the
+// partition's PrimaryNodeID and never regresses LastWriteAt backwards.
+// =============================================================================
+
+func TestController_HeartbeatMetricsOnlyFromPrimaryAndMonotonicLastWriteAt(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 17, 8, 0, 0, 0, time.UTC)
+	clk := newTestClock(t0)
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store: controlplane.NewMemoryStore(),
+		Clock: clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	register3AZNodes(t, ctx, ctrl)
+
+	desc, err := ctrl.CreatePartition(ctx, "p-metrics-guard", controlplane.TierHot)
+	if err != nil {
+		t.Fatalf("CreatePartition: %v", err)
+	}
+	primaryID := desc.PrimaryNodeID
+	nonPrimaryID := desc.ReplicaNodeIDs[0]
+
+	// 1. Primary reports fresh LastWriteAt (t0 + 5m) and WriteOpsPerSec (42.0) -> applied.
+	tNew := t0.Add(5 * time.Minute)
+	if _, err := ctrl.Heartbeat(ctx, controlplane.HeartbeatRequest{
+		NodeID: primaryID,
+		PartitionMetrics: map[string]controlplane.PartitionMetrics{
+			"p-metrics-guard": {LastWriteAt: tNew, WriteOpsPerSec: 42.0},
+		},
+	}); err != nil {
+		t.Fatalf("primary Heartbeat: %v", err)
+	}
+
+	// 2. Non-primary node sends stale metrics -> MUST be ignored!
+	if _, err := ctrl.Heartbeat(ctx, controlplane.HeartbeatRequest{
+		NodeID: nonPrimaryID,
+		PartitionMetrics: map[string]controlplane.PartitionMetrics{
+			"p-metrics-guard": {LastWriteAt: t0.Add(10 * time.Minute), WriteOpsPerSec: 0.0},
+		},
+	}); err != nil {
+		t.Fatalf("non-primary Heartbeat: %v", err)
+	}
+	p1, err := ctrl.GetPartition(ctx, "p-metrics-guard")
+	if err != nil {
+		t.Fatalf("GetPartition: %v", err)
+	}
+	if !p1.LastWriteAt.Equal(tNew) || p1.WriteOpsPerSec != 42.0 {
+		t.Fatalf("non-primary heartbeat corrupted partition metrics: got LastWriteAt=%v QPS=%v", p1.LastWriteAt, p1.WriteOpsPerSec)
+	}
+
+	// 3. Primary sends an older LastWriteAt (t0 + 1m < tNew) -> LastWriteAt MUST NOT regress!
+	if _, err := ctrl.Heartbeat(ctx, controlplane.HeartbeatRequest{
+		NodeID: primaryID,
+		PartitionMetrics: map[string]controlplane.PartitionMetrics{
+			"p-metrics-guard": {LastWriteAt: t0.Add(1 * time.Minute), WriteOpsPerSec: 15.0},
+		},
+	}); err != nil {
+		t.Fatalf("primary older-timestamp Heartbeat: %v", err)
+	}
+	p2, err := ctrl.GetPartition(ctx, "p-metrics-guard")
+	if err != nil {
+		t.Fatalf("GetPartition: %v", err)
+	}
+	if !p2.LastWriteAt.Equal(tNew) || p2.WriteOpsPerSec != 15.0 {
+		t.Fatalf("primary heartbeat regressed LastWriteAt: got %v want %v (QPS=%v)", p2.LastWriteAt, tNew, p2.WriteOpsPerSec)
+	}
+}
