@@ -416,6 +416,17 @@ func (l *Loglet) IsReadOnly() bool {
 	return l.readOnly
 }
 
+// IsWriteEligible reports whether this specific S3CAS handle is eligible to
+// accept primary writes (writable, open, unsealed, and not locally fenced).
+func (l *Loglet) IsWriteEligible() bool {
+	if l.readOnly {
+		return false
+	}
+	l.stateMu.RLock()
+	defer l.stateMu.RUnlock()
+	return !l.closed && !l.sealed && !l.fenced
+}
+
 // ManifestETag returns the currently tracked CAS ETag of epoch_manifest.json.
 func (l *Loglet) ManifestETag() string {
 	l.stateMu.RLock()

@@ -1209,8 +1209,8 @@ func TestReplica_ConcurrentFollowEpochAndPromoteToPrimaryNeverSkipsEpoch(t *test
 		if err := <-promoteErrCh; err != nil {
 			t.Fatalf("PromoteToPrimary(l2): %v", err)
 		}
-		if err := <-followErrCh; !errors.Is(err, virtuallog.ErrInvalidConfig) {
-			t.Fatalf("expected FollowEpoch after PromoteToPrimary to fail with ErrInvalidConfig, got %v", err)
+		if err := <-followErrCh; !errors.Is(err, virtuallog.ErrInvalidConfig) || !strings.Contains(err.Error(), "RoleFollower") {
+			t.Fatalf("expected FollowEpoch after PromoteToPrimary to fail with RoleFollower rejection, got %v", err)
 		}
 		if replica.Role() != virtuallog.RolePrimary || replica.VirtualLog().Epoch() != 2 {
 			t.Fatalf("unexpected state: role=%q epoch=%d", replica.Role(), replica.VirtualLog().Epoch())

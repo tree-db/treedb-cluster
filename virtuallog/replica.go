@@ -992,6 +992,11 @@ func (h *PartitionHost) PromoteToPrimaryWithFactory(ctx context.Context, openNex
 		if nextEpochLoglet == nil {
 			return fmt.Errorf("%w: openNext returned nil loglet", ErrNoActiveLoglet)
 		}
+		// Reject aliasing the currently attached oldLoglet BEFORE registering
+		// cleanup so a buggy factory never causes us to close the attached handle.
+		if nextEpochLoglet == oldLoglet {
+			return fmt.Errorf("%w: openNext returned currently attached epoch %d loglet", ErrStaleEpoch, oldEpoch)
+		}
 		// Ensure an unbound factory-constructed Loglet is always closed on any
 		// failure before it is attached to h.vlog.
 		defer func() {
@@ -1106,6 +1111,9 @@ func (h *PartitionHost) PromoteToPrimaryWithFactory(ctx context.Context, openNex
 }
 
 func verifySuccessorActive(ctx context.Context, nextEpochLoglet Loglet) error {
+	if we, ok := nextEpochLoglet.(WriteEligibleProvider); ok && !we.IsWriteEligible() {
+		return fmt.Errorf("virtuallog: successor epoch %d handle is not write-eligible: %w", nextEpochLoglet.Epoch(), ErrFenced)
+	}
 	if lwr, ok := nextEpochLoglet.(LinearizableWatermarkReader); ok {
 		if _, err := lwr.LinearizableWatermark(ctx); err != nil {
 			return fmt.Errorf("virtuallog: successor epoch %d is not active: %w", nextEpochLoglet.Epoch(), err)

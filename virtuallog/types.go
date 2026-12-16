@@ -174,6 +174,15 @@ type ReadOnlyProvider interface {
 	IsReadOnly() bool
 }
 
+// WriteEligibleProvider is an optional interface implemented by Loglets that
+// can report whether this specific handle is eligible to accept primary writes
+// (not read-only, not closed, not sealed, and not locally fenced). Promotion
+// checks this alongside LinearizableWatermark so a locally fenced handle on an
+// active epoch is rejected before publishing RolePrimary.
+type WriteEligibleProvider interface {
+	IsWriteEligible() bool
+}
+
 // LogletFactory constructs the Loglet for nextEpoch during an epoch handoff.
 type LogletFactory func(ctx context.Context, nextEpoch uint64) (Loglet, error)
 
