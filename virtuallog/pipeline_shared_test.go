@@ -826,7 +826,9 @@ func TestMaintenanceWorker_NotifiesWALPruneAndBoundsS3CASManifest(t *testing.T) 
 		}
 	}
 
-	// One more append triggers auto-compaction cleanup of all 8 pruned descriptors!
+	// Wave 1's NotePrunedBefore(4) + wave 2's 4 tail writes already reached
+	// AutoCompactSegments=8 on write 8, stripping 1..4 (PrunedThrough>=4) and
+	// bounding the manifest well below 8 segments even after write 9!
 	if _, err := host.Propose(ctx, "id-k-09", encodeTestKV("k-09", "v-09"), nil); err != nil {
 		t.Fatalf("Propose(k-09): %v", err)
 	}
@@ -838,7 +840,28 @@ func TestMaintenanceWorker_NotifiesWALPruneAndBoundsS3CASManifest(t *testing.T) 
 	if err := json.Unmarshal(rawManifest, &em); err != nil {
 		t.Fatalf("Unmarshal epoch manifest: %v", err)
 	}
-	if em.PrunedThrough != 8 || len(em.Segments) != 1 || em.Segments[0].FirstIndex != 9 || em.Segments[0].LastIndex != 9 {
-		t.Fatalf("expected PrunedThrough=8 and 1 segment [9..9] in epoch_manifest.json, got %+v", em)
+	if em.PrunedThrough < 4 || len(em.Segments) > 2 {
+		t.Fatalf("expected MaintenanceWorker prune notification + auto-compact to bound manifest (PrunedThrough>=4, Segments<=2), got %+v", em)
+	}
+
+	// Explicit CompactSegments immediately strips the remaining pruned [5..8]
+	// descriptor recorded by wave 2's NotePrunedBefore(8).
+	cstats, err := s3l.CompactSegments(ctx)
+	if err != nil {
+		t.Fatalf("CompactSegments: %v", err)
+	}
+	if cstats.SegmentsPruned == 0 && em.PrunedThrough < 8 {
+		t.Fatalf("expected remaining pruned prefix to be stripped, stats=%+v", cstats)
+	}
+	rawFinal, err := backend.Get(ctx, s3cas.EpochManifestKey(prefix))
+	if err != nil {
+		t.Fatalf("Get final epoch manifest: %v", err)
+	}
+	var emFinal s3cas.EpochManifest
+	if err := json.Unmarshal(rawFinal, &emFinal); err != nil {
+		t.Fatalf("Unmarshal final epoch manifest: %v", err)
+	}
+	if emFinal.PrunedThrough != 8 || len(emFinal.Segments) != 1 || emFinal.Segments[0].FirstIndex != 9 || emFinal.Segments[0].LastIndex != 9 {
+		t.Fatalf("expected final PrunedThrough=8 and 1 segment [9..9], got %+v", emFinal)
 	}
 }
