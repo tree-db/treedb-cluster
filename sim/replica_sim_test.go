@@ -1495,8 +1495,42 @@ func TestSim_S3CASPromoteUnsealedEpochPreOpenedAndWithFactory(t *testing.T) {
 		if wm, err := roFutureE2.Watermark(ctx); err != nil || wm.Index != 0 {
 			t.Fatalf("future roFutureE2.Watermark before claim: wm=%+v err=%v", wm, err)
 		}
-		if _, err := roFutureE2.LinearizableWatermark(ctx); !errors.Is(err, virtuallog.ErrFenced) {
-			t.Fatalf("future roFutureE2.LinearizableWatermark before claim: got %v, want ErrFenced", err)
+		if _, err := roFutureE2.LinearizableWatermark(ctx); err == nil || errors.Is(err, virtuallog.ErrFenced) || errors.Is(err, virtuallog.ErrEpochSealed) {
+			t.Fatalf("future roFutureE2.LinearizableWatermark before claim: got %v, want non-nil error without ErrFenced/ErrEpochSealed", err)
+		}
+
+		// A follower mounted on unclaimed roFutureE2 MUST NOT be allowed to FollowEpoch
+		// to Epoch 3 (unclaimed future epoch is not retired/sealed).
+		standbyFuture, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID:            partID,
+			OwnerID:                "standby-future",
+			DBDir:                  filepath.Join(t.TempDir(), "standby-future"),
+			AllowNoSnapshotBackend: true,
+			Loglet:                 roFutureE2,
+			ApplyFuncFactory:       sim.NewKVApplyFunc,
+		}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+		if err != nil {
+			t.Fatalf("OpenReplicaHost standbyFuture: %v", err)
+		}
+		defer func() { _ = standbyFuture.CloseLocalOnly() }()
+
+		roFutureE3, err := s3cas.Open(ctx, s3cas.Config{
+			PartitionID: partID,
+			Epoch:       3,
+			Prefix:      prefix,
+			Backend:     backend,
+			ReadOnly:    true,
+		})
+		if err != nil {
+			t.Fatalf("s3cas.Open roFutureE3: %v", err)
+		}
+		defer func() { _ = roFutureE3.Close() }()
+
+		if err := standbyFuture.FollowEpoch(ctx, roFutureE3); err == nil {
+			t.Fatalf("expected FollowEpoch from unclaimed Epoch 2 to Epoch 3 to fail closed")
+		}
+		if standbyFuture.VirtualLog().Epoch() != 2 {
+			t.Fatalf("standbyFuture Epoch() = %d, want 2", standbyFuture.VirtualLog().Epoch())
 		}
 
 		// Now claim Epoch 2 and commit index 1 -> roFutureE2 MUST immediately work!

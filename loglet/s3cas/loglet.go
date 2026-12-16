@@ -330,10 +330,22 @@ func (l *Loglet) claimOrLoadManifest(ctx context.Context) error {
 		l.manifestETag = etag
 		return nil
 	default:
-		// existing.Epoch < l.epoch: if the prior epoch was sealed, ensure its
-		// immutable sealed manifest snapshot is persisted under
-		// <prefix>/wal/sealed_epoch_<epoch>.json before rolling epoch_manifest.json
-		// to l.epoch so lagging followers can still drain the retired epoch.
+		// existing.Epoch < l.epoch: flush any embedded PrevSealed archive from
+		// existing (e.g., epoch E-1 embedded inside epoch E) before overwriting
+		// epoch_manifest.json with l.epoch so no prior epoch archive is ever lost.
+		if existing.PrevSealed != nil && existing.PrevSealed.Sealed && existing.PrevSealed.Epoch > 0 {
+			prevBytes, merr := json.Marshal(existing.PrevSealed)
+			if merr != nil {
+				return merr
+			}
+			if err := l.persistSealedEpochManifest(ctx, SealedEpochManifestKey(l.prefix, existing.PrevSealed.Epoch), prevBytes); err != nil {
+				return fmt.Errorf("s3cas: flush embedded sealed epoch %d manifest before advancing to epoch %d: %w", existing.PrevSealed.Epoch, l.epoch, err)
+			}
+		}
+		// If the prior epoch was sealed, ensure its immutable sealed manifest
+		// snapshot is persisted under <prefix>/wal/sealed_epoch_<epoch>.json
+		// before rolling epoch_manifest.json to l.epoch so lagging followers can
+		// still drain the retired epoch.
 		if existing.Sealed {
 			if err := l.persistSealedEpochManifest(ctx, SealedEpochManifestKey(l.prefix, existing.Epoch), raw); err != nil {
 				return fmt.Errorf("s3cas: persist sealed epoch %d manifest before advancing to epoch %d: %w", existing.Epoch, l.epoch, err)
@@ -1177,8 +1189,10 @@ func (l *Loglet) LinearizableWatermark(ctx context.Context) (replication.Waterma
 		return replication.Watermark{}, fmt.Errorf("%w: remote manifest epoch %d > loglet epoch %d", virtuallog.ErrFenced, cur.Epoch, l.epoch)
 	}
 	if cur.Epoch < l.epoch {
-		// Future epoch not claimed yet; fail closed without poisoning l.fenced.
-		return replication.Watermark{}, fmt.Errorf("%w: remote manifest epoch %d < loglet epoch %d", virtuallog.ErrFenced, cur.Epoch, l.epoch)
+		// Future epoch not claimed yet; return a non-fenced error without
+		// poisoning l.fenced so callers (e.g., FollowEpoch / promotion fence
+		// checks) never mistake an unclaimed future epoch for a retired epoch.
+		return replication.Watermark{}, fmt.Errorf("s3cas: epoch %d not yet active (remote epoch %d)", l.epoch, cur.Epoch)
 	}
 	if cur.Sealed {
 		l.stateMu.Lock()
