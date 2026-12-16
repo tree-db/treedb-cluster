@@ -126,10 +126,11 @@ func (e *RemoteClusterExecutor) nodeHTTPURL(st *controlplane.ClusterState, nodeI
 }
 
 type remoteHTTPError struct {
-	StatusCode   int
-	Code         string
-	Message      string
-	Irreversible bool
+	StatusCode      int
+	Code            string
+	Message         string
+	Irreversible    bool
+	DecodedAppError bool
 }
 
 func (r *remoteHTTPError) Error() string {
@@ -137,6 +138,32 @@ func (r *remoteHTTPError) Error() string {
 		return fmt.Sprintf("remote http %d (%s): %s", r.StatusCode, r.Code, r.Message)
 	}
 	return fmt.Sprintf("remote http %d: %s", r.StatusCode, r.Message)
+}
+
+// isAmbiguousTransitionError reports whether a transition RPC failure may have
+// crossed an irreversible seal/membership boundary on the remote daemon.
+// Only a validly decoded JSON application error with Irreversible == false (and
+// non-504) is treated as a deterministic pre-seal rollbackable failure; raw
+// proxy HTML 502/503 responses, empty bodies, malformed JSON, and post-send
+// transport/timeout errors fail closed as irreversible.
+func isAmbiguousTransitionError(sent bool, err error) bool {
+	if err == nil {
+		return false
+	}
+	if controlplane.IsIrreversibleTransition(err) {
+		return true
+	}
+	if !sent {
+		return false
+	}
+	var httpErr *remoteHTTPError
+	if !errors.As(err, &httpErr) {
+		return true
+	}
+	if !httpErr.DecodedAppError {
+		return true
+	}
+	return httpErr.StatusCode == http.StatusGatewayTimeout
 }
 
 func (e *RemoteClusterExecutor) postJSON(ctx context.Context, baseURL, endpoint string, reqBody any, respOut any) (bool, error) {
@@ -206,7 +233,7 @@ func (e *RemoteClusterExecutor) doJSON(ctx context.Context, method, fullURL stri
 	}
 
 	var apiErr apiErrorResponse
-	_ = json.Unmarshal(raw, &apiErr)
+	decodedApp := json.Unmarshal(raw, &apiErr) == nil && strings.TrimSpace(apiErr.Error) != ""
 	msg := strings.TrimSpace(apiErr.Error)
 	if msg == "" {
 		msg = strings.TrimSpace(string(raw))
@@ -215,12 +242,13 @@ func (e *RemoteClusterExecutor) doJSON(ctx context.Context, method, fullURL stri
 		msg = http.StatusText(resp.StatusCode)
 	}
 	httpErr := &remoteHTTPError{
-		StatusCode:   resp.StatusCode,
-		Code:         apiErr.Code,
-		Message:      msg,
-		Irreversible: apiErr.Irreversible,
+		StatusCode:      resp.StatusCode,
+		Code:            apiErr.Code,
+		Message:         msg,
+		Irreversible:    apiErr.Irreversible,
+		DecodedAppError: decodedApp,
 	}
-	if apiErr.Irreversible {
+	if decodedApp && apiErr.Irreversible {
 		return true, controlplane.WrapIrreversible(httpErr)
 	}
 	return true, httpErr
@@ -466,14 +494,7 @@ func (e *RemoteClusterExecutor) PromoteReplicaWithReport(
 		Prefix:              prefix,
 	}, nil)
 	if err != nil {
-		if controlplane.IsIrreversibleTransition(err) {
-			return controlplane.PromoteReplicaResult{}, err
-		}
-		// Indeterminate transport/timeout error after sending request may have
-		// sealed the predecessor epoch on the remote node: fail closed as
-		// irreversible so Controller retries idempotently instead of rolling back.
-		var httpErr *remoteHTTPError
-		if sent && (!errors.As(err, &httpErr) || httpErr.StatusCode == http.StatusGatewayTimeout) {
+		if isAmbiguousTransitionError(sent, err) {
 			return controlplane.PromoteReplicaResult{}, controlplane.WrapIrreversible(err)
 		}
 		return controlplane.PromoteReplicaResult{}, err
@@ -633,11 +654,7 @@ func (e *RemoteClusterExecutor) DemoteToCold(ctx context.Context, part *controlp
 		Prefix:      e.partitionPrefix(part.PartitionID),
 	}, nil)
 	if err != nil {
-		if controlplane.IsIrreversibleTransition(err) {
-			return err
-		}
-		var httpErr *remoteHTTPError
-		if sent && (!errors.As(err, &httpErr) || httpErr.StatusCode == http.StatusGatewayTimeout) {
+		if isAmbiguousTransitionError(sent, err) {
 			return controlplane.WrapIrreversible(err)
 		}
 		return err
@@ -672,11 +689,7 @@ func (e *RemoteClusterExecutor) PromoteToHot(ctx context.Context, part *controlp
 		SafekeeperNodeIDs: append([]string(nil), safekeeperIDs...),
 	}, nil)
 	if err != nil {
-		if controlplane.IsIrreversibleTransition(err) {
-			return err
-		}
-		var httpErr *remoteHTTPError
-		if sent && (!errors.As(err, &httpErr) || httpErr.StatusCode == http.StatusGatewayTimeout) {
+		if isAmbiguousTransitionError(sent, err) {
 			return controlplane.WrapIrreversible(err)
 		}
 		return err
@@ -833,8 +846,8 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 				break
 			}
 			var httpErr *remoteHTTPError
-			if controlplane.IsIrreversibleTransition(addErr) ||
-				(sent && (!errors.As(addErr, &httpErr) || httpErr.StatusCode >= 500)) {
+			if isAmbiguousTransitionError(sent, addErr) ||
+				(sent && errors.As(addErr, &httpErr) && httpErr.StatusCode >= 500) {
 				anyIrreversibleOrSent = true
 			}
 		}

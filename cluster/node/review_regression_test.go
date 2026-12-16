@@ -666,3 +666,536 @@ func TestNode_RestartAndRemount_UniqueMountDirs(t *testing.T) {
 		t.Fatalf("boot #2 read persist-k: got %+v, want persist-v", got)
 	}
 }
+
+// Regression test for Round-2 Item #1:
+// Restarting a SIGKILLed dynamic compute primary BEFORE dead-after expires
+// automatically restores its assigned partitions before reviving healthy, and
+// fails closed on startup if an Epoch > 1 partition cannot be restored without
+// an object-store backend.
+func TestMultiProcess_RestartPrimaryBeforeDeadTimeout_RestoresAssignedPartitions(t *testing.T) {
+	cpBin, nodeBin, skBin := ensureTrack2CBinaries(t)
+	baseDir := t.TempDir()
+	objDir := filepath.Join(baseDir, "objstore")
+	cpDir := filepath.Join(baseDir, "controlplane")
+
+	cpListen := reserveLoopbackAddr(t)
+	cpURL := "http://" + cpListen
+	cpProc := startProcess(t, "cp-fast-restart", cpBin,
+		"-store=fs",
+		"-data-dir="+cpDir,
+		"-listen="+cpListen,
+		"-reconcile-interval=250ms",
+		"-suspect-after=15s",
+		"-dead-after=45s",
+		"-move-cooldown=0s",
+	)
+	waitV1Healthy(t, cpURL, cpProc, 20*time.Second)
+
+	cpClient, err := controlplane.NewClient(cpURL, controlplane.ClientConfig{Timeout: 15 * time.Second})
+	if err != nil {
+		t.Fatalf("controlplane.NewClient: %v", err)
+	}
+
+	azs := []string{"az-1", "az-2", "az-3"}
+	skIDs := []string{"sk-1", "sk-2", "sk-3"}
+	for i := 0; i < 3; i++ {
+		raftAddr := reserveLoopbackAddr(t)
+		adminAddr := reserveLoopbackAddr(t)
+		p := startProcess(t, skIDs[i], skBin,
+			"-node-id="+skIDs[i],
+			"-az="+azs[i],
+			"-controlplane-url="+cpURL,
+			"-data-dir="+filepath.Join(baseDir, skIDs[i]),
+			"-raft-addr="+raftAddr,
+			"-advertise-raft-addr="+raftAddr,
+			"-admin-listen="+adminAddr,
+			"-advertise-admin-addr=http://"+adminAddr,
+			"-heartbeat-interval=150ms",
+			"-disable-wal-sync",
+		)
+		waitV1Healthy(t, "http://"+adminAddr, p, 20*time.Second)
+	}
+
+	nodeIDs := []string{"node-1", "node-2", "node-3"}
+	nodeAddrs := make(map[string]string, 3)
+	nodeURLs := make(map[string]string, 3)
+	nodeDirs := make(map[string]string, 3)
+	nodeAZs := make(map[string]string, 3)
+	nodeProcs := make(map[string]*managedProcess, 3)
+	for i, id := range nodeIDs {
+		httpAddr := reserveLoopbackAddr(t)
+		nodeAddrs[id] = httpAddr
+		nodeURLs[id] = "http://" + httpAddr
+		nodeDirs[id] = filepath.Join(baseDir, id)
+		nodeAZs[id] = azs[i]
+		nodeProcs[id] = startProcess(t, id, nodeBin,
+			"-node-id="+id,
+			"-az="+azs[i],
+			"-controlplane-url="+cpURL,
+			"-data-dir="+nodeDirs[id],
+			"-http-listen="+httpAddr,
+			"-advertise-http-addr=http://"+httpAddr,
+			"-s3-fs-dir="+objDir,
+			"-heartbeat-interval=150ms",
+			"-disable-wal-sync",
+		)
+		waitV1Healthy(t, nodeURLs[id], nodeProcs[id], 20*time.Second)
+	}
+	waitControlPlaneNodesHealthy(t, cpClient, append(append([]string{}, skIDs...), nodeIDs...), 20*time.Second)
+
+	const partID = "p-fast-restart"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	part, err := cpClient.CreatePartition(ctx, partID, controlplane.TierHot)
+	if err != nil {
+		t.Fatalf("CreatePartition: %v", err)
+	}
+	primaryID := part.PrimaryNodeID
+	primaryURL := nodeURLs[primaryID]
+
+	// Write 20 KV keys + CAS + TxnAppend on primary.
+	for i := 0; i < 20; i++ {
+		jepsenWriteMust(t, primaryURL, 0, partID, fmt.Sprintf("fr-%02d", i), fmt.Sprintf("before-%02d", i))
+	}
+	if cas := jepsenCASMust(t, primaryURL, JepsenCASRequest{
+		PartitionID:    partID,
+		Key:            "fr-cas",
+		ExpectedExists: false,
+		NewValue:       "v1",
+	}); !cas.Swapped {
+		t.Fatalf("pre-restart CAS failed: %+v", cas)
+	}
+	if txn := jepsenTxnAppendMust(t, primaryURL, JepsenTxnAppendRequest{
+		PartitionID: partID,
+		Ops: []JepsenTxnAppendOpRequest{
+			{Type: "append", Key: "fr-list", Value: int64Ptr(100)},
+			{Type: "r", Key: "fr-list"},
+		},
+	}); len(txn.Ops) != 2 || txn.Ops[1].Result == nil || !reflect.DeepEqual(*txn.Ops[1].Result, []int64{100}) {
+		t.Fatalf("pre-restart TxnAppend failed: %+v", txn)
+	}
+
+	// SIGKILL the primary AND immediately restart it BEFORE dead-after expires!
+	nodeProcs[primaryID].Kill()
+
+	restarted := startProcess(t, primaryID+"-restarted", nodeBin,
+		"-node-id="+primaryID,
+		"-az="+nodeAZs[primaryID],
+		"-controlplane-url="+cpURL,
+		"-data-dir="+nodeDirs[primaryID],
+		"-http-listen="+nodeAddrs[primaryID],
+		"-advertise-http-addr="+primaryURL,
+		"-s3-fs-dir="+objDir,
+		"-heartbeat-interval=150ms",
+		"-disable-wal-sync",
+	)
+	waitV1Healthy(t, primaryURL, restarted, 20*time.Second)
+
+	// Without ANY manual /v1/admin/mount call, the restarted primary must
+	// immediately serve all prior data and accept new Epoch 1 writes/CAS/TxnAppend!
+	for i := 0; i < 20; i++ {
+		k := fmt.Sprintf("fr-%02d", i)
+		want := fmt.Sprintf("before-%02d", i)
+		got := jepsenReadMust(t, primaryURL, 0, partID, k, "linearizable")
+		if !got.Found || got.Value != want {
+			t.Fatalf("restarted primary read %s: got %+v, want %q", k, got, want)
+		}
+	}
+	jepsenWriteMust(t, primaryURL, 0, partID, "fr-after", "ok")
+	if cas := jepsenCASMust(t, primaryURL, JepsenCASRequest{
+		PartitionID:    partID,
+		Key:            "fr-cas",
+		ExpectedExists: true,
+		ExpectedValue:  "v1",
+		NewValue:       "v2",
+	}); !cas.Swapped {
+		t.Fatalf("post-restart CAS failed: %+v", cas)
+	}
+	if txn := jepsenTxnAppendMust(t, primaryURL, JepsenTxnAppendRequest{
+		PartitionID: partID,
+		Ops: []JepsenTxnAppendOpRequest{
+			{Type: "append", Key: "fr-list", Value: int64Ptr(200)},
+			{Type: "r", Key: "fr-list"},
+		},
+	}); len(txn.Ops) != 2 || txn.Ops[1].Result == nil || !reflect.DeepEqual(*txn.Ops[1].Result, []int64{100, 200}) {
+		t.Fatalf("post-restart TxnAppend failed: %+v", txn)
+	}
+
+	// Verify Control Plane stayed on Epoch 1 with primaryID still active (no spurious failover).
+	pCur, err := cpClient.GetPartition(ctx, partID)
+	if err != nil {
+		t.Fatalf("GetPartition: %v", err)
+	}
+	if pCur.PrimaryNodeID != primaryID || pCur.Epoch != 1 {
+		t.Fatalf("expected primary %q at Epoch 1 after fast restart, got %+v", primaryID, pCur)
+	}
+
+	// Also verify fail-closed startup when an Epoch > 1 partition is assigned to
+	// a restarted dynamic compute node without an object-store backend.
+	mockCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/partitions":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"partitions": []*controlplane.PartitionDescriptor{
+					{
+						PartitionID:       "p-e2",
+						Tier:              controlplane.TierHot,
+						Epoch:             2,
+						PrimaryNodeID:     "n-no-obj",
+						SafekeeperNodeIDs: []string{"sk-1"},
+						State:             controlplane.PartitionActive,
+					},
+				},
+			})
+		case "/v1/partitions/p-e2/route":
+			writeJSON(w, http.StatusOK, controlplane.PartitionRoute{
+				PartitionID: "p-e2",
+				Tier:        controlplane.TierHot,
+				Epoch:       2,
+				State:       controlplane.PartitionActive,
+				Safekeepers: []controlplane.NodeEndpoint{
+					{NodeID: "sk-1", Addr: "http://127.0.0.1:1"},
+				},
+			})
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+		}
+	}))
+	defer mockCP.Close()
+
+	badNode, err := NewNode(ctx, NodeConfig{
+		ControlPlaneURL:    mockCP.URL,
+		ControlPlaneNodeID: "n-no-obj",
+		AZ:                 "az-1",
+		DataDir:            filepath.Join(t.TempDir(), "n-no-obj"),
+		HTTPAddr:           "127.0.0.1:0",
+		HeartbeatInterval:  time.Hour,
+	})
+	if err == nil {
+		_ = badNode.Close(context.Background())
+		t.Fatalf("expected NewNode to fail closed when assigned Epoch > 1 partition lacks objBackend")
+	}
+	if !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig on Epoch > 1 restore without objBackend, got: %v", err)
+	}
+}
+
+// Regression test for Round-2 Item #2:
+// Uninitialized control-plane-managed Safekeepers must never lazily bootstrap
+// single-voter Raft groups before explicit POST /v1/safekeeper/open-group.
+func TestSafekeeperServer_DynamicControlPlane_NeverLazyBootstrapsSingleVoter(t *testing.T) {
+	cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	}))
+	defer cpSrv.Close()
+
+	skDir := filepath.Join(t.TempDir(), "sk-dyn")
+	srv, err := NewSafekeeperServer(SafekeeperServerConfig{
+		ControlPlaneURL:    cpSrv.URL,
+		ControlPlaneNodeID: "sk-dyn-1",
+		AZ:                 "az-1",
+		HTTPAddr:           "127.0.0.1:0",
+		RaftAddr:           "127.0.0.1:0",
+		DataDir:            skDir,
+		HeartbeatInterval:  time.Hour,
+		DisableWALSync:     true,
+	})
+	if err != nil {
+		t.Fatalf("NewSafekeeperServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close(context.Background()) })
+
+	// 1. status, members, and append on an unopened group MUST return 404 (not bootstrap!).
+	for _, u := range []string{
+		srv.HTTPURL() + "/v1/safekeeper/p-rogue/1/status",
+		srv.HTTPURL() + "/v1/safekeeper/members?partition=p-rogue&epoch=1",
+	} {
+		resp, err := http.Get(u)
+		if err != nil {
+			t.Fatalf("GET %s: %v", u, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s = HTTP %d, want 404 not_found", u, resp.StatusCode)
+		}
+	}
+
+	st, body, err := adminPostJSON(context.Background(), srv.HTTPURL(), "/v1/safekeeper/p-rogue/1/append", map[string]any{
+		"payload": []byte("nope"),
+	})
+	if err != nil || st != http.StatusNotFound {
+		t.Fatalf("POST append on unopened dynamic safekeeper: err=%v status=%d body=%s, want 404", err, st, string(body))
+	}
+
+	// Ensure no rogue WAL directory was created on disk!
+	if _, statErr := os.Stat(filepath.Join(skDir, "wal", "p-rogue")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected no wal/p-rogue dir created before open-group, statErr=%v", statErr)
+	}
+
+	// 2. Explicit POST /v1/safekeeper/open-group initializes the group cleanly.
+	joinFalse := false
+	st, body, err = adminPostJSON(context.Background(), srv.HTTPURL(), "/v1/safekeeper/open-group", SafekeeperOpenGroupRequest{
+		PartitionID: "p-rogue",
+		Epoch:       1,
+		Join:        &joinFalse,
+	})
+	if err != nil || st != http.StatusOK {
+		t.Fatalf("POST open-group failed: err=%v status=%d body=%s", err, st, string(body))
+	}
+	resp, err := http.Get(srv.HTTPURL() + "/v1/safekeeper/p-rogue/1/status")
+	if err != nil {
+		t.Fatalf("GET status after open-group: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET status after open-group = HTTP %d, want 200", resp.StatusCode)
+	}
+}
+
+// Regression test for Round-2 Item #3:
+// Fresh AdminMount at Epoch > 1 without an object-store backend must fail closed.
+func TestAdminMount_RejectsFreshSuccessorEpochWithoutObjBackend(t *testing.T) {
+	ctx := context.Background()
+	cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	}))
+	defer cpSrv.Close()
+
+	n, err := NewNode(ctx, NodeConfig{
+		ControlPlaneURL:    cpSrv.URL,
+		ControlPlaneNodeID: "n-no-snap",
+		AZ:                 "az-1",
+		DataDir:            filepath.Join(t.TempDir(), "n"),
+		HTTPAddr:           "127.0.0.1:0",
+		HeartbeatInterval:  time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	t.Cleanup(func() { _ = n.Close(context.Background()) })
+
+	_, err = n.AdminMount(ctx, AdminMountRequest{
+		PartitionID:     "p-succ",
+		Epoch:           2,
+		Tier:            controlplane.TierHot,
+		Role:            virtuallog.RoleFollower,
+		SafekeeperAddrs: []string{"http://127.0.0.1:1"},
+	})
+	if !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for fresh Epoch 2 mount without objBackend, got: %v", err)
+	}
+}
+
+// Regression test for Round-2 Item #4:
+// buildHeartbeatRequest must never acquire mp.mu, so long-running admin
+// operations holding mp.mu cannot block heartbeat emission.
+func TestNode_HeartbeatMetrics_NeverBlockedByPartitionMu(t *testing.T) {
+	ctx := context.Background()
+	objDir := filepath.Join(t.TempDir(), "obj")
+	cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	}))
+	defer cpSrv.Close()
+
+	n, err := NewNode(ctx, NodeConfig{
+		ControlPlaneURL:    cpSrv.URL,
+		ControlPlaneNodeID: "n-hb",
+		AZ:                 "az-1",
+		DataDir:            filepath.Join(t.TempDir(), "n"),
+		HTTPAddr:           "127.0.0.1:0",
+		S3:                 S3Config{FSDir: objDir},
+		HeartbeatInterval:  time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	t.Cleanup(func() { _ = n.Close(context.Background()) })
+
+	if _, err := n.AdminMount(ctx, AdminMountRequest{
+		PartitionID: "p-hb",
+		Epoch:       1,
+		Tier:        controlplane.TierCold,
+		Role:        virtuallog.RolePrimary,
+	}); err != nil {
+		t.Fatalf("AdminMount: %v", err)
+	}
+	jepsenWriteMust(t, n.HTTPURL(), 0, "p-hb", "k1", "v1")
+
+	mp := n.getPartition("p-hb")
+	mp.mu.Lock()
+	defer mp.mu.Unlock()
+
+	doneCh := make(chan controlplane.HeartbeatRequest, 1)
+	go func() {
+		doneCh <- n.buildHeartbeatRequest()
+	}()
+
+	select {
+	case req := <-doneCh:
+		if req.ActivePartitions == nil || *req.ActivePartitions != 1 {
+			t.Fatalf("expected ActivePartitions == 1, got %+v", req)
+		}
+		if _, ok := req.PartitionMetrics["p-hb"]; !ok {
+			t.Fatalf("expected PartitionMetrics for p-hb, got %+v", req.PartitionMetrics)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("buildHeartbeatRequest blocked while mp.mu was held!")
+	}
+}
+
+// Regression test for Round-2 Item #5:
+// Undecodable / non-application HTTP error bodies (e.g. HTML 502 Bad Gateway
+// from a proxy, empty 503) on transition RPCs must fail closed as irreversible.
+func TestRemoteClusterExecutor_UndecodableHTTPErrorIsIrreversible(t *testing.T) {
+	ctx := context.Background()
+	store := controlplane.NewMemoryStore()
+
+	html502Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/health":
+			writeJSON(w, http.StatusOK, SafekeeperHealthResponse{OK: true, Status: "ok", RaftNodeID: 20})
+		case "/v1/safekeeper/members":
+			writeJSON(w, http.StatusOK, SafekeeperMembersResponse{
+				PartitionID: "p-html",
+				Epoch:       1,
+				Members: []safekeeper.Member{
+					{ID: 10, Addr: "127.0.0.1:19401"},
+					{ID: 20, Addr: "127.0.0.1:19402"},
+				},
+			})
+		case "/v1/safekeeper/open-group":
+			writeJSON(w, http.StatusOK, SafekeeperStatus{NodeID: 30, PartitionID: "p-html", Epoch: 1})
+		default:
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("<html><body>502 Bad Gateway</body></html>"))
+		}
+	}))
+	defer html502Srv.Close()
+
+	newSKSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/health":
+			writeJSON(w, http.StatusOK, SafekeeperHealthResponse{OK: true, Status: "ok", RaftNodeID: 30})
+		case "/v1/safekeeper/open-group":
+			writeJSON(w, http.StatusOK, SafekeeperStatus{NodeID: 30, PartitionID: "p-html", Epoch: 1})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer newSKSrv.Close()
+
+	st := controlplane.NewClusterState()
+	st.Nodes["n1"] = &controlplane.NodeInfo{NodeID: "n1", AZ: "az-1", Addr: html502Srv.URL, Role: controlplane.NodeRoleCompute, Health: controlplane.NodeHealthy}
+	st.Nodes["n2"] = &controlplane.NodeInfo{NodeID: "n2", AZ: "az-2", Addr: html502Srv.URL, Role: controlplane.NodeRoleCompute, Health: controlplane.NodeHealthy}
+	st.Nodes["sk-1"] = &controlplane.NodeInfo{NodeID: "sk-1", AZ: "az-1", Addr: "http://127.0.0.1:1", SafekeeperAddr: "127.0.0.1:19401", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeDead}
+	st.Nodes["sk-2"] = &controlplane.NodeInfo{NodeID: "sk-2", AZ: "az-2", Addr: html502Srv.URL, SafekeeperAddr: "127.0.0.1:19402", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy}
+	st.Nodes["sk-3"] = &controlplane.NodeInfo{NodeID: "sk-3", AZ: "az-1", Addr: newSKSrv.URL, SafekeeperAddr: "127.0.0.1:19403", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy}
+	if _, err := store.CompareAndSwap(ctx, "", st); err != nil {
+		t.Fatalf("seed store: %v", err)
+	}
+
+	exec, err := NewRemoteClusterExecutor(RemoteClusterExecutorConfig{Store: store})
+	if err != nil {
+		t.Fatalf("NewRemoteClusterExecutor: %v", err)
+	}
+	coldPart := &controlplane.PartitionDescriptor{
+		PartitionID:   "p-html",
+		Tier:          controlplane.TierCold,
+		Epoch:         1,
+		PrimaryNodeID: "n1",
+	}
+
+	if err := exec.DemoteToCold(ctx, coldPart, 2); !controlplane.IsIrreversibleTransition(err) {
+		t.Fatalf("502 HTML on DemoteToCold must be irreversible, got: %v", err)
+	}
+	if _, err := exec.PromoteReplicaWithReport(ctx, coldPart, "n2", 2); !controlplane.IsIrreversibleTransition(err) {
+		t.Fatalf("502 HTML on PromoteReplica must be irreversible, got: %v", err)
+	}
+	if err := exec.PromoteToHot(ctx, coldPart, []string{"sk-3"}, 2); !controlplane.IsIrreversibleTransition(err) {
+		t.Fatalf("502 HTML on PromoteToHot must be irreversible, got: %v", err)
+	}
+	hotPart := &controlplane.PartitionDescriptor{
+		PartitionID:       "p-html",
+		Tier:              controlplane.TierHot,
+		Epoch:             1,
+		SafekeeperNodeIDs: []string{"sk-1", "sk-2"},
+	}
+	if err := exec.ReplaceSafekeeper(ctx, hotPart, "sk-1", "sk-3"); !controlplane.IsIrreversibleTransition(err) {
+		t.Fatalf("502 HTML on ReplaceSafekeeper must be irreversible, got: %v", err)
+	}
+}
+
+// Regression test for Round-2 Item #6:
+// Oversized forwarded responses must return HTTP 502 response_too_large before
+// writing HTTP 200 headers instead of relaying truncated JSON.
+func TestJepsenForwarding_OversizedResponseReturns502InsteadOfTruncated200(t *testing.T) {
+	ctx := context.Background()
+	bigPayload := `{"found":true,"value":"` + strings.Repeat("A", 512) + `"}`
+	upstreamPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(bigPayload))
+	}))
+	defer upstreamPrimary.Close()
+
+	cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/partitions":
+			writeJSON(w, http.StatusOK, map[string]any{"partitions": []any{}})
+		case "/v1/partitions/1/route":
+			writeJSON(w, http.StatusOK, controlplane.PartitionRoute{
+				PartitionID: "1",
+				Tier:        controlplane.TierHot,
+				Epoch:       1,
+				State:       controlplane.PartitionActive,
+				Primary: &controlplane.NodeEndpoint{
+					NodeID: "primary-1",
+					AZ:     "az-1",
+					Addr:   upstreamPrimary.URL,
+					Health: controlplane.NodeHealthy,
+				},
+			})
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+		}
+	}))
+	defer cpSrv.Close()
+
+	follower, err := NewNode(ctx, NodeConfig{
+		ControlPlaneURL:    cpSrv.URL,
+		ControlPlaneNodeID: "follower-1",
+		AZ:                 "az-2",
+		DataDir:            filepath.Join(t.TempDir(), "follower"),
+		HTTPAddr:           "127.0.0.1:0",
+		HeartbeatInterval:  time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewNode follower: %v", err)
+	}
+	t.Cleanup(func() { _ = follower.Close(context.Background()) })
+
+	// Set a small forward response cap so bigPayload (537 bytes) overflows it.
+	follower.maxForwardRespBytes = 128
+
+	// Read overflow -> 502 response_too_large, ambiguous=false!
+	st, raw := doJepsenJSON(t, follower.HTTPURL(), "/v1/kv/read", JepsenReadRequest{
+		Partition: 1,
+		Key:       "k",
+	}, nil)
+	var errResp JepsenErrorResponse
+	if st != http.StatusBadGateway || json.Unmarshal(raw, &errResp) != nil || errResp.Code != "response_too_large" || errResp.Ambiguous {
+		t.Fatalf("oversized forwarded read: got HTTP %d body=%s, want 502 response_too_large ambiguous=false", st, string(raw))
+	}
+
+	// Write overflow -> 502 response_too_large, ambiguous=true!
+	st, raw = doJepsenJSON(t, follower.HTTPURL(), "/v1/kv/write", JepsenWriteRequest{
+		Partition: 1,
+		Key:       "k",
+		Value:     "v",
+	}, nil)
+	errResp = JepsenErrorResponse{}
+	if st != http.StatusBadGateway || json.Unmarshal(raw, &errResp) != nil || errResp.Code != "response_too_large" || !errResp.Ambiguous {
+		t.Fatalf("oversized forwarded write: got HTTP %d body=%s, want 502 response_too_large ambiguous=true", st, string(raw))
+	}
+}

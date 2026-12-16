@@ -289,6 +289,15 @@ func (n *Node) AdminMount(ctx context.Context, req AdminMountRequest) (AdminPart
 		n.partsMu.Unlock()
 		return AdminPartitionStatus{}, fmt.Errorf("%w: partition %q mount already in progress", controlplane.ErrConflict, req.PartitionID)
 	}
+	// Fresh mounts at successor epochs (Epoch > 1) require an object-store
+	// snapshot backend so prior-epoch state is restored before serving/tailing.
+	if req.Epoch > 1 && n.objBackend == nil {
+		n.partsMu.Unlock()
+		return AdminPartitionStatus{}, fmt.Errorf(
+			"%w: fresh mount of partition %q at epoch %d > 1 requires an object-store backend",
+			virtuallog.ErrInvalidConfig, req.PartitionID, req.Epoch,
+		)
+	}
 	n.mounting[req.PartitionID] = true
 	n.partsMu.Unlock()
 
@@ -497,7 +506,7 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 	// Fail closed BEFORE sealing any predecessor epoch when no object-store
 	// backend is configured, because an unmounted cold-mount cannot export or
 	// restore predecessor state without a shared snapshot backend.
-	if req.PrevEpoch > 0 && req.PrevEpoch < req.NextEpoch && n.objBackend == nil {
+	if (req.NextEpoch > 1 || (req.PrevEpoch > 0 && req.PrevEpoch < req.NextEpoch)) && n.objBackend == nil {
 		return AdminPartitionStatus{}, fmt.Errorf(
 			"%w: unmounted failover for partition %q (epoch %d -> %d) requires an object-store backend",
 			virtuallog.ErrInvalidConfig, req.PartitionID, req.PrevEpoch, req.NextEpoch,

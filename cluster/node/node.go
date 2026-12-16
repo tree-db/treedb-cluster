@@ -54,8 +54,13 @@ type managedPartition struct {
 	pendingCutEpoch   uint64
 	pendingReplay     bool
 	retiredLoglets    []virtuallog.Loglet
+
+	// Heartbeat metrics are strictly isolated from mp.mu so long-running admin
+	// operations (CheckpointCut, DemoteToCold, PromoteToHot) never stall node
+	// heartbeats.
 	writeCount        atomic.Uint64
 	lastWriteUnixNano atomic.Int64
+	metricsMu         sync.Mutex
 	lastReportWrites  uint64
 	lastReportTime    time.Time
 }
@@ -119,10 +124,11 @@ type Node struct {
 	host          *virtuallog.PartitionHost
 	p2pRestoredWM *replication.Watermark
 
-	cpClient      *controlplane.Client
-	forwardClient *http.Client
-	routeMu       sync.RWMutex
-	routeCache    map[string]cachedRoute
+	cpClient            *controlplane.Client
+	forwardClient       *http.Client
+	maxForwardRespBytes int64
+	routeMu             sync.RWMutex
+	routeCache          map[string]cachedRoute
 
 	partsMu    sync.RWMutex
 	partitions map[string]*managedPartition
@@ -347,8 +353,32 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		}
 	}
 
+	// For dynamic control-plane compute nodes, restore any already-assigned
+	// active partitions BEFORE listening/registering as healthy so a fast
+	// restart after SIGKILL never revives an empty node while still primary or
+	// warm standby in control-plane metadata.
+	initialRestored := true
+	if normCfg.isDynamicControlPlane() && n.cpClient != nil {
+		restoreCtx, restoreCancel := context.WithTimeout(ctx, 10*time.Second)
+		reachable, rerr := n.restoreAssignedPartitions(restoreCtx)
+		restoreCancel()
+		if rerr != nil {
+			if reachable {
+				// Control plane was reachable and explicitly listed partitions
+				// assigned to this node that could not be restored: fail closed
+				// so the node does not revive healthy without its assigned data.
+				n.closeManagedPartitions()
+				return nil, fmt.Errorf("node: restore assigned partitions on startup: %w", rerr)
+			}
+			// Control plane was not reachable yet (e.g. startup ordering race):
+			// defer registration/heartbeats until restore succeeds.
+			initialRestored = false
+		}
+	}
+
 	httpLn, err := net.Listen("tcp", normCfg.HTTPAddr)
 	if err != nil {
+		n.closeManagedPartitions()
 		return nil, fmt.Errorf("node: listen http %q: %w", normCfg.HTTPAddr, err)
 	}
 	n.httpLn = httpLn
@@ -391,11 +421,107 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	}()
 
 	if n.cpClient != nil {
-		n.startControlPlaneHeartbeat()
+		n.startControlPlaneHeartbeat(initialRestored)
 	}
 
 	cleanup = false
 	return n, nil
+}
+
+func (n *Node) closeManagedPartitions() {
+	n.partsMu.Lock()
+	managed := make([]*managedPartition, 0, len(n.partitions))
+	for k, mp := range n.partitions {
+		if mp != nil {
+			managed = append(managed, mp)
+		}
+		delete(n.partitions, k)
+	}
+	n.partsMu.Unlock()
+	for _, mp := range managed {
+		mp.mu.Lock()
+		if mp.host != nil {
+			mp.host.StopTailing()
+			_ = mp.host.Close()
+		}
+		for _, l := range mp.retiredLoglets {
+			if l != nil {
+				_ = l.Close()
+			}
+		}
+		mp.retiredLoglets = nil
+		if mp.pendingNextLoglet != nil {
+			_ = mp.pendingNextLoglet.Close()
+			mp.pendingNextLoglet = nil
+		}
+		mp.mu.Unlock()
+	}
+}
+
+// restoreAssignedPartitions queries Control Plane for active partitions
+// currently assigned to this node (as Primary or Warm Standby) and mounts each
+// before the node registers/heartbeats as healthy. Returns reachable=true once
+// ListPartitions contacted Control Plane successfully.
+func (n *Node) restoreAssignedPartitions(ctx context.Context) (reachable bool, err error) {
+	if n.cpClient == nil {
+		return false, nil
+	}
+	parts, err := n.cpClient.ListPartitions(ctx)
+	if err != nil {
+		if errors.Is(err, controlplane.ErrNotFound) {
+			return true, nil
+		}
+		return false, err
+	}
+	selfID := n.cfg.ControlPlaneNodeID
+	for _, p := range parts {
+		if p == nil || p.State != controlplane.PartitionActive {
+			continue
+		}
+		var role virtuallog.Role
+		switch {
+		case p.PrimaryNodeID == selfID:
+			role = virtuallog.RolePrimary
+		default:
+			for _, repID := range p.ReplicaNodeIDs {
+				if repID == selfID {
+					role = virtuallog.RoleFollower
+					break
+				}
+			}
+		}
+		if role == "" {
+			continue
+		}
+
+		var skAddrs []string
+		if p.Tier == controlplane.TierHot || p.Tier == controlplane.TierSelfHosted {
+			route, rerr := n.cpClient.RoutePartition(ctx, p.PartitionID)
+			if rerr != nil {
+				return true, fmt.Errorf("route partition %q during restore: %w", p.PartitionID, rerr)
+			}
+			for _, sk := range route.Safekeepers {
+				if u, uerr := NormalizeHTTPURL(sk.Addr); uerr == nil && u != "" {
+					skAddrs = append(skAddrs, u)
+				}
+			}
+			if len(skAddrs) == 0 {
+				return true, fmt.Errorf("partition %q has no resolved safekeeper endpoints during restore", p.PartitionID)
+			}
+		}
+
+		if _, merr := n.AdminMount(ctx, AdminMountRequest{
+			PartitionID:       p.PartitionID,
+			Epoch:             p.Epoch,
+			Tier:              p.Tier,
+			Role:              role,
+			SafekeeperAddrs:   skAddrs,
+			SafekeeperNodeIDs: append([]string(nil), p.SafekeeperNodeIDs...),
+		}); merr != nil {
+			return true, fmt.Errorf("mount assigned partition %q (epoch=%d role=%s tier=%s): %w", p.PartitionID, p.Epoch, role, p.Tier, merr)
+		}
+	}
+	return true, nil
 }
 
 // AdvertiseHTTPURL returns the advertised HTTP base URL registered with the
@@ -426,7 +552,7 @@ func (n *Node) isClosed() bool {
 	return c
 }
 
-func (n *Node) startControlPlaneHeartbeat() {
+func (n *Node) startControlPlaneHeartbeat(restored bool) {
 	regInfo := controlplane.NodeInfo{
 		NodeID:             n.cfg.ControlPlaneNodeID,
 		AZ:                 n.cfg.AZ,
@@ -436,11 +562,13 @@ func (n *Node) startControlPlaneHeartbeat() {
 	}
 
 	registered := false
-	regCtx, cancel := context.WithTimeout(n.baseCtx, 2*time.Second)
-	if _, err := n.cpClient.RegisterNode(regCtx, regInfo); err == nil {
-		registered = true
+	if restored {
+		regCtx, cancel := context.WithTimeout(n.baseCtx, 2*time.Second)
+		if _, err := n.cpClient.RegisterNode(regCtx, regInfo); err == nil {
+			registered = true
+		}
+		cancel()
 	}
-	cancel()
 
 	n.bgWG.Add(1)
 	go func() {
@@ -452,7 +580,14 @@ func (n *Node) startControlPlaneHeartbeat() {
 			case <-n.baseCtx.Done():
 				return
 			case <-ticker.C:
-				hbCtx, hbCancel := context.WithTimeout(n.baseCtx, 3*time.Second)
+				hbCtx, hbCancel := context.WithTimeout(n.baseCtx, 5*time.Second)
+				if !restored && n.cfg.isDynamicControlPlane() {
+					if _, rerr := n.restoreAssignedPartitions(hbCtx); rerr != nil {
+						hbCancel()
+						continue
+					}
+					restored = true
+				}
 				if !registered {
 					if _, err := n.cpClient.RegisterNode(hbCtx, regInfo); err == nil {
 						registered = true
@@ -489,13 +624,16 @@ func (n *Node) buildHeartbeatRequest() controlplane.HeartbeatRequest {
 
 	metrics := make(map[string]controlplane.PartitionMetrics)
 	for _, mp := range mps {
+		// PartitionHost.Role() is atomic (no locks), and mp.metricsMu is
+		// strictly isolated from mp.mu so long-running admin/checkpoint calls
+		// can never block heartbeat emission.
 		if mp.host == nil || mp.host.Role() != virtuallog.RolePrimary {
 			continue
 		}
 		curWrites := mp.writeCount.Load()
 		lastWriteNano := mp.lastWriteUnixNano.Load()
 
-		mp.mu.Lock()
+		mp.metricsMu.Lock()
 		elapsed := now.Sub(mp.lastReportTime).Seconds()
 		var qps float64
 		if elapsed > 0 && curWrites >= mp.lastReportWrites {
@@ -503,8 +641,7 @@ func (n *Node) buildHeartbeatRequest() controlplane.HeartbeatRequest {
 		}
 		mp.lastReportWrites = curWrites
 		mp.lastReportTime = now
-		partID := mp.partID
-		mp.mu.Unlock()
+		mp.metricsMu.Unlock()
 
 		pm := controlplane.PartitionMetrics{
 			WriteOpsPerSec: qps,
@@ -512,7 +649,7 @@ func (n *Node) buildHeartbeatRequest() controlplane.HeartbeatRequest {
 		if lastWriteNano > 0 {
 			pm.LastWriteAt = time.Unix(0, lastWriteNano).UTC()
 		}
-		metrics[partID] = pm
+		metrics[mp.partID] = pm
 	}
 	if len(metrics) == 0 {
 		metrics = nil

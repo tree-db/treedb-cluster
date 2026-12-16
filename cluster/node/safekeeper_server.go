@@ -700,8 +700,8 @@ func (s *SafekeeperServer) openLoglet(partition string, epoch uint64, explicitMe
 	case persisted != nil:
 		meta = *persisted
 	default:
-		if guardUnopenedJoin && s.cfg.Join {
-			return nil, fmt.Errorf("%w: safekeeper group (%s, epoch %d) not opened", controlplane.ErrNotFound, partition, epoch)
+		if guardUnopenedJoin && (s.cfg.Join || s.cfg.ControlPlaneURL != "") {
+			return nil, fmt.Errorf("%w: safekeeper group (%s, epoch %d) not initialized via open-group", controlplane.ErrNotFound, partition, epoch)
 		}
 		meta = persistedGroupMeta{
 			NodeIDs: append([]uint64(nil), s.cfg.NodeIDs...),
@@ -897,8 +897,9 @@ func (s *SafekeeperServer) handleMembers(w http.ResponseWriter, r *http.Request)
 	}
 	sk, err := s.getExistingLoglet(partition, epoch)
 	if err != nil {
-		// Fall back to getOrCreateLoglet for non-joiner servers with static peers.
-		if !s.cfg.Join {
+		// Fall back to getOrCreateLoglet ONLY for legacy static servers
+		// (non-joiner, no ControlPlaneURL).
+		if !s.cfg.Join && s.cfg.ControlPlaneURL == "" {
 			sk, err = s.getOrCreateLoglet(partition, epoch)
 		}
 		if err != nil {

@@ -22,10 +22,11 @@ import (
 )
 
 const (
-	headerTreeDBForwarded = "X-TreeDB-Forwarded"
-	defaultJepsenTimeout  = 10 * time.Second
-	maxJepsenTimeoutMS    = 120000
-	routeCacheTTL         = 500 * time.Millisecond
+	headerTreeDBForwarded   = "X-TreeDB-Forwarded"
+	defaultJepsenTimeout    = 10 * time.Second
+	maxJepsenTimeoutMS      = 120000
+	maxForwardResponseBytes = 16 << 20 // 16 MiB cap on forwarded upstream responses
+	routeCacheTTL           = 500 * time.Millisecond
 )
 
 // JepsenErrorResponse matches tree-db/treedb-bench/clusterbench/jepsenhttp.ErrorResponse.
@@ -335,10 +336,18 @@ func (n *Node) forwardToPrimary(
 			return
 		}
 
-		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, n.cfg.MaxBodyBytes+1))
+		limit := n.maxForwardRespBytes
+		if limit <= 0 {
+			limit = maxForwardResponseBytes
+		}
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 		_ = resp.Body.Close()
 		if readErr != nil {
 			writeJepsenError(w, http.StatusBadGateway, "forward_read_error", readErr.Error(), isMutation)
+			return
+		}
+		if int64(len(respBody)) > limit {
+			writeJepsenError(w, http.StatusBadGateway, "response_too_large", fmt.Sprintf("forwarded response exceeds limit of %d bytes", limit), isMutation)
 			return
 		}
 
