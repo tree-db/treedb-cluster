@@ -119,6 +119,7 @@ type wmReply struct {
 type deferredNotification struct {
 	propID uint64
 	out    propOutcome
+	isSeal bool
 }
 
 type applySummary struct {
@@ -1387,8 +1388,8 @@ func (l *Loglet) notifyWaiter(propID uint64, out propOutcome) {
 	}
 }
 
-func (l *Loglet) resolveSnapshotWaiters(outcomes map[uint64]replication.Watermark, snapSealed bool, sealedWM replication.Watermark) {
-	if len(outcomes) == 0 && !snapSealed {
+func (l *Loglet) resolveSnapshotCommandWaiters(outcomes map[uint64]replication.Watermark) {
+	if len(outcomes) == 0 {
 		return
 	}
 	l.waitersMu.Lock()
@@ -1398,11 +1399,7 @@ func (l *Loglet) resolveSnapshotWaiters(outcomes map[uint64]replication.Watermar
 	}
 	var resolved []deferredNotification
 	for propID, w := range l.waiters {
-		if w.isSeal && snapSealed {
-			resolved = append(resolved, deferredNotification{
-				propID: propID,
-				out:    propOutcome{wm: sealedWM},
-			})
+		if w.isSeal {
 			continue
 		}
 		wm, ok := outcomes[propID]
@@ -1418,6 +1415,28 @@ func (l *Loglet) resolveSnapshotWaiters(outcomes map[uint64]replication.Watermar
 			resolved = append(resolved, deferredNotification{
 				propID: propID,
 				out:    propOutcome{err: errors.New("safekeeper: proposal committed before snapshot without watermark outcome")},
+			})
+		}
+	}
+	l.waitersMu.Unlock()
+	for _, n := range resolved {
+		l.notifyWaiter(n.propID, n.out)
+	}
+}
+
+func (l *Loglet) resolveSnapshotSealWaiters(sealedWM replication.Watermark) {
+	l.waitersMu.Lock()
+	if len(l.waiters) == 0 {
+		l.waitersMu.Unlock()
+		return
+	}
+	var resolved []deferredNotification
+	for propID, w := range l.waiters {
+		if w.isSeal {
+			resolved = append(resolved, deferredNotification{
+				propID: propID,
+				out:    propOutcome{wm: sealedWM},
+				isSeal: true,
 			})
 		}
 	}
@@ -2261,10 +2280,20 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 		}
 		w.updateStatus(g)
 
-		// Publish sealed state and notify proposal/seal waiters ONLY AFTER
-		// g.appliedIndex, g.commitIndex, g.rn.Advance(rd), and w.updateStatus(g)
-		// are visible so immediate sealed ReadRange/Watermark calls never observe
-		// a stale commitIndex/appliedIndex.
+		// Resolve committed command proposal waiters BEFORE publishing l.sealed
+		// so an Append retry loop can never observe l.sealed==true before its
+		// committed outcome is buffered in waiter.ch. Publish l.sealed and
+		// l.sealBarrierIndex BEFORE resolving Seal waiters so immediate post-Seal
+		// ReadRange/Watermark calls never observe a zero sealBarrierIndex.
+		for _, n := range summary.notifications {
+			if !n.isSeal {
+				w.node.loglet.notifyWaiter(n.propID, n.out)
+			}
+		}
+		if hasSnapMeta && len(snapOutcomes) > 0 {
+			w.node.loglet.resolveSnapshotCommandWaiters(snapOutcomes)
+		}
+
 		if snapSealed && !summary.sealed {
 			summary.sealed = true
 			summary.sealBarrierIndex = snapSealBarrier
@@ -2281,10 +2310,12 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			w.node.loglet.stateMu.Unlock()
 		}
 		for _, n := range summary.notifications {
-			w.node.loglet.notifyWaiter(n.propID, n.out)
+			if n.isSeal {
+				w.node.loglet.notifyWaiter(n.propID, n.out)
+			}
 		}
-		if hasSnapMeta && (len(snapOutcomes) > 0 || snapMeta.Sealed) {
-			w.node.loglet.resolveSnapshotWaiters(snapOutcomes, snapMeta.Sealed, g.lastCmdWM)
+		if hasSnapMeta && snapMeta.Sealed {
+			w.node.loglet.resolveSnapshotSealWaiters(g.lastCmdWM)
 		}
 
 		if len(g.pendingReads) > 0 {
@@ -2358,6 +2389,7 @@ func (l *Loglet) applyCommittedEntries(g *skGroup, entries []*raftpb.Entry, noti
 					summary.notifications = append(summary.notifications, deferredNotification{
 						propID: frame.propID,
 						out:    propOutcome{wm: g.lastCmdWM},
+						isSeal: true,
 					})
 				}
 			case frameKindCommand:

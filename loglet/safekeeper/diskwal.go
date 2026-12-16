@@ -455,11 +455,14 @@ func (s *DiskWALStore) Compact(upToIndex uint64) error {
 			return err
 		}
 
-		// Always rotate to a fresh active segment first so the CompactCheckpoint is
-		// durable in a new segment that will never be unlinked, and every preceding
-		// segment whose entries are <= upToIndex can be safely removed.
-		if err := s.rotateLocked(); err != nil {
-			return err
+		// Rotate to a fresh active segment ONLY when the current active segment
+		// already has data (reusing an empty active segment prevents leaving a
+		// 0-byte interior segment behind while still placing the checkpoint in a
+		// segment that will never be unlinked).
+		if s.activeFile == nil || s.activeSize > 0 {
+			if err := s.rotateLocked(); err != nil {
+				return err
+			}
 		}
 		if err := s.appendFrameLocked(frame); err != nil {
 			return err

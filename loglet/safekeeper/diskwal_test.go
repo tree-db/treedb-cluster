@@ -778,6 +778,75 @@ func TestDiskWALStore_CompactIdempotentDoesNotRotateRedundantly(t *testing.T) {
 	}
 }
 
+func TestDiskWALStore_CompactReusesEmptyActiveSegmentWithoutLeavingZeroInterior(t *testing.T) {
+	dir := t.TempDir()
+	wal, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{MaxSegmentBytes: 1024})
+	if err != nil {
+		t.Fatalf("OpenDiskWALStore: %v", err)
+	}
+
+	payload := bytes.Repeat([]byte("e"), 400)
+	for i := uint64(1); i <= 6; i++ {
+		if err := wal.Save(makeHS(1, 1, i), nil, []*raftpb.Entry{makeEntry(1, i, payload)}); err != nil {
+			t.Fatalf("Save %d: %v", i, err)
+		}
+	}
+	// Persist a local compaction snapshot at index 3 (retaining entries 4..6).
+	if err := wal.SaveCompactSnapshot(makeHS(1, 1, 6), makeSnap(1, 3, []byte("snap-3"), []uint64{1, 2, 3})); err != nil {
+		t.Fatalf("SaveCompactSnapshot(3): %v", err)
+	}
+	if err := wal.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Simulate an empty trailing segment left after crash/torn-tail rollback of
+	// a newly rotated segment's first frame (e.g., wal-000...N+1.seg with 0 bytes).
+	segsBefore := listSegFiles(t, dir)
+	nextSegName := fmt.Sprintf("wal-%016d.seg", len(segsBefore)+1)
+	if err := os.WriteFile(filepath.Join(dir, nextSegName), nil, 0o644); err != nil {
+		t.Fatalf("create empty trailing segment %s: %v", nextSegName, err)
+	}
+
+	// Reopen sees the empty final segment (activeSize == 0). Compact(3) MUST
+	// write the CompactCheckpoint into that empty active segment rather than
+	// rotating past it and turning it into an illegal 0-byte interior segment!
+	wal2, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{MaxSegmentBytes: 1024})
+	if err != nil {
+		t.Fatalf("reopen with empty final segment: %v", err)
+	}
+	if err := wal2.Compact(3); err != nil {
+		_ = wal2.Close()
+		t.Fatalf("Compact(3) with empty active segment: %v", err)
+	}
+	stOpen, err := wal2.Load()
+	if err != nil {
+		_ = wal2.Close()
+		t.Fatalf("Load after Compact(3): %v", err)
+	}
+	if len(stOpen.Entries) != 3 || stOpen.Entries[0].GetIndex() != 4 || stOpen.Entries[2].GetIndex() != 6 {
+		_ = wal2.Close()
+		t.Fatalf("unexpected open entries after Compact(3): %+v", stOpen.Entries)
+	}
+	if err := wal2.Close(); err != nil {
+		t.Fatalf("Close wal2: %v", err)
+	}
+
+	// Full reopen must succeed cleanly (no 0-byte interior segment ErrCorruptWAL!).
+	wal3, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{MaxSegmentBytes: 1024})
+	if err != nil {
+		t.Fatalf("reopen after Compact(3): %v", err)
+	}
+	defer func() { _ = wal3.Close() }()
+
+	st, err := wal3.Load()
+	if err != nil {
+		t.Fatalf("Load after reopen: %v", err)
+	}
+	if st.Snapshot.GetMetadata().GetIndex() != 3 || len(st.Entries) != 3 || st.Entries[0].GetIndex() != 4 || st.Entries[2].GetIndex() != 6 {
+		t.Fatalf("unexpected state after reopen: snap=%+v entries=%+v", st.Snapshot, st.Entries)
+	}
+}
+
 func TestDiskWALStore_RotationAndCompactReclaimsSegments(t *testing.T) {
 	dir := t.TempDir()
 	wal, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{
