@@ -15,6 +15,7 @@ import (
 	"treedb.dev/objstore"
 	"treedb.dev/replication"
 
+	"github.com/tree-db/treedb-cluster/loglet/s3cas"
 	"github.com/tree-db/treedb-cluster/loglet/safekeeper"
 	"github.com/tree-db/treedb-cluster/sim"
 	"github.com/tree-db/treedb-cluster/virtuallog"
@@ -386,6 +387,14 @@ func TestSim_WarmStandbyReplicasConcurrentLinearizableReadsAndInstantFailover(t 
 		epoch2MidWM = res.Watermark
 	}
 
+	// Before Standby #2 transitions off sealed Epoch 1, ReadLinearizable MUST
+	// fail closed with ErrEpochSealed rather than serving stale pre-Epoch-2 state!
+	if err := standby2.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(_ *treedb.DB) error {
+		return nil
+	}); !errors.Is(err, virtuallog.ErrEpochSealed) {
+		t.Fatalf("expected stale Epoch 1 standby2 ReadLinearizable to fail with ErrEpochSealed, got %v", err)
+	}
+
 	// Transition Warm Standby #2 smoothly to Epoch 2 via FollowEpoch (staying RoleFollower).
 	if err := standby2.FollowEpoch(ctx, sk2); err != nil {
 		t.Fatalf("standby2.FollowEpoch(sk2): %v", err)
@@ -395,6 +404,12 @@ func TestSim_WarmStandbyReplicasConcurrentLinearizableReadsAndInstantFailover(t 
 	}
 	if standby2.VirtualLog().Epoch() != 2 {
 		t.Fatalf("standby2 Epoch() = %d, want 2", standby2.VirtualLog().Epoch())
+	}
+
+	// Now that Standby #2 follows Epoch 2, ReadLinearizable MUST succeed and see
+	// all Epoch 1 + Epoch 2 writes!
+	if err := standby2.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, model.VerifyDB); err != nil {
+		t.Fatalf("standby2 ReadLinearizable after FollowEpoch failed: %v", err)
 	}
 
 	// Standby #2 MUST already have all Epoch 1 + Epoch 2 writes through epoch2MidWM.
@@ -507,5 +522,246 @@ func TestSim_NoS3SelfHostedPrimaryAndWarmStandbyFailover(t *testing.T) {
 
 	if err := standby.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, model.VerifyDB); err != nil {
 		t.Fatalf("no-S3 promoted VerifyDB: %v", err)
+	}
+}
+
+// TestSim_S3CASStaleEpochReadLinearizableFencedAndFollowEpoch verifies that on
+// TierColdS3CAS:
+//  1. A ReadOnly follower on an unsealed Epoch 1 cannot PromoteToPrimary (fails
+//     closed with ErrFenced).
+//  2. Sealing Epoch 1 causes stale Epoch 1 ReadLinearizable to fail closed with
+//     ErrEpochSealed.
+//  3. Advancing the S3CAS epoch manifest to Epoch 2 causes stale Epoch 1
+//     ReadLinearizable to fail closed with ErrFenced.
+//  4. Calling FollowEpoch(ctx, epoch2Reader) smoothly transitions followers to
+//     Epoch 2 so ReadLinearizable succeeds and observes Epoch 2 writes.
+func TestSim_S3CASStaleEpochReadLinearizableFencedAndFollowEpoch(t *testing.T) {
+	const (
+		seed   int64 = 2026121503
+		partID       = "sim-s3cas-replica-p1"
+		prefix       = "cluster/sim-s3cas-replica-p1"
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	backend := sim.NewFaultyBackend(seed)
+	model := sim.NewKVModel()
+
+	s3PrimaryE1, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID: partID,
+		Epoch:       1,
+		OwnerID:     "primary-e1",
+		Prefix:      prefix,
+		Backend:     backend,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open primary epoch 1: %v", err)
+	}
+	defer func() { _ = s3PrimaryE1.Close() }()
+
+	primary, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:      partID,
+		OwnerID:          "primary-e1",
+		DBDir:            filepath.Join(t.TempDir(), "primary"),
+		Backend:          backend,
+		Prefix:           prefix,
+		Loglet:           s3PrimaryE1,
+		ApplyFuncFactory: sim.NewKVApplyFunc,
+		ApplierOpts:      replication.Options{Sync: true},
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost s3cas primary: %v", err)
+	}
+	defer func() { _ = primary.CloseLocalOnly() }()
+
+	for i := 1; i <= 2; i++ {
+		op := sim.KVOp{Op: "put", Key: fmt.Sprintf("k%d", i), Value: fmt.Sprintf("v%d", i)}
+		if _, err := primary.Propose(ctx, fmt.Sprintf("e1-%d", i), sim.EncodeKVOp(op), nil); err != nil {
+			t.Fatalf("Propose e1-%d: %v", i, err)
+		}
+		model.Apply(op)
+	}
+	if _, _, err := primary.CheckpointCut(ctx); err != nil {
+		t.Fatalf("CheckpointCut: %v", err)
+	}
+
+	// Open two ReadOnly S3CAS Epoch 1 followers:
+	// - standbySealed will test ReadLinearizable -> ErrEpochSealed right after Epoch 1 is sealed.
+	// - standbySuperseded will test ReadLinearizable -> ErrFenced after Epoch 2 claims the manifest.
+	roE1a, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID: partID,
+		Epoch:       1,
+		Prefix:      prefix,
+		Backend:     backend,
+		ReadOnly:    true,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open roE1a: %v", err)
+	}
+	defer func() { _ = roE1a.Close() }()
+
+	roE1b, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID: partID,
+		Epoch:       1,
+		Prefix:      prefix,
+		Backend:     backend,
+		ReadOnly:    true,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open roE1b: %v", err)
+	}
+	defer func() { _ = roE1b.Close() }()
+
+	standbySealed, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:      partID,
+		OwnerID:          "standby-sealed",
+		DBDir:            filepath.Join(t.TempDir(), "standby-sealed"),
+		Backend:          backend,
+		Prefix:           prefix,
+		Loglet:           roE1a,
+		ApplyFuncFactory: sim.NewKVApplyFunc,
+		ApplierOpts:      replication.Options{Sync: true},
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	if err != nil {
+		t.Fatalf("OpenReplicaHost standbySealed: %v", err)
+	}
+	defer func() { _ = standbySealed.CloseLocalOnly() }()
+
+	standbySuperseded, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:      partID,
+		OwnerID:          "standby-superseded",
+		DBDir:            filepath.Join(t.TempDir(), "standby-superseded"),
+		Backend:          backend,
+		Prefix:           prefix,
+		Loglet:           roE1b,
+		ApplyFuncFactory: sim.NewKVApplyFunc,
+		ApplierOpts:      replication.Options{Sync: true},
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	if err != nil {
+		t.Fatalf("OpenReplicaHost standbySuperseded: %v", err)
+	}
+	defer func() { _ = standbySuperseded.CloseLocalOnly() }()
+
+	// Write WAL-only Epoch 1 record after snapshot cut; ReadLinearizable succeeds while Epoch 1 is active.
+	op3 := sim.KVOp{Op: "put", Key: "k3", Value: "v3"}
+	if _, err := primary.Propose(ctx, "e1-3", sim.EncodeKVOp(op3), nil); err != nil {
+		t.Fatalf("Propose e1-3: %v", err)
+	}
+	model.Apply(op3)
+
+	if err := standbySealed.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, model.VerifyDB); err != nil {
+		t.Fatalf("active Epoch 1 standbySealed ReadLinearizable failed: %v", err)
+	}
+	if err := standbySuperseded.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, model.VerifyDB); err != nil {
+		t.Fatalf("active Epoch 1 standbySuperseded ReadLinearizable failed: %v", err)
+	}
+
+	// Open a ReadOnly placeholder for Epoch 2 (does not mutate manifest) to prove
+	// a ReadOnly follower on unsealed Epoch 1 fails PromoteToPrimary with ErrFenced.
+	roE2Pre, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID: partID,
+		Epoch:       2,
+		Prefix:      prefix,
+		Backend:     backend,
+		ReadOnly:    true,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open roE2Pre: %v", err)
+	}
+	defer func() { _ = roE2Pre.Close() }()
+
+	if err := standbySealed.PromoteToPrimary(ctx, roE2Pre); !errors.Is(err, virtuallog.ErrFenced) {
+		t.Fatalf("expected ReadOnly unsealed PromoteToPrimary to fail closed with ErrFenced, got %v", err)
+	}
+	if standbySealed.Role() != virtuallog.RoleFollower || standbySealed.VirtualLog().Epoch() != 1 {
+		t.Fatalf("unexpected standbySealed state after fenced PromoteToPrimary: role=%q epoch=%d", standbySealed.Role(), standbySealed.VirtualLog().Epoch())
+	}
+
+	// Open a seal-capable warm standby sharing s3PrimaryE1 for promotion, and crash primary locally.
+	standbyPromote, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:      partID,
+		OwnerID:          "standby-promote",
+		DBDir:            filepath.Join(t.TempDir(), "standby-promote"),
+		Backend:          backend,
+		Prefix:           prefix,
+		Loglet:           s3PrimaryE1,
+		ApplyFuncFactory: sim.NewKVApplyFunc,
+		ApplierOpts:      replication.Options{Sync: true},
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	if err != nil {
+		t.Fatalf("OpenReplicaHost standbyPromote: %v", err)
+	}
+	defer func() { _ = standbyPromote.CloseLocalOnly() }()
+
+	if err := primary.CloseLocalOnly(); err != nil {
+		t.Fatalf("primary.CloseLocalOnly: %v", err)
+	}
+
+	// 1. Seal Epoch 1 first -> standbySealed ReadLinearizable MUST fail with ErrEpochSealed.
+	if _, err := s3PrimaryE1.Seal(ctx); err != nil {
+		t.Fatalf("s3PrimaryE1.Seal: %v", err)
+	}
+	if err := standbySealed.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(_ *treedb.DB) error {
+		return nil
+	}); !errors.Is(err, virtuallog.ErrEpochSealed) {
+		t.Fatalf("expected sealed S3CAS Epoch 1 ReadLinearizable to return ErrEpochSealed, got %v", err)
+	}
+
+	// 2. Claim Epoch 2 in S3CAS and promote standbyPromote to Primary on Epoch 2.
+	s3Epoch2, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID: partID,
+		Epoch:       2,
+		OwnerID:     "standby-promote",
+		Prefix:      prefix,
+		Backend:     backend,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open epoch 2: %v", err)
+	}
+	defer func() { _ = s3Epoch2.Close() }()
+
+	if err := standbyPromote.PromoteToPrimary(ctx, s3Epoch2); err != nil {
+		t.Fatalf("standbyPromote.PromoteToPrimary(s3Epoch2): %v", err)
+	}
+
+	op4 := sim.KVOp{Op: "put", Key: "k4", Value: "v4-epoch2"}
+	if _, err := standbyPromote.Propose(ctx, "e2-1", sim.EncodeKVOp(op4), nil); err != nil {
+		t.Fatalf("standbyPromote Propose e2-1: %v", err)
+	}
+	model.Apply(op4)
+
+	// 3. standbySuperseded (still holding unsealed Epoch 1 ReadOnly handle) observes
+	//    remote manifest Epoch 2 != 1 and MUST fail closed with ErrFenced!
+	if err := standbySuperseded.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(_ *treedb.DB) error {
+		return nil
+	}); !errors.Is(err, virtuallog.ErrFenced) {
+		t.Fatalf("expected superseded S3CAS Epoch 1 ReadLinearizable to return ErrFenced, got %v", err)
+	}
+
+	// 4. Both followers transition smoothly to Epoch 2 via FollowEpoch -> ReadLinearizable succeeds!
+	roE2, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID: partID,
+		Epoch:       2,
+		Prefix:      prefix,
+		Backend:     backend,
+		ReadOnly:    true,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open roE2: %v", err)
+	}
+	defer func() { _ = roE2.Close() }()
+
+	if err := standbySealed.FollowEpoch(ctx, roE2); err != nil {
+		t.Fatalf("standbySealed.FollowEpoch(roE2): %v", err)
+	}
+	if err := standbySuperseded.FollowEpoch(ctx, roE2); err != nil {
+		t.Fatalf("standbySuperseded.FollowEpoch(roE2): %v", err)
+	}
+
+	if err := standbySealed.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, model.VerifyDB); err != nil {
+		t.Fatalf("standbySealed ReadLinearizable after FollowEpoch failed: %v", err)
+	}
+	if err := standbySuperseded.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, model.VerifyDB); err != nil {
+		t.Fatalf("standbySuperseded ReadLinearizable after FollowEpoch failed: %v", err)
 	}
 }
