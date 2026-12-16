@@ -624,16 +624,21 @@ func TestNode_RestartAndRemount_UniqueMountDirs(t *testing.T) {
 		t.Fatalf("Close boot #1: %v", err)
 	}
 
-	// Confirm the old mount directory still exists on disk before boot #2!
-	if _, err := os.Stat(firstDir); err != nil {
-		t.Fatalf("expected old mount dir %q to still exist after close: %v", firstDir, err)
-	}
+	// Confirm the closed mount-* directory was reclaimed on graceful shutdown,
+	// then simulate a pre-existing stale mount-* directory from an abrupt crash
+	// before boot #2 so we verify both reclamation and unique mount-* naming!
 	if !strings.HasPrefix(filepath.Base(firstDir), "mount-") {
 		t.Fatalf("expected mount-* prefix on dir %q", firstDir)
 	}
+	if _, err := os.Stat(firstDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected closed mount dir %q to be reclaimed after close, stat err=%v", firstDir, err)
+	}
+	if err := os.MkdirAll(firstDir, 0o755); err != nil {
+		t.Fatalf("simulate leftover mount dir %q: %v", firstDir, err)
+	}
 
-	// Boot #2 on the exact SAME dataDir: AdminMount MUST allocate a distinct
-	// mount-* directory and restore the snapshot without directory collision!
+	// Boot #2 on the exact SAME dataDir: startup reclaims leftover mount-* dir,
+	// AdminMount allocates a unique mount-* directory and restores the snapshot!
 	n2, err := NewNode(ctx, NodeConfig{
 		ControlPlaneURL:    cpSrv.URL,
 		ControlPlaneNodeID: "node-restart",
