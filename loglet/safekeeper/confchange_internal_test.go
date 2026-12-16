@@ -346,6 +346,7 @@ func TestSafekeeper_ConfChange_ProvisionalRollbackPreservesConcurrentlyCommitted
 	l := &Loglet{
 		peerUpdater:       pu,
 		committedRoutes:   make(map[uint64]string),
+		appliedRoutes:     make(map[uint64]string),
 		provisionalRoutes: make(map[uint64]provisionalPeerRoute),
 	}
 

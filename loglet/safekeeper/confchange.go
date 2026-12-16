@@ -588,10 +588,25 @@ func (l *Loglet) rollbackProvisionalPeerRoute(opID uint64, nodeID uint64) {
 func (l *Loglet) commitPeerRouteAdd(nodeID uint64, addr string, pu PeerUpdater) {
 	l.peerRouteMu.Lock()
 	defer l.peerRouteMu.Unlock()
+	if l.committedRoutes == nil {
+		l.committedRoutes = make(map[uint64]string)
+	}
+	if l.appliedRoutes == nil {
+		l.appliedRoutes = make(map[uint64]string)
+	}
 	l.committedRoutes[nodeID] = addr
 	delete(l.provisionalRoutes, nodeID)
-	if pu != nil {
-		_ = pu.AddPeer(nodeID, addr)
+	if pu == nil {
+		l.appliedRoutes[nodeID] = addr
+		return
+	}
+	if err := pu.AddPeer(nodeID, addr); err == nil {
+		l.appliedRoutes[nodeID] = addr
+	} else {
+		if cur, ok := l.appliedRoutes[nodeID]; ok && cur == addr {
+			delete(l.appliedRoutes, nodeID)
+		}
+		l.peerRouteRetryPending.Store(true)
 	}
 }
 
@@ -602,8 +617,88 @@ func (l *Loglet) commitPeerRouteRemove(nodeID uint64, pu PeerUpdater) {
 	if _, hasProv := l.provisionalRoutes[nodeID]; hasProv {
 		return
 	}
-	if pu != nil {
-		_ = pu.RemovePeer(nodeID)
+	if pu == nil {
+		delete(l.appliedRoutes, nodeID)
+		return
+	}
+	if err := pu.RemovePeer(nodeID); err == nil {
+		delete(l.appliedRoutes, nodeID)
+	} else {
+		l.peerRouteRetryPending.Store(true)
+	}
+}
+
+func (l *Loglet) reconcileCommittedPeerRoutes(selfNodeID uint64, pu PeerUpdater) {
+	if pu == nil || !l.peerRouteRetryPending.Load() {
+		return
+	}
+	l.peerRouteMu.Lock()
+	defer l.peerRouteMu.Unlock()
+
+	stillPending := false
+	for id, addr := range l.committedRoutes {
+		if id == selfNodeID {
+			continue
+		}
+		if appliedAddr, ok := l.appliedRoutes[id]; ok && appliedAddr == addr {
+			continue
+		}
+		if err := pu.AddPeer(id, addr); err == nil {
+			l.appliedRoutes[id] = addr
+		} else {
+			stillPending = true
+		}
+	}
+	for id := range l.appliedRoutes {
+		if id == selfNodeID {
+			continue
+		}
+		if _, committed := l.committedRoutes[id]; committed {
+			continue
+		}
+		if _, prov := l.provisionalRoutes[id]; prov {
+			continue
+		}
+		if err := pu.RemovePeer(id); err == nil {
+			delete(l.appliedRoutes, id)
+		} else {
+			stillPending = true
+		}
+	}
+	if !stillPending {
+		l.peerRouteRetryPending.Store(false)
+	}
+}
+
+func (l *Loglet) reconcileCommittedRouteForNode(nodeID uint64) {
+	if !l.peerRouteRetryPending.Load() {
+		return
+	}
+	if l.localNodeID != 0 && nodeID == l.localNodeID {
+		return
+	}
+	updaters := l.allPeerUpdaters()
+	if len(updaters) == 0 {
+		return
+	}
+
+	l.peerRouteMu.Lock()
+	defer l.peerRouteMu.Unlock()
+	committedAddr, ok := l.committedRoutes[nodeID]
+	if !ok {
+		return
+	}
+	if appliedAddr, applied := l.appliedRoutes[nodeID]; applied && appliedAddr == committedAddr {
+		return
+	}
+	allOK := true
+	for _, pu := range updaters {
+		if err := pu.AddPeer(nodeID, committedAddr); err != nil {
+			allOK = false
+		}
+	}
+	if allOK {
+		l.appliedRoutes[nodeID] = committedAddr
 	}
 }
 
@@ -813,6 +908,9 @@ func (l *Loglet) AddVoter(ctx context.Context, nodeID uint64, addr string) error
 	}
 	consensusAddr := rep.consensusAddrs[nodeID]
 	if isExistingVoter && (addr == "" || consensusAddr == addr) {
+		if l.peerRouteRetryPending.Load() {
+			l.reconcileCommittedRouteForNode(nodeID)
+		}
 		return nil
 	}
 

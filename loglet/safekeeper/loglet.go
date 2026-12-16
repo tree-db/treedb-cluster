@@ -676,9 +676,11 @@ type Loglet struct {
 	confWaitersMu sync.Mutex
 	confWaiters   map[uint64]*confWaiter
 
-	peerRouteMu       sync.Mutex
-	committedRoutes   map[uint64]string
-	provisionalRoutes map[uint64]provisionalPeerRoute
+	peerRouteMu           sync.Mutex
+	committedRoutes       map[uint64]string
+	appliedRoutes         map[uint64]string
+	provisionalRoutes     map[uint64]provisionalPeerRoute
+	peerRouteRetryPending atomic.Bool
 
 	waitersMu  sync.Mutex
 	waiters    map[uint64]*propWaiter
@@ -899,6 +901,7 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 		confChangeSem:            make(chan struct{}, 1),
 		confWaiters:              make(map[uint64]*confWaiter),
 		committedRoutes:          make(map[uint64]string),
+		appliedRoutes:            make(map[uint64]string),
 		provisionalRoutes:        make(map[uint64]provisionalPeerRoute),
 		waiters:                  make(map[uint64]*propWaiter),
 		propIDMask:               propIDMask,
@@ -2198,8 +2201,12 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 				continue
 			}
 			l.committedRoutes[id] = addr
-			if nodePeerUpdater != nil && addr != "" {
-				_ = nodePeerUpdater.AddPeer(id, addr)
+			if nodePeerUpdater == nil || addr == "" {
+				l.appliedRoutes[id] = addr
+			} else if err := nodePeerUpdater.AddPeer(id, addr); err == nil {
+				l.appliedRoutes[id] = addr
+			} else {
+				l.peerRouteRetryPending.Store(true)
 			}
 			synced[id] = struct{}{}
 		}
@@ -2211,11 +2218,20 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 				continue
 			}
 			if l.join || isMemberInConfState(g.confState, id) {
-				if isMemberInConfState(g.confState, id) {
+				inCS := isMemberInConfState(g.confState, id)
+				if inCS {
 					l.committedRoutes[id] = addr
 				}
-				if nodePeerUpdater != nil {
-					_ = nodePeerUpdater.AddPeer(id, addr)
+				if nodePeerUpdater == nil {
+					if inCS {
+						l.appliedRoutes[id] = addr
+					}
+				} else if err := nodePeerUpdater.AddPeer(id, addr); err == nil {
+					if inCS {
+						l.appliedRoutes[id] = addr
+					}
+				} else if inCS {
+					l.peerRouteRetryPending.Store(true)
 				}
 			}
 		}
@@ -2529,6 +2545,9 @@ func (w *skWorker) run() {
 					continue
 				}
 				w.retryPendingWALCompact(g)
+				if g.peerUpdater != nil && g.loglet.peerRouteRetryPending.Load() {
+					g.loglet.reconcileCommittedPeerRoutes(g.nodeID, g.peerUpdater)
+				}
 				if g.quiescent {
 					continue
 				}
@@ -2634,6 +2653,15 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 	switch cmd.kind {
 	case skCmdStep:
 		if cmd.msg != nil && g.walErr == nil && !g.evicted {
+			// Enforce MaxTransferSnapshotBytes on the Raft leader for
+			// follower-forwarded ConfChange proposals so an uncompacted follower
+			// cannot admit an uncatchable joiner when the leader's compacted
+			// transfer snapshot exceeds the transport frame budget.
+			if cmd.msg.GetType() == raftpb.MsgProp && g.compactedIndex > 0 && g.rn.BasicStatus().RaftState == raft.StateLeader {
+				if g.loglet.rejectOversizedForwardedConfChange(g, cmd.msg) {
+					return
+				}
+			}
 			mt := cmd.msg.GetType()
 			isHeartbeat := mt == raftpb.MsgHeartbeat || mt == raftpb.MsgHeartbeatResp
 			if !isHeartbeat {
@@ -3121,6 +3149,41 @@ func (l *Loglet) checkTransferSnapshotBudget(g *skGroup, cc *raftpb.ConfChangeV2
 			ErrTransferSnapshotTooLarge, projected, limit, g.compactedIndex, g.appliedIndex)
 	}
 	return nil
+}
+
+func (l *Loglet) rejectOversizedForwardedConfChange(g *skGroup, msg *raftpb.Message) bool {
+	if msg == nil || g.compactedIndex == 0 {
+		return false
+	}
+	for _, e := range msg.GetEntries() {
+		var ccV2 *raftpb.ConfChangeV2
+		switch e.GetType() {
+		case raftpb.EntryConfChangeV2:
+			cc := &raftpb.ConfChangeV2{}
+			if proto.Unmarshal(e.GetData(), cc) != nil {
+				continue
+			}
+			ccV2 = cc
+		case raftpb.EntryConfChange:
+			cc := &raftpb.ConfChange{}
+			if proto.Unmarshal(e.GetData(), cc) != nil {
+				continue
+			}
+			ccV2 = cc.AsV2()
+		default:
+			continue
+		}
+		if !addsNewMember(g.confState, ccV2) {
+			continue
+		}
+		if err := l.checkTransferSnapshotBudget(g, ccV2); err != nil {
+			if meta, ok := decodeConfChangeContext(ccV2.GetContext()); ok && meta.OpID != 0 {
+				l.notifyConfWaiter(meta.OpID, err)
+			}
+			return true
+		}
+	}
+	return false
 }
 
 // refreshTransferSnapshot advances ONLY the in-memory Raft transfer snapshot

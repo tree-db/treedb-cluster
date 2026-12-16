@@ -1895,3 +1895,262 @@ func TestSafekeeper_ConfChange_TransferSnapshotSizeBudgetFailClosedAndRecoversAf
 		{ID: 4, Addr: "127.0.0.1:63404"},
 	})
 }
+
+func TestSafekeeper_ConfChange_LeaderRejectsOversizedFollowerForwardedAddVoter(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const (
+		partID = "cc-forwarded-snap-budget"
+		epoch  = uint64(1)
+	)
+	tr := safekeeper.NewMemoryTransport(806)
+	nodes := make(map[uint64]*safekeeper.Loglet, 4)
+	for _, id := range []uint64{1, 2, 3} {
+		sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID:              partID,
+			Epoch:                    epoch,
+			NodeIDs:                  []uint64{1, 2, 3},
+			LocalNodeID:              id,
+			TickInterval:             10 * time.Millisecond,
+			ElectionTick:             8,
+			HeartbeatTick:            1,
+			MaxTransferSnapshotBytes: 2048,
+			Transport:                tr,
+		})
+		if err != nil {
+			t.Fatalf("NewClusterLoglet(%d): %v", id, err)
+		}
+		nodes[id] = sk
+		defer func(l *safekeeper.Loglet) { _ = l.Close() }(sk)
+	}
+
+	leaderID, err := nodes[1].WaitLeader(ctx)
+	if err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+	var followerID uint64
+	for _, id := range []uint64{1, 2, 3} {
+		if id != leaderID {
+			followerID = id
+			break
+		}
+	}
+
+	// Compact ONLY the leader so leader has g.compactedIndex > 0 while followerID
+	// remains uncompacted (g.compactedIndex == 0).
+	wmsPre := mustAppendRecords(t, ctx, nodes[leaderID], partID, epoch, "pre", 1, 3)
+	waitCompactBefore(t, ctx, nodes[leaderID], wmsPre[len(wmsPre)-1].Index)
+
+	// Append > 2 KiB of uncompacted payloads (leader is over transfer snapshot
+	// budget; follower is uncompacted so it forwards MsgProp to leader).
+	bigPayload := bytes.Repeat([]byte("B"), 512)
+	var latestWM replication.Watermark
+	for i := 1; i <= 6; i++ {
+		wm, err := nodes[leaderID].Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: partID, Epoch: epoch},
+			IdempotencyKey: fmt.Sprintf("fbig-%d", i),
+			Payload:        bigPayload,
+		})
+		if err != nil {
+			t.Fatalf("Append fbig-%d: %v", i, err)
+		}
+		latestWM = wm
+	}
+
+	sk4, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:              partID,
+		Epoch:                    epoch,
+		LocalNodeID:              4,
+		Join:                     true,
+		TickInterval:             10 * time.Millisecond,
+		ElectionTick:             8,
+		HeartbeatTick:            1,
+		MaxTransferSnapshotBytes: 2048,
+		Transport:                tr,
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet(4): %v", err)
+	}
+	defer func() { _ = sk4.Close() }()
+
+	// Propose AddVoter(4) via the UNCOMPACTED follower: the leader MUST reject
+	// the forwarded MsgProp so the oversized admission is NEVER committed!
+	shortCtx, shortCancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	addErr := nodes[followerID].AddVoter(shortCtx, 4, "127.0.0.1:64404")
+	shortCancel()
+	if addErr == nil {
+		t.Fatalf("expected follower-forwarded AddVoter(4) to be rejected while leader transfer snapshot is over budget")
+	}
+
+	// Verify node 4 was NOT admitted to the cluster.
+	mBefore, err := nodes[leaderID].Members(ctx)
+	if err != nil {
+		t.Fatalf("leader Members: %v", err)
+	}
+	assertMembersEqual(t, mBefore, []safekeeper.Member{{ID: 1}, {ID: 2}, {ID: 3}})
+
+	// Once the leader compacts through latestWM, follower-forwarded AddVoter(4)
+	// succeeds cleanly!
+	waitCompactBefore(t, ctx, nodes[leaderID], latestWM.Index)
+	if err := nodes[followerID].AddVoter(ctx, 4, "127.0.0.1:64404"); err != nil {
+		t.Fatalf("follower-forwarded AddVoter(4) after leader CompactBefore: %v", err)
+	}
+	mAfter, err := sk4.Members(ctx)
+	if err != nil {
+		t.Fatalf("sk4.Members: %v", err)
+	}
+	assertMembersEqual(t, mAfter, []safekeeper.Member{
+		{ID: 1},
+		{ID: 2},
+		{ID: 3},
+		{ID: 4, Addr: "127.0.0.1:64404"},
+	})
+}
+
+type failOncePeerTransport struct {
+	safekeeper.Transport
+	mu         sync.Mutex
+	failNodeID uint64
+	failedOnce bool
+	peers      map[uint64]string
+	attempts   int
+}
+
+func newFailOncePeerTransport(base safekeeper.Transport, failNodeID uint64) *failOncePeerTransport {
+	return &failOncePeerTransport{
+		Transport:  base,
+		failNodeID: failNodeID,
+		peers:      make(map[uint64]string),
+	}
+}
+
+func (f *failOncePeerTransport) AddPeer(nodeID uint64, addr string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if nodeID == f.failNodeID {
+		f.attempts++
+		if !f.failedOnce {
+			f.failedOnce = true
+			return errors.New("transient AddPeer failure")
+		}
+	}
+	f.peers[nodeID] = addr
+	return nil
+}
+
+func (f *failOncePeerTransport) RemovePeer(nodeID uint64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.peers, nodeID)
+	return nil
+}
+
+func (f *failOncePeerTransport) peerAddr(nodeID uint64) (string, bool, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	addr, ok := f.peers[nodeID]
+	return addr, ok, f.attempts
+}
+
+var (
+	_ safekeeper.Transport   = (*failOncePeerTransport)(nil)
+	_ safekeeper.PeerUpdater = (*failOncePeerTransport)(nil)
+)
+
+func TestSafekeeper_ConfChange_FailedCommittedAddPeerSelfHeals(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	const (
+		partID = "cc-addpeer-selfheal"
+		epoch  = uint64(1)
+	)
+	baseTr := safekeeper.NewMemoryTransport(807)
+	failTr2 := newFailOncePeerTransport(baseTr, 4)
+
+	n1, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:   partID,
+		Epoch:         epoch,
+		NodeIDs:       []uint64{1, 2, 3},
+		LocalNodeID:   1,
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     baseTr,
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet(1): %v", err)
+	}
+	defer func() { _ = n1.Close() }()
+
+	// Node 2's PeerUpdater fails its VERY FIRST committed AddPeer(4) call once,
+	// then succeeds on subsequent retry.
+	n2, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:   partID,
+		Epoch:         epoch,
+		NodeIDs:       []uint64{1, 2, 3},
+		LocalNodeID:   2,
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     failTr2,
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet(2): %v", err)
+	}
+	defer func() { _ = n2.Close() }()
+
+	n3, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:   partID,
+		Epoch:         epoch,
+		NodeIDs:       []uint64{1, 2, 3},
+		LocalNodeID:   3,
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     baseTr,
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet(3): %v", err)
+	}
+	defer func() { _ = n3.Close() }()
+
+	if _, err := n1.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+
+	n4, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:   partID,
+		Epoch:         epoch,
+		LocalNodeID:   4,
+		Join:          true,
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     baseTr,
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet(4): %v", err)
+	}
+	defer func() { _ = n4.Close() }()
+
+	// Propose AddVoter(4) on n1 so n2 invokes AddPeer(4) ONLY on committed apply.
+	if err := n1.AddVoter(ctx, 4, "127.0.0.1:65404"); err != nil {
+		t.Fatalf("AddVoter(4): %v", err)
+	}
+
+	// Node 2 must automatically reconcile its failed AddPeer(4) on subsequent
+	// ticks and install peer 4's authoritative committed address!
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		addr, ok, attempts := failTr2.peerAddr(4)
+		if ok && addr == "127.0.0.1:65404" && attempts >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("node 2 failed to self-heal AddPeer(4): ok=%v addr=%q attempts=%d", ok, addr, attempts)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
