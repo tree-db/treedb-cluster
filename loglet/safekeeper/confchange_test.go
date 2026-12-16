@@ -282,7 +282,20 @@ func TestSafekeeper_ConfChange_AddAndRemoveRollingReplacement(t *testing.T) {
 		t.Fatalf("expected ErrNodeEvicted on evicted node 1 Append(), got %v", evAppendErr)
 	}
 
-	// Wait for {2, 3, 4} to have a live leader (not node 1) and write more records.
+	// Confirm linearizable membership on surviving node 2 (which ensures a live
+	// leader in {2, 3, 4} is elected and serving quorum ReadIndex), then verify
+	// the active leader is no longer evicted node 1 and write more records.
+	wantThree := []safekeeper.Member{
+		{ID: 2, Addr: "127.0.0.1:17402"},
+		{ID: 3, Addr: "127.0.0.1:17403"},
+		{ID: 4, Addr: "127.0.0.1:17404"},
+	}
+	m2, err := nodes[2].Members(ctx)
+	if err != nil {
+		t.Fatalf("node 2 Members after RemoveNode(1): %v", err)
+	}
+	assertMembersEqual(t, m2, wantThree)
+
 	newLeader, err := nodes[2].WaitLeader(ctx)
 	if err != nil {
 		t.Fatalf("WaitLeader after RemoveNode(1): %v", err)
@@ -304,11 +317,6 @@ func TestSafekeeper_ConfChange_AddAndRemoveRollingReplacement(t *testing.T) {
 	expectedCount += int(bgCommitted.Load())
 
 	// Verify Members() == {2, 3, 4} on all surviving nodes.
-	wantThree := []safekeeper.Member{
-		{ID: 2, Addr: "127.0.0.1:17402"},
-		{ID: 3, Addr: "127.0.0.1:17403"},
-		{ID: 4, Addr: "127.0.0.1:17404"},
-	}
 	for _, id := range []uint64{2, 3, 4} {
 		m, err := nodes[id].Members(ctx)
 		if err != nil {

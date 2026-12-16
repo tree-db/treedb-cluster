@@ -3255,8 +3255,12 @@ func (w *skWorker) updateStatus(g *skGroup) {
 		return
 	}
 	st := g.rn.BasicStatus()
+	lead := st.Lead
+	if lead != 0 && len(g.confState.GetVoters()) > 0 && !isMemberInConfState(g.confState, lead) {
+		lead = 0
+	}
 	g.binding.isLeader.Store(st.RaftState == raft.StateLeader)
-	g.binding.leadID.Store(st.Lead)
+	g.binding.leadID.Store(lead)
 	g.binding.commitIndex.Store(g.commitIndex)
 	g.binding.appliedIndex.Store(g.appliedIndex)
 }
