@@ -1,0 +1,286 @@
+package virtuallog
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"treedb.dev/objstore"
+	"treedb.dev/replication"
+)
+
+// SnapshotCutNotifier is an optional interface implemented by Loglets (such as
+// s3cas.Loglet) that track uncompacted WAL depth and advance their compacted
+// index watermark once a durable snapshot cut covers up to upToIndex.
+type SnapshotCutNotifier interface {
+	NotifySnapshotCut(upToIndex uint64)
+}
+
+// MaintenanceCycleResult summarizes one executed MaintenanceWorker cycle.
+type MaintenanceCycleResult struct {
+	Manifest   *objstore.SnapshotManifest
+	ETag       string
+	Watermark  replication.Watermark
+	GCStats    objstore.GCStats
+	RanGC      bool
+	PrunedWAL  bool
+	Skipped    bool
+	SkipReason string
+}
+
+// MaintenanceConfig configures a loglet-agnostic background MaintenanceWorker
+// that reacts to snapshot-cut triggers and/or periodic intervals, executes
+// PartitionHost.CheckpointCut, notifies SnapshotCutNotifier, invokes optional
+// WAL pruning, and optionally executes PartitionHost.RunRemoteGC.
+type MaintenanceConfig struct {
+	Host *PartitionHost
+
+	// TriggerCh optionally receives non-blocking snapshot-cut trigger
+	// watermarks (for example wired from s3cas.Config.SnapshotCutTrigger).
+	TriggerCh <-chan replication.Watermark
+
+	// Interval, when > 0, runs periodic maintenance cycles in addition to
+	// TriggerCh signals.
+	Interval time.Duration
+
+	// PruneWAL, when non-nil, is invoked after a durable CheckpointCut and
+	// SnapshotCutNotifier notification to delete obsolete remote WAL segments
+	// strictly covered by durableWM (e.g., wrapping s3cas.PruneWALBefore).
+	PruneWAL func(ctx context.Context, durableWM replication.Watermark) error
+
+	// RunRemoteGC, when true, invokes Host.RunRemoteGC(ctx, GCOptions) after
+	// CheckpointCut (and optional PruneWAL) completes.
+	RunRemoteGC bool
+
+	// GCOptions configures Host.RunRemoteGC when RunRemoteGC is true.
+	GCOptions objstore.GCOptions
+
+	// OnError, when non-nil, is invoked synchronously on the worker goroutine
+	// when a maintenance cycle encounters a non-context error while running.
+	// Callbacks MUST NOT call Stop() synchronously (cancel the Start context
+	// or spawn a goroutine instead).
+	OnError func(error)
+
+	// OnCycle, when non-nil, is invoked synchronously on the worker goroutine
+	// after each maintenance cycle succeeds (including clean no-op skips).
+	// Callbacks MUST NOT call Stop() synchronously (cancel the Start context
+	// or spawn a goroutine instead).
+	OnCycle func(MaintenanceCycleResult)
+}
+
+// MaintenanceWorker orchestrates background snapshot cuts, loglet WAL-depth
+// notification, obsolete WAL pruning, and serialized remote object-store GC
+// for a single PartitionHost without depending on any concrete Loglet package.
+type MaintenanceWorker struct {
+	cfg MaintenanceConfig
+
+	cycleMu sync.Mutex
+
+	mu      sync.Mutex
+	started bool
+	stopped bool
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+}
+
+// NewMaintenanceWorker validates cfg and constructs a MaintenanceWorker.
+func NewMaintenanceWorker(cfg MaintenanceConfig) (*MaintenanceWorker, error) {
+	if cfg.Host == nil {
+		return nil, fmt.Errorf("%w: MaintenanceConfig.Host is nil", ErrInvalidConfig)
+	}
+	if cfg.Interval < 0 {
+		return nil, fmt.Errorf("%w: MaintenanceConfig.Interval must be >= 0 (got %s)", ErrInvalidConfig, cfg.Interval)
+	}
+	return &MaintenanceWorker{cfg: cfg}, nil
+}
+
+// Start launches the background maintenance goroutine bound to ctx. Calling
+// Start more than once or after Stop is a clean no-op.
+func (w *MaintenanceWorker) Start(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	w.mu.Lock()
+	if w.started || w.stopped {
+		w.mu.Unlock()
+		return
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	w.started = true
+	w.cancel = cancel
+	w.wg.Add(1)
+	w.mu.Unlock()
+
+	go w.runLoop(runCtx)
+}
+
+// Stop cancels the background maintenance goroutine (if running) and waits for
+// it to exit cleanly with zero leaked goroutines. Stop is idempotent and safe
+// to call even if Start was never called.
+func (w *MaintenanceWorker) Stop() {
+	w.mu.Lock()
+	w.stopped = true
+	cancel := w.cancel
+	w.cancel = nil
+	w.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	w.wg.Wait()
+}
+
+// RunOnce executes a single maintenance cycle synchronously:
+//  1. Skips cleanly if Host.Role() != RolePrimary or the partition is empty.
+//  2. Cuts a durable snapshot via Host.CheckpointCut(ctx).
+//  3. Notifies the active Loglet via SnapshotCutNotifier.NotifySnapshotCut if
+//     implemented and still on the cut epoch.
+//  4. Invokes cfg.PruneWAL(ctx, durableWM) when configured.
+//  5. Invokes Host.RunRemoteGC(ctx, cfg.GCOptions) when cfg.RunRemoteGC is true.
+func (w *MaintenanceWorker) RunOnce(ctx context.Context) (MaintenanceCycleResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return MaintenanceCycleResult{}, err
+	}
+
+	w.cycleMu.Lock()
+	defer w.cycleMu.Unlock()
+
+	if w.cfg.Host.Role() != RolePrimary {
+		return MaintenanceCycleResult{
+			Skipped:    true,
+			SkipReason: "not primary",
+		}, nil
+	}
+
+	curWM, err := w.cfg.Host.Watermark()
+	if err != nil {
+		return MaintenanceCycleResult{}, err
+	}
+	if curWM.Index == 0 {
+		return MaintenanceCycleResult{
+			Skipped:    true,
+			SkipReason: "empty partition",
+		}, nil
+	}
+
+	manifest, etag, err := w.cfg.Host.CheckpointCut(ctx)
+	if err != nil {
+		if errors.Is(err, ErrReadOnlyReplica) {
+			return MaintenanceCycleResult{
+				Skipped:    true,
+				SkipReason: "not primary",
+			}, nil
+		}
+		return MaintenanceCycleResult{}, err
+	}
+
+	durableWM := replication.Watermark{
+		PartitionID: manifest.PartitionID,
+		Epoch:       manifest.ConsensusEpoch,
+		Term:        manifest.ConsensusTerm,
+		Index:       manifest.ConsensusIndex,
+	}
+	res := MaintenanceCycleResult{
+		Manifest:  manifest,
+		ETag:      etag,
+		Watermark: durableWM,
+	}
+
+	if vl := w.cfg.Host.VirtualLog(); vl != nil {
+		if active := vl.ActiveLoglet(); active != nil {
+			if notifier, ok := active.(SnapshotCutNotifier); ok && active.Epoch() == durableWM.Epoch {
+				notifier.NotifySnapshotCut(durableWM.Index)
+			}
+		}
+	}
+
+	if w.cfg.PruneWAL != nil {
+		if err := w.cfg.PruneWAL(ctx, durableWM); err != nil {
+			return res, err
+		}
+		res.PrunedWAL = true
+	}
+
+	if w.cfg.RunRemoteGC {
+		gcStats, err := w.cfg.Host.RunRemoteGC(ctx, w.cfg.GCOptions)
+		if err != nil {
+			if errors.Is(err, ErrReadOnlyReplica) {
+				return res, nil
+			}
+			return res, err
+		}
+		res.GCStats = gcStats
+		res.RanGC = true
+	}
+
+	return res, nil
+}
+
+func (w *MaintenanceWorker) runLoop(ctx context.Context) {
+	defer w.wg.Done()
+
+	var (
+		ticker *time.Ticker
+		tickCh <-chan time.Time
+		trigCh = w.cfg.TriggerCh
+	)
+	if w.cfg.Interval > 0 {
+		ticker = time.NewTicker(w.cfg.Interval)
+		defer ticker.Stop()
+		tickCh = ticker.C
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if trigCh == nil && tickCh == nil {
+			<-ctx.Done()
+			return
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-trigCh:
+			if !ok {
+				trigCh = nil
+				continue
+			}
+			// Coalesce any additional buffered triggers before running one cycle.
+			drainClosed := false
+			for !drainClosed {
+				select {
+				case _, more := <-trigCh:
+					if !more {
+						trigCh = nil
+						drainClosed = true
+					}
+				default:
+					drainClosed = true
+				}
+			}
+		case <-tickCh:
+		}
+
+		res, err := w.RunOnce(ctx)
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, ErrClosed) {
+				return
+			}
+			if w.cfg.OnError != nil {
+				w.cfg.OnError(err)
+			}
+			continue
+		}
+		if w.cfg.OnCycle != nil {
+			w.cfg.OnCycle(res)
+		}
+	}
+}

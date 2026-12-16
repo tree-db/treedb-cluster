@@ -2,6 +2,7 @@ package virtuallog
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -57,6 +58,17 @@ type PartitionHostConfig struct {
 	// local TreeDB directories and a Loglet). Pre-existing local watermarks are
 	// still validated against PartitionID and Loglet.Epoch().
 	AllowNoSnapshotBackend bool
+
+	// HybridMount enables lazy cold-mount via objstore.OpenHybridSnapshot when
+	// opening a snapshot-backed PartitionHost or replica: only meta.tar.zst is
+	// downloaded upfront while immutable remote segments and column assets are
+	// mounted lazily via Range GETs. Requires Backend != nil and non-empty
+	// Prefix.
+	HybridMount bool
+
+	// HybridOpenOpts configures objstore.OpenHybridSnapshot when HybridMount is
+	// true. When HybridOpenOpts.DBOptions is nil, DBOptions is used as a base.
+	HybridOpenOpts objstore.OpenOptions
 }
 
 // PartitionHost mounts a single partition onto a local *treedb.DB, replays any
@@ -81,6 +93,8 @@ type PartitionHost struct {
 	applyFn     replication.ApplyFunc
 
 	db                *treedb.DB
+	remoteHandle      *objstore.RemoteHandle
+	lastManifest      *objstore.SnapshotManifest
 	applier           *replication.StateApplier
 	vlog              *VirtualLog
 	vlogPtr           atomic.Pointer[VirtualLog]
@@ -152,6 +166,11 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 	if strings.TrimSpace(cfg.DBDir) == "" {
 		return nil, fmt.Errorf("%w: db_dir is empty", ErrInvalidConfig)
 	}
+	if cfg.HybridMount {
+		if cfg.Backend == nil || strings.TrimSpace(cfg.Prefix) == "" {
+			return nil, fmt.Errorf("%w: HybridMount requires non-nil Backend and non-empty Prefix", ErrInvalidConfig)
+		}
+	}
 	if cfg.Backend == nil && !cfg.AllowNoSnapshotBackend {
 		return nil, fmt.Errorf("%w: objstore backend is nil", ErrInvalidConfig)
 	}
@@ -163,10 +182,28 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 	}
 
 	cleanDir := filepath.Clean(cfg.DBDir)
-	var expectedETag string
+	var (
+		expectedETag string
+		remoteHandle *objstore.RemoteHandle
+		lastManifest *objstore.SnapshotManifest
+		db           *treedb.DB
+		applier      *replication.StateApplier
+	)
 
-	if cfg.Backend != nil {
-		_, restoredWM, etag, installErr := replication.InstallSnapshotCutWithPrefix(
+	if cfg.HybridMount {
+		hybridRes, err := openHybridMountedDB(ctx, cfg, cleanDir)
+		if err != nil {
+			return nil, err
+		}
+		if !hybridRes.empty {
+			remoteHandle = hybridRes.handle
+			db = hybridRes.handle.DB
+			applier = hybridRes.applier
+			lastManifest = hybridRes.manifest
+			expectedETag = hybridRes.etag
+		}
+	} else if cfg.Backend != nil {
+		restoredManifest, restoredWM, etag, installErr := replication.InstallSnapshotCutWithPrefix(
 			ctx,
 			cfg.Backend,
 			cfg.Prefix,
@@ -182,6 +219,7 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 				return nil, fmt.Errorf("%w: restored snapshot epoch %d > loglet epoch %d", ErrStaleEpoch, restoredWM.Epoch, cfg.Loglet.Epoch())
 			}
 			expectedETag = etag
+			lastManifest = cloneSnapshotManifest(restoredManifest)
 		case errors.Is(installErr, objstore.ErrNotFound):
 			// Verify that <prefix>/manifest.json itself is absent before treating
 			// the partition as empty; if manifest.json exists (or Stat fails with
@@ -213,32 +251,46 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		expectedETag = ""
 	}
 
-	var dbOpts treedb.Options
-	if cfg.DBOptions != nil {
-		dbOpts = *cfg.DBOptions
-	}
-	dbOpts.Dir = cleanDir
-	db, err := treedb.Open(dbOpts)
-	if err != nil {
-		return nil, fmt.Errorf("virtuallog: open treedb %q: %w", cleanDir, err)
+	if db == nil {
+		var dbOpts treedb.Options
+		if cfg.DBOptions != nil {
+			dbOpts = *cfg.DBOptions
+		}
+		dbOpts.Dir = cleanDir
+		var err error
+		db, err = treedb.Open(dbOpts)
+		if err != nil {
+			return nil, fmt.Errorf("virtuallog: open treedb %q: %w", cleanDir, err)
+		}
 	}
 
-	applier, err := replication.NewStateApplier(db, cfg.ApplierOpts)
-	if err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("virtuallog: create state applier: %w", err)
+	closeOpened := func() {
+		if remoteHandle != nil {
+			_ = remoteHandle.Close()
+		} else if db != nil {
+			_ = db.Close()
+		}
+	}
+
+	if applier == nil {
+		var err error
+		applier, err = replication.NewStateApplier(db, cfg.ApplierOpts)
+		if err != nil {
+			closeOpened()
+			return nil, fmt.Errorf("virtuallog: create state applier: %w", err)
+		}
 	}
 
 	if cfg.Backend == nil && cfg.AllowNoSnapshotBackend {
 		if err := validateLocalWatermark(db, applier, cfg.ApplierOpts.KeyPrefix, cfg.PartitionID, cfg.Loglet.Epoch()); err != nil {
-			_ = db.Close()
+			closeOpened()
 			return nil, err
 		}
 	}
 
 	vlog, err := NewVirtualLog(cfg.PartitionID, cfg.OwnerID, cfg.Loglet, expectedETag)
 	if err != nil {
-		_ = db.Close()
+		closeOpened()
 		return nil, err
 	}
 
@@ -256,6 +308,8 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		keyPrefix:    cfg.ApplierOpts.KeyPrefix,
 		applyFn:      applyFn,
 		db:           db,
+		remoteHandle: remoteHandle,
+		lastManifest: lastManifest,
 		applier:      applier,
 		vlog:         vlog,
 		expectedETag: expectedETag,
@@ -269,7 +323,7 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 	host.etagPtr.Store(&etagCopy)
 
 	if err := host.replayFromLogletLocked(ctx, cfg.Loglet, 0); err != nil {
-		_ = db.Close()
+		closeOpened()
 		return nil, fmt.Errorf("virtuallog: replay committed tail on mount: %w", err)
 	}
 	return host, nil
@@ -517,6 +571,10 @@ func (h *PartitionHost) checkpointCutLocked(ctx context.Context) (*objstore.Snap
 		return nil, "", fmt.Errorf("%w: cannot checkpoint empty partition with index 0", replication.ErrInvalidWatermark)
 	}
 
+	if h.remoteHandle != nil {
+		return h.checkpointCutHybridLocked(ctx, wm)
+	}
+
 	manifest, newETag, err := replication.ExportSnapshotCut(
 		ctx,
 		h.db,
@@ -537,7 +595,154 @@ func (h *PartitionHost) checkpointCutLocked(ctx context.Context) (*objstore.Snap
 	etagCopy := newETag
 	h.etagPtr.Store(&etagCopy)
 	h.vlog.UpdateManifestETag(newETag)
-	return manifest, newETag, nil
+	h.lastManifest = cloneSnapshotManifest(manifest)
+	return cloneSnapshotManifest(manifest), newETag, nil
+}
+
+// RunRemoteGC executes reachability-based remote garbage collection
+// (objstore.GarbageCollectRemote) serialized under PartitionHost's operation
+// lock so GC never races with CheckpointCut or epoch switches.
+//
+// Because objstore.GarbageCollectRemote monotonically bumps GCGeneration on
+// <prefix>/manifest.json (changing its ETag), RunRemoteGC atomically verifies
+// manifest identity before and after GC via GetWithETagBackend and refreshes
+// the host's tracked ExpectedETag so subsequent CheckpointCut/SwitchLoglet
+// calls never self-fence with HTTP 412. If a competing owner published a
+// different snapshot, RunRemoteGC fails closed with ErrFenced.
+func (h *PartitionHost) RunRemoteGC(ctx context.Context, opts objstore.GCOptions) (objstore.GCStats, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return objstore.GCStats{}, err
+	}
+
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
+	if h.closed {
+		return objstore.GCStats{}, ErrClosed
+	}
+	if h.role != RolePrimary {
+		return objstore.GCStats{}, ErrReadOnlyReplica
+	}
+	if h.backend == nil || strings.TrimSpace(h.prefix) == "" {
+		return objstore.GCStats{}, fmt.Errorf("%w: RunRemoteGC requires non-nil Backend and non-empty Prefix", ErrInvalidConfig)
+	}
+	if mk := strings.TrimSpace(opts.ManifestKey); mk != "" && mk != objstore.DefaultManifestFileName {
+		return objstore.GCStats{}, fmt.Errorf("%w: GCOptions.ManifestKey %q must be empty or %q", ErrInvalidConfig, mk, objstore.DefaultManifestFileName)
+	}
+
+	manifestKey := joinObjstoreKey(h.prefix, objstore.DefaultManifestFileName)
+	supportsCond := objstore.SupportsConditional(h.backend)
+	var (
+		gwe         objstore.GetWithETagBackend
+		preManifest *objstore.SnapshotManifest
+	)
+
+	if supportsCond {
+		var ok bool
+		gwe, ok = h.backend.(objstore.GetWithETagBackend)
+		if !ok {
+			return objstore.GCStats{}, fmt.Errorf("%w: %w: conditional backend does not implement GetWithETagBackend for atomic GC ETag refresh", ErrInvalidConfig, errors.ErrUnsupported)
+		}
+		preRaw, preETag, err := gwe.GetWithETag(ctx, manifestKey)
+		if errors.Is(err, objstore.ErrNotFound) {
+			if h.expectedETag == "" && h.lastManifest == nil {
+				return objstore.GCStats{}, nil
+			}
+			return objstore.GCStats{}, fmt.Errorf("%w: remote manifest %q missing while host tracks ETag %q: %w", ErrFenced, manifestKey, h.expectedETag, err)
+		}
+		if err != nil {
+			return objstore.GCStats{}, fmt.Errorf("virtuallog: pre-GC fetch manifest %q: %w", manifestKey, err)
+		}
+		preETag = strings.TrimSpace(preETag)
+		if !etagsEqual(preETag, h.expectedETag) {
+			return objstore.GCStats{}, fmt.Errorf("%w: pre-GC manifest %q ETag %s != host expected %s", ErrFenced, manifestKey, preETag, h.expectedETag)
+		}
+		var decoded objstore.SnapshotManifest
+		if err := json.Unmarshal(preRaw, &decoded); err != nil {
+			return objstore.GCStats{}, fmt.Errorf("virtuallog: pre-GC decode manifest %q: %w", manifestKey, err)
+		}
+		if decoded.PartitionID != h.partitionID {
+			return objstore.GCStats{}, fmt.Errorf("%w: pre-GC manifest partition %q != host partition %q", ErrInvalidConfig, decoded.PartitionID, h.partitionID)
+		}
+		preManifest = &decoded
+	} else {
+		if _, err := h.backend.Stat(ctx, manifestKey); errors.Is(err, objstore.ErrNotFound) {
+			if h.expectedETag == "" && h.lastManifest == nil {
+				return objstore.GCStats{}, nil
+			}
+			return objstore.GCStats{}, fmt.Errorf("%w: remote manifest %q missing: %w", ErrFenced, manifestKey, err)
+		} else if err != nil {
+			return objstore.GCStats{}, fmt.Errorf("virtuallog: pre-GC stat manifest %q: %w", manifestKey, err)
+		}
+	}
+
+	gcOpts := opts
+	gcOpts.ManifestKey = objstore.DefaultManifestFileName
+	stats, gcErr := objstore.GarbageCollectRemote(ctx, h.backend, h.prefix, gcOpts)
+
+	if supportsCond {
+		refreshCtx := ctx
+		if gcErr != nil && ctx.Err() != nil {
+			return stats, gcErr
+		}
+		postRaw, postETag, getErr := gwe.GetWithETag(refreshCtx, manifestKey)
+		if getErr != nil {
+			if gcErr != nil {
+				return stats, gcErr
+			}
+			return stats, fmt.Errorf("virtuallog: post-GC refresh manifest %q: %w", manifestKey, getErr)
+		}
+		postETag = strings.TrimSpace(postETag)
+		if postETag == "" {
+			if gcErr != nil {
+				return stats, gcErr
+			}
+			return stats, fmt.Errorf("%w: post-GC refresh returned empty ETag for %q", ErrInvalidConfig, manifestKey)
+		}
+
+		var postManifest objstore.SnapshotManifest
+		if uerr := json.Unmarshal(postRaw, &postManifest); uerr != nil {
+			if gcErr != nil {
+				return stats, gcErr
+			}
+			return stats, fmt.Errorf("virtuallog: post-GC decode manifest %q: %w", manifestKey, uerr)
+		}
+		if !manifestIdentityMatches(&postManifest, preManifest) {
+			if gcErr != nil {
+				return stats, gcErr
+			}
+			return stats, fmt.Errorf(
+				"%w: post-GC manifest %q changed concurrently (before snapshot=%q epoch=%d index=%d; after snapshot=%q epoch=%d index=%d)",
+				ErrFenced, manifestKey,
+				preManifest.SnapshotID, preManifest.ConsensusEpoch, preManifest.ConsensusIndex,
+				postManifest.SnapshotID, postManifest.ConsensusEpoch, postManifest.ConsensusIndex,
+			)
+		}
+		if strings.TrimSpace(postManifest.GCLeaseID) != "" {
+			if gcErr != nil {
+				return stats, gcErr
+			}
+			return stats, fmt.Errorf("%w: post-GC manifest %q still holds active lease %q", ErrFenced, manifestKey, postManifest.GCLeaseID)
+		}
+
+		h.expectedETag = postETag
+		etagCopy := postETag
+		h.etagPtr.Store(&etagCopy)
+		if h.vlog != nil {
+			h.vlog.UpdateManifestETag(postETag)
+		}
+		if h.lastManifest != nil && manifestIdentityMatches(h.lastManifest, &postManifest) {
+			h.lastManifest.GCGeneration = postManifest.GCGeneration
+			h.lastManifest.GCLeaseID = ""
+			h.lastManifest.GCLeaseExpiresAtUTC = ""
+		} else {
+			h.lastManifest = cloneSnapshotManifest(&postManifest)
+		}
+	}
+
+	return stats, gcErr
 }
 
 // SwitchLoglet executes a generic epoch handoff (E -> E+1) on the PartitionHost,
@@ -800,10 +1005,17 @@ func (h *PartitionHost) closeHost(localOnly bool) error {
 			firstErr = err
 		}
 	}
-	if h.db != nil {
+	if h.remoteHandle != nil {
+		if err := h.remoteHandle.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		h.remoteHandle = nil
+		h.db = nil
+	} else if h.db != nil {
 		if err := h.db.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+		h.db = nil
 	}
 	h.dbMu.Unlock()
 	return firstErr
