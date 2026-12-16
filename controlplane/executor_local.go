@@ -93,6 +93,9 @@ type localPartitionRuntime struct {
 	lastMigrationAttempt          uint64
 	pendingCutEpoch               uint64
 	pendingRetireLoglet           virtuallog.Loglet
+	pendingNextLoglet             virtuallog.Loglet
+	pendingNextEpoch              uint64
+	pendingNextPrimary            string
 	lastPromoteEpoch              uint64
 	lastPromotePrimary            string
 	lastDroppedReplicas           []string
@@ -669,6 +672,10 @@ func (e *LocalVirtualLogExecutor) PromoteReplicaWithReport(
 	oldPrimary := rt.primary
 	oldLoglet := rt.activeLoglet
 	targetRep := rt.replicas[newPrimaryNodeID]
+	var reusedNextLoglet virtuallog.Loglet
+	if rt.pendingNextLoglet != nil && rt.pendingNextEpoch == nextEpoch && rt.pendingNextPrimary == newPrimaryNodeID {
+		reusedNextLoglet = rt.pendingNextLoglet
+	}
 	otherReps := make(map[string]*virtuallog.PartitionHost, len(rt.replicas))
 	for nid, h := range rt.replicas {
 		if nid != newPrimaryNodeID {
@@ -679,14 +686,46 @@ func (e *LocalVirtualLogExecutor) PromoteReplicaWithReport(
 	e.mu.Unlock()
 
 	if targetRep != nil {
-		nextLoglet, err := e.openLogletForTier(ctx, part.PartitionID, part.Tier, nextEpoch, newPrimaryNodeID, skIDs)
-		if err != nil {
-			return PromoteReplicaResult{}, err
+		var (
+			nextLoglet virtuallog.Loglet
+			err        error
+		)
+		if reusedNextLoglet != nil {
+			nextLoglet = reusedNextLoglet
+		} else {
+			nextLoglet, err = e.openLogletForTier(ctx, part.PartitionID, part.Tier, nextEpoch, newPrimaryNodeID, skIDs)
+			if err != nil {
+				return PromoteReplicaResult{}, err
+			}
 		}
 
 		// Warm standby promotion: PromoteToPrimary seals oldLoglet, drains tail,
 		// refreshes manifest ETag fence, and switches onto nextLoglet.
 		if err := targetRep.PromoteToPrimary(ctx, nextLoglet); err != nil {
+			vl := targetRep.VirtualLog()
+			adoptedNext := vl != nil && (vl.ActiveLoglet() == nextLoglet || vl.Epoch() >= nextEpoch)
+			if adoptedNext {
+				// targetRep already adopted nextLoglet (e.g., partialTransitionPromote);
+				// preserve nextLoglet without closing it so retries reuse the exact
+				// same successor handle!
+				e.mu.Lock()
+				if cur, exists := e.parts[part.PartitionID]; exists {
+					cur.pendingNextLoglet = nextLoglet
+					cur.pendingNextEpoch = nextEpoch
+					cur.pendingNextPrimary = newPrimaryNodeID
+				}
+				e.mu.Unlock()
+				return PromoteReplicaResult{}, WrapIrreversible(err)
+			}
+			if reusedNextLoglet != nil {
+				e.mu.Lock()
+				if cur, exists := e.parts[part.PartitionID]; exists && cur.pendingNextLoglet == reusedNextLoglet {
+					cur.pendingNextLoglet = nil
+					cur.pendingNextEpoch = 0
+					cur.pendingNextPrimary = ""
+				}
+				e.mu.Unlock()
+			}
 			_ = nextLoglet.Close()
 			if targetRep.Role() == virtuallog.RolePrimary || isLogletSealedOrFenced(ctx, oldLoglet) {
 				return PromoteReplicaResult{}, WrapIrreversible(err)
@@ -706,6 +745,9 @@ func (e *LocalVirtualLogExecutor) PromoteReplicaWithReport(
 			cur.primaryNodeID = newPrimaryNodeID
 			delete(cur.replicas, newPrimaryNodeID)
 			cur.activeLoglet = nextLoglet
+			cur.pendingNextLoglet = nil
+			cur.pendingNextEpoch = 0
+			cur.pendingNextPrimary = ""
 			cur.pendingCutEpoch = nextEpoch
 			if oldLoglet != nil && oldLoglet != nextLoglet {
 				cur.pendingRetireLoglet = oldLoglet
@@ -1021,10 +1063,24 @@ func isLogletSealedOrFenced(ctx context.Context, l virtuallog.Loglet) bool {
 	if wep, ok := l.(virtuallog.WriteEligibleProvider); ok && !wep.IsWriteEligible() {
 		return true
 	}
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 2*time.Second)
+	defer cancel()
+
 	if lwr, ok := l.(virtuallog.LinearizableWatermarkReader); ok {
-		if _, err := lwr.LinearizableWatermark(ctx); errors.Is(err, virtuallog.ErrEpochSealed) || errors.Is(err, virtuallog.ErrFenced) {
+		if _, err := lwr.LinearizableWatermark(checkCtx); err != nil {
+			// Conservatively treat any probe error (ErrEpochSealed, ErrFenced,
+			// timeout, or unreachable quorum) as sealed/fenced so a canceled or
+			// degraded context can never roll back a sealed predecessor.
 			return true
 		}
+		return false
+	}
+	if _, err := l.Watermark(checkCtx); err != nil {
+		return true
 	}
 	return false
 }
@@ -1275,6 +1331,11 @@ func (e *LocalVirtualLogExecutor) Close() error {
 		}
 		if rt.pendingRetireLoglet != nil && rt.pendingRetireLoglet != rt.activeLoglet {
 			if err := rt.pendingRetireLoglet.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if rt.pendingNextLoglet != nil && rt.pendingNextLoglet != rt.activeLoglet && rt.pendingNextLoglet != rt.pendingRetireLoglet {
+			if err := rt.pendingNextLoglet.Close(); err != nil {
 				errs = append(errs, err)
 			}
 		}

@@ -947,16 +947,33 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 	// store locks; stop and join the renewer cleanly before Step 3 CAS commit/rollback.
 	execCtx, cancelExec := context.WithCancel(ctx)
 	renewCtx, stopRenew := context.WithCancel(ctx)
-	var renewWG sync.WaitGroup
+	var (
+		renewWG             sync.WaitGroup
+		leaseMu             sync.Mutex
+		leaseStopped        bool
+		confirmedLeaseUntil = prepared.MigrationLeaseUntil
+	)
 	renewInterval := c.migrationLeaseTTL / 3
 	if renewInterval < minLeaseRenewInterval {
 		renewInterval = minLeaseRenewInterval
 	}
-	confirmedLeaseUntil := prepared.MigrationLeaseUntil
 	if confirmedLeaseUntil.IsZero() {
 		confirmedLeaseUntil = c.now().Add(c.migrationLeaseTTL)
 	}
 	safetyMargin := renewInterval / 2
+
+	// Independent lease-expiry watchdog timer: cancels execCtx and any hung
+	// renewal call immediately upon reaching confirmedLeaseUntil, even if
+	// MetadataStore.Load/CompareAndSwap blocks indefinitely.
+	initialWait := confirmedLeaseUntil.Sub(c.now()) - safetyMargin
+	if initialWait < 0 {
+		initialWait = 0
+	}
+	expiryTimer := time.AfterFunc(initialWait, func() {
+		cancelExec()
+		stopRenew()
+	})
+
 	renewWG.Add(1)
 	go func() {
 		defer renewWG.Done()
@@ -967,21 +984,46 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 			case <-renewCtx.Done():
 				return
 			case <-ticker.C:
-				stillOwned, newLeaseUntil, rerr := c.renewMigrationLease(renewCtx, prepared)
+				leaseMu.Lock()
+				deadline := confirmedLeaseUntil
+				leaseMu.Unlock()
+
+				// Bound each renewal call by the remaining lease duration so a
+				// hung store cannot block renewal indefinitely.
+				attemptWait := deadline.Sub(c.now())
+				if attemptWait <= safetyMargin {
+					cancelExec()
+					return
+				}
+				attemptCtx, cancelAttempt := context.WithTimeout(renewCtx, attemptWait)
+				stillOwned, newLeaseUntil, rerr := c.renewMigrationLease(attemptCtx, prepared)
+				cancelAttempt()
+
 				if rerr == nil {
 					if !stillOwned {
 						cancelExec()
 						return
 					}
 					if !newLeaseUntil.IsZero() {
-						confirmedLeaseUntil = newLeaseUntil
+						leaseMu.Lock()
+						if !leaseStopped {
+							confirmedLeaseUntil = newLeaseUntil
+							nextWait := confirmedLeaseUntil.Sub(c.now()) - safetyMargin
+							if nextWait < 0 {
+								nextWait = 0
+							}
+							expiryTimer.Reset(nextWait)
+						}
+						leaseMu.Unlock()
 					}
 					continue
 				}
 				// If lease renewal fails and our last confirmed lease is expired or
-				// within the safety margin of expiring, abort execution immediately
-				// so a store outage never lets an unleased worker keep mutating state.
-				if !c.now().Add(safetyMargin).Before(confirmedLeaseUntil) {
+				// within the safety margin of expiring, abort execution immediately.
+				leaseMu.Lock()
+				curDeadline := confirmedLeaseUntil
+				leaseMu.Unlock()
+				if !c.now().Add(safetyMargin).Before(curDeadline) {
 					cancelExec()
 					return
 				}
@@ -989,6 +1031,10 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 		}
 	}()
 	stopLeaseRenewer := func() {
+		leaseMu.Lock()
+		leaseStopped = true
+		expiryTimer.Stop()
+		leaseMu.Unlock()
 		stopRenew()
 		renewWG.Wait()
 		cancelExec()
@@ -1009,7 +1055,13 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 			execErr = c.executor.DemoteToCold(execCtx, prepared.Clone(), prepared.PendingEpoch)
 			if execErr == nil {
 				for _, repID := range prepared.ReplicaNodeIDs {
-					_ = c.executor.RemoveReplica(execCtx, prepared.Clone(), repID)
+					if rerr := c.executor.RemoveReplica(execCtx, prepared.Clone(), repID); rerr != nil {
+						// DemoteToCold already transitioned the primary to Cold epoch;
+						// preserve PartitionMigrating + MigrationIrreversible=true so
+						// recovery retries idempotent standby cleanup before committing.
+						execErr = WrapIrreversible(fmt.Errorf("controlplane: remove standby replica %q after demote: %w", repID, rerr))
+						break
+					}
 				}
 			}
 		case TierHot:
@@ -1098,16 +1150,19 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 		defer cancelCleanup()
 
 		var cleanupErr error
-		if IsIrreversibleTransition(execErr) || prepared.MigrationIrreversible {
-			// Predecessor epoch/membership was already irreversibly mutated:
-			// persist MigrationIrreversible = true, keep State == PartitionMigrating,
-			// and release only the execution lease so recovery can resume without
-			// ever rolling back to PartitionActive.
-			cleanupErr = c.releaseMigrationClaim(cleanupCtx, prepared, true)
+		if IsIrreversibleTransition(execErr) || prepared.MigrationIrreversible || prepared.MigrationAttempt > 1 {
+			// Either this attempt crossed an irreversible fence, the migration was
+			// already marked irreversible, or this is a reclaimed attempt
+			// (MigrationAttempt > 1) whose prior attempt's data-plane outcome is
+			// unknown: keep State == PartitionMigrating and release only the
+			// execution lease so recovery can continue without rolling back to
+			// PartitionActive.
+			markIrreversible := IsIrreversibleTransition(execErr) || prepared.MigrationIrreversible
+			cleanupErr = c.releaseMigrationClaim(cleanupCtx, prepared, markIrreversible)
 		} else {
-			// Safe pre-fence rollback: verify exact claim ownership (and that the
-			// stored descriptor is not marked MigrationIrreversible) before
-			// returning the partition to PartitionActive.
+			// Attempt 1 with a safe pre-fence error: verify exact claim ownership
+			// (and that the stored descriptor is not marked MigrationIrreversible)
+			// before returning the partition to PartitionActive.
 			cleanupErr = c.rollbackMigration(cleanupCtx, prepared)
 		}
 		if cleanupErr != nil {
