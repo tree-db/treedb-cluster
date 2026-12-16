@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 
 	"treedb.dev/replication"
 
+	"github.com/tree-db/treedb-cluster/controlplane"
 	"github.com/tree-db/treedb-cluster/loglet/safekeeper"
 	"github.com/tree-db/treedb-cluster/transport/tcp"
 	"github.com/tree-db/treedb-cluster/virtuallog"
@@ -29,17 +31,21 @@ const (
 	errCodeStaleEpoch      = "stale_epoch"
 	errCodeReadOnlyReplica = "read_only_replica"
 	errCodeInvalidRequest  = "invalid_request"
+	errCodeNotFound        = "not_found"
+	errCodeNodeEvicted     = "node_evicted"
 	errCodeClosed          = "closed"
 	errCodeTimeout         = "timeout"
 	errCodeInternal        = "internal"
 
 	defaultReadRangeLimit = 256
 	maxReadRangeLimit     = 4096
+	groupMetaFileName     = "group_meta.json"
 )
 
 type apiErrorResponse struct {
-	Code  string `json:"code"`
-	Error string `json:"error"`
+	Code         string `json:"code"`
+	Error        string `json:"error"`
+	Irreversible bool   `json:"irreversible,omitempty"`
 }
 
 type safekeeperAppendRequest struct {
@@ -79,6 +85,74 @@ type SafekeeperStatus struct {
 	LiveNodeIDs []uint64 `json:"live_node_ids"`
 }
 
+// SafekeeperHealthResponse is returned by GET /v1/health on SafekeeperServer.
+type SafekeeperHealthResponse struct {
+	OK         bool   `json:"ok"`
+	Status     string `json:"status"`
+	NodeID     string `json:"node_id"`
+	RaftNodeID uint64 `json:"raft_node_id"`
+	AZ         string `json:"az,omitempty"`
+	RaftAddr   string `json:"raft_addr"`
+	HTTPURL    string `json:"http_url"`
+	AdminURL   string `json:"admin_url,omitempty"`
+}
+
+// SafekeeperOpenGroupRequest is the JSON body for POST /v1/safekeeper/open-group.
+type SafekeeperOpenGroupRequest struct {
+	PartitionID string            `json:"partition_id"`
+	Epoch       uint64            `json:"epoch"`
+	Peers       map[uint64]string `json:"peers,omitempty"`
+	NodeIDs     []uint64          `json:"node_ids,omitempty"`
+	Join        *bool             `json:"join,omitempty"`
+}
+
+// SafekeeperAddVoterRequest is the JSON body for POST /v1/safekeeper/add-voter.
+type SafekeeperAddVoterRequest struct {
+	PartitionID string `json:"partition_id"`
+	Epoch       uint64 `json:"epoch"`
+	NodeID      uint64 `json:"node_id"`
+	Addr        string `json:"addr"`
+}
+
+// SafekeeperRemoveNodeRequest is the JSON body for POST /v1/safekeeper/remove-node.
+type SafekeeperRemoveNodeRequest struct {
+	PartitionID string `json:"partition_id"`
+	Epoch       uint64 `json:"epoch"`
+	NodeID      uint64 `json:"node_id"`
+}
+
+// SafekeeperMembersResponse is returned by GET /v1/safekeeper/members.
+type SafekeeperMembersResponse struct {
+	PartitionID string              `json:"partition_id"`
+	Epoch       uint64              `json:"epoch"`
+	LeaderID    uint64              `json:"leader_id"`
+	Members     []safekeeper.Member `json:"members"`
+}
+
+type persistedGroupMeta struct {
+	NodeIDs []uint64          `json:"node_ids,omitempty"`
+	Peers   map[uint64]string `json:"peers,omitempty"`
+	Join    bool              `json:"join,omitempty"`
+}
+
+type scopedTCPPeerUpdater struct {
+	tr       *tcp.TCPTransport
+	groupKey string
+}
+
+func (u *scopedTCPPeerUpdater) AddPeer(nodeID uint64, addr string) error {
+	if addr == "" {
+		return nil
+	}
+	u.tr.AddScopedPeer(u.groupKey, nodeID, addr)
+	return nil
+}
+
+func (u *scopedTCPPeerUpdater) RemovePeer(nodeID uint64) error {
+	u.tr.RemoveScopedPeer(u.groupKey, nodeID)
+	return nil
+}
+
 type logletKey struct {
 	partition string
 	epoch     uint64
@@ -98,10 +172,15 @@ type SafekeeperServer struct {
 	transport  *tcp.TCPTransport
 	httpLn     net.Listener
 	httpSrv    *http.Server
+	adminLn    net.Listener
+	adminSrv   *http.Server
+	cpClient   *controlplane.Client
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
+	bgWG       sync.WaitGroup
 
 	mu      sync.Mutex
+	metaMu  sync.Mutex
 	closed  bool
 	entries map[logletKey]*logletEntry
 
@@ -110,7 +189,8 @@ type SafekeeperServer struct {
 }
 
 // NewSafekeeperServer starts a standalone SafekeeperServer listening on
-// cfg.RaftAddr (TCP Raft) and cfg.HTTPAddr (HTTP/JSON API).
+// cfg.RaftAddr (TCP Raft), cfg.HTTPAddr (HTTP/JSON API), and optional
+// cfg.AdminAddr (admin HTTP/JSON API).
 func NewSafekeeperServer(cfg SafekeeperServerConfig) (*SafekeeperServer, error) {
 	normCfg, err := cfg.withDefaultsAndValidate()
 	if err != nil {
@@ -135,11 +215,38 @@ func NewSafekeeperServer(cfg SafekeeperServerConfig) (*SafekeeperServer, error) 
 		return nil, fmt.Errorf("safekeeper server: listen http %q: %w", normCfg.HTTPAddr, err)
 	}
 
+	var adminLn net.Listener
+	if normCfg.AdminAddr != "" && normCfg.AdminAddr != normCfg.HTTPAddr {
+		adminLn, err = net.Listen("tcp", normCfg.AdminAddr)
+		if err != nil {
+			_ = httpLn.Close()
+			_ = transport.Close()
+			return nil, fmt.Errorf("safekeeper server: listen admin %q: %w", normCfg.AdminAddr, err)
+		}
+	}
+
+	var cpClient *controlplane.Client
+	if normCfg.ControlPlaneURL != "" {
+		cpClient, err = controlplane.NewClient(normCfg.ControlPlaneURL, controlplane.ClientConfig{
+			Timeout: 5 * time.Second,
+		})
+		if err != nil {
+			if adminLn != nil {
+				_ = adminLn.Close()
+			}
+			_ = httpLn.Close()
+			_ = transport.Close()
+			return nil, fmt.Errorf("safekeeper server: init controlplane client: %w", err)
+		}
+	}
+
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	s := &SafekeeperServer{
 		cfg:        normCfg,
 		transport:  transport,
 		httpLn:     httpLn,
+		adminLn:    adminLn,
+		cpClient:   cpClient,
 		baseCtx:    baseCtx,
 		baseCancel: baseCancel,
 		entries:    make(map[logletKey]*logletEntry),
@@ -147,6 +254,9 @@ func NewSafekeeperServer(cfg SafekeeperServerConfig) (*SafekeeperServer, error) 
 
 	if err := s.reopenPersistedLoglets(); err != nil {
 		baseCancel()
+		if adminLn != nil {
+			_ = adminLn.Close()
+		}
 		_ = httpLn.Close()
 		s.closeAllLoglets()
 		_ = transport.Close()
@@ -155,6 +265,11 @@ func NewSafekeeperServer(cfg SafekeeperServerConfig) (*SafekeeperServer, error) 
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealthz)
+	mux.HandleFunc("/v1/health", s.handleV1Health)
+	mux.HandleFunc("/v1/safekeeper/open-group", s.withAdminAuth(s.handleOpenGroup))
+	mux.HandleFunc("/v1/safekeeper/add-voter", s.withAdminAuth(s.handleAddVoter))
+	mux.HandleFunc("/v1/safekeeper/remove-node", s.withAdminAuth(s.handleRemoveNode))
+	mux.HandleFunc("/v1/safekeeper/members", s.withAdminAuth(s.handleMembers))
 	mux.HandleFunc("/v1/safekeeper/", s.handleSafekeeper)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -175,6 +290,21 @@ func NewSafekeeperServer(cfg SafekeeperServerConfig) (*SafekeeperServer, error) 
 		_ = s.httpSrv.Serve(httpLn)
 	}()
 
+	if adminLn != nil {
+		s.adminSrv = &http.Server{
+			Handler:           handler,
+			ReadHeaderTimeout: normCfg.ReadHeaderTimeout,
+			BaseContext:       func(net.Listener) context.Context { return baseCtx },
+		}
+		go func() {
+			_ = s.adminSrv.Serve(adminLn)
+		}()
+	}
+
+	if s.cpClient != nil {
+		s.startControlPlaneHeartbeat()
+	}
+
 	return s, nil
 }
 
@@ -188,13 +318,97 @@ func (s *SafekeeperServer) HTTPURL() string {
 	return "http://" + s.HTTPAddr()
 }
 
+// AdminURL returns the bound admin HTTP base URL (or HTTPURL if no separate
+// admin listener is configured).
+func (s *SafekeeperServer) AdminURL() string {
+	if s.adminLn != nil {
+		return "http://" + s.adminLn.Addr().String()
+	}
+	return s.HTTPURL()
+}
+
+// AdvertiseHTTPURL returns the advertised HTTP/Admin URL registered with the
+// control plane.
+func (s *SafekeeperServer) AdvertiseHTTPURL() string {
+	if s.cfg.AdvertiseAdminAddr != "" {
+		return s.cfg.AdvertiseAdminAddr
+	}
+	return s.AdminURL()
+}
+
 // RaftAddr returns the bound TCP Raft transport address (host:port).
 func (s *SafekeeperServer) RaftAddr() string {
 	return s.transport.Addr()
 }
 
-// Close gracefully shuts down the HTTP server, closes all hosted safekeeper
-// loglets, and closes the underlying TCPTransport.
+// AdvertiseRaftAddr returns the advertised Raft TCP address registered with
+// the control plane.
+func (s *SafekeeperServer) AdvertiseRaftAddr() string {
+	if s.cfg.AdvertiseRaftAddr != "" {
+		return s.cfg.AdvertiseRaftAddr
+	}
+	return s.RaftAddr()
+}
+
+// ControlPlaneNodeID returns the string node ID used with the control plane.
+func (s *SafekeeperServer) ControlPlaneNodeID() string {
+	return s.cfg.ControlPlaneNodeID
+}
+
+func (s *SafekeeperServer) startControlPlaneHeartbeat() {
+	regInfo := controlplane.NodeInfo{
+		NodeID:         s.cfg.ControlPlaneNodeID,
+		AZ:             s.cfg.AZ,
+		Addr:           s.AdvertiseHTTPURL(),
+		SafekeeperAddr: s.AdvertiseRaftAddr(),
+		Role:           controlplane.NodeRoleSafekeeper,
+	}
+
+	// Best-effort initial registration before returning so callers immediately
+	// see the node in ListNodes when control plane is already running.
+	registered := false
+	regCtx, cancel := context.WithTimeout(s.baseCtx, 2*time.Second)
+	if _, err := s.cpClient.RegisterNode(regCtx, regInfo); err == nil {
+		registered = true
+	}
+	cancel()
+
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		ticker := time.NewTicker(s.cfg.HeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.baseCtx.Done():
+				return
+			case <-ticker.C:
+				hbCtx, hbCancel := context.WithTimeout(s.baseCtx, 3*time.Second)
+				if !registered {
+					if _, err := s.cpClient.RegisterNode(hbCtx, regInfo); err == nil {
+						registered = true
+					}
+					hbCancel()
+					continue
+				}
+				_, err := s.cpClient.Heartbeat(hbCtx, controlplane.HeartbeatRequest{
+					NodeID: s.cfg.ControlPlaneNodeID,
+				})
+				if errors.Is(err, controlplane.ErrNotFound) {
+					if _, rerr := s.cpClient.RegisterNode(hbCtx, regInfo); rerr == nil {
+						registered = true
+					} else {
+						registered = false
+					}
+				}
+				hbCancel()
+			}
+		}
+	}()
+}
+
+// Close gracefully shuts down the HTTP servers, heartbeat goroutine, hosted
+// safekeeper loglets, and the underlying TCPTransport.
 func (s *SafekeeperServer) Close(ctx context.Context) error {
 	if ctx == nil {
 		var cancel context.CancelFunc
@@ -203,9 +417,18 @@ func (s *SafekeeperServer) Close(ctx context.Context) error {
 	}
 	s.closeOnce.Do(func() {
 		s.baseCancel()
-		if s.httpSrv != nil {
-			if err := s.httpSrv.Shutdown(ctx); err != nil {
+		s.bgWG.Wait()
+		if s.adminSrv != nil {
+			if err := s.adminSrv.Shutdown(ctx); err != nil {
 				s.closeErr = err
+				_ = s.adminSrv.Close()
+			}
+		}
+		if s.httpSrv != nil {
+			if err := s.httpSrv.Shutdown(ctx); err != nil && s.closeErr == nil {
+				s.closeErr = err
+				_ = s.httpSrv.Close()
+			} else if err != nil {
 				_ = s.httpSrv.Close()
 			}
 		}
@@ -270,7 +493,7 @@ func (s *SafekeeperServer) reopenPersistedLoglets() error {
 			if parseErr != nil || epoch == 0 || fmt.Sprintf("e%d", epoch) != name {
 				continue
 			}
-			if _, err := s.getOrCreateLoglet(partition, epoch); err != nil {
+			if _, err := s.openOrGetLoglet(partition, epoch, nil, false); err != nil {
 				return fmt.Errorf("safekeeper server: reopen (%s, epoch %d): %w", partition, epoch, err)
 			}
 		}
@@ -278,7 +501,99 @@ func (s *SafekeeperServer) reopenPersistedLoglets() error {
 	return nil
 }
 
+func (s *SafekeeperServer) walDirFor(partition string, epoch uint64) (string, error) {
+	walRoot := filepath.Join(s.cfg.DataDir, "wal")
+	walDir := filepath.Join(walRoot, partition, fmt.Sprintf("e%d", epoch))
+	rel, err := filepath.Rel(walRoot, walDir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("%w: wal path escapes root", virtuallog.ErrInvalidConfig)
+	}
+	return walDir, nil
+}
+
+func loadPersistedGroupMeta(walDir string) (*persistedGroupMeta, error) {
+	raw, err := os.ReadFile(filepath.Join(walDir, groupMetaFileName))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var meta persistedGroupMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return nil, err
+	}
+	return &meta, nil
+}
+
+func savePersistedGroupMeta(walDir string, meta persistedGroupMeta) error {
+	if err := os.MkdirAll(walDir, 0o755); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	tmpPath := filepath.Join(walDir, groupMetaFileName+".tmp")
+	finalPath := filepath.Join(walDir, groupMetaFileName)
+	if err := os.WriteFile(tmpPath, raw, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, finalPath)
+}
+
 func (s *SafekeeperServer) getOrCreateLoglet(partition string, epoch uint64) (*safekeeper.Loglet, error) {
+	return s.openOrGetLoglet(partition, epoch, nil, true)
+}
+
+// OpenGroup dynamically opens or attaches a (partition, epoch) Raft group on
+// this SafekeeperServer (supporting both bootstrap peers and join: true).
+func (s *SafekeeperServer) OpenGroup(req SafekeeperOpenGroupRequest) (*safekeeper.Loglet, error) {
+	if err := ValidatePartitionID(req.PartitionID); err != nil {
+		return nil, err
+	}
+	if req.Epoch == 0 {
+		return nil, fmt.Errorf("%w: epoch must be >= 1", virtuallog.ErrInvalidConfig)
+	}
+	join := s.cfg.Join
+	if req.Join != nil {
+		join = *req.Join
+	}
+	mergedPeers := make(map[uint64]string, len(s.cfg.Peers)+len(req.Peers))
+	for id, addr := range s.cfg.Peers {
+		mergedPeers[id] = addr
+	}
+	for id, addr := range req.Peers {
+		if id == 0 {
+			return nil, fmt.Errorf("%w: peer node ID must be >= 1", virtuallog.ErrInvalidConfig)
+		}
+		trimmed := strings.TrimSpace(addr)
+		if trimmed == "" {
+			return nil, fmt.Errorf("%w: peer %d has empty address", virtuallog.ErrInvalidConfig, id)
+		}
+		mergedPeers[id] = trimmed
+	}
+	var nodeIDs []uint64
+	if !join {
+		var err error
+		if len(req.NodeIDs) > 0 || len(req.Peers) > 0 {
+			nodeIDs, err = resolveNodeIDs(s.cfg.NodeID, mergedPeers, req.NodeIDs)
+		} else {
+			nodeIDs = append([]uint64(nil), s.cfg.NodeIDs...)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	meta := &persistedGroupMeta{
+		NodeIDs: nodeIDs,
+		Peers:   mergedPeers,
+		Join:    join,
+	}
+	return s.openOrGetLoglet(req.PartitionID, req.Epoch, meta, false)
+}
+
+func (s *SafekeeperServer) getExistingLoglet(partition string, epoch uint64) (*safekeeper.Loglet, error) {
 	if err := ValidatePartitionID(partition); err != nil {
 		return nil, err
 	}
@@ -286,6 +601,32 @@ func (s *SafekeeperServer) getOrCreateLoglet(partition string, epoch uint64) (*s
 		return nil, fmt.Errorf("%w: epoch must be >= 1", virtuallog.ErrInvalidConfig)
 	}
 	key := logletKey{partition: partition, epoch: epoch}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, virtuallog.ErrClosed
+	}
+	existing, ok := s.entries[key]
+	s.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("%w: safekeeper group (%s, epoch %d)", controlplane.ErrNotFound, partition, epoch)
+	}
+	<-existing.ready
+	if existing.err != nil {
+		return nil, existing.err
+	}
+	return existing.loglet, nil
+}
+
+func (s *SafekeeperServer) openOrGetLoglet(partition string, epoch uint64, explicitMeta *persistedGroupMeta, guardUnopenedJoin bool) (*safekeeper.Loglet, error) {
+	if err := ValidatePartitionID(partition); err != nil {
+		return nil, err
+	}
+	if epoch == 0 {
+		return nil, fmt.Errorf("%w: epoch must be >= 1", virtuallog.ErrInvalidConfig)
+	}
+	key := logletKey{partition: partition, epoch: epoch}
+	groupKey := fmt.Sprintf("%s/e%d", partition, epoch)
 
 	for {
 		s.mu.Lock()
@@ -299,13 +640,28 @@ func (s *SafekeeperServer) getOrCreateLoglet(partition string, epoch uint64) (*s
 			if existing.err != nil {
 				return nil, existing.err
 			}
+			// Idempotently persist and install any newly provided peer routes
+			// BEFORE acknowledging HTTP 200 so restarts preserve updated addrs.
+			if explicitMeta != nil {
+				walDir, werr := s.walDirFor(partition, epoch)
+				if werr != nil {
+					return nil, werr
+				}
+				merged, merr := s.persistUpdatedGroupMeta(walDir, *explicitMeta)
+				if merr != nil {
+					return nil, merr
+				}
+				for id, addr := range filterRemotePeers(s.cfg.NodeID, merged.Peers) {
+					s.transport.AddScopedPeer(groupKey, id, addr)
+				}
+			}
 			return existing.loglet, nil
 		}
 		entry := &logletEntry{ready: make(chan struct{})}
 		s.entries[key] = entry
 		s.mu.Unlock()
 
-		loglet, err := s.openLoglet(partition, epoch)
+		loglet, err := s.openLoglet(partition, epoch, explicitMeta, guardUnopenedJoin)
 
 		s.mu.Lock()
 		if err != nil {
@@ -334,13 +690,41 @@ func (s *SafekeeperServer) getOrCreateLoglet(partition string, epoch uint64) (*s
 	}
 }
 
-func (s *SafekeeperServer) openLoglet(partition string, epoch uint64) (*safekeeper.Loglet, error) {
-	walRoot := filepath.Join(s.cfg.DataDir, "wal")
-	walDir := filepath.Join(walRoot, partition, fmt.Sprintf("e%d", epoch))
-	rel, err := filepath.Rel(walRoot, walDir)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return nil, fmt.Errorf("%w: wal path escapes root", virtuallog.ErrInvalidConfig)
+func (s *SafekeeperServer) openLoglet(partition string, epoch uint64, explicitMeta *persistedGroupMeta, guardUnopenedJoin bool) (*safekeeper.Loglet, error) {
+	walDir, err := s.walDirFor(partition, epoch)
+	if err != nil {
+		return nil, err
 	}
+
+	s.metaMu.Lock()
+	persisted, metaErr := loadPersistedGroupMeta(walDir)
+	if metaErr != nil {
+		s.metaMu.Unlock()
+		return nil, fmt.Errorf("load group meta %q: %w", walDir, metaErr)
+	}
+
+	var meta persistedGroupMeta
+	switch {
+	case explicitMeta != nil:
+		meta = *explicitMeta
+		if err := savePersistedGroupMeta(walDir, meta); err != nil {
+			s.metaMu.Unlock()
+			return nil, fmt.Errorf("save group meta %q: %w", walDir, err)
+		}
+	case persisted != nil:
+		meta = *persisted
+	default:
+		if guardUnopenedJoin && (s.cfg.Join || s.cfg.ControlPlaneURL != "") {
+			s.metaMu.Unlock()
+			return nil, fmt.Errorf("%w: safekeeper group (%s, epoch %d) not initialized via open-group", controlplane.ErrNotFound, partition, epoch)
+		}
+		meta = persistedGroupMeta{
+			NodeIDs: append([]uint64(nil), s.cfg.NodeIDs...),
+			Peers:   s.cfg.Peers,
+			Join:    s.cfg.Join,
+		}
+	}
+	s.metaMu.Unlock()
 
 	diskWAL, err := safekeeper.OpenDiskWALStore(walDir, safekeeper.DiskWALOptions{
 		DisableSync: s.cfg.DisableWALSync,
@@ -350,11 +734,29 @@ func (s *SafekeeperServer) openLoglet(partition string, epoch uint64) (*safekeep
 	}
 
 	groupKey := fmt.Sprintf("%s/e%d", partition, epoch)
+	peerAddrs := make(map[uint64]string, len(meta.Peers)+1)
+	for id, addr := range meta.Peers {
+		if id != 0 && strings.TrimSpace(addr) != "" {
+			peerAddrs[id] = strings.TrimSpace(addr)
+		}
+	}
+	if selfRaft := s.AdvertiseRaftAddr(); selfRaft != "" {
+		if _, hasSelf := peerAddrs[s.cfg.NodeID]; !hasSelf {
+			peerAddrs[s.cfg.NodeID] = selfRaft
+		}
+	}
+	for id, addr := range filterRemotePeers(s.cfg.NodeID, peerAddrs) {
+		s.transport.AddScopedPeer(groupKey, id, addr)
+	}
+
 	sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
 		PartitionID:   partition,
 		Epoch:         epoch,
-		NodeIDs:       s.cfg.NodeIDs,
+		NodeIDs:       meta.NodeIDs,
 		LocalNodeID:   s.cfg.NodeID,
+		PeerAddrs:     peerAddrs,
+		PeerUpdater:   &scopedTCPPeerUpdater{tr: s.transport, groupKey: groupKey},
+		Join:          meta.Join,
 		TickInterval:  s.cfg.TickInterval,
 		ElectionTick:  s.cfg.ElectionTick,
 		HeartbeatTick: s.cfg.HeartbeatTick,
@@ -368,6 +770,224 @@ func (s *SafekeeperServer) openLoglet(partition string, epoch uint64) (*safekeep
 		return nil, err
 	}
 	return sk, nil
+}
+
+func (s *SafekeeperServer) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.AdminBearerToken != "" {
+			const bearerPrefix = "Bearer "
+			auth := strings.TrimSpace(r.Header.Get("Authorization"))
+			if len(auth) <= len(bearerPrefix) || !strings.EqualFold(auth[:len(bearerPrefix)], bearerPrefix) {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="treedb-safekeeper"`)
+				writeAPIError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
+				return
+			}
+			token := strings.TrimSpace(auth[len(bearerPrefix):])
+			if subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.AdminBearerToken)) != 1 {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="treedb-safekeeper"`)
+				writeAPIError(w, http.StatusUnauthorized, "unauthorized", "invalid bearer token")
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func (s *SafekeeperServer) persistUpdatedGroupMeta(walDir string, incoming persistedGroupMeta) (persistedGroupMeta, error) {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+
+	persisted, err := loadPersistedGroupMeta(walDir)
+	if err != nil {
+		return persistedGroupMeta{}, fmt.Errorf("load group meta %q: %w", walDir, err)
+	}
+	merged := persistedGroupMeta{
+		NodeIDs: append([]uint64(nil), incoming.NodeIDs...),
+		Peers:   make(map[uint64]string, len(incoming.Peers)),
+		Join:    incoming.Join,
+	}
+	if persisted != nil {
+		if len(merged.NodeIDs) == 0 {
+			merged.NodeIDs = append([]uint64(nil), persisted.NodeIDs...)
+		}
+		merged.Join = persisted.Join
+		for id, addr := range persisted.Peers {
+			merged.Peers[id] = addr
+		}
+	}
+	for id, addr := range incoming.Peers {
+		if id > 0 && strings.TrimSpace(addr) != "" {
+			merged.Peers[id] = strings.TrimSpace(addr)
+		}
+	}
+	if err := savePersistedGroupMeta(walDir, merged); err != nil {
+		return persistedGroupMeta{}, fmt.Errorf("save group meta %q: %w", walDir, err)
+	}
+	return merged, nil
+}
+
+func (s *SafekeeperServer) handleV1Health(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, SafekeeperHealthResponse{
+		OK:         true,
+		Status:     "ok",
+		NodeID:     s.cfg.ControlPlaneNodeID,
+		RaftNodeID: s.cfg.NodeID,
+		AZ:         s.cfg.AZ,
+		RaftAddr:   s.AdvertiseRaftAddr(),
+		HTTPURL:    s.HTTPURL(),
+		AdminURL:   s.AdvertiseHTTPURL(),
+	})
+}
+
+func (s *SafekeeperServer) handleOpenGroup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
+		return
+	}
+	var req SafekeeperOpenGroupRequest
+	if err := decodeJSONBody(w, r, defaultAdminMaxBodyBytes, &req); err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	sk, err := s.OpenGroup(req)
+	if err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, SafekeeperStatus{
+		NodeID:      s.cfg.NodeID,
+		PartitionID: req.PartitionID,
+		Epoch:       req.Epoch,
+		LeaderID:    sk.LeaderID(),
+		NodeIDs:     sk.NodeIDs(),
+		LiveNodeIDs: sk.LiveNodeIDs(),
+	})
+}
+
+func (s *SafekeeperServer) handleAddVoter(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
+		return
+	}
+	var req SafekeeperAddVoterRequest
+	if err := decodeJSONBody(w, r, defaultAdminMaxBodyBytes, &req); err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	if err := ValidatePartitionID(req.PartitionID); err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	if req.Epoch == 0 || req.NodeID == 0 {
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, "epoch and node_id must be >= 1")
+		return
+	}
+	sk, err := s.getOrCreateLoglet(req.PartitionID, req.Epoch)
+	if err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	if err := sk.AddVoter(r.Context(), req.NodeID, strings.TrimSpace(req.Addr)); err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	members, _ := sk.Members(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"partition_id": req.PartitionID,
+		"epoch":        req.Epoch,
+		"members":      members,
+	})
+}
+
+func (s *SafekeeperServer) handleRemoveNode(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
+		return
+	}
+	var req SafekeeperRemoveNodeRequest
+	if err := decodeJSONBody(w, r, defaultAdminMaxBodyBytes, &req); err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	if err := ValidatePartitionID(req.PartitionID); err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	if req.Epoch == 0 || req.NodeID == 0 {
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, "epoch and node_id must be >= 1")
+		return
+	}
+	sk, err := s.getOrCreateLoglet(req.PartitionID, req.Epoch)
+	if err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	if err := sk.RemoveNode(r.Context(), req.NodeID); err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	members, _ := sk.Members(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"partition_id": req.PartitionID,
+		"epoch":        req.Epoch,
+		"members":      members,
+	})
+}
+
+func (s *SafekeeperServer) handleMembers(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
+		return
+	}
+	q := r.URL.Query()
+	partition := strings.TrimSpace(q.Get("partition"))
+	if partition == "" {
+		partition = strings.TrimSpace(q.Get("partition_id"))
+	}
+	if err := ValidatePartitionID(partition); err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	epochStr := strings.TrimSpace(q.Get("epoch"))
+	epoch, err := strconv.ParseUint(epochStr, 10, 64)
+	if err != nil || epoch == 0 {
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, fmt.Sprintf("invalid epoch %q", epochStr))
+		return
+	}
+	sk, err := s.getExistingLoglet(partition, epoch)
+	if err != nil {
+		// Fall back to getOrCreateLoglet ONLY for legacy static servers
+		// (non-joiner, no ControlPlaneURL).
+		if !s.cfg.Join && s.cfg.ControlPlaneURL == "" {
+			sk, err = s.getOrCreateLoglet(partition, epoch)
+		}
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+	}
+	members, err := sk.Members(r.Context())
+	if err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, SafekeeperMembersResponse{
+		PartitionID: partition,
+		Epoch:       epoch,
+		LeaderID:    sk.LeaderID(),
+		Members:     members,
+	})
 }
 
 func (s *SafekeeperServer) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -614,32 +1234,49 @@ func writeBodyDecodeError(w http.ResponseWriter, err error) {
 }
 
 func writeMappedError(w http.ResponseWriter, err error) {
+	irreversible := controlplane.IsIrreversibleTransition(err)
 	switch {
+	case errors.Is(err, controlplane.ErrNotFound):
+		writeAPIErrorWithFlag(w, http.StatusNotFound, errCodeNotFound, err.Error(), irreversible)
+	case errors.Is(err, safekeeper.ErrNodeEvicted):
+		writeAPIErrorWithFlag(w, http.StatusConflict, errCodeNodeEvicted, err.Error(), irreversible)
+	case errors.Is(err, safekeeper.ErrLastVoter):
+		writeAPIErrorWithFlag(w, http.StatusBadRequest, errCodeInvalidRequest, err.Error(), irreversible)
+	case errors.Is(err, safekeeper.ErrTransferSnapshotTooLarge):
+		writeAPIErrorWithFlag(w, http.StatusRequestEntityTooLarge, errCodeInvalidRequest, err.Error(), irreversible)
 	case errors.Is(err, virtuallog.ErrEpochSealed):
-		writeAPIError(w, http.StatusConflict, errCodeEpochSealed, err.Error())
+		writeAPIErrorWithFlag(w, http.StatusConflict, errCodeEpochSealed, err.Error(), irreversible)
 	case errors.Is(err, virtuallog.ErrFenced):
-		writeAPIError(w, http.StatusPreconditionFailed, errCodeFenced, err.Error())
+		writeAPIErrorWithFlag(w, http.StatusPreconditionFailed, errCodeFenced, err.Error(), irreversible)
 	case errors.Is(err, virtuallog.ErrStaleEpoch):
-		writeAPIError(w, http.StatusConflict, errCodeStaleEpoch, err.Error())
+		writeAPIErrorWithFlag(w, http.StatusConflict, errCodeStaleEpoch, err.Error(), irreversible)
 	case errors.Is(err, virtuallog.ErrReadOnlyReplica):
-		writeAPIError(w, http.StatusConflict, errCodeReadOnlyReplica, err.Error())
+		writeAPIErrorWithFlag(w, http.StatusConflict, errCodeReadOnlyReplica, err.Error(), irreversible)
 	case errors.Is(err, virtuallog.ErrClosed):
-		writeAPIError(w, http.StatusServiceUnavailable, errCodeClosed, err.Error())
+		writeAPIErrorWithFlag(w, http.StatusServiceUnavailable, errCodeClosed, err.Error(), irreversible)
 	case errors.Is(err, virtuallog.ErrInvalidConfig),
+		errors.Is(err, controlplane.ErrInvalidArgument),
 		errors.Is(err, replication.ErrInvalidWatermark),
 		errors.Is(err, replication.ErrInvalidIdempotency):
-		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, err.Error())
+		writeAPIErrorWithFlag(w, http.StatusBadRequest, errCodeInvalidRequest, err.Error(), irreversible)
+	case errors.Is(err, controlplane.ErrConflict):
+		writeAPIErrorWithFlag(w, http.StatusConflict, errCodeStaleEpoch, err.Error(), irreversible)
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
-		writeAPIError(w, http.StatusGatewayTimeout, errCodeTimeout, err.Error())
+		writeAPIErrorWithFlag(w, http.StatusGatewayTimeout, errCodeTimeout, err.Error(), irreversible)
 	default:
-		writeAPIError(w, http.StatusInternalServerError, errCodeInternal, err.Error())
+		writeAPIErrorWithFlag(w, http.StatusInternalServerError, errCodeInternal, err.Error(), irreversible)
 	}
 }
 
 func writeAPIError(w http.ResponseWriter, status int, code, msg string) {
+	writeAPIErrorWithFlag(w, status, code, msg, false)
+}
+
+func writeAPIErrorWithFlag(w http.ResponseWriter, status int, code, msg string, irreversible bool) {
 	writeJSON(w, status, apiErrorResponse{
-		Code:  code,
-		Error: msg,
+		Code:         code,
+		Error:        msg,
+		Irreversible: irreversible,
 	})
 }
 
