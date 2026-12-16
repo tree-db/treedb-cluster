@@ -447,7 +447,11 @@ type Loglet struct {
 	nextReadID atomic.Uint64
 }
 
-var _ virtuallog.Loglet = (*Loglet)(nil)
+var (
+	_ virtuallog.Loglet                      = (*Loglet)(nil)
+	_ virtuallog.LinearizableWatermarkReader = (*Loglet)(nil)
+	_ virtuallog.PartitionIDProvider         = (*Loglet)(nil)
+)
 
 func newBootPropIDMask() (uint64, error) {
 	var buf [8]byte
@@ -586,6 +590,11 @@ func (l *Loglet) Tier() virtuallog.Tier {
 // Epoch returns the monotonic epoch owned by this Safekeeper Loglet.
 func (l *Loglet) Epoch() uint64 {
 	return l.epoch
+}
+
+// PartitionID returns the partition identifier owned by this Safekeeper Loglet.
+func (l *Loglet) PartitionID() string {
+	return l.partitionID
 }
 
 // Transport returns the configured Transport.
