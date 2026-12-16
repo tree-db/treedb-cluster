@@ -22,13 +22,16 @@ const (
 	defaultReplayBatchSize      = 256
 	defaultReplicationKeyPrefix = "__treedb_repl/"
 	defaultGCRefreshTimeout     = 15 * time.Second
+	proposeApplyFallbackTimeout = 2 * time.Millisecond
 )
 
 // PartitionHostConfig configures a Phase 0 single-owner PartitionHost.
 //
-// In Phase 0, each PartitionHost owns one dedicated *treedb.DB rooted at DBDir,
+// By default, each PartitionHost owns one dedicated *treedb.DB rooted at DBDir,
 // matching the whole-dbDir granularity of replication.ExportSnapshotCut and
-// replication.InstallSnapshotCut.
+// replication.InstallSnapshotCut. Alternatively, callers can mount multiple
+// partitions onto a single caller-owned *treedb.DB via SharedDB with distinct
+// non-empty ApplierOpts.KeyPrefix values.
 type PartitionHostConfig struct {
 	PartitionID string
 	OwnerID     string
@@ -36,6 +39,18 @@ type PartitionHostConfig struct {
 	Backend     objstore.Backend
 	Prefix      string
 	Loglet      Loglet
+
+	// SharedDB, when non-nil, mounts this PartitionHost onto a caller-owned
+	// shared *treedb.DB instead of opening a dedicated DB rooted at DBDir.
+	// Multiple partitions may share one *treedb.DB by providing distinct,
+	// non-empty ApplierOpts.KeyPrefix values. When SharedDB is set:
+	//   - ApplierOpts.KeyPrefix MUST be non-empty (fails closed with ErrInvalidConfig).
+	//   - HybridMount MUST be false (fails closed with ErrInvalidConfig).
+	//   - Backend MUST be nil (whole-DBDir snapshot restore/export is incompatible
+	//     with a shared multi-partition DB; fails closed with ErrInvalidConfig).
+	//   - DBDir is optional and not opened or swapped.
+	//   - Close and CloseLocalOnly do NOT close SharedDB.
+	SharedDB *treedb.DB
 
 	// ApplyFunc applies committed command envelopes during cold-mount tail
 	// replay, catch-up before applying a newer index, and as the default when
@@ -72,6 +87,19 @@ type PartitionHostConfig struct {
 	HybridOpenOpts objstore.OpenOptions
 }
 
+type readyApplyOutcome struct {
+	res AppendResult
+	err error
+}
+
+type proposeApplyReq struct {
+	ctx  context.Context
+	env  replication.CommandEnvelope
+	fn   replication.ApplyFunc
+	done chan readyApplyOutcome
+	poke chan struct{}
+}
+
 // PartitionHost mounts a single partition onto a local *treedb.DB, replays any
 // committed Loglet tail records through replication.StateApplier, serves
 // linearizable proposals, exports CAS-fenced snapshot cuts, serves consistency-
@@ -79,11 +107,25 @@ type PartitionHostConfig struct {
 type PartitionHost struct {
 	// transitionMu serializes epoch/role lifecycle transitions
 	// (PromoteToPrimary, FollowEpoch, Promote, Demote, SwitchLoglet) strictly
-	// outside tailMu and opMu.
-	// Lock hierarchy: transitionMu -> tailMu -> opMu.
+	// outside tailMu, appendMu, and opMu.
+	// Lock hierarchy: transitionMu -> tailMu -> appendMu -> opMu -> dbMu.
 	transitionMu sync.Mutex
 
+	// appendMu allows concurrent Propose Loglet.Append RPCs (RLock) while
+	// ensuring epoch/role/close lifecycle transitions (Lock) drain all
+	// in-flight Propose appends before sealing, switching epochs, or closing.
+	// Lock hierarchy: transitionMu -> tailMu -> appendMu -> opMu -> dbMu.
+	appendMu sync.RWMutex
+
 	opMu sync.Mutex
+
+	// Pipelined Propose local-apply coordination (guarded by opMu).
+	inFlightAppends int
+	nextAppendSeq   uint64
+	activeAppends   map[uint64]uint64
+	readyApplies    map[uint64]*proposeApplyReq
+	recentEpoch     uint64
+	recentResults   map[uint64]AppendResult
 
 	partitionID      string
 	ownerID          string
@@ -97,6 +139,7 @@ type PartitionHost struct {
 	dbOpts           *treedb.Options
 	hybridMount      bool
 	hybridOpenOpts   objstore.OpenOptions
+	ownsDB           bool
 
 	db                *treedb.DB
 	remoteHandle      *objstore.RemoteHandle
@@ -119,12 +162,12 @@ type PartitionHost struct {
 
 	// dbMu provides consistent point-in-time read views for Read callbacks
 	// (RLock) against StateApplier mutations (Lock) and Close/CloseLocalOnly
-	// (Lock). Strict global lock hierarchy: transitionMu -> tailMu -> opMu -> dbMu.
+	// (Lock). Strict global lock hierarchy: transitionMu -> tailMu -> appendMu -> opMu -> dbMu.
 	dbMu     sync.RWMutex
 	dbClosed bool
 
 	// tailMu guards background tailer lifecycle state and async tail error queue
-	// exclusively. Lock hierarchy: transitionMu -> tailMu -> opMu -> dbMu.
+	// exclusively. Lock hierarchy: transitionMu -> tailMu -> appendMu -> opMu -> dbMu.
 	tailMu        sync.Mutex
 	tailInterval  time.Duration
 	tailCancel    context.CancelFunc
@@ -174,16 +217,28 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 	if strings.TrimSpace(cfg.PartitionID) == "" {
 		return nil, fmt.Errorf("%w: partition_id is empty", ErrInvalidConfig)
 	}
-	if strings.TrimSpace(cfg.DBDir) == "" {
-		return nil, fmt.Errorf("%w: db_dir is empty", ErrInvalidConfig)
-	}
-	if cfg.HybridMount {
-		if cfg.Backend == nil || strings.TrimSpace(cfg.Prefix) == "" {
-			return nil, fmt.Errorf("%w: HybridMount requires non-nil Backend and non-empty Prefix", ErrInvalidConfig)
+	if cfg.SharedDB != nil {
+		if strings.TrimSpace(cfg.ApplierOpts.KeyPrefix) == "" {
+			return nil, fmt.Errorf("%w: SharedDB requires non-empty ApplierOpts.KeyPrefix", ErrInvalidConfig)
 		}
-	}
-	if cfg.Backend == nil && !cfg.AllowNoSnapshotBackend {
-		return nil, fmt.Errorf("%w: objstore backend is nil", ErrInvalidConfig)
+		if cfg.HybridMount {
+			return nil, fmt.Errorf("%w: SharedDB cannot be combined with HybridMount", ErrInvalidConfig)
+		}
+		if cfg.Backend != nil {
+			return nil, fmt.Errorf("%w: SharedDB cannot be combined with whole-DB snapshot Backend", ErrInvalidConfig)
+		}
+	} else {
+		if strings.TrimSpace(cfg.DBDir) == "" {
+			return nil, fmt.Errorf("%w: db_dir is empty", ErrInvalidConfig)
+		}
+		if cfg.HybridMount {
+			if cfg.Backend == nil || strings.TrimSpace(cfg.Prefix) == "" {
+				return nil, fmt.Errorf("%w: HybridMount requires non-nil Backend and non-empty Prefix", ErrInvalidConfig)
+			}
+		}
+		if cfg.Backend == nil && !cfg.AllowNoSnapshotBackend {
+			return nil, fmt.Errorf("%w: objstore backend is nil", ErrInvalidConfig)
+		}
 	}
 	if cfg.Loglet == nil {
 		return nil, fmt.Errorf("%w: loglet is nil", ErrNoActiveLoglet)
@@ -192,7 +247,11 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		return nil, err
 	}
 
-	cleanDir := filepath.Clean(cfg.DBDir)
+	var cleanDir string
+	if strings.TrimSpace(cfg.DBDir) != "" {
+		cleanDir = filepath.Clean(cfg.DBDir)
+	}
+	ownsDB := cfg.SharedDB == nil
 	var (
 		expectedETag      string
 		remoteHandle      *objstore.RemoteHandle
@@ -203,7 +262,10 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		applier           *replication.StateApplier
 	)
 
-	if cfg.HybridMount {
+	if cfg.SharedDB != nil {
+		db = cfg.SharedDB
+		expectedETag = ""
+	} else if cfg.HybridMount {
 		hybridRes, err := openHybridMountedDB(ctx, cfg, cleanDir)
 		if err != nil {
 			return nil, err
@@ -284,7 +346,7 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 	closeOpened := func() {
 		if remoteHandle != nil {
 			_ = remoteHandle.Close()
-		} else if db != nil {
+		} else if db != nil && ownsDB {
 			_ = db.Close()
 		}
 	}
@@ -298,7 +360,7 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		}
 	}
 
-	if (cfg.Backend == nil && cfg.AllowNoSnapshotBackend) || (cfg.HybridMount && remoteHandle == nil) {
+	if cfg.SharedDB != nil || (cfg.Backend == nil && cfg.AllowNoSnapshotBackend) || (cfg.HybridMount && remoteHandle == nil) {
 		if err := validateLocalWatermark(db, applier, cfg.ApplierOpts.KeyPrefix, cfg.PartitionID, cfg.Loglet.Epoch()); err != nil {
 			closeOpened()
 			return nil, err
@@ -340,6 +402,7 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		dbOpts:            dbOptsCopy,
 		hybridMount:       cfg.HybridMount,
 		hybridOpenOpts:    hybridOpenOptsCopy,
+		ownsDB:            ownsDB,
 		db:                db,
 		remoteHandle:      remoteHandle,
 		lastManifest:      lastManifest,
@@ -351,6 +414,9 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		role:              role,
 		closeDone:         make(chan struct{}),
 		tailInterval:      defaultReplicaPollInterval,
+		activeAppends:     make(map[uint64]uint64),
+		readyApplies:      make(map[uint64]*proposeApplyReq),
+		recentResults:     make(map[uint64]AppendResult),
 	}
 	host.vlogPtr.Store(vlog)
 	host.roleCode.Store(roleToCode(role))
@@ -507,6 +573,12 @@ func (h *PartitionHost) setMountedSnapshotIDLocked(id string) {
 // Propose appends a command envelope to the active Loglet, catches up any prior
 // committed records in the epoch, and applies the command atomically through
 // replication.StateApplier.
+//
+// When applyFn is nil (using the host's deterministic ApplyFunc), concurrent
+// Propose calls on the same PartitionHost execute Loglet.Append concurrently
+// under appendMu.RLock() so Raft proposals pipeline and S3 CAS writers coalesce
+// into shared micro-batches, while local StateApplier mutations execute in
+// strict log order under opMu -> dbMu.
 func (h *PartitionHost) Propose(
 	ctx context.Context,
 	idempotencyKey string,
@@ -520,6 +592,122 @@ func (h *PartitionHost) Propose(
 		return AppendResult{}, err
 	}
 
+	// Custom per-call applyFn overrides serialize under appendMu.Lock() so a
+	// non-default callback is never bypassed by peer catch-up replay.
+	if applyFn != nil {
+		return h.proposeSerialized(ctx, idempotencyKey, payload, applyFn)
+	}
+
+	h.appendMu.RLock()
+	defer h.appendMu.RUnlock()
+
+	h.opMu.Lock()
+	if h.closed {
+		h.opMu.Unlock()
+		return AppendResult{}, ErrClosed
+	}
+	if h.role != RolePrimary {
+		h.opMu.Unlock()
+		return AppendResult{}, ErrReadOnlyReplica
+	}
+	if h.vlog == nil {
+		h.opMu.Unlock()
+		return AppendResult{}, ErrNoActiveLoglet
+	}
+	fn := h.applyFn
+	if fn == nil {
+		h.opMu.Unlock()
+		return AppendResult{}, fmt.Errorf("%w: applyFunc is nil", ErrInvalidConfig)
+	}
+	vlog := h.vlog
+	activeLoglet := vlog.ActiveLoglet()
+	epoch := vlog.Epoch()
+	appliedWM, werr := h.applier.AppliedWatermark(h.partitionID)
+	if werr != nil {
+		h.opMu.Unlock()
+		return AppendResult{}, werr
+	}
+	startFloor := uint64(0)
+	if appliedWM.Epoch == epoch {
+		startFloor = appliedWM.Index
+	}
+	h.nextAppendSeq++
+	callerSeq := h.nextAppendSeq
+	if h.activeAppends == nil {
+		h.activeAppends = make(map[uint64]uint64)
+	}
+	h.activeAppends[callerSeq] = startFloor
+	h.inFlightAppends++
+	h.opMu.Unlock()
+
+	defer func() {
+		h.opMu.Lock()
+		delete(h.activeAppends, callerSeq)
+		h.pruneRecentResultsLocked()
+		h.opMu.Unlock()
+	}()
+
+	payloadCopy := make([]byte, len(payload))
+	copy(payloadCopy, payload)
+
+	env := replication.CommandEnvelope{
+		Version: replication.EnvelopeVersionV1,
+		Watermark: replication.Watermark{
+			PartitionID: h.partitionID,
+			Epoch:       epoch,
+		},
+		IdempotencyKey: idempotencyKey,
+		Payload:        payloadCopy,
+	}
+
+	committedWM, err := vlog.Append(ctx, env)
+
+	h.opMu.Lock()
+	h.inFlightAppends--
+	if err != nil {
+		if h.inFlightAppends == 0 {
+			h.pokeLowestReadyApplyLocked()
+		}
+		h.opMu.Unlock()
+		return AppendResult{}, err
+	}
+	if h.closed {
+		if h.inFlightAppends == 0 {
+			h.pokeLowestReadyApplyLocked()
+		}
+		h.opMu.Unlock()
+		return AppendResult{}, ErrClosed
+	}
+	if h.role != RolePrimary {
+		if h.inFlightAppends == 0 {
+			h.pokeLowestReadyApplyLocked()
+		}
+		h.opMu.Unlock()
+		return AppendResult{}, ErrReadOnlyReplica
+	}
+	if h.vlog == nil || h.vlog.Epoch() != committedWM.Epoch {
+		if h.inFlightAppends == 0 {
+			h.pokeLowestReadyApplyLocked()
+		}
+		h.opMu.Unlock()
+		return AppendResult{}, ErrFenced
+	}
+	if curActive := h.vlog.ActiveLoglet(); curActive != nil {
+		activeLoglet = curActive
+	}
+	env.Watermark = committedWM
+	return h.applyCommittedProposeLocked(ctx, activeLoglet, env, fn)
+}
+
+func (h *PartitionHost) proposeSerialized(
+	ctx context.Context,
+	idempotencyKey string,
+	payload []byte,
+	applyFn replication.ApplyFunc,
+) (AppendResult, error) {
+	h.appendMu.Lock()
+	defer h.appendMu.Unlock()
+
 	h.opMu.Lock()
 	defer h.opMu.Unlock()
 	if h.closed {
@@ -528,13 +716,8 @@ func (h *PartitionHost) Propose(
 	if h.role != RolePrimary {
 		return AppendResult{}, ErrReadOnlyReplica
 	}
-
-	fn := applyFn
-	if fn == nil {
-		fn = h.applyFn
-	}
-	if fn == nil {
-		return AppendResult{}, fmt.Errorf("%w: applyFunc is nil", ErrInvalidConfig)
+	if h.vlog == nil {
+		return AppendResult{}, ErrNoActiveLoglet
 	}
 
 	epoch := h.vlog.Epoch()
@@ -557,24 +740,398 @@ func (h *PartitionHost) Propose(
 	}
 	env.Watermark = committedWM
 
-	// Catch up any committed entries strictly below committedWM.Index before
-	// applying committedWM so StateApplier never skips an earlier committed
-	// record (e.g., from a prior timed-out client or leader change).
 	if committedWM.Index > 1 {
 		if err := h.replayFromLogletLocked(ctx, h.vlog.ActiveLoglet(), committedWM.Index-1); err != nil {
 			return AppendResult{}, err
 		}
 	}
 
-	res, err := h.applyEnvelopeLocked(ctx, env, fn)
+	res, err := h.applyEnvelopeLocked(ctx, env, applyFn)
 	if err != nil {
 		return AppendResult{}, err
 	}
-	return AppendResult{
+	out := AppendResult{
 		Watermark: res.Watermark,
 		Response:  res.Response,
 		Duplicate: res.Duplicate,
-	}, nil
+	}
+	return out, nil
+}
+
+// applyCommittedProposeLocked applies a committed envelope in strict log order
+// for pipelined Propose callers. Caller MUST hold h.opMu; this method always
+// releases h.opMu before returning.
+func (h *PartitionHost) applyCommittedProposeLocked(
+	ctx context.Context,
+	activeLoglet Loglet,
+	env replication.CommandEnvelope,
+	fn replication.ApplyFunc,
+) (AppendResult, error) {
+	idx := env.Watermark.Index
+	epoch := env.Watermark.Epoch
+
+	appliedWM, err := h.applier.AppliedWatermark(h.partitionID)
+	if err != nil {
+		if h.inFlightAppends == 0 {
+			h.pokeLowestReadyApplyLocked()
+		}
+		h.opMu.Unlock()
+		return AppendResult{}, err
+	}
+	if appliedWM.Epoch > epoch {
+		if h.inFlightAppends == 0 {
+			h.pokeLowestReadyApplyLocked()
+		}
+		h.opMu.Unlock()
+		return AppendResult{}, fmt.Errorf("%w: DB applied epoch %d > committed epoch %d", ErrStaleEpoch, appliedWM.Epoch, epoch)
+	}
+	if appliedWM.Epoch == epoch && idx <= appliedWM.Index {
+		if cached, ok := h.consumeRecentResultLocked(epoch, idx); ok {
+			if h.inFlightAppends == 0 {
+				h.pokeLowestReadyApplyLocked()
+			}
+			h.opMu.Unlock()
+			return cached, nil
+		}
+		res, aerr := h.applyEnvelopeLocked(ctx, env, fn)
+		if h.inFlightAppends == 0 {
+			h.pokeLowestReadyApplyLocked()
+		}
+		h.opMu.Unlock()
+		if aerr != nil {
+			return AppendResult{}, aerr
+		}
+		return AppendResult{
+			Watermark: res.Watermark,
+			Response:  res.Response,
+			Duplicate: res.Duplicate,
+		}, nil
+	}
+
+	expectedNext := uint64(1)
+	if appliedWM.Epoch == epoch {
+		expectedNext = appliedWM.Index + 1
+	}
+
+	// Fast path: next contiguous index ready right now.
+	if idx == expectedNext {
+		return h.applyNowAndDrainLocked(ctx, env, fn)
+	}
+
+	// Gap with no other local Propose in flight or waiting: replay immediately.
+	_, duplicateSlot := h.readyApplies[idx]
+	if (h.inFlightAppends == 0 && len(h.readyApplies) == 0) || duplicateSlot {
+		if idx > 1 {
+			if rerr := h.replayFromLogletLocked(ctx, activeLoglet, idx-1); rerr != nil {
+				h.opMu.Unlock()
+				return AppendResult{}, rerr
+			}
+		}
+		return h.applyNowAndDrainLocked(ctx, env, fn)
+	}
+
+	// Park in readyApplies so the lower-index peer (typically microseconds away
+	// from acquiring opMu) can apply us in-order with zero ReadRange RPCs.
+	req := &proposeApplyReq{
+		ctx:  ctx,
+		env:  env,
+		fn:   fn,
+		done: make(chan readyApplyOutcome, 1),
+		poke: make(chan struct{}, 1),
+	}
+	h.readyApplies[idx] = req
+	if h.inFlightAppends == 0 {
+		h.pokeLowestReadyApplyLocked()
+	}
+	h.opMu.Unlock()
+
+	timer := time.NewTimer(proposeApplyFallbackTimeout)
+	defer timer.Stop()
+
+	for {
+		var timedOut bool
+		select {
+		case out := <-req.done:
+			return out.res, out.err
+		case <-req.poke:
+			timedOut = false
+		case <-timer.C:
+			timedOut = true
+		case <-ctx.Done():
+			h.opMu.Lock()
+			select {
+			case out := <-req.done:
+				h.opMu.Unlock()
+				return out.res, out.err
+			default:
+			}
+			if cur, ok := h.readyApplies[idx]; ok && cur == req {
+				delete(h.readyApplies, idx)
+				if h.inFlightAppends == 0 {
+					h.pokeLowestReadyApplyLocked()
+				}
+			}
+			h.opMu.Unlock()
+			return AppendResult{}, ctx.Err()
+		}
+
+		h.opMu.Lock()
+		select {
+		case out := <-req.done:
+			h.opMu.Unlock()
+			return out.res, out.err
+		default:
+		}
+		if h.closed {
+			if cur, ok := h.readyApplies[idx]; ok && cur == req {
+				delete(h.readyApplies, idx)
+			}
+			h.opMu.Unlock()
+			return AppendResult{}, ErrClosed
+		}
+		curWM, werr := h.applier.AppliedWatermark(h.partitionID)
+		if werr != nil {
+			if cur, ok := h.readyApplies[idx]; ok && cur == req {
+				delete(h.readyApplies, idx)
+			}
+			if h.inFlightAppends == 0 {
+				h.pokeLowestReadyApplyLocked()
+			}
+			h.opMu.Unlock()
+			return AppendResult{}, werr
+		}
+		if curWM.Epoch == epoch && idx <= curWM.Index {
+			if cur, ok := h.readyApplies[idx]; ok && cur == req {
+				delete(h.readyApplies, idx)
+			}
+			if cached, ok := h.consumeRecentResultLocked(epoch, idx); ok {
+				if h.inFlightAppends == 0 {
+					h.pokeLowestReadyApplyLocked()
+				}
+				h.opMu.Unlock()
+				return cached, nil
+			}
+			res, aerr := h.applyEnvelopeLocked(ctx, env, fn)
+			if h.inFlightAppends == 0 {
+				h.pokeLowestReadyApplyLocked()
+			}
+			h.opMu.Unlock()
+			if aerr != nil {
+				return AppendResult{}, aerr
+			}
+			return AppendResult{
+				Watermark: res.Watermark,
+				Response:  res.Response,
+				Duplicate: res.Duplicate,
+			}, nil
+		}
+		curExpected := uint64(1)
+		if curWM.Epoch == epoch {
+			curExpected = curWM.Index + 1
+		}
+		if idx == curExpected {
+			delete(h.readyApplies, idx)
+			return h.applyNowAndDrainLocked(ctx, env, fn)
+		}
+
+		minIdx := h.minReadyApplyIndexLocked()
+		if minIdx == idx && (h.inFlightAppends == 0 || timedOut) {
+			delete(h.readyApplies, idx)
+			if idx > 1 {
+				if rerr := h.replayFromLogletLocked(ctx, activeLoglet, idx-1); rerr != nil {
+					if h.inFlightAppends == 0 {
+						h.pokeLowestReadyApplyLocked()
+					}
+					h.opMu.Unlock()
+					return AppendResult{}, rerr
+				}
+			}
+			return h.applyNowAndDrainLocked(ctx, env, fn)
+		}
+		if minIdx > 0 && minIdx < idx && (h.inFlightAppends == 0 || timedOut) {
+			h.pokeReadyApplyLocked(minIdx)
+		}
+		h.opMu.Unlock()
+		if timedOut {
+			timer.Reset(proposeApplyFallbackTimeout)
+		}
+	}
+}
+
+// applyNowAndDrainLocked applies env, drains any strictly contiguous waiters in
+// h.readyApplies, pokes the next lowest waiter if no appends remain in flight,
+// and releases h.opMu before returning.
+func (h *PartitionHost) applyNowAndDrainLocked(
+	ctx context.Context,
+	env replication.CommandEnvelope,
+	fn replication.ApplyFunc,
+) (AppendResult, error) {
+	res, err := h.applyEnvelopeLocked(ctx, env, fn)
+	if err != nil {
+		if h.inFlightAppends == 0 {
+			h.pokeLowestReadyApplyLocked()
+		}
+		h.opMu.Unlock()
+		return AppendResult{}, err
+	}
+	out := AppendResult{
+		Watermark: res.Watermark,
+		Response:  res.Response,
+		Duplicate: res.Duplicate,
+	}
+	h.drainContiguousReadyAppliesLocked(env.Watermark.Epoch, env.Watermark.Index)
+	if h.inFlightAppends == 0 {
+		h.pokeLowestReadyApplyLocked()
+	}
+	h.opMu.Unlock()
+	return out, nil
+}
+
+// drainContiguousReadyAppliesLocked applies strictly contiguous ready Propose
+// waiters starting at lastAppliedIdx+1 while holding h.opMu.
+func (h *PartitionHost) drainContiguousReadyAppliesLocked(epoch, lastAppliedIdx uint64) {
+	nextIdx := lastAppliedIdx + 1
+	for {
+		req, ok := h.readyApplies[nextIdx]
+		if !ok {
+			return
+		}
+		if req.env.Watermark.Epoch != epoch {
+			return
+		}
+		delete(h.readyApplies, nextIdx)
+		if req.ctx != nil && req.ctx.Err() != nil {
+			req.done <- readyApplyOutcome{err: req.ctx.Err()}
+			return
+		}
+		res, err := h.applyEnvelopeLocked(req.ctx, req.env, req.fn)
+		if err != nil {
+			req.done <- readyApplyOutcome{err: err}
+			return
+		}
+		out := AppendResult{
+			Watermark: res.Watermark,
+			Response:  res.Response,
+			Duplicate: res.Duplicate,
+		}
+		req.done <- readyApplyOutcome{res: out}
+		nextIdx++
+	}
+}
+
+func (h *PartitionHost) minReadyApplyIndexLocked() uint64 {
+	var minIdx uint64
+	for idx := range h.readyApplies {
+		if minIdx == 0 || idx < minIdx {
+			minIdx = idx
+		}
+	}
+	return minIdx
+}
+
+func (h *PartitionHost) pokeReadyApplyLocked(idx uint64) {
+	if req, ok := h.readyApplies[idx]; ok {
+		select {
+		case req.poke <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (h *PartitionHost) pokeLowestReadyApplyLocked() {
+	if minIdx := h.minReadyApplyIndexLocked(); minIdx > 0 {
+		h.pokeReadyApplyLocked(minIdx)
+	}
+}
+
+func (h *PartitionHost) abortReadyAppliesLocked(err error) {
+	for idx, req := range h.readyApplies {
+		delete(h.readyApplies, idx)
+		select {
+		case req.done <- readyApplyOutcome{err: err}:
+		default:
+		}
+	}
+}
+
+// recordRecentResultLocked retains the exact ApplyResult for an entry replayed
+// ahead of an in-flight pipelined Propose caller so that caller never loses its
+// original Response or Duplicate=false outcome even if hundreds/thousands of
+// subsequent records apply before its Loglet.Append acknowledgement returns.
+// Entries are only retained while at least one active Propose caller has a
+// startFloor strictly below idx, and are pruned immediately as callers finish.
+func (h *PartitionHost) recordRecentResultLocked(epoch, idx uint64, res AppendResult) {
+	if epoch == 0 || idx == 0 {
+		return
+	}
+	if len(h.activeAppends) == 0 {
+		clear(h.recentResults)
+		return
+	}
+	minFloor, hasActive := h.minActiveAppendFloorLocked()
+	if !hasActive || idx <= minFloor {
+		return
+	}
+	if h.recentResults == nil {
+		h.recentResults = make(map[uint64]AppendResult)
+	}
+	if h.recentEpoch != epoch {
+		clear(h.recentResults)
+		h.recentEpoch = epoch
+	}
+	cp := res
+	if len(res.Response) > 0 {
+		cp.Response = append([]byte(nil), res.Response...)
+	}
+	h.recentResults[idx] = cp
+}
+
+func (h *PartitionHost) consumeRecentResultLocked(epoch, idx uint64) (AppendResult, bool) {
+	if h.recentEpoch != epoch || h.recentResults == nil {
+		return AppendResult{}, false
+	}
+	res, ok := h.recentResults[idx]
+	if !ok {
+		return AppendResult{}, false
+	}
+	delete(h.recentResults, idx)
+	if len(res.Response) > 0 {
+		res.Response = append([]byte(nil), res.Response...)
+	}
+	return res, true
+}
+
+func (h *PartitionHost) minActiveAppendFloorLocked() (uint64, bool) {
+	if len(h.activeAppends) == 0 {
+		return 0, false
+	}
+	var (
+		minFloor uint64
+		first    = true
+	)
+	for _, floor := range h.activeAppends {
+		if first || floor < minFloor {
+			minFloor = floor
+			first = false
+		}
+	}
+	return minFloor, true
+}
+
+func (h *PartitionHost) pruneRecentResultsLocked() {
+	if len(h.recentResults) == 0 {
+		return
+	}
+	minFloor, hasActive := h.minActiveAppendFloorLocked()
+	if !hasActive {
+		clear(h.recentResults)
+		return
+	}
+	for idx := range h.recentResults {
+		if idx <= minFloor {
+			delete(h.recentResults, idx)
+		}
+	}
 }
 
 // applyEnvelopeLocked serializes StateApplier mutations against concurrent
@@ -615,6 +1172,9 @@ func (h *PartitionHost) CheckpointCut(ctx context.Context) (*objstore.SnapshotMa
 }
 
 func (h *PartitionHost) checkpointCutLocked(ctx context.Context) (*objstore.SnapshotManifest, string, error) {
+	if !h.ownsDB {
+		return nil, "", fmt.Errorf("%w: %w: cannot export whole-DB snapshot cut on SharedDB host", ErrInvalidConfig, errors.ErrUnsupported)
+	}
 	if h.backend == nil {
 		return nil, "", fmt.Errorf("%w: objstore backend is nil", ErrInvalidConfig)
 	}
@@ -891,6 +1451,9 @@ func (h *PartitionHost) switchTier(ctx context.Context, targetTier Tier, nextFac
 	h.transitionMu.Lock()
 	defer h.transitionMu.Unlock()
 
+	h.appendMu.Lock()
+	defer h.appendMu.Unlock()
+
 	h.opMu.Lock()
 	if h.closed {
 		h.opMu.Unlock()
@@ -1046,9 +1609,15 @@ func (h *PartitionHost) replayFromLogletLocked(ctx context.Context, loglet Logle
 				return err
 			}
 
-			if _, err := h.applyEnvelopeLocked(ctx, env, h.applyFn); err != nil {
+			res, err := h.applyEnvelopeLocked(ctx, env, h.applyFn)
+			if err != nil {
 				return fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, err)
 			}
+			h.recordRecentResultLocked(env.Watermark.Epoch, env.Watermark.Index, AppendResult{
+				Watermark: res.Watermark,
+				Response:  res.Response,
+				Duplicate: res.Duplicate,
+			})
 			fromIndex = rec.Watermark.Index + 1
 			progressed = true
 		}
@@ -1080,6 +1649,7 @@ func (h *PartitionHost) closeHost(localOnly bool) error {
 		return nil
 	}
 	h.closed = true
+	h.abortReadyAppliesLocked(ErrClosed)
 	h.opMu.Unlock()
 
 	cancel := h.tailCancel
@@ -1105,9 +1675,12 @@ func (h *PartitionHost) closeHost(localOnly bool) error {
 		<-tailDone
 	}
 
-	// Barrier: wait for any in-flight opMu holder (Propose/SyncOnce/CheckpointCut)
-	// to finish before closing vlog/db. No new opMu caller can proceed past
-	// h.closed == true.
+	// Barrier: wait for all in-flight pipelined Propose appends (appendMu) and
+	// any in-flight opMu holder (SyncOnce/CheckpointCut) to finish before
+	// closing vlog/db. No new caller can proceed past h.closed == true.
+	h.appendMu.Lock()
+	defer h.appendMu.Unlock()
+
 	h.opMu.Lock()
 	vlog := h.vlog
 	h.opMu.Unlock()
@@ -1128,8 +1701,10 @@ func (h *PartitionHost) closeHost(localOnly bool) error {
 		h.remoteHandle = nil
 		h.db = nil
 	} else if h.db != nil {
-		if err := h.db.Close(); err != nil && firstErr == nil {
-			firstErr = err
+		if h.ownsDB {
+			if err := h.db.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 		h.db = nil
 	}

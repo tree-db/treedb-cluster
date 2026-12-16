@@ -18,6 +18,13 @@ type SnapshotCutNotifier interface {
 	NotifySnapshotCut(upToIndex uint64)
 }
 
+// WALPruneNotifier is an optional interface implemented by Loglets (such as
+// s3cas.Loglet) that record the safe WAL prune watermark after PruneWAL
+// deletes obsolete WAL segments so manifest descriptors can be stripped promptly.
+type WALPruneNotifier interface {
+	NotePrunedBefore(wm replication.Watermark)
+}
+
 // MaintenanceCycleResult summarizes one executed MaintenanceWorker cycle.
 type MaintenanceCycleResult struct {
 	Manifest        *objstore.SnapshotManifest
@@ -239,6 +246,13 @@ func (w *MaintenanceWorker) RunOnce(ctx context.Context) (MaintenanceCycleResult
 			}
 			res.PrunedWAL = true
 			res.PrunedWatermark = pruneWM
+			if vl := w.cfg.Host.VirtualLog(); vl != nil {
+				if active := vl.ActiveLoglet(); active != nil {
+					if notifier, ok := active.(WALPruneNotifier); ok {
+						notifier.NotePrunedBefore(pruneWM)
+					}
+				}
+			}
 		}
 	}
 
