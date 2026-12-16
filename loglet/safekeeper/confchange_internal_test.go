@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 	"treedb.dev/replication"
@@ -575,18 +576,18 @@ func TestSafekeeper_ConfChange_RetainedRecordPropIDRestoredBeyondSeenOutcomeCap(
 		}
 	}
 	meta := safekeeperSnapshotMeta{
-		Version:             safekeeperSnapshotMetaVersion,
-		PartitionID:         partID,
-		Epoch:               epoch,
-		CompactedIndex:      10,
-		LastConfChangeIndex: snapIdx,
-		SeenOutcomes:        outcomes,
+		Version:            safekeeperSnapshotMetaVersion,
+		PartitionID:        partID,
+		Epoch:              epoch,
+		CompactedIndex:     10,
+		LastMemberAddIndex: snapIdx,
+		SeenOutcomes:       outcomes,
 		RetainedRecords: []snapshotRetainedRecord{
 			{
 				PropID:         retainedPropID,
 				Term:           2,
 				Index:          retainedIdx,
-				IdempotencyKey: "retained-k",
+				IdempotencyKey: []byte("retained-k"),
 				Payload:        []byte("retained-v"),
 			},
 		},
@@ -609,14 +610,14 @@ func TestSafekeeper_ConfChange_RetainedRecordPropIDRestoredBeyondSeenOutcomeCap(
 	// Reloading the Loglet MUST deduplicate the retry so ReadRange(11) returns
 	// only the original retained record at retainedIdx!
 	smallMeta := safekeeperSnapshotMeta{
-		Version:             safekeeperSnapshotMetaVersion,
-		PartitionID:         partID,
-		Epoch:               epoch,
-		CompactedIndex:      10,
-		LastConfChangeIndex: snapIdx,
-		LastCmdWM:           wm,
-		RetainedRecords:     meta.RetainedRecords,
-		MemberAddrs:         map[uint64]string{1: "127.0.0.1:68001"},
+		Version:            safekeeperSnapshotMetaVersion,
+		PartitionID:        partID,
+		Epoch:              epoch,
+		CompactedIndex:     10,
+		LastMemberAddIndex: snapIdx,
+		LastCmdWM:          wm,
+		RetainedRecords:    meta.RetainedRecords,
+		MemberAddrs:        map[uint64]string{1: "127.0.0.1:68001"},
 	}
 	snapBytes, err := encodeSnapshotMeta(smallMeta)
 	if err != nil {
@@ -692,5 +693,191 @@ func TestSafekeeper_ConfChange_RetainedRecordPropIDRestoredBeyondSeenOutcomeCap(
 	if len(recs) != 1 || recs[0].Watermark.Index != retainedIdx {
 		t.Fatalf("expected duplicate retry to be deduplicated leaving 1 record at index %d; got %d records: %+v",
 			retainedIdx, len(recs), recs)
+	}
+}
+
+func TestSafekeeper_ConfChange_ExactTransferSnapshotBudgetProjection(t *testing.T) {
+	const (
+		partID = "cc-exact-budget"
+		epoch  = uint64(1)
+	)
+
+	storage := raft.NewMemoryStorage()
+	initSnapMeta := safekeeperSnapshotMeta{
+		Version:        safekeeperSnapshotMetaVersion,
+		PartitionID:    partID,
+		Epoch:          epoch,
+		CompactedIndex: 10,
+		MemberAddrs:    map[uint64]string{1: "127.0.0.1:70001"},
+	}
+	initSnapBytes, err := encodeSnapshotMeta(initSnapMeta)
+	if err != nil {
+		t.Fatalf("encodeSnapshotMeta: %v", err)
+	}
+	initCS := &raftpb.ConfState{Voters: []uint64{1, 2, 3}}
+	if err := storage.ApplySnapshot(&raftpb.Snapshot{
+		Data: initSnapBytes,
+		Metadata: &raftpb.SnapshotMetadata{
+			Index:     proto.Uint64(10),
+			Term:      proto.Uint64(2),
+			ConfState: initCS,
+		},
+	}); err != nil {
+		t.Fatalf("ApplySnapshot: %v", err)
+	}
+
+	// Add 2 pending UNAPPLIED commands in g.storage at indices 11 and 12 (so
+	// SeenOutcomes, LastCmdWM, and RetainedRecords all change when they apply).
+	frame11, err := encodeCommandFrame(11001, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: partID, Epoch: epoch},
+		IdempotencyKey: "k-11",
+		Payload:        []byte("payload-eleven-0123456789"),
+	})
+	if err != nil {
+		t.Fatalf("encodeCommandFrame(11): %v", err)
+	}
+	frame12, err := encodeCommandFrame(12002, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: partID, Epoch: epoch},
+		IdempotencyKey: "k-12",
+		Payload:        []byte("payload-twelve-abcdefghij"),
+	})
+	if err != nil {
+		t.Fatalf("encodeCommandFrame(12): %v", err)
+	}
+	if err := storage.Append([]*raftpb.Entry{
+		{Term: proto.Uint64(2), Index: proto.Uint64(11), Type: raftpb.EntryNormal.Enum(), Data: frame11},
+		{Term: proto.Uint64(2), Index: proto.Uint64(12), Type: raftpb.EntryNormal.Enum(), Data: frame12},
+	}); err != nil {
+		t.Fatalf("storage.Append: %v", err)
+	}
+	if err := storage.SetHardState(&raftpb.HardState{
+		Term:   proto.Uint64(2),
+		Vote:   proto.Uint64(1),
+		Commit: proto.Uint64(10),
+	}); err != nil {
+		t.Fatalf("SetHardState: %v", err)
+	}
+
+	rn, err := raft.NewRawNode(&raft.Config{
+		ID:              1,
+		ElectionTick:    10,
+		HeartbeatTick:   1,
+		Storage:         storage,
+		Applied:         10,
+		MaxSizePerMsg:   1 << 20,
+		MaxInflightMsgs: 256,
+		Logger:          discardRaftLogger{},
+	})
+	if err != nil {
+		t.Fatalf("NewRawNode: %v", err)
+	}
+
+	l := &Loglet{
+		partitionID: partID,
+		epoch:       epoch,
+		waiters:     make(map[uint64]*propWaiter),
+	}
+	g := &skGroup{
+		nodeID:               1,
+		partitionID:          partID,
+		epoch:                epoch,
+		loglet:               l,
+		rn:                   rn,
+		storage:              storage,
+		confState:            initCS,
+		compactedIndex:       10,
+		compactedConfState:   initCS,
+		appliedIndex:         10,
+		commitIndex:          10,
+		memberAddrs:          map[uint64]string{1: "127.0.0.1:70001"},
+		seenConfOps:          make(map[uint64]uint64),
+		compactedSeenConfOps: make(map[uint64]uint64),
+		seenProps:            make(map[uint64]replication.Watermark),
+		compactedSeenProps:   make(map[uint64]replication.Watermark),
+		seenPropFirstIdx:     make(map[uint64]uint64),
+		snapMeta:             initSnapMeta,
+	}
+
+	// Build a ConfChangeV2 adding voter 4 with a long address (long enough that
+	// a hardcoded 128-byte slack would NOT match exact serialized size!).
+	longAddr := "safekeeper-node-4-very-long-hostname-for-exact-projection-test.internal.cluster.example:64404"
+	ccCtx, err := encodeConfChangeContext(confChangeContext{
+		Version:     confChangeContextVersion,
+		OpID:        987654321,
+		NodeID:      4,
+		Addr:        longAddr,
+		PartitionID: partID,
+		Epoch:       epoch,
+	})
+	if err != nil {
+		t.Fatalf("encodeConfChangeContext: %v", err)
+	}
+	cc := &raftpb.ConfChangeV2{
+		Transition: raftpb.ConfChangeTransitionAuto.Enum(),
+		Changes: []*raftpb.ConfChangeSingle{
+			{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(4)},
+		},
+		Context: ccCtx,
+	}
+
+	// Compute the exact serialized transfer snapshot produced after entries 11,
+	// 12, and cc (at index 13) apply.
+	ccRaw, err := proto.Marshal(cc)
+	if err != nil {
+		t.Fatalf("proto.Marshal(cc): %v", err)
+	}
+	postStorage := raft.NewMemoryStorage()
+	_ = postStorage.ApplySnapshot(&raftpb.Snapshot{
+		Data: initSnapBytes,
+		Metadata: &raftpb.SnapshotMetadata{
+			Index:     proto.Uint64(10),
+			Term:      proto.Uint64(2),
+			ConfState: initCS,
+		},
+	})
+	_ = postStorage.Append([]*raftpb.Entry{
+		{Term: proto.Uint64(2), Index: proto.Uint64(11), Type: raftpb.EntryNormal.Enum(), Data: frame11},
+		{Term: proto.Uint64(2), Index: proto.Uint64(12), Type: raftpb.EntryNormal.Enum(), Data: frame12},
+		{Term: proto.Uint64(2), Index: proto.Uint64(13), Type: raftpb.EntryConfChangeV2.Enum(), Data: ccRaw},
+	})
+	gPost := &skGroup{
+		nodeID:               1,
+		partitionID:          partID,
+		epoch:                epoch,
+		loglet:               l,
+		storage:              postStorage,
+		confState:            &raftpb.ConfState{Voters: []uint64{1, 2, 3, 4}},
+		compactedIndex:       10,
+		compactedConfState:   initCS,
+		appliedIndex:         13,
+		commitIndex:          13,
+		lastMemberAddIndex:   13,
+		lastCmdWM:            replication.Watermark{PartitionID: partID, Epoch: epoch, Term: 2, Index: 12},
+		memberAddrs:          map[uint64]string{1: "127.0.0.1:70001", 4: longAddr},
+		seenConfOps:          map[uint64]uint64{987654321: 13},
+		compactedSeenConfOps: make(map[uint64]uint64),
+		seenProps: map[uint64]replication.Watermark{
+			11001: {PartitionID: partID, Epoch: epoch, Term: 2, Index: 11},
+			12002: {PartitionID: partID, Epoch: epoch, Term: 2, Index: 12},
+		},
+		compactedSeenProps: make(map[uint64]replication.Watermark),
+		seenPropFirstIdx:   map[uint64]uint64{11001: 11, 12002: 12},
+		snapMeta:           initSnapMeta,
+	}
+	actualBytes, _, err := l.buildTransferSnapshotPayload(gPost, 13)
+	if err != nil {
+		t.Fatalf("buildTransferSnapshotPayload(actual): %v", err)
+	}
+	exactSize := len(actualBytes)
+
+	// Tight budget check: limit == exactSize - 1 MUST fail closed with
+	// ErrTransferSnapshotTooLarge, and limit == exactSize MUST pass!
+	l.maxTransferSnapshotBytes = exactSize - 1
+	if err := l.checkTransferSnapshotBudget(g, cc, nil); !errors.Is(err, ErrTransferSnapshotTooLarge) {
+		t.Fatalf("checkTransferSnapshotBudget(limit=%d = exactSize-1) err=%v, want ErrTransferSnapshotTooLarge", exactSize-1, err)
+	}
+	l.maxTransferSnapshotBytes = exactSize
+	if err := l.checkTransferSnapshotBudget(g, cc, nil); err != nil {
+		t.Fatalf("checkTransferSnapshotBudget(limit=%d = exactSize) err=%v, want nil", exactSize, err)
 	}
 }

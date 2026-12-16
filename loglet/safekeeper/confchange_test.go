@@ -2759,3 +2759,265 @@ func TestSafekeeper_ConfChange_CompactBeforePreAdmissionFailsClosedWhenTransferS
 	postWMs := mustAppendRecords(t, ctx, n1, partID, epoch, "post", 1, 1)
 	waitCompactBefore(t, ctx, n1, postWMs[0].Index)
 }
+
+func TestSafekeeper_ConfChange_AddressUpdateAfterAdmissionDoesNotAdvanceTransferSnapshot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const (
+		partID  = "cc-addr-update-keeps-add-snap"
+		epoch   = uint64(1)
+		snapCap = 2048
+	)
+	baseDir := t.TempDir()
+	nodeDir := func(id uint64) string {
+		return filepath.Join(baseDir, fmt.Sprintf("n%d", id))
+	}
+	openNode := func(tr *safekeeper.MemoryTransport, id uint64, nodeIDs []uint64, join bool) *safekeeper.Loglet {
+		t.Helper()
+		w, err := safekeeper.OpenDiskWALStore(nodeDir(id), safekeeper.DiskWALOptions{DisableSync: true})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore(%d): %v", id, err)
+		}
+		sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID:              partID,
+			Epoch:                    epoch,
+			NodeIDs:                  nodeIDs,
+			LocalNodeID:              id,
+			Join:                     join,
+			TickInterval:             10 * time.Millisecond,
+			ElectionTick:             8,
+			HeartbeatTick:            1,
+			MaxTransferSnapshotBytes: snapCap,
+			Transport:                tr,
+			WALFactory:               func(uint64) safekeeper.WALStore { return w },
+		})
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("NewClusterLoglet(%d): %v", id, err)
+		}
+		return sk
+	}
+
+	tr1 := safekeeper.NewMemoryTransport(814)
+	n1 := openNode(tr1, 1, []uint64{1, 2, 3}, false)
+	n2 := openNode(tr1, 2, []uint64{1, 2, 3}, false)
+	n3 := openNode(tr1, 3, []uint64{1, 2, 3}, false)
+	if _, err := n1.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+
+	// 1. Compact {1,2,3} at K, append 2 small commands, then admit offline voter 4 at A.
+	wmsPre := mustAppendRecords(t, ctx, n1, partID, epoch, "pre", 1, 3)
+	compactK := wmsPre[len(wmsPre)-1].Index
+	for _, l := range []*safekeeper.Loglet{n1, n2, n3} {
+		waitCompactBefore(t, ctx, l, compactK)
+	}
+	wmsMid := mustAppendRecords(t, ctx, n1, partID, epoch, "mid", 1, 2)
+	if err := n1.AddVoter(ctx, 4, "127.0.0.1:69404"); err != nil {
+		t.Fatalf("AddVoter(4) while offline: %v", err)
+	}
+
+	// 2. Append 8 large commands exceeding snapCap, THEN perform an address-only
+	// update on existing voter 2! The address update MUST NOT advance
+	// lastMemberAddIndex past the 8 large commands!
+	bigPayload := bytes.Repeat([]byte("U"), 512)
+	wmsPost := make([]replication.Watermark, 0, 8)
+	for i := 1; i <= 8; i++ {
+		wm, err := n1.Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: partID, Epoch: epoch},
+			IdempotencyKey: fmt.Sprintf("post-u-%d", i),
+			Payload:        bigPayload,
+		})
+		if err != nil {
+			t.Fatalf("Append post-u-%d: %v", i, err)
+		}
+		wmsPost = append(wmsPost, wm)
+	}
+	if err := n1.AddVoter(ctx, 2, "127.0.0.1:69402"); err != nil {
+		t.Fatalf("AddVoter(2, updated addr): %v", err)
+	}
+
+	wantAll := append(append([]replication.Watermark(nil), wmsMid...), wmsPost...)
+	for _, l := range []*safekeeper.Loglet{n1, n2, n3} {
+		waitReadRangeCount(t, ctx, l, compactK+1, len(wantAll))
+		if _, err := l.Members(ctx); err != nil {
+			t.Fatalf("Members before restart: %v", err)
+		}
+	}
+	_ = n1.Close()
+	_ = n2.Close()
+	_ = n3.Close()
+
+	// 3. Restart {1,2,3} and start offline voter 4: transfer snapshot MUST stay
+	// anchored at A (<= snapCap), and post-admission commands + voter 2's address
+	// update stream cleanly via MsgApp!
+	tr2 := safekeeper.NewMemoryTransport(815)
+	r1 := openNode(tr2, 1, []uint64{1, 2, 3}, false)
+	r2 := openNode(tr2, 2, []uint64{1, 2, 3}, false)
+	r3 := openNode(tr2, 3, []uint64{1, 2, 3}, false)
+	defer func() {
+		_ = r1.Close()
+		_ = r2.Close()
+		_ = r3.Close()
+	}()
+	if _, err := r1.WaitLeader(ctx); err != nil {
+		t.Fatalf("reopened WaitLeader: %v", err)
+	}
+
+	n4 := openNode(tr2, 4, nil, true)
+	m4, err := n4.Members(ctx)
+	if err != nil {
+		_ = n4.Close()
+		t.Fatalf("n4.Members: %v", err)
+	}
+	assertMembersEqual(t, m4, []safekeeper.Member{
+		{ID: 1},
+		{ID: 2, Addr: "127.0.0.1:69402"},
+		{ID: 3},
+		{ID: 4, Addr: "127.0.0.1:69404"},
+	})
+	recs4, err := n4.ReadRange(ctx, compactK+1, 0)
+	if err != nil {
+		_ = n4.Close()
+		t.Fatalf("n4.ReadRange(compactK+1): %v", err)
+	}
+	if len(recs4) != len(wantAll) {
+		_ = n4.Close()
+		t.Fatalf("n4.ReadRange got %d records, want %d", len(recs4), len(wantAll))
+	}
+	_ = n4.Close()
+
+	w4, err := safekeeper.OpenDiskWALStore(nodeDir(4), safekeeper.DiskWALOptions{DisableSync: true})
+	if err != nil {
+		t.Fatalf("OpenDiskWALStore(4): %v", err)
+	}
+	st4, err := w4.Load()
+	_ = w4.Close()
+	if err != nil {
+		t.Fatalf("Load WAL 4: %v", err)
+	}
+	if st4.Snapshot == nil || st4.Snapshot.GetMetadata().GetIndex() >= wmsPost[0].Index {
+		t.Fatalf("expected transfer snapshot anchored at member-add index < %d, got %v",
+			wmsPost[0].Index, st4.Snapshot.GetMetadata().GetIndex())
+	}
+	if len(st4.Snapshot.GetData()) > snapCap {
+		t.Fatalf("transfer snapshot size=%d exceeded snapCap=%d", len(st4.Snapshot.GetData()), snapCap)
+	}
+}
+
+func TestSafekeeper_ConfChange_NonUTF8IdempotencyKeyPreservedAcrossTransferSnapshotAndRestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const (
+		partID = "cc-nonutf8-idemp"
+		epoch  = uint64(1)
+	)
+	nonUTF8Key := string([]byte{0xff, 0x00, 0xfe, 'k', 0x80})
+	payload := []byte{0xde, 0xad, 0xbe, 0xef, 0x00, 0xff}
+
+	baseDir := t.TempDir()
+	nodeDir := func(id uint64) string {
+		return filepath.Join(baseDir, fmt.Sprintf("n%d", id))
+	}
+	openNode := func(tr *safekeeper.MemoryTransport, id uint64, nodeIDs []uint64, join bool) *safekeeper.Loglet {
+		t.Helper()
+		w, err := safekeeper.OpenDiskWALStore(nodeDir(id), safekeeper.DiskWALOptions{DisableSync: true})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore(%d): %v", id, err)
+		}
+		sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID:   partID,
+			Epoch:         epoch,
+			NodeIDs:       nodeIDs,
+			LocalNodeID:   id,
+			Join:          join,
+			TickInterval:  10 * time.Millisecond,
+			ElectionTick:  8,
+			HeartbeatTick: 1,
+			Transport:     tr,
+			WALFactory:    func(uint64) safekeeper.WALStore { return w },
+		})
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("NewClusterLoglet(%d): %v", id, err)
+		}
+		return sk
+	}
+
+	tr1 := safekeeper.NewMemoryTransport(816)
+	n1 := openNode(tr1, 1, []uint64{1, 2, 3}, false)
+	n2 := openNode(tr1, 2, []uint64{1, 2, 3}, false)
+	n3 := openNode(tr1, 3, []uint64{1, 2, 3}, false)
+	defer func() {
+		_ = n1.Close()
+		_ = n2.Close()
+		_ = n3.Close()
+	}()
+	if _, err := n1.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+
+	// Compact at K, then append a record with arbitrary non-UTF-8 IdempotencyKey
+	// bytes in the retained uncompacted window (K .. A].
+	wmsPre := mustAppendRecords(t, ctx, n1, partID, epoch, "pre", 1, 2)
+	compactK := wmsPre[len(wmsPre)-1].Index
+	for _, l := range []*safekeeper.Loglet{n1, n2, n3} {
+		waitCompactBefore(t, ctx, l, compactK)
+	}
+
+	wmBin, err := n1.Append(ctx, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: partID, Epoch: epoch},
+		IdempotencyKey: nonUTF8Key,
+		Payload:        payload,
+	})
+	if err != nil {
+		t.Fatalf("Append non-UTF-8 key: %v", err)
+	}
+	recsLeader, err := n1.ReadRange(ctx, compactK+1, 0)
+	if err != nil || len(recsLeader) != 1 {
+		t.Fatalf("leader ReadRange: len=%d err=%v", len(recsLeader), err)
+	}
+	wantRec := recsLeader[0]
+	if wantRec.Watermark != wmBin || wantRec.IdempotencyKey != nonUTF8Key {
+		t.Fatalf("leader rec mismatch: got (%+v, %x), want (%+v, %x)", wantRec.Watermark, []byte(wantRec.IdempotencyKey), wmBin, []byte(nonUTF8Key))
+	}
+
+	// Admit joiner 4 so it receives the retained record via transfer snapshot.
+	n4 := openNode(tr1, 4, nil, true)
+	if err := n1.AddVoter(ctx, 4, "127.0.0.1:69504"); err != nil {
+		_ = n4.Close()
+		t.Fatalf("AddVoter(4): %v", err)
+	}
+	recs4, err := n4.ReadRange(ctx, compactK+1, 0)
+	if err != nil || len(recs4) != 1 {
+		_ = n4.Close()
+		t.Fatalf("live n4 ReadRange: len=%d err=%v", len(recs4), err)
+	}
+	if recs4[0].IdempotencyKey != nonUTF8Key {
+		_ = n4.Close()
+		t.Fatalf("live n4 corrupted non-UTF-8 IdempotencyKey: got %x, want %x", []byte(recs4[0].IdempotencyKey), []byte(nonUTF8Key))
+	}
+	if !bytes.Equal(recs4[0].RawEnvelope, wantRec.RawEnvelope) {
+		_ = n4.Close()
+		t.Fatalf("live n4 RawEnvelope mismatch: got %x, want %x", recs4[0].RawEnvelope, wantRec.RawEnvelope)
+	}
+
+	// Restart joiner 4 from its DiskWALStore and verify byte-for-byte preservation.
+	if err := n4.Close(); err != nil {
+		t.Fatalf("Close n4: %v", err)
+	}
+	n4Reopen := openNode(tr1, 4, nil, true)
+	defer func() { _ = n4Reopen.Close() }()
+	recs4Reopen, err := n4Reopen.ReadRange(ctx, compactK+1, 0)
+	if err != nil || len(recs4Reopen) != 1 {
+		t.Fatalf("reopened n4 ReadRange: len=%d err=%v", len(recs4Reopen), err)
+	}
+	if recs4Reopen[0].IdempotencyKey != nonUTF8Key {
+		t.Fatalf("reopened n4 corrupted non-UTF-8 IdempotencyKey: got %x, want %x", []byte(recs4Reopen[0].IdempotencyKey), []byte(nonUTF8Key))
+	}
+	if !bytes.Equal(recs4Reopen[0].RawEnvelope, wantRec.RawEnvelope) {
+		t.Fatalf("reopened n4 RawEnvelope mismatch: got %x, want %x", recs4Reopen[0].RawEnvelope, wantRec.RawEnvelope)
+	}
+}
