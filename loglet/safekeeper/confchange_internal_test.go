@@ -14,6 +14,7 @@ import (
 
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
+	"treedb.dev/replication"
 )
 
 func mustMarshalCCV2Entry(t *testing.T, idx uint64, typ raftpb.ConfChangeType, nodeID uint64, ctxPayload confChangeContext) *raftpb.Entry {
@@ -547,5 +548,149 @@ func TestSafekeeper_ConfChange_SubmitHonorsContextCancellation(t *testing.T) {
 	}
 	if elapsed > 2*time.Second {
 		t.Fatalf("submitConfChangeToNode blocked for %v past 50ms ctx deadline", elapsed)
+	}
+}
+
+func TestSafekeeper_ConfChange_RetainedRecordPropIDRestoredBeyondSeenOutcomeCap(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	const (
+		partID         = "cc-retained-propid-restore"
+		epoch          = uint64(1)
+		retainedPropID = uint64(0xdeadbeef12345678)
+		retainedIdx    = uint64(15)
+		snapIdx        = uint64(20)
+	)
+
+	// Build a snapshot meta whose SeenOutcomes is filled to maxCompactedSeenProps
+	// with OTHER proposal IDs (simulating retainedPropID being evicted from the
+	// bounded SeenOutcomes table), while RetainedRecords carries retainedPropID.
+	outcomes := make([]snapshotPropOutcome, maxCompactedSeenProps)
+	for i := 0; i < maxCompactedSeenProps; i++ {
+		outcomes[i] = snapshotPropOutcome{
+			PropID: uint64(i + 1),
+			Term:   2,
+			Index:  uint64(100 + i),
+		}
+	}
+	meta := safekeeperSnapshotMeta{
+		Version:             safekeeperSnapshotMetaVersion,
+		PartitionID:         partID,
+		Epoch:               epoch,
+		CompactedIndex:      10,
+		LastConfChangeIndex: snapIdx,
+		SeenOutcomes:        outcomes,
+		RetainedRecords: []snapshotRetainedRecord{
+			{
+				PropID:         retainedPropID,
+				Term:           2,
+				Index:          retainedIdx,
+				IdempotencyKey: "retained-k",
+				Payload:        []byte("retained-v"),
+			},
+		},
+		MemberAddrs: map[uint64]string{1: "127.0.0.1:68001"},
+	}
+
+	// 1. Direct check: propOutcomeMap restores retainedPropID from RetainedRecords.
+	restored := propOutcomeMap(meta, partID, epoch)
+	wm, ok := restored[retainedPropID]
+	if !ok {
+		t.Fatalf("propOutcomeMap did not restore retainedPropID %x from RetainedRecords", retainedPropID)
+	}
+	if wm.PartitionID != partID || wm.Epoch != epoch || wm.Term != 2 || wm.Index != retainedIdx {
+		t.Fatalf("restored watermark = %+v, want (part=%s epoch=%d term=2 idx=%d)", wm, partID, epoch, retainedIdx)
+	}
+
+	// 2. End-to-end WAL reload check: seed a DiskWALStore with a snapshot where
+	// retainedPropID exists ONLY in RetainedRecords (absent from SeenOutcomes/
+	// SeenProps) plus a duplicate retry entry at snapIdx+1 carrying retainedPropID.
+	// Reloading the Loglet MUST deduplicate the retry so ReadRange(11) returns
+	// only the original retained record at retainedIdx!
+	smallMeta := safekeeperSnapshotMeta{
+		Version:             safekeeperSnapshotMetaVersion,
+		PartitionID:         partID,
+		Epoch:               epoch,
+		CompactedIndex:      10,
+		LastConfChangeIndex: snapIdx,
+		LastCmdWM:           wm,
+		RetainedRecords:     meta.RetainedRecords,
+		MemberAddrs:         map[uint64]string{1: "127.0.0.1:68001"},
+	}
+	snapBytes, err := encodeSnapshotMeta(smallMeta)
+	if err != nil {
+		t.Fatalf("encodeSnapshotMeta: %v", err)
+	}
+	dupFrame, err := encodeCommandFrame(retainedPropID, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: partID, Epoch: epoch},
+		IdempotencyKey: "retained-k",
+		Payload:        []byte("retained-v"),
+	})
+	if err != nil {
+		t.Fatalf("encodeCommandFrame: %v", err)
+	}
+
+	dir := t.TempDir()
+	w, err := OpenDiskWALStore(dir, DiskWALOptions{DisableSync: true})
+	if err != nil {
+		t.Fatalf("OpenDiskWALStore: %v", err)
+	}
+	snap := &raftpb.Snapshot{
+		Data: snapBytes,
+		Metadata: &raftpb.SnapshotMetadata{
+			Index:     proto.Uint64(snapIdx),
+			Term:      proto.Uint64(2),
+			ConfState: &raftpb.ConfState{Voters: []uint64{1}},
+		},
+	}
+	dupEntry := &raftpb.Entry{
+		Term:  proto.Uint64(2),
+		Index: proto.Uint64(snapIdx + 1),
+		Type:  raftpb.EntryNormal.Enum(),
+		Data:  dupFrame,
+	}
+	hs := &raftpb.HardState{
+		Term:   proto.Uint64(2),
+		Vote:   proto.Uint64(1),
+		Commit: proto.Uint64(snapIdx + 1),
+	}
+	if err := w.Save(hs, snap, []*raftpb.Entry{dupEntry}); err != nil {
+		_ = w.Close()
+		t.Fatalf("WAL.Save: %v", err)
+	}
+	_ = w.Close()
+
+	w2, err := OpenDiskWALStore(dir, DiskWALOptions{DisableSync: true})
+	if err != nil {
+		t.Fatalf("reopen DiskWALStore: %v", err)
+	}
+	sk, err := NewClusterLoglet(Config{
+		PartitionID:   partID,
+		Epoch:         epoch,
+		NodeIDs:       []uint64{1},
+		LocalNodeID:   1,
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     NewMemoryTransport(812),
+		WALFactory:    func(uint64) WALStore { return w2 },
+	})
+	if err != nil {
+		_ = w2.Close()
+		t.Fatalf("NewClusterLoglet: %v", err)
+	}
+	defer func() { _ = sk.Close() }()
+
+	if _, err := sk.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+	recs, err := sk.ReadRange(ctx, 11, 0)
+	if err != nil {
+		t.Fatalf("ReadRange(11): %v", err)
+	}
+	if len(recs) != 1 || recs[0].Watermark.Index != retainedIdx {
+		t.Fatalf("expected duplicate retry to be deduplicated leaving 1 record at index %d; got %d records: %+v",
+			retainedIdx, len(recs), recs)
 	}
 }

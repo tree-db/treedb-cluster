@@ -67,6 +67,21 @@ func waitCompactBefore(t *testing.T, ctx context.Context, sk *safekeeper.Loglet,
 	}
 }
 
+func waitReadRangeCount(t *testing.T, ctx context.Context, sk *safekeeper.Loglet, fromIndex uint64, want int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		recs, err := sk.ReadRange(ctx, fromIndex, 0)
+		if err == nil && len(recs) >= want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ReadRange(%d) timed out waiting for %d records: got %d err=%v", fromIndex, want, len(recs), err)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
 type recordingPeerTransport struct {
 	safekeeper.Transport
 	mu      sync.Mutex
@@ -2440,5 +2455,170 @@ func TestSafekeeper_ConfChange_ScopedPeerRoutesCleanedUpOnTeardownAndEviction(t 
 	}
 	if addr, ok := transports[4].defaultPeerAddr(99); !ok || addr != "127.0.0.1:66999" {
 		t.Fatalf("closed node 4 clobbered caller-owned default route 99: (%q, %v)", addr, ok)
+	}
+}
+
+func TestSafekeeper_ConfChange_TransferSnapshotAtLastConfChangeIndexExcludesPostAdmissionCommands(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const (
+		partID  = "cc-transfer-snap-at-last-cc"
+		epoch   = uint64(1)
+		snapCap = 2048
+	)
+	baseDir := t.TempDir()
+	nodeDir := func(id uint64) string {
+		return filepath.Join(baseDir, fmt.Sprintf("n%d", id))
+	}
+	openNode := func(tr *safekeeper.MemoryTransport, id uint64, nodeIDs []uint64, join bool) *safekeeper.Loglet {
+		t.Helper()
+		w, err := safekeeper.OpenDiskWALStore(nodeDir(id), safekeeper.DiskWALOptions{DisableSync: true})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore(%d): %v", id, err)
+		}
+		sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID:              partID,
+			Epoch:                    epoch,
+			NodeIDs:                  nodeIDs,
+			LocalNodeID:              id,
+			Join:                     join,
+			TickInterval:             10 * time.Millisecond,
+			ElectionTick:             8,
+			HeartbeatTick:            1,
+			MaxTransferSnapshotBytes: snapCap,
+			Transport:                tr,
+			WALFactory:               func(uint64) safekeeper.WALStore { return w },
+		})
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("NewClusterLoglet(%d): %v", id, err)
+		}
+		return sk
+	}
+
+	tr1 := safekeeper.NewMemoryTransport(810)
+	n1 := openNode(tr1, 1, []uint64{1, 2, 3}, false)
+	n2 := openNode(tr1, 2, []uint64{1, 2, 3}, false)
+	n3 := openNode(tr1, 3, []uint64{1, 2, 3}, false)
+
+	if _, err := n1.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+
+	// 1. Compact all 3 replicas at K.
+	wmsPre := mustAppendRecords(t, ctx, n1, partID, epoch, "pre", 1, 3)
+	compactK := wmsPre[len(wmsPre)-1].Index
+	for _, l := range []*safekeeper.Loglet{n1, n2, n3} {
+		waitCompactBefore(t, ctx, l, compactK)
+	}
+
+	// 2. Append 2 small commands within the 2 KiB snapshot budget, then admit
+	// OFFLINE voter 4 at index A (node 4 is not started yet; 3/4 quorum commits).
+	wmsMid := mustAppendRecords(t, ctx, n1, partID, epoch, "mid", 1, 2)
+	if err := n1.AddVoter(ctx, 4, "127.0.0.1:67404"); err != nil {
+		t.Fatalf("AddVoter(4) while offline: %v", err)
+	}
+
+	// 3. After admission index A, append 8 large commands (4 KiB raw / >5.5 KiB
+	// JSON > 2 KiB MaxTransferSnapshotBytes). These MUST NOT bloat the transfer
+	// snapshot on live or restarted replicas!
+	bigPayload := bytes.Repeat([]byte("Z"), 512)
+	wmsPost := make([]replication.Watermark, 0, 8)
+	for i := 1; i <= 8; i++ {
+		wm, err := n1.Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: partID, Epoch: epoch},
+			IdempotencyKey: fmt.Sprintf("post-big-%d", i),
+			Payload:        bigPayload,
+		})
+		if err != nil {
+			t.Fatalf("Append post-big-%d: %v", i, err)
+		}
+		wmsPost = append(wmsPost, wm)
+	}
+	wantAll := append(append([]replication.Watermark(nil), wmsMid...), wmsPost...)
+	lastBigIdx := wmsPost[len(wmsPost)-1].Index
+
+	// Wait until all 3 replicas have durably applied through lastBigIdx, then
+	// restart all 3 existing replicas from their DiskWALStores.
+	for _, l := range []*safekeeper.Loglet{n1, n2, n3} {
+		waitReadRangeCount(t, ctx, l, compactK+1, len(wantAll))
+	}
+	_ = n1.Close()
+	_ = n2.Close()
+	_ = n3.Close()
+
+	tr2 := safekeeper.NewMemoryTransport(811)
+	r1 := openNode(tr2, 1, []uint64{1, 2, 3}, false)
+	r2 := openNode(tr2, 2, []uint64{1, 2, 3}, false)
+	r3 := openNode(tr2, 3, []uint64{1, 2, 3}, false)
+	defer func() {
+		_ = r1.Close()
+		_ = r2.Close()
+		_ = r3.Close()
+	}()
+	if _, err := r1.WaitLeader(ctx); err != nil {
+		t.Fatalf("reopened WaitLeader: %v", err)
+	}
+
+	// 4. Now start offline joiner 4: restarted replicas MUST serve a bounded
+	// transfer snapshot at lastConfChangeIndex (<= snapCap, strictly < lastBigIdx)
+	// and stream all 8 large post-admission commands via chunked MsgApp!
+	n4 := openNode(tr2, 4, nil, true)
+	m4, err := n4.Members(ctx)
+	if err != nil {
+		_ = n4.Close()
+		t.Fatalf("n4.Members: %v", err)
+	}
+	assertMembersEqual(t, m4, []safekeeper.Member{
+		{ID: 1},
+		{ID: 2},
+		{ID: 3},
+		{ID: 4, Addr: "127.0.0.1:67404"},
+	})
+	if _, err := n4.ReadRange(ctx, compactK, 0); !errors.Is(err, safekeeper.ErrCompacted) {
+		_ = n4.Close()
+		t.Fatalf("n4.ReadRange(compactK=%d) err=%v, want ErrCompacted", compactK, err)
+	}
+	recs4, err := n4.ReadRange(ctx, compactK+1, 0)
+	if err != nil {
+		_ = n4.Close()
+		t.Fatalf("n4.ReadRange(compactK+1=%d): %v", compactK+1, err)
+	}
+	if len(recs4) != len(wantAll) {
+		_ = n4.Close()
+		t.Fatalf("n4.ReadRange(compactK+1) got %d records, want %d", len(recs4), len(wantAll))
+	}
+	for i, wantWM := range wantAll {
+		if recs4[i].Watermark != wantWM {
+			_ = n4.Close()
+			t.Fatalf("n4 rec[%d] watermark=%+v, want %+v", i, recs4[i].Watermark, wantWM)
+		}
+	}
+	if err := n4.Close(); err != nil {
+		t.Fatalf("Close n4: %v", err)
+	}
+
+	// Verify node 4's persisted WAL snapshot was built at lastConfChangeIndex
+	// (strictly before post-admission commands) and stayed within snapCap!
+	w4, err := safekeeper.OpenDiskWALStore(nodeDir(4), safekeeper.DiskWALOptions{DisableSync: true})
+	if err != nil {
+		t.Fatalf("OpenDiskWALStore(4): %v", err)
+	}
+	st4, err := w4.Load()
+	_ = w4.Close()
+	if err != nil {
+		t.Fatalf("Load WAL 4: %v", err)
+	}
+	if st4.Snapshot == nil || st4.Snapshot.GetMetadata().GetIndex() == 0 {
+		t.Fatalf("expected node 4 WAL to hold transfer snapshot")
+	}
+	snapIdx4 := st4.Snapshot.GetMetadata().GetIndex()
+	if snapIdx4 >= wmsPost[0].Index || snapIdx4 >= lastBigIdx {
+		t.Fatalf("transfer snapshot index=%d included post-admission commands (first post=%d, last=%d); want index == lastConfChangeIndex < %d",
+			snapIdx4, wmsPost[0].Index, lastBigIdx, wmsPost[0].Index)
+	}
+	if len(st4.Snapshot.GetData()) > snapCap {
+		t.Fatalf("transfer snapshot data size=%d exceeded MaxTransferSnapshotBytes=%d", len(st4.Snapshot.GetData()), snapCap)
 	}
 }

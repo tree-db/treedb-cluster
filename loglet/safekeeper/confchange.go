@@ -1434,6 +1434,9 @@ func (l *Loglet) applyConfChangeEntry(g *skGroup, idx uint64, cc *raftpb.ConfCha
 			continue
 		}
 		summary.confChanged = true
+		if idx > g.lastConfChangeIndex {
+			g.lastConfChangeIndex = idx
+		}
 		switch ch.GetType() {
 		case raftpb.ConfChangeAddNode, raftpb.ConfChangeAddLearnerNode, raftpb.ConfChangeUpdateNode:
 			addr := ""
@@ -1490,21 +1493,21 @@ func applyConfChangeToSnapshotState(
 	learners map[uint64]struct{},
 	memberAddrs map[uint64]string,
 	seenConfOps map[uint64]uint64,
-) {
+) bool {
 	if cc == nil {
-		return
+		return false
 	}
 	meta, hasMeta := decodeConfChangeContext(cc.GetContext())
 	if hasMeta {
 		if meta.PartitionID != partitionID || meta.Epoch != epoch {
-			return
+			return false
 		}
 		if sealed && idx > sealBarrierIndex {
-			return
+			return false
 		}
 		if meta.OpID != 0 {
 			if _, dup := seenConfOps[meta.OpID]; dup {
-				return
+				return false
 			}
 		}
 	}
@@ -1529,17 +1532,19 @@ func applyConfChangeToSnapshotState(
 		}
 	}
 	if hadRemoval && len(nextVoters) == 0 {
-		return
+		return false
 	}
 
 	if hasMeta && meta.OpID != 0 {
 		recordSeenConfOpDeterministic(seenConfOps, meta.OpID, idx)
 	}
+	applied := false
 	for _, ch := range cc.GetChanges() {
 		nid := ch.GetNodeId()
 		if nid == 0 {
 			continue
 		}
+		applied = true
 		switch ch.GetType() {
 		case raftpb.ConfChangeAddNode:
 			voters[nid] = struct{}{}
@@ -1563,6 +1568,7 @@ func applyConfChangeToSnapshotState(
 			delete(memberAddrs, nid)
 		}
 	}
+	return applied
 }
 
 func confStateFromSets(voters, learners map[uint64]struct{}) *raftpb.ConfState {
