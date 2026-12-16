@@ -918,6 +918,7 @@ func (l *Loglet) shouldAutoCompactLocked() bool {
 	var (
 		prunableCount int
 		runLen        int
+		maxRunLen     int
 		runBytes      int64
 	)
 	for _, seg := range l.manifest.Segments {
@@ -950,11 +951,14 @@ func (l *Loglet) shouldAutoCompactLocked() bool {
 			runLen++
 			runBytes += seg.SizeBytes
 		}
-		if runLen >= l.autoCompactSegments {
+		if runLen > maxRunLen {
+			maxRunLen = runLen
+		}
+		if maxRunLen >= l.autoCompactSegments {
 			return true
 		}
 	}
-	return false
+	return prunableCount > 0 && prunableCount+maxRunLen >= l.autoCompactSegments
 }
 
 // CompactSegments coalesces all WAL segments currently listed for this epoch
