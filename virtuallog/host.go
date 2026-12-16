@@ -88,7 +88,7 @@ type PartitionHost struct {
 	etagPtr           atomic.Pointer[string]
 	role              Role
 	roleCode          atomic.Int32
-	partialTransition bool
+	partialTransition partialTransitionKind
 	closed            bool
 	closeDone         chan struct{}
 

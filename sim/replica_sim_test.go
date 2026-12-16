@@ -2,6 +2,7 @@ package sim_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -992,5 +993,165 @@ func TestSim_S3CASLaggingFollowerDrainsSealedEpochManifestAndFailsClosedIfMissin
 	}
 	if standbyMissing.VirtualLog().Epoch() != 1 || standbyMissing.Role() != virtuallog.RoleFollower {
 		t.Fatalf("unexpected standbyMissing state after fenced FollowEpoch: role=%q epoch=%d", standbyMissing.Role(), standbyMissing.VirtualLog().Epoch())
+	}
+}
+
+// TestSim_S3CASSealPutIfAbsentNoStaleOverwriteAndReadOnlyIdempotentSeal verifies:
+//  1. A stale S3CAS handle whose local l.manifest lags behind remote cannot
+//     overwrite <prefix>/wal/sealed_epoch_<E>.json with truncated bytes when
+//     calling Seal(ctx) (uses PutIfAbsent + authoritative remote reload).
+//  2. An already-sealed ReadOnly S3CAS handle returns the final sealed index
+//     idempotently from Seal(ctx) without writing, allowing PromoteToPrimary
+//     on a warm standby holding a ReadOnly handle for an already-sealed epoch.
+func TestSim_S3CASSealPutIfAbsentNoStaleOverwriteAndReadOnlyIdempotentSeal(t *testing.T) {
+	const (
+		seed   int64 = 2026121505
+		partID       = "sim-s3cas-seal-idem"
+		prefix       = "cluster/sim-s3cas-seal-idem"
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	backend := sim.NewFaultyBackend(seed)
+	model := sim.NewKVModel()
+
+	// ownerA opens Epoch 1 and commits index 1.
+	ownerA, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID: partID,
+		Epoch:       1,
+		OwnerID:     "owner-1",
+		Prefix:      prefix,
+		Backend:     backend,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open ownerA: %v", err)
+	}
+	defer func() { _ = ownerA.Close() }()
+
+	op1 := sim.KVOp{Op: "put", Key: "k1", Value: "v1"}
+	if _, err := ownerA.Append(ctx, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: partID, Epoch: 1},
+		IdempotencyKey: "e1-1",
+		Payload:        sim.EncodeKVOp(op1),
+	}); err != nil {
+		t.Fatalf("ownerA Append 1: %v", err)
+	}
+	model.Apply(op1)
+
+	// ownerB adopts Epoch 1 (same ownerID), commits indices 2 & 3, and seals Epoch 1.
+	ownerB, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID: partID,
+		Epoch:       1,
+		OwnerID:     "owner-1",
+		Prefix:      prefix,
+		Backend:     backend,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open ownerB: %v", err)
+	}
+	defer func() { _ = ownerB.Close() }()
+
+	for i := 2; i <= 3; i++ {
+		op := sim.KVOp{Op: "put", Key: fmt.Sprintf("k%d", i), Value: fmt.Sprintf("v%d", i)}
+		if _, err := ownerB.Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: partID, Epoch: 1},
+			IdempotencyKey: fmt.Sprintf("e1-%d", i),
+			Payload:        sim.EncodeKVOp(op),
+		}); err != nil {
+			t.Fatalf("ownerB Append %d: %v", i, err)
+		}
+		model.Apply(op)
+	}
+
+	sealedIdx, err := ownerB.Seal(ctx)
+	if err != nil || sealedIdx != 3 {
+		t.Fatalf("ownerB.Seal: idx=%d err=%v, want idx=3 err=nil", sealedIdx, err)
+	}
+
+	// Open a ReadOnly handle for already-sealed Epoch 1 BEFORE testing stale ownerA.
+	roSealedE1, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID: partID,
+		Epoch:       1,
+		Prefix:      prefix,
+		Backend:     backend,
+		ReadOnly:    true,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open roSealedE1: %v", err)
+	}
+	defer func() { _ = roSealedE1.Close() }()
+
+	// 1. Stale ownerA (still caching LastIndex=1) hits ErrEpochSealed on Append
+	//    (which sets ownerA.sealed=true without updating ownerA.manifest) and then
+	//    calls Seal(ctx). It MUST NOT overwrite sealed_epoch_1.json with LastIndex=1!
+	if _, err := ownerA.Append(ctx, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: partID, Epoch: 1},
+		IdempotencyKey: "stale-after-seal",
+		Payload:        sim.EncodeKVOp(sim.KVOp{Op: "put", Key: "bad", Value: "bad"}),
+	}); !errors.Is(err, virtuallog.ErrEpochSealed) && !errors.Is(err, virtuallog.ErrFenced) {
+		t.Fatalf("expected stale ownerA Append to fail with ErrEpochSealed or ErrFenced, got %v", err)
+	}
+
+	if gotIdx, sealErr := ownerA.Seal(ctx); sealErr == nil && gotIdx != 3 {
+		t.Fatalf("stale ownerA.Seal returned truncated index %d, want 3", gotIdx)
+	}
+
+	rawArchive, err := backend.Get(ctx, s3cas.SealedEpochManifestKey(prefix, 1))
+	if err != nil {
+		t.Fatalf("Get sealed_epoch_1.json: %v", err)
+	}
+	var archived s3cas.EpochManifest
+	if err := json.Unmarshal(rawArchive, &archived); err != nil {
+		t.Fatalf("Unmarshal sealed_epoch_1.json: %v", err)
+	}
+	if !archived.Sealed || archived.LastIndex != 3 {
+		t.Fatalf("sealed_epoch_1.json was corrupted/truncated: %+v", archived)
+	}
+
+	// 2. ReadOnly handle on already-sealed Epoch 1 returns (3, nil) idempotently
+	//    from Seal(ctx) without writing, and PromoteToPrimary succeeds cleanly!
+	roIdx, err := roSealedE1.Seal(ctx)
+	if err != nil || roIdx != 3 {
+		t.Fatalf("roSealedE1.Seal: idx=%d err=%v, want idx=3 err=nil", roIdx, err)
+	}
+
+	standbyRO, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:      partID,
+		OwnerID:          "standby-ro-promote",
+		DBDir:            filepath.Join(t.TempDir(), "standby-ro"),
+		Backend:          backend,
+		Prefix:           prefix,
+		Loglet:           roSealedE1,
+		ApplyFuncFactory: sim.NewKVApplyFunc,
+		ApplierOpts:      replication.Options{Sync: true},
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	if err != nil {
+		t.Fatalf("OpenReplicaHost standbyRO: %v", err)
+	}
+	defer func() { _ = standbyRO.CloseLocalOnly() }()
+
+	s3Epoch2, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID: partID,
+		Epoch:       2,
+		OwnerID:     "standby-ro-promote",
+		Prefix:      prefix,
+		Backend:     backend,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open epoch 2: %v", err)
+	}
+	defer func() { _ = s3Epoch2.Close() }()
+
+	if err := standbyRO.PromoteToPrimary(ctx, s3Epoch2); err != nil {
+		t.Fatalf("standbyRO.PromoteToPrimary on already-sealed ReadOnly epoch 1: %v", err)
+	}
+	op4 := sim.KVOp{Op: "put", Key: "k4", Value: "v4-e2"}
+	if _, err := standbyRO.Propose(ctx, "e2-1", sim.EncodeKVOp(op4), nil); err != nil {
+		t.Fatalf("standbyRO Propose e2-1: %v", err)
+	}
+	model.Apply(op4)
+
+	if err := standbyRO.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, model.VerifyDB); err != nil {
+		t.Fatalf("standbyRO VerifyDB after PromoteToPrimary: %v", err)
 	}
 }

@@ -19,6 +19,14 @@ const (
 	maxQueuedTailErrors        = 16
 )
 
+type partialTransitionKind uint8
+
+const (
+	partialTransitionNone partialTransitionKind = iota
+	partialTransitionFollow
+	partialTransitionPromote
+)
+
 // ReplicaOptions configures a read-only warm standby / read replica
 // PartitionHost opened via OpenReplicaHost.
 type ReplicaOptions struct {
@@ -65,8 +73,17 @@ func OpenReplicaHost(ctx context.Context, cfg PartitionHostConfig, opts ReplicaO
 
 // StartTailing starts the background Loglet tailing goroutine for a
 // RoleFollower PartitionHost. Calling StartTailing when already tailing is an
-// idempotent no-op.
+// idempotent no-op. StartTailing serializes with epoch/role transitions via
+// transitionMu so a tailer can never start mid-FollowEpoch or mid-PromoteToPrimary.
 func (h *PartitionHost) StartTailing() error {
+	h.transitionMu.Lock()
+	defer h.transitionMu.Unlock()
+	return h.startTailingLocked()
+}
+
+// startTailingLocked starts background tailing when the caller already holds
+// h.transitionMu (or during single-owner initialization).
+func (h *PartitionHost) startTailingLocked() error {
 	for {
 		h.tailMu.Lock()
 		if h.tailRunning {
@@ -431,7 +448,7 @@ func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet)
 	wasTailing := h.stopTailing()
 	if wasTailing {
 		defer func() {
-			_ = h.StartTailing()
+			_ = h.startTailingLocked()
 		}()
 	}
 
@@ -455,7 +472,7 @@ func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet)
 	}
 	oldDesc := h.vlog.Descriptor()
 	oldEpoch := oldLoglet.Epoch()
-	resumingSameSuccessor := h.partialTransition && oldLoglet == nextEpochLoglet
+	resumingSameSuccessor := h.partialTransition == partialTransitionFollow && oldLoglet == nextEpochLoglet
 	if !resumingSameSuccessor && nextEpochLoglet.Epoch() <= oldEpoch {
 		h.opMu.Unlock()
 		return fmt.Errorf("%w: next epoch %d <= current epoch %d", ErrStaleEpoch, nextEpochLoglet.Epoch(), oldEpoch)
@@ -549,18 +566,19 @@ func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet)
 	if applyErr != nil {
 		if appliedAnyNext && !resumingSameSuccessor {
 			// At least one record from nextEpoch was durably applied to TreeDB;
-			// bind h.vlog to nextVlog and mark partialTransition so a retry
-			// resumes cleanly on nextEpochLoglet instead of stranding the host.
+			// bind h.vlog to nextVlog and mark partialTransitionFollow so a
+			// FollowEpoch retry resumes cleanly on nextEpochLoglet without
+			// allowing PromoteToPrimary to bypass fencing.
 			h.vlog = nextVlog
 			h.vlogPtr.Store(nextVlog)
-			h.partialTransition = true
+			h.partialTransition = partialTransitionFollow
 		}
 		h.opMu.Unlock()
 		return fmt.Errorf("virtuallog: apply epoch %d catch-up records: %w", nextEpochLoglet.Epoch(), applyErr)
 	}
 	h.vlog = nextVlog
 	h.vlogPtr.Store(nextVlog)
-	h.partialTransition = false
+	h.partialTransition = partialTransitionNone
 	h.opMu.Unlock()
 
 	return nil
@@ -581,12 +599,19 @@ func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet)
 // already sealed; a ReadOnly handle on an unsealed epoch fails closed with
 // ErrFenced.
 //
-// Initial catch-up records from nextEpochLoglet are fetched and validated
-// before publishing RolePrimary so transient ReadRange failures remain cleanly
-// retryable; if a partial apply failure occurs mid-batch, h.vlog is bound to
-// nextEpochLoglet (staying RoleFollower) so retrying PromoteToPrimary completes
-// cleanly. PromoteToPrimary does NOT close oldLoglet; the caller owns closing
-// retired Loglets once all replicas have drained them.
+// Snapshot-free failover durability note: because PromoteToPrimary intentionally
+// avoids exporting a synchronous snapshot on the critical failover path, callers
+// and control-planes must retain sealed prior epochs for cold recovery until
+// the promoted primary publishes its next CheckpointCut (or call CheckpointCut
+// immediately after promotion when single-epoch cold boot is required).
+//
+// Initial catch-up records from nextEpochLoglet are fetched (bounded by a
+// captured Watermark snapshot) and validated before publishing RolePrimary so
+// transient ReadRange failures remain cleanly retryable; if a partial apply
+// failure occurs mid-batch, h.vlog is bound to nextEpochLoglet (staying
+// RoleFollower with partialTransitionPromote) so retrying PromoteToPrimary
+// completes cleanly. PromoteToPrimary does NOT close oldLoglet; the caller owns
+// closing retired Loglets once all replicas have drained them.
 func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Loglet) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -615,7 +640,7 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 	promoted := false
 	defer func() {
 		if wasTailing && !promoted {
-			_ = h.StartTailing()
+			_ = h.startTailingLocked()
 		}
 	}()
 
@@ -638,7 +663,7 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 		return ErrNoActiveLoglet
 	}
 	oldEpoch := oldLoglet.Epoch()
-	resumingSameSuccessor := h.partialTransition && oldLoglet == nextEpochLoglet
+	resumingSameSuccessor := h.partialTransition == partialTransitionPromote && oldLoglet == nextEpochLoglet
 	if !resumingSameSuccessor && nextEpochLoglet.Epoch() <= oldEpoch {
 		h.opMu.Unlock()
 		return fmt.Errorf("%w: next epoch %d <= current epoch %d", ErrStaleEpoch, nextEpochLoglet.Epoch(), oldEpoch)
@@ -737,13 +762,14 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 		if appliedAnyNext && !resumingSameSuccessor {
 			// At least one record from nextEpoch was durably applied to TreeDB;
 			// persist refreshed ETag and bind h.vlog to nextVlog (keeping
-			// RoleFollower) so retrying PromoteToPrimary resumes cleanly.
+			// RoleFollower with partialTransitionPromote) so retrying
+			// PromoteToPrimary resumes cleanly.
 			h.expectedETag = refreshedETag
 			etagCopy := refreshedETag
 			h.etagPtr.Store(&etagCopy)
 			h.vlog = nextVlog
 			h.vlogPtr.Store(nextVlog)
-			h.partialTransition = true
+			h.partialTransition = partialTransitionPromote
 		}
 		h.opMu.Unlock()
 		return fmt.Errorf("virtuallog: apply epoch %d catch-up records: %w", nextEpochLoglet.Epoch(), applyErr)
@@ -755,7 +781,7 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 	}
 	h.vlog = nextVlog
 	h.vlogPtr.Store(nextVlog)
-	h.partialTransition = false
+	h.partialTransition = partialTransitionNone
 	h.role = RolePrimary
 	h.roleCode.Store(roleToCode(RolePrimary))
 	h.opMu.Unlock()
@@ -812,16 +838,25 @@ func (h *PartitionHost) refreshManifestETag(ctx context.Context, oldEpoch uint64
 	return strings.TrimSpace(etag), nil
 }
 
-// fetchLogletEnvelopes reads and validates all committed records currently
-// present in loglet starting from fromIndex without mutating local DB state.
+// fetchLogletEnvelopes reads and validates committed records in loglet starting
+// from fromIndex up to a single captured Watermark snapshot, bounding work and
+// memory so a continuously-writing primary cannot starve FollowEpoch or exhaust
+// memory.
 func (h *PartitionHost) fetchLogletEnvelopes(ctx context.Context, loglet Loglet, fromIndex uint64) ([]replication.CommandEnvelope, error) {
 	logletEpoch := loglet.Epoch()
 	if fromIndex == 0 {
 		fromIndex = 1
 	}
-	var envs []replication.CommandEnvelope
+	targetWM, err := loglet.Watermark(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if targetWM.Index == 0 || targetWM.Index < fromIndex {
+		return nil, nil
+	}
 
-	for {
+	var envs []replication.CommandEnvelope
+	for fromIndex <= targetWM.Index {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -836,6 +871,9 @@ func (h *PartitionHost) fetchLogletEnvelopes(ctx context.Context, loglet Loglet,
 		for _, rec := range recs {
 			if rec.Watermark.Index < fromIndex {
 				continue
+			}
+			if rec.Watermark.Index > targetWM.Index {
+				return envs, nil
 			}
 			env, decErr := envelopeFromRecord(rec)
 			if decErr != nil {
@@ -852,6 +890,7 @@ func (h *PartitionHost) fetchLogletEnvelopes(ctx context.Context, loglet Loglet,
 			return envs, nil
 		}
 	}
+	return envs, nil
 }
 
 func (h *PartitionHost) applyPreFetchedEnvelopesLocked(ctx context.Context, envs []replication.CommandEnvelope, targetEpoch uint64) (appliedAny bool, err error) {

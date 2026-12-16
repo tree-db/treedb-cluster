@@ -1798,6 +1798,17 @@ func TestReplica_ResumableAfterPartialSuccessorApplyFailure(t *testing.T) {
 				t.Fatalf("attempt 1 %s VirtualLog().Epoch() = %d, want 2 (no stranding)", name, replica.VirtualLog().Epoch())
 			}
 
+			// After a partial FollowEpoch failure (partialTransitionFollow),
+			// PromoteToPrimary(ctx, l2) MUST NOT bypass fencing (must reject with ErrStaleEpoch)!
+			if !isPromote {
+				if perr := replica.PromoteToPrimary(ctx, l2); !errors.Is(perr, virtuallog.ErrStaleEpoch) {
+					t.Fatalf("PromoteToPrimary(l2) after partial FollowEpoch(l2): got %v, want ErrStaleEpoch", perr)
+				}
+				if replica.Role() != virtuallog.RoleFollower {
+					t.Fatalf("role mutated after rejected PromoteToPrimary: %q", replica.Role())
+				}
+			}
+
 			// Attempt 2 resumes cleanly and applies k-e2-2 and k-e2-3!
 			if isPromote {
 				err = replica.PromoteToPrimary(ctx, l2)
