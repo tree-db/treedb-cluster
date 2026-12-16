@@ -2622,3 +2622,140 @@ func TestSafekeeper_ConfChange_TransferSnapshotAtLastConfChangeIndexExcludesPost
 		t.Fatalf("transfer snapshot data size=%d exceeded MaxTransferSnapshotBytes=%d", len(st4.Snapshot.GetData()), snapCap)
 	}
 }
+
+func TestSafekeeper_ConfChange_CompactBeforePreAdmissionFailsClosedWhenTransferSnapshotTooLarge(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const (
+		partID  = "cc-compact-preadmit-budget"
+		epoch   = uint64(1)
+		snapCap = 2048
+	)
+	baseDir := t.TempDir()
+	nodeDir := func(id uint64) string {
+		return filepath.Join(baseDir, fmt.Sprintf("n%d", id))
+	}
+	openNode := func(tr *safekeeper.MemoryTransport, id uint64, nodeIDs []uint64, join bool) *safekeeper.Loglet {
+		t.Helper()
+		w, err := safekeeper.OpenDiskWALStore(nodeDir(id), safekeeper.DiskWALOptions{DisableSync: true})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore(%d): %v", id, err)
+		}
+		sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID:              partID,
+			Epoch:                    epoch,
+			NodeIDs:                  nodeIDs,
+			LocalNodeID:              id,
+			Join:                     join,
+			TickInterval:             10 * time.Millisecond,
+			ElectionTick:             8,
+			HeartbeatTick:            1,
+			MaxTransferSnapshotBytes: snapCap,
+			Transport:                tr,
+			WALFactory:               func(uint64) safekeeper.WALStore { return w },
+		})
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("NewClusterLoglet(%d): %v", id, err)
+		}
+		return sk
+	}
+
+	tr := safekeeper.NewMemoryTransport(813)
+	n1 := openNode(tr, 1, []uint64{1, 2, 3}, false)
+	n2 := openNode(tr, 2, []uint64{1, 2, 3}, false)
+	n3 := openNode(tr, 3, []uint64{1, 2, 3}, false)
+	defer func() {
+		_ = n1.Close()
+		_ = n2.Close()
+		_ = n3.Close()
+	}()
+
+	if _, err := n1.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+
+	// 1. Append 3 small commands (compactC = wmsPre[2].Index), then 6 large
+	// commands (3 KiB raw > 2 KiB snapCap) while compactedIndex == 0.
+	wmsPre := mustAppendRecords(t, ctx, n1, partID, epoch, "pre", 1, 3)
+	compactC := wmsPre[len(wmsPre)-1].Index
+
+	bigPayload := bytes.Repeat([]byte("M"), 512)
+	wmsMid := make([]replication.Watermark, 0, 6)
+	for i := 1; i <= 6; i++ {
+		wm, err := n1.Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: partID, Epoch: epoch},
+			IdempotencyKey: fmt.Sprintf("mid-big-%d", i),
+			Payload:        bigPayload,
+		})
+		if err != nil {
+			t.Fatalf("Append mid-big-%d: %v", i, err)
+		}
+		wmsMid = append(wmsMid, wm)
+	}
+	wantAll := append(append([]replication.Watermark(nil), wmsPre...), wmsMid...)
+
+	// 2. Admit OFFLINE voter 4 at index A while compactedIndex == 0 (no snapshot
+	// needed yet since log starts at index 1).
+	if err := n1.AddVoter(ctx, 4, "127.0.0.1:68404"); err != nil {
+		t.Fatalf("AddVoter(4) while offline and uncompacted: %v", err)
+	}
+	for _, l := range []*safekeeper.Loglet{n1, n2, n3} {
+		if _, err := l.Members(ctx); err != nil {
+			t.Fatalf("Members after AddVoter(4): %v", err)
+		}
+	}
+
+	// 3. Attempting CompactBefore(compactC) where (compactC .. A] exceeds
+	// MaxTransferSnapshotBytes MUST fail closed with ErrTransferSnapshotTooLarge
+	// BEFORE mutating WAL or MemoryStorage!
+	for idx, l := range []*safekeeper.Loglet{n1, n2, n3} {
+		err := l.CompactBefore(ctx, compactC)
+		if !errors.Is(err, safekeeper.ErrTransferSnapshotTooLarge) {
+			t.Fatalf("node %d CompactBefore(compactC=%d) err=%v, want ErrTransferSnapshotTooLarge", idx+1, compactC, err)
+		}
+	}
+
+	// Verify WAL and MemoryStorage remained completely uncompacted (index 1 readable).
+	recs1, err := n1.ReadRange(ctx, 1, 0)
+	if err != nil {
+		t.Fatalf("n1.ReadRange(1) after rejected CompactBefore: %v", err)
+	}
+	if len(recs1) != len(wantAll) {
+		t.Fatalf("n1.ReadRange(1) got %d records, want %d", len(recs1), len(wantAll))
+	}
+
+	// 4. Start offline voter 4: because WAL/storage were never compacted, voter 4
+	// catches up cleanly via MsgApp and reads all records from index 1!
+	n4 := openNode(tr, 4, nil, true)
+	defer func() { _ = n4.Close() }()
+
+	m4, err := n4.Members(ctx)
+	if err != nil {
+		t.Fatalf("n4.Members: %v", err)
+	}
+	assertMembersEqual(t, m4, []safekeeper.Member{
+		{ID: 1},
+		{ID: 2},
+		{ID: 3},
+		{ID: 4, Addr: "127.0.0.1:68404"},
+	})
+	recs4, err := n4.ReadRange(ctx, 1, 0)
+	if err != nil {
+		t.Fatalf("n4.ReadRange(1): %v", err)
+	}
+	if len(recs4) != len(wantAll) {
+		t.Fatalf("n4.ReadRange(1) got %d records, want %d", len(recs4), len(wantAll))
+	}
+	for i, wantWM := range wantAll {
+		if recs4[i].Watermark != wantWM {
+			t.Fatalf("n4 rec[%d] watermark=%+v, want %+v", i, recs4[i].Watermark, wantWM)
+		}
+	}
+
+	// 5. Compacting at a post-admission index (>= A) succeeds cleanly because
+	// the snapshot ConfState already includes voter 4!
+	postWMs := mustAppendRecords(t, ctx, n1, partID, epoch, "post", 1, 1)
+	waitCompactBefore(t, ctx, n1, postWMs[0].Index)
+}

@@ -3009,6 +3009,29 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 	if err != nil {
 		return fmt.Errorf("safekeeper: compute snapshot metadata at %d on node %d: %w", upToIndex, g.nodeID, err)
 	}
+	// Preflight transfer snapshot budget BEFORE mutating WAL or g.storage when
+	// compacting a pre-admission prefix: if g.confState contains a member absent
+	// from csAtIdx (e.g., an offline voter admitted while g.compactedIndex == 0),
+	// refreshTransferSnapshot must build a transfer snapshot at lastConfChangeIndex
+	// carrying retained commands (upToIndex .. lastConfChangeIndex]. Fail closed
+	// with ErrTransferSnapshotTooLarge if that snapshot exceeds MaxTransferSnapshotBytes
+	// so WAL and MemoryStorage remain uncompacted and the offline voter can still catch up.
+	if g.loglet.maxTransferSnapshotBytes > 0 && hasMembersNotIn(g.confState, csAtIdx) {
+		targetIdx := g.lastConfChangeIndex
+		if targetIdx == 0 || targetIdx > g.appliedIndex {
+			targetIdx = g.appliedIndex
+		}
+		if targetIdx > upToIndex {
+			transferBytes, _, err := g.loglet.buildTransferSnapshotPayloadWithCompacted(g, upToIndex, targetIdx)
+			if err != nil {
+				return fmt.Errorf("safekeeper: preflight transfer snapshot at %d (compacted %d) on node %d: %w", targetIdx, upToIndex, g.nodeID, err)
+			}
+			if len(transferBytes) > g.loglet.maxTransferSnapshotBytes {
+				return fmt.Errorf("%w: compacting through %d before membership change at %d requires transfer snapshot %d bytes exceeding limit %d bytes; compact through at least %d",
+					ErrTransferSnapshotTooLarge, upToIndex, targetIdx, len(transferBytes), g.loglet.maxTransferSnapshotBytes, targetIdx)
+			}
+		}
+	}
 	meta.CompactedIndex = upToIndex
 	meta.RetainedRecords = nil
 	metaBytes, err := encodeSnapshotMeta(meta)
@@ -3101,7 +3124,7 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 		}
 	}
 
-	// Keep the in-memory Raft transfer snapshot at g.appliedIndex (WITHOUT
+	// Keep the in-memory Raft transfer snapshot at g.lastConfChangeIndex (WITHOUT
 	// compacting retained memory entries or advancing WAL compaction) whenever
 	// g.confState contains members absent from curSnap so any lagging or offline
 	// voter admitted after upToIndex always receives a snapshot whose
@@ -3264,15 +3287,19 @@ func msgHasConfChange(msg *raftpb.Message) bool {
 }
 
 func (l *Loglet) buildTransferSnapshotPayload(g *skGroup, targetIdx uint64) ([]byte, *raftpb.ConfState, error) {
+	return l.buildTransferSnapshotPayloadWithCompacted(g, g.compactedIndex, targetIdx)
+}
+
+func (l *Loglet) buildTransferSnapshotPayloadWithCompacted(g *skGroup, compactedIdx, targetIdx uint64) ([]byte, *raftpb.ConfState, error) {
 	meta, csAtTarget, err := l.snapshotMetaAtIndex(g, targetIdx)
 	if err != nil {
 		return nil, nil, err
 	}
-	retained, err := l.collectRetainedCommandRecords(g, g.compactedIndex, targetIdx)
+	retained, err := l.collectRetainedCommandRecords(g, compactedIdx, targetIdx)
 	if err != nil {
 		return nil, nil, err
 	}
-	meta.CompactedIndex = g.compactedIndex
+	meta.CompactedIndex = compactedIdx
 	meta.RetainedRecords = retained
 	metaBytes, err := encodeSnapshotMeta(meta)
 	if err != nil {
