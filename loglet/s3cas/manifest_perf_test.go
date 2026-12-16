@@ -369,7 +369,6 @@ func TestS3CAS_CompactSegmentsAfterPruneWALBefore(t *testing.T) {
 		// Publish a durable snapshot manifest covering epoch 1 index 6, then delete
 		// segments 1..6 via PruneWALBefore (without mutating epoch_manifest.json).
 		snapManifest := objstore.SnapshotManifest{
-			Version:        1,
 			SnapshotID:     "snap-1",
 			PartitionID:    partID,
 			ConsensusEpoch: 1,
