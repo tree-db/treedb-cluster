@@ -128,7 +128,11 @@ type Loglet struct {
 	closed        bool
 }
 
-var _ virtuallog.Loglet = (*Loglet)(nil)
+var (
+	_ virtuallog.Loglet                      = (*Loglet)(nil)
+	_ virtuallog.LinearizableWatermarkReader = (*Loglet)(nil)
+	_ virtuallog.PartitionIDProvider         = (*Loglet)(nil)
+)
 
 // Open constructs and initializes an S3 CAS Loglet for (cfg.PartitionID, cfg.Epoch).
 //
@@ -330,6 +334,11 @@ func (l *Loglet) Tier() virtuallog.Tier {
 // Epoch returns the monotonic epoch owned by this Loglet.
 func (l *Loglet) Epoch() uint64 {
 	return l.epoch
+}
+
+// PartitionID returns the partition identifier owned by this Loglet.
+func (l *Loglet) PartitionID() string {
+	return l.partitionID
 }
 
 // ManifestETag returns the currently tracked CAS ETag of epoch_manifest.json.
@@ -904,6 +913,72 @@ func (l *Loglet) Watermark(ctx context.Context) (replication.Watermark, error) {
 		Epoch:       l.epoch,
 		Term:        0,
 		Index:       localIdx,
+	}, nil
+}
+
+// LinearizableWatermark reads the authoritative <prefix>/wal/epoch_manifest.json
+// and verifies that this Loglet's epoch is still the active, unsealed epoch,
+// failing closed with virtuallog.ErrFenced if superseded by another epoch or
+// owner and virtuallog.ErrEpochSealed if sealed.
+func (l *Loglet) LinearizableWatermark(ctx context.Context) (replication.Watermark, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return replication.Watermark{}, err
+	}
+
+	l.stateMu.RLock()
+	sealed := l.sealed
+	fenced := l.fenced
+	closed := l.closed
+	l.stateMu.RUnlock()
+	if sealed {
+		return replication.Watermark{}, virtuallog.ErrEpochSealed
+	}
+	if fenced {
+		return replication.Watermark{}, virtuallog.ErrFenced
+	}
+	if closed {
+		return replication.Watermark{}, virtuallog.ErrClosed
+	}
+
+	rawManifest, _, err := l.getManifestWithRetry(ctx)
+	if err != nil {
+		if errors.Is(err, objstore.ErrNotFound) {
+			return replication.Watermark{}, fmt.Errorf("%w: epoch manifest %q not found", virtuallog.ErrFenced, l.manifestKey)
+		}
+		return replication.Watermark{}, err
+	}
+
+	var cur EpochManifest
+	if err := json.Unmarshal(rawManifest, &cur); err != nil {
+		return replication.Watermark{}, fmt.Errorf("s3cas: decode epoch manifest: %w", err)
+	}
+	if cur.Epoch != l.epoch {
+		l.stateMu.Lock()
+		l.fenced = true
+		l.stateMu.Unlock()
+		return replication.Watermark{}, fmt.Errorf("%w: remote manifest epoch %d != loglet epoch %d", virtuallog.ErrFenced, cur.Epoch, l.epoch)
+	}
+	if !l.readOnly && l.ownerID != "" && cur.OwnerID != "" && cur.OwnerID != l.ownerID {
+		l.stateMu.Lock()
+		l.fenced = true
+		l.stateMu.Unlock()
+		return replication.Watermark{}, fmt.Errorf("%w: remote manifest owner %q != loglet owner %q", virtuallog.ErrFenced, cur.OwnerID, l.ownerID)
+	}
+	if cur.Sealed {
+		l.stateMu.Lock()
+		l.sealed = true
+		l.stateMu.Unlock()
+		return replication.Watermark{}, fmt.Errorf("%w: epoch %d is sealed at index %d", virtuallog.ErrEpochSealed, cur.Epoch, cur.SealedIndex)
+	}
+
+	return replication.Watermark{
+		PartitionID: l.partitionID,
+		Epoch:       l.epoch,
+		Term:        0,
+		Index:       cur.LastIndex,
 	}, nil
 }
 

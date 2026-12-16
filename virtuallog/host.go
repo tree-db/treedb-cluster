@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	treedb "treedb.dev"
@@ -63,6 +64,12 @@ type PartitionHostConfig struct {
 // linearizable proposals, exports CAS-fenced snapshot cuts, serves consistency-
 // controlled reads, and orchestrates Hot<->Cold and replica epoch transitions.
 type PartitionHost struct {
+	// transitionMu serializes epoch/role lifecycle transitions
+	// (PromoteToPrimary, FollowEpoch, Promote, Demote, SwitchLoglet) strictly
+	// outside tailMu and opMu.
+	// Lock hierarchy: transitionMu -> tailMu -> opMu.
+	transitionMu sync.Mutex
+
 	opMu sync.Mutex
 
 	partitionID string
@@ -76,27 +83,44 @@ type PartitionHost struct {
 	db           *treedb.DB
 	applier      *replication.StateApplier
 	vlog         *VirtualLog
+	vlogPtr      atomic.Pointer[VirtualLog]
 	expectedETag string
+	etagPtr      atomic.Pointer[string]
 	role         Role
+	roleCode     atomic.Int32
 	closed       bool
 	closeDone    chan struct{}
 
-	// dbMu guards Read callbacks against concurrent Close/CloseLocalOnly.
-	// Read holds dbMu.RLock only while invoking fn(h.db) (never while holding
-	// opMu or tailMu). Close acquires dbMu.Lock only after opMu and tailMu are
-	// released and h.closed is set.
+	// dbMu provides consistent point-in-time read views for Read callbacks
+	// (RLock) against StateApplier mutations (Lock) and Close/CloseLocalOnly
+	// (Lock). Strict global lock hierarchy: transitionMu -> tailMu -> opMu -> dbMu.
 	dbMu     sync.RWMutex
 	dbClosed bool
 
-	// tailMu guards background tailer lifecycle state exclusively.
-	// Lock hierarchy: tailMu may acquire opMu briefly, but opMu MUST NEVER
-	// acquire tailMu, cancel tailCancel, or wait on <-tailDone.
-	tailMu       sync.Mutex
-	tailInterval time.Duration
-	tailCancel   context.CancelFunc
-	tailDone     chan struct{}
-	tailRunning  bool
-	onTailError  func(error)
+	// tailMu guards background tailer lifecycle state and async tail error queue
+	// exclusively. Lock hierarchy: transitionMu -> tailMu -> opMu -> dbMu.
+	tailMu        sync.Mutex
+	tailInterval  time.Duration
+	tailCancel    context.CancelFunc
+	tailDone      chan struct{}
+	tailRunning   bool
+	onTailError   func(error)
+	tailErrQueue  []error
+	tailErrActive bool
+}
+
+func roleToCode(r Role) int32 {
+	if r == RoleFollower {
+		return 1
+	}
+	return 0
+}
+
+func codeToRole(c int32) Role {
+	if c == 1 {
+		return RoleFollower
+	}
+	return RolePrimary
 }
 
 // OpenPartitionHost mounts a partition from cfg.Backend/cfg.Prefix into
@@ -126,6 +150,9 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 	}
 	if cfg.Loglet == nil {
 		return nil, fmt.Errorf("%w: loglet is nil", ErrNoActiveLoglet)
+	}
+	if err := validateLogletPartition(cfg.Loglet, cfg.PartitionID); err != nil {
+		return nil, err
 	}
 
 	cleanDir := filepath.Clean(cfg.DBDir)
@@ -229,6 +256,10 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		closeDone:    make(chan struct{}),
 		tailInterval: defaultReplicaPollInterval,
 	}
+	host.vlogPtr.Store(vlog)
+	host.roleCode.Store(roleToCode(role))
+	etagCopy := expectedETag
+	host.etagPtr.Store(&etagCopy)
 
 	if err := host.replayFromLogletLocked(ctx, cfg.Loglet, 0); err != nil {
 		_ = db.Close()
@@ -302,28 +333,40 @@ func prefixUpperBound(prefix []byte) []byte {
 }
 
 // DB returns the underlying *treedb.DB owned by this PartitionHost.
+//
+// Low-level escape hatch: direct access bypasses PartitionHost role guards,
+// point-in-time read locking (dbMu), and lifecycle coordination. Prefer
+// Propose and Read for normal operations, and never mutate DB directly on a
+// RoleFollower host.
 func (h *PartitionHost) DB() *treedb.DB {
 	return h.db
 }
 
 // Applier returns the underlying *replication.StateApplier.
+//
+// Low-level escape hatch: direct Apply calls bypass PartitionHost role guards
+// and dbMu read serialization. Prefer Propose for writes; read-only helpers
+// such as AppliedWatermark are safe to call from inside Read or ApplyFunc
+// callbacks.
 func (h *PartitionHost) Applier() *replication.StateApplier {
 	return h.applier
 }
 
-// VirtualLog returns the underlying *VirtualLog.
+// VirtualLog returns the currently attached *VirtualLog without acquiring
+// opMu, making it safe to inspect from inside Propose ApplyFunc or Read
+// callbacks.
+//
+// Low-level escape hatch: callers MUST NOT invoke epoch-mutating methods
+// (Handoff/Promote/Demote/Close) directly on the returned VirtualLog behind
+// PartitionHost's back.
 func (h *PartitionHost) VirtualLog() *VirtualLog {
-	h.opMu.Lock()
-	defer h.opMu.Unlock()
-	return h.vlog
+	return h.vlogPtr.Load()
 }
 
 // Role returns the current replication role of this PartitionHost
-// (RolePrimary or RoleFollower).
+// (RolePrimary or RoleFollower) without acquiring opMu.
 func (h *PartitionHost) Role() Role {
-	h.opMu.Lock()
-	defer h.opMu.Unlock()
-	return h.role
+	return codeToRole(h.roleCode.Load())
 }
 
 // Watermark returns the persisted applied watermark from TreeDB.
@@ -337,11 +380,12 @@ func (h *PartitionHost) Watermark() (replication.Watermark, error) {
 }
 
 // CurrentETag returns the manifest ETag currently tracked for CAS-fenced
-// ExportSnapshotCut operations.
+// ExportSnapshotCut operations without acquiring opMu.
 func (h *PartitionHost) CurrentETag() string {
-	h.opMu.Lock()
-	defer h.opMu.Unlock()
-	return h.expectedETag
+	if p := h.etagPtr.Load(); p != nil {
+		return *p
+	}
+	return ""
 }
 
 // Propose appends a command envelope to the active Loglet, catches up any prior
@@ -406,7 +450,7 @@ func (h *PartitionHost) Propose(
 		}
 	}
 
-	res, err := h.applier.Apply(ctx, env, fn)
+	res, err := h.applyEnvelopeLocked(ctx, env, fn)
 	if err != nil {
 		return AppendResult{}, err
 	}
@@ -415,6 +459,21 @@ func (h *PartitionHost) Propose(
 		Response:  res.Response,
 		Duplicate: res.Duplicate,
 	}, nil
+}
+
+// applyEnvelopeLocked serializes StateApplier mutations against concurrent
+// Read callbacks via dbMu.Lock() so Read sees consistent point-in-time views.
+func (h *PartitionHost) applyEnvelopeLocked(
+	ctx context.Context,
+	env replication.CommandEnvelope,
+	fn replication.ApplyFunc,
+) (replication.ApplyResult, error) {
+	h.dbMu.Lock()
+	defer h.dbMu.Unlock()
+	if h.dbClosed || h.db == nil {
+		return replication.ApplyResult{}, ErrClosed
+	}
+	return h.applier.Apply(ctx, env, fn)
 }
 
 // CheckpointCut exports a consensus-watermarked whole-dbDir snapshot cut via
@@ -468,6 +527,8 @@ func (h *PartitionHost) checkpointCutLocked(ctx context.Context) (*objstore.Snap
 		return nil, "", err
 	}
 	h.expectedETag = newETag
+	etagCopy := newETag
+	h.etagPtr.Store(&etagCopy)
 	h.vlog.UpdateManifestETag(newETag)
 	return manifest, newETag, nil
 }
@@ -497,6 +558,46 @@ func (h *PartitionHost) switchTier(ctx context.Context, targetTier Tier, nextFac
 	}
 	if err := ctx.Err(); err != nil {
 		return EpochDescriptor{}, err
+	}
+
+	h.transitionMu.Lock()
+	defer h.transitionMu.Unlock()
+
+	h.opMu.Lock()
+	if h.closed {
+		h.opMu.Unlock()
+		return EpochDescriptor{}, ErrClosed
+	}
+	if h.role != RolePrimary {
+		h.opMu.Unlock()
+		return EpochDescriptor{}, ErrReadOnlyReplica
+	}
+	noBackend := h.backend == nil
+	var activeLoglet Loglet
+	if noBackend {
+		curWM, err := h.applier.AppliedWatermark(h.partitionID)
+		if err != nil {
+			h.opMu.Unlock()
+			return EpochDescriptor{}, err
+		}
+		if curWM.Index > 0 {
+			h.opMu.Unlock()
+			return EpochDescriptor{}, fmt.Errorf("%w: cannot export snapshot cut during epoch switch without objstore backend", ErrInvalidConfig)
+		}
+		if h.vlog != nil {
+			activeLoglet = h.vlog.ActiveLoglet()
+		}
+	}
+	h.opMu.Unlock()
+
+	if noBackend && activeLoglet != nil {
+		logWM, err := activeLoglet.Watermark(ctx)
+		if err != nil {
+			return EpochDescriptor{}, fmt.Errorf("virtuallog: check active loglet watermark before epoch switch: %w", err)
+		}
+		if logWM.Index > 0 {
+			return EpochDescriptor{}, fmt.Errorf("%w: cannot export snapshot cut during epoch switch without objstore backend (active loglet has committed index %d)", ErrInvalidConfig, logWM.Index)
+		}
 	}
 
 	h.opMu.Lock()
@@ -613,8 +714,11 @@ func (h *PartitionHost) replayFromLogletLocked(ctx context.Context, loglet Logle
 			if decErr != nil {
 				return decErr
 			}
+			if err := validateRecordEnvelope(env, h.partitionID, logletEpoch); err != nil {
+				return err
+			}
 
-			if _, err := h.applier.Apply(ctx, env, h.applyFn); err != nil {
+			if _, err := h.applyEnvelopeLocked(ctx, env, h.applyFn); err != nil {
 				return fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, err)
 			}
 			fromIndex = rec.Watermark.Index + 1

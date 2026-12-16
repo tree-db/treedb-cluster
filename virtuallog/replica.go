@@ -13,6 +13,7 @@ import (
 const (
 	defaultReplicaPollInterval = 10 * time.Millisecond
 	maxReadWaitPollInterval    = 5 * time.Millisecond
+	maxQueuedTailErrors        = 16
 )
 
 // ReplicaOptions configures a read-only warm standby / read replica
@@ -155,10 +156,48 @@ func (h *PartitionHost) runTailLoop(ctx context.Context, interval time.Duration,
 			cb := h.onTailError
 			h.tailMu.Unlock()
 			if cb != nil {
-				cb(err)
+				h.dispatchTailError(cb, err)
 			}
 		}
 	}
+}
+
+// dispatchTailError delivers background tailing errors asynchronously on a
+// bounded, single-worker helper goroutine that is NOT joined by stopTailing or
+// Close. This prevents deadlocks if OnTailError calls StopTailing, Close,
+// FollowEpoch, or PromoteToPrimary while bounding goroutines and memory.
+func (h *PartitionHost) dispatchTailError(cb func(error), err error) {
+	if cb == nil || err == nil {
+		return
+	}
+	h.tailMu.Lock()
+	if len(h.tailErrQueue) < maxQueuedTailErrors {
+		h.tailErrQueue = append(h.tailErrQueue, err)
+	}
+	if h.tailErrActive {
+		h.tailMu.Unlock()
+		return
+	}
+	h.tailErrActive = true
+	h.tailMu.Unlock()
+
+	go func() {
+		for {
+			h.tailMu.Lock()
+			if len(h.tailErrQueue) == 0 {
+				h.tailErrActive = false
+				h.tailMu.Unlock()
+				return
+			}
+			nextErr := h.tailErrQueue[0]
+			copy(h.tailErrQueue, h.tailErrQueue[1:])
+			h.tailErrQueue[len(h.tailErrQueue)-1] = nil
+			h.tailErrQueue = h.tailErrQueue[:len(h.tailErrQueue)-1]
+			h.tailMu.Unlock()
+
+			cb(nextErr)
+		}
+	}()
 }
 
 // SyncOnce pulls committed records above the current local persisted watermark
@@ -169,14 +208,22 @@ func (h *PartitionHost) SyncOnce(ctx context.Context) (replication.Watermark, er
 	return h.drainLogletUnlocked(ctx, nil, 0, true)
 }
 
-// Read executes fn against the host's local *treedb.DB at the requested
-// consistency level. It works on both RolePrimary and RoleFollower hosts:
+// Read executes fn against a consistent point-in-time view of the host's local
+// *treedb.DB at the requested consistency level. Multiple concurrent Read calls
+// run in parallel under a shared read lock (dbMu.RLock) that serializes against
+// StateApplier mutations and Close so multi-key reads never observe torn writes.
+// Because fn executes under dbMu.RLock, fn MUST NOT invoke mutating host
+// methods (Propose, Close, FollowEpoch, PromoteToPrimary) or host.Watermark();
+// use host.VirtualLog(), host.Role(), host.CurrentETag(), or
+// host.Applier().AppliedWatermark(...) if needed inside fn.
+//
+// Works on both RolePrimary and RoleFollower hosts:
 //   - ReadEventual: executes fn immediately against local state.
 //   - ReadSession: catches up local state via SyncOnce until the local
 //     persisted watermark satisfies (MinEpoch, MinIndex), then executes fn.
-//   - ReadLinearizable: queries the active Loglet's authoritative Watermark
-//     outside opMu, catches up local state to at least that watermark, and then
-//     executes fn.
+//   - ReadLinearizable: verifies the active epoch is unsealed and queries
+//     LinearizableWatermarkReader.LinearizableWatermark outside opMu, catches
+//     up local state to at least that watermark, and then executes fn.
 func (h *PartitionHost) Read(ctx context.Context, opts ReadOptions, fn func(db *treedb.DB) error) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -208,14 +255,23 @@ func (h *PartitionHost) Read(ctx context.Context, opts ReadOptions, fn func(db *
 			h.opMu.Unlock()
 			return ErrNoActiveLoglet
 		}
+		desc := h.vlog.Descriptor()
 		activeLoglet := h.vlog.ActiveLoglet()
 		h.opMu.Unlock()
+		if desc.Sealed {
+			return fmt.Errorf("%w: active epoch %d is sealed", ErrEpochSealed, desc.Epoch)
+		}
 		if activeLoglet == nil {
 			return ErrNoActiveLoglet
 		}
 
-		// Blocking linearizable ReadIndex / manifest read strictly outside opMu.
-		targetWM, err := activeLoglet.Watermark(ctx)
+		lwr, ok := activeLoglet.(LinearizableWatermarkReader)
+		if !ok {
+			return fmt.Errorf("%w: %w: active loglet does not implement LinearizableWatermarkReader", ErrFenced, errors.ErrUnsupported)
+		}
+
+		// Blocking linearizable epoch-fenced watermark read strictly outside opMu.
+		targetWM, err := lwr.LinearizableWatermark(ctx)
 		if err != nil {
 			return err
 		}
@@ -326,6 +382,11 @@ func watermarkAtLeast(wm replication.Watermark, minEpoch, minIndex uint64) bool 
 // Loglet to nextEpochLoglet (with nextEpochLoglet.Epoch() > oldLoglet.Epoch())
 // while remaining RoleFollower. Background tailing is stopped cleanly outside
 // opMu during the transition and restarted afterward if it was previously active.
+//
+// Initial catch-up records from nextEpochLoglet are fetched and validated
+// before publishing the epoch swap so retrying FollowEpoch after a transient
+// ReadRange error is unambiguous. FollowEpoch does NOT close oldLoglet; the
+// caller owns closing retired Loglets once all peers have drained them.
 func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -339,6 +400,12 @@ func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet)
 	if nextEpochLoglet.Epoch() == 0 {
 		return fmt.Errorf("%w: nextEpochLoglet epoch must be >= 1", ErrInvalidConfig)
 	}
+	if err := validateLogletPartition(nextEpochLoglet, h.partitionID); err != nil {
+		return err
+	}
+
+	h.transitionMu.Lock()
+	defer h.transitionMu.Unlock()
 
 	// Stop background tailing strictly outside opMu.
 	wasTailing := h.stopTailing()
@@ -373,13 +440,26 @@ func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet)
 	}
 	h.opMu.Unlock()
 
-	// Drain remaining committed records from oldLoglet strictly outside opMu.
+	// Drain remaining committed records from oldLoglet strictly outside opMu
+	// and verify the drain reached oldLoglet's committed command watermark.
 	oldWM, err := oldLoglet.Watermark(ctx)
 	if err != nil {
 		return fmt.Errorf("virtuallog: read watermark for epoch %d: %w", oldEpoch, err)
 	}
-	if _, err := h.drainLogletUnlocked(ctx, oldLoglet, oldWM.Index, false); err != nil {
+	drainedWM, err := h.drainLogletUnlocked(ctx, oldLoglet, oldWM.Index, false)
+	if err != nil {
 		return fmt.Errorf("virtuallog: drain epoch %d before following epoch %d: %w", oldEpoch, nextEpochLoglet.Epoch(), err)
+	}
+	if oldWM.Index > 0 && !watermarkAtLeast(drainedWM, oldEpoch, oldWM.Index) {
+		return fmt.Errorf("virtuallog: incomplete drain of epoch %d before following epoch %d: applied watermark %+v < target index %d", oldEpoch, nextEpochLoglet.Epoch(), drainedWM, oldWM.Index)
+	}
+
+	// Pre-fetch and validate any initial committed records from nextEpochLoglet
+	// before mutating host state so a transient ReadRange error leaves the host
+	// cleanly retryable at oldEpoch.
+	nextEnvs, err := h.fetchLogletEnvelopes(ctx, nextEpochLoglet)
+	if err != nil {
+		return fmt.Errorf("virtuallog: catch up epoch %d: %w", nextEpochLoglet.Epoch(), err)
 	}
 
 	h.opMu.Lock()
@@ -395,6 +475,11 @@ func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet)
 		h.opMu.Unlock()
 		return ErrNoActiveLoglet
 	}
+	if h.vlog.ActiveLoglet() != oldLoglet {
+		curEpoch := h.vlog.Epoch()
+		h.opMu.Unlock()
+		return fmt.Errorf("%w: active loglet changed during FollowEpoch from epoch %d to %d", ErrFenced, oldEpoch, curEpoch)
+	}
 	if curEpoch := h.vlog.Epoch(); nextEpochLoglet.Epoch() <= curEpoch {
 		h.opMu.Unlock()
 		return fmt.Errorf("%w: next epoch %d <= current epoch %d", ErrStaleEpoch, nextEpochLoglet.Epoch(), curEpoch)
@@ -404,12 +489,14 @@ func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet)
 		h.opMu.Unlock()
 		return err
 	}
+	if err := h.applyPreFetchedEnvelopesLocked(ctx, nextEnvs); err != nil {
+		h.opMu.Unlock()
+		return fmt.Errorf("virtuallog: apply epoch %d catch-up records: %w", nextEpochLoglet.Epoch(), err)
+	}
 	h.vlog = nextVlog
+	h.vlogPtr.Store(nextVlog)
 	h.opMu.Unlock()
 
-	if _, err := h.drainLogletUnlocked(ctx, nextEpochLoglet, 0, true); err != nil {
-		return fmt.Errorf("virtuallog: catch up epoch %d: %w", nextEpochLoglet.Epoch(), err)
-	}
 	return nil
 }
 
@@ -419,7 +506,14 @@ func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet)
 // Mandatory linearizability fence: PromoteToPrimary calls oldLoglet.Seal(ctx)
 // (treating already-sealed / ErrEpochSealed idempotently) BEFORE draining
 // oldLoglet to its sealed watermark, preventing a partitioned old primary from
-// committing additional writes at the previous epoch.
+// committing additional writes at the previous epoch. On TierColdS3CAS, this
+// requires oldLoglet to be seal-capable (non-ReadOnly) or already sealed; a
+// ReadOnly handle on an unsealed epoch fails closed with ErrFenced.
+//
+// Initial catch-up records from nextEpochLoglet are fetched and validated
+// before publishing RolePrimary so retrying PromoteToPrimary after a transient
+// ReadRange error is unambiguous. PromoteToPrimary does NOT close oldLoglet;
+// the caller owns closing retired Loglets once all replicas have drained them.
 func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Loglet) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -433,6 +527,12 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 	if nextEpochLoglet.Epoch() == 0 {
 		return fmt.Errorf("%w: nextEpochLoglet epoch must be >= 1", ErrInvalidConfig)
 	}
+	if err := validateLogletPartition(nextEpochLoglet, h.partitionID); err != nil {
+		return err
+	}
+
+	h.transitionMu.Lock()
+	defer h.transitionMu.Unlock()
 
 	// Stop background tailing strictly outside opMu.
 	wasTailing := h.stopTailing()
@@ -483,8 +583,20 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 		targetIdx = sealedIdx
 	}
 
-	if _, err := h.drainLogletUnlocked(ctx, oldLoglet, targetIdx, false); err != nil {
+	drainedWM, err := h.drainLogletUnlocked(ctx, oldLoglet, targetIdx, false)
+	if err != nil {
 		return fmt.Errorf("virtuallog: drain sealed epoch %d before promotion: %w", oldEpoch, err)
+	}
+	if targetIdx > 0 && !watermarkAtLeast(drainedWM, oldEpoch, targetIdx) {
+		return fmt.Errorf("virtuallog: incomplete drain of sealed epoch %d before promotion: applied watermark %+v < sealed index %d", oldEpoch, drainedWM, targetIdx)
+	}
+
+	// Pre-fetch and validate any initial committed records from nextEpochLoglet
+	// before publishing RolePrimary so transient ReadRange failures remain
+	// cleanly retryable.
+	nextEnvs, err := h.fetchLogletEnvelopes(ctx, nextEpochLoglet)
+	if err != nil {
+		return fmt.Errorf("virtuallog: catch up epoch %d before promotion: %w", nextEpochLoglet.Epoch(), err)
 	}
 
 	h.opMu.Lock()
@@ -500,6 +612,11 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 		h.opMu.Unlock()
 		return ErrNoActiveLoglet
 	}
+	if h.vlog.ActiveLoglet() != oldLoglet {
+		curEpoch := h.vlog.Epoch()
+		h.opMu.Unlock()
+		return fmt.Errorf("%w: active loglet changed during promotion from epoch %d to %d", ErrFenced, oldEpoch, curEpoch)
+	}
 	if curEpoch := h.vlog.Epoch(); nextEpochLoglet.Epoch() <= curEpoch {
 		h.opMu.Unlock()
 		return fmt.Errorf("%w: next epoch %d <= current epoch %d", ErrStaleEpoch, nextEpochLoglet.Epoch(), curEpoch)
@@ -509,14 +626,68 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 		h.opMu.Unlock()
 		return err
 	}
+	if err := h.applyPreFetchedEnvelopesLocked(ctx, nextEnvs); err != nil {
+		h.opMu.Unlock()
+		return fmt.Errorf("virtuallog: apply epoch %d catch-up records: %w", nextEpochLoglet.Epoch(), err)
+	}
 	h.vlog = nextVlog
+	h.vlogPtr.Store(nextVlog)
 	h.role = RolePrimary
+	h.roleCode.Store(roleToCode(RolePrimary))
 	h.opMu.Unlock()
 
 	promoted = true
+	return nil
+}
 
-	if _, err := h.drainLogletUnlocked(ctx, nextEpochLoglet, 0, true); err != nil {
-		return fmt.Errorf("virtuallog: catch up epoch %d after promotion: %w", nextEpochLoglet.Epoch(), err)
+// fetchLogletEnvelopes reads and validates all committed records currently
+// present in loglet starting from index 1 without mutating local DB state.
+func (h *PartitionHost) fetchLogletEnvelopes(ctx context.Context, loglet Loglet) ([]replication.CommandEnvelope, error) {
+	logletEpoch := loglet.Epoch()
+	fromIndex := uint64(1)
+	var envs []replication.CommandEnvelope
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		recs, err := loglet.ReadRange(ctx, fromIndex, defaultReplayBatchSize)
+		if err != nil {
+			return nil, err
+		}
+		if len(recs) == 0 {
+			return envs, nil
+		}
+		progressed := false
+		for _, rec := range recs {
+			if rec.Watermark.Index < fromIndex {
+				continue
+			}
+			env, decErr := envelopeFromRecord(rec)
+			if decErr != nil {
+				return nil, decErr
+			}
+			if err := validateRecordEnvelope(env, h.partitionID, logletEpoch); err != nil {
+				return nil, err
+			}
+			envs = append(envs, env)
+			fromIndex = rec.Watermark.Index + 1
+			progressed = true
+		}
+		if !progressed {
+			return envs, nil
+		}
+	}
+}
+
+func (h *PartitionHost) applyPreFetchedEnvelopesLocked(ctx context.Context, envs []replication.CommandEnvelope) error {
+	for _, env := range envs {
+		if h.applyFn == nil {
+			return fmt.Errorf("%w: cannot replay record at index %d without ApplyFunc", ErrInvalidConfig, env.Watermark.Index)
+		}
+		if _, err := h.applyEnvelopeLocked(ctx, env, h.applyFn); err != nil {
+			return fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, err)
+		}
 	}
 	return nil
 }
@@ -671,7 +842,11 @@ func (h *PartitionHost) drainLogletUnlocked(
 				h.opMu.Unlock()
 				return curWM, decErr
 			}
-			if _, applyErr := h.applier.Apply(ctx, env, h.applyFn); applyErr != nil {
+			if valErr := validateRecordEnvelope(env, h.partitionID, logletEpoch); valErr != nil {
+				h.opMu.Unlock()
+				return curWM, valErr
+			}
+			if _, applyErr := h.applyEnvelopeLocked(ctx, env, h.applyFn); applyErr != nil {
 				h.opMu.Unlock()
 				return curWM, fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, applyErr)
 			}
@@ -711,4 +886,23 @@ func envelopeFromRecord(rec Record) (replication.CommandEnvelope, error) {
 		IdempotencyKey: rec.IdempotencyKey,
 		Payload:        rec.Payload,
 	}, nil
+}
+
+func validateLogletPartition(loglet Loglet, expectedPartitionID string) error {
+	if p, ok := loglet.(PartitionIDProvider); ok {
+		if got := p.PartitionID(); got != "" && got != expectedPartitionID {
+			return fmt.Errorf("%w: loglet partition %q != host partition %q", ErrInvalidConfig, got, expectedPartitionID)
+		}
+	}
+	return nil
+}
+
+func validateRecordEnvelope(env replication.CommandEnvelope, expectedPartitionID string, expectedEpoch uint64) error {
+	if env.Watermark.PartitionID != expectedPartitionID {
+		return fmt.Errorf("%w: record partition %q != host partition %q", ErrInvalidConfig, env.Watermark.PartitionID, expectedPartitionID)
+	}
+	if env.Watermark.Epoch != expectedEpoch {
+		return fmt.Errorf("%w: record epoch %d != loglet epoch %d", ErrInvalidConfig, env.Watermark.Epoch, expectedEpoch)
+	}
+	return nil
 }

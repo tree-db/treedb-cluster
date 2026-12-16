@@ -149,6 +149,23 @@ type Loglet interface {
 	Close() error
 }
 
+// LinearizableWatermarkReader is an optional Loglet capability required for
+// PartitionHost.Read with ReadLinearizable. Unlike Watermark, which may return
+// the frozen watermark of a sealed or superseded epoch for draining,
+// LinearizableWatermark MUST verify with the authoritative epoch fence that
+// the epoch is still active and unsealed, failing closed with ErrEpochSealed
+// or ErrFenced otherwise.
+type LinearizableWatermarkReader interface {
+	LinearizableWatermark(ctx context.Context) (replication.Watermark, error)
+}
+
+// PartitionIDProvider is an optional interface implemented by Loglets that
+// expose their configured partition ID for upfront validation during host
+// mount and epoch transitions (before sealing or mutating host state).
+type PartitionIDProvider interface {
+	PartitionID() string
+}
+
 // LogletFactory constructs the Loglet for nextEpoch during an epoch handoff.
 type LogletFactory func(ctx context.Context, nextEpoch uint64) (Loglet, error)
 

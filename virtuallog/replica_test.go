@@ -17,17 +17,68 @@ import (
 	"github.com/tree-db/treedb-cluster/virtuallog"
 )
 
+// PartitionID implements virtuallog.PartitionIDProvider on stubLoglet.
+func (s *stubLoglet) PartitionID() string {
+	return s.partID
+}
+
+// LinearizableWatermark implements virtuallog.LinearizableWatermarkReader on
+// stubLoglet, failing closed with ErrEpochSealed or ErrClosed when fenced.
+func (s *stubLoglet) LinearizableWatermark(ctx context.Context) (replication.Watermark, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return replication.Watermark{}, err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sealed {
+		return replication.Watermark{}, virtuallog.ErrEpochSealed
+	}
+	if s.closed {
+		return replication.Watermark{}, virtuallog.ErrClosed
+	}
+	return replication.Watermark{
+		PartitionID: s.partID,
+		Epoch:       s.epoch,
+		Term:        1,
+		Index:       uint64(len(s.records)),
+	}, nil
+}
+
+// plainLoglet intentionally implements only virtuallog.Loglet (not
+// LinearizableWatermarkReader) to verify ReadLinearizable fails closed.
+type plainLoglet struct {
+	inner virtuallog.Loglet
+}
+
+func (p *plainLoglet) Tier() virtuallog.Tier { return p.inner.Tier() }
+func (p *plainLoglet) Epoch() uint64         { return p.inner.Epoch() }
+func (p *plainLoglet) Append(ctx context.Context, env replication.CommandEnvelope) (replication.Watermark, error) {
+	return p.inner.Append(ctx, env)
+}
+func (p *plainLoglet) ReadRange(ctx context.Context, fromIndex uint64, limit int) ([]virtuallog.Record, error) {
+	return p.inner.ReadRange(ctx, fromIndex, limit)
+}
+func (p *plainLoglet) Seal(ctx context.Context) (uint64, error) { return p.inner.Seal(ctx) }
+func (p *plainLoglet) Watermark(ctx context.Context) (replication.Watermark, error) {
+	return p.inner.Watermark(ctx)
+}
+func (p *plainLoglet) Close() error { return p.inner.Close() }
+
 // instrumentedLoglet wraps stubLoglet to record call ordering (e.g., Seal
 // before Drain), optionally return ErrEpochSealed from Seal, or block
-// Watermark/ReadRange calls for deadlock-freedom tests.
+// Watermark/ReadRange/Seal calls for deadlock-freedom and race tests.
 type instrumentedLoglet struct {
 	*stubLoglet
 
 	hookMu             sync.Mutex
 	events             []string
 	sealErrAlreadyDone bool
+	onSeal             func(ctx context.Context) error
 	onWatermark        func(ctx context.Context) error
 	onReadRange        func(ctx context.Context) error
+	truncateReadRange  int
 }
 
 func newInstrumentedLoglet(tier virtuallog.Tier, partID string, epoch uint64) *instrumentedLoglet {
@@ -53,8 +104,14 @@ func (l *instrumentedLoglet) Events() []string {
 func (l *instrumentedLoglet) Seal(ctx context.Context) (uint64, error) {
 	l.recordEvent("seal")
 	l.hookMu.Lock()
+	fn := l.onSeal
 	returnErr := l.sealErrAlreadyDone
 	l.hookMu.Unlock()
+	if fn != nil {
+		if err := fn(ctx); err != nil {
+			return 0, err
+		}
+	}
 	if returnErr {
 		_, _ = l.stubLoglet.Seal(ctx)
 		return 0, virtuallog.ErrEpochSealed
@@ -75,17 +132,44 @@ func (l *instrumentedLoglet) Watermark(ctx context.Context) (replication.Waterma
 	return l.stubLoglet.Watermark(ctx)
 }
 
+func (l *instrumentedLoglet) LinearizableWatermark(ctx context.Context) (replication.Watermark, error) {
+	l.recordEvent("linearizable_watermark")
+	l.hookMu.Lock()
+	fn := l.onWatermark
+	l.hookMu.Unlock()
+	if fn != nil {
+		if err := fn(ctx); err != nil {
+			return replication.Watermark{}, err
+		}
+	}
+	return l.stubLoglet.LinearizableWatermark(ctx)
+}
+
 func (l *instrumentedLoglet) ReadRange(ctx context.Context, fromIndex uint64, limit int) ([]virtuallog.Record, error) {
 	l.recordEvent("readrange")
 	l.hookMu.Lock()
 	fn := l.onReadRange
+	trunc := l.truncateReadRange
 	l.hookMu.Unlock()
 	if fn != nil {
 		if err := fn(ctx); err != nil {
 			return nil, err
 		}
 	}
-	return l.stubLoglet.ReadRange(ctx, fromIndex, limit)
+	recs, err := l.stubLoglet.ReadRange(ctx, fromIndex, limit)
+	if err != nil {
+		return nil, err
+	}
+	if trunc > 0 {
+		var filtered []virtuallog.Record
+		for _, r := range recs {
+			if r.Watermark.Index <= uint64(trunc) {
+				filtered = append(filtered, r)
+			}
+		}
+		return filtered, nil
+	}
+	return recs, nil
 }
 
 // countingBackend wraps objstore.MemoryBackend and counts Get/GetWithETag/Stat
@@ -825,5 +909,771 @@ func TestPartitionHost_AllowNoSnapshotBackendValidationAndFailClosed(t *testing.
 		return nil
 	}); err != nil {
 		t.Fatalf("read after valid no-S3 reopen: %v", err)
+	}
+}
+
+func TestReplica_ReadLinearizableFencesSealedAndUnsupportedLoglet(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Remote seal of active epoch MUST fail closed on ReadLinearizable with ErrEpochSealed.
+	l1 := newStubLoglet(virtuallog.TierHotSafekeeper, "p-fence-read", 1)
+	if _, err := l1.Append(ctx, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: "p-fence-read", Epoch: 1},
+		IdempotencyKey: "k1",
+		Payload:        []byte("v1"),
+	}); err != nil {
+		t.Fatalf("Append k1: %v", err)
+	}
+
+	replica, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            "p-fence-read",
+		OwnerID:                "replica-1",
+		DBDir:                  filepath.Join(t.TempDir(), "replica-1"),
+		AllowNoSnapshotBackend: true,
+		Loglet:                 l1,
+		ApplyFunc:              kvApplyFunc,
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	if err != nil {
+		t.Fatalf("OpenReplicaHost: %v", err)
+	}
+	defer func() { _ = replica.CloseLocalOnly() }()
+
+	if _, err := l1.Seal(ctx); err != nil {
+		t.Fatalf("l1.Seal: %v", err)
+	}
+	if err := replica.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(_ *treedb.DB) error {
+		return nil
+	}); !errors.Is(err, virtuallog.ErrEpochSealed) {
+		t.Fatalf("ReadLinearizable on remotely sealed epoch: got %v, want ErrEpochSealed", err)
+	}
+
+	// ReadEventual still succeeds locally after epoch is sealed.
+	if err := replica.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(db *treedb.DB) error {
+		got, err := db.Get([]byte("k/k1"))
+		if err != nil {
+			return err
+		}
+		if string(got) != "v1" {
+			return fmt.Errorf("got %q, want v1", string(got))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("ReadEventual on sealed epoch: %v", err)
+	}
+
+	// 2. Locally sealed VirtualLog descriptor fails closed immediately with ErrEpochSealed.
+	l2 := newStubLoglet(virtuallog.TierHotSafekeeper, "p-fence-read-local", 1)
+	host2, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            "p-fence-read-local",
+		OwnerID:                "primary-local",
+		DBDir:                  filepath.Join(t.TempDir(), "primary-local"),
+		AllowNoSnapshotBackend: true,
+		Loglet:                 l2,
+		ApplyFunc:              kvApplyFunc,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost host2: %v", err)
+	}
+	defer func() { _ = host2.CloseLocalOnly() }()
+
+	if _, err := host2.VirtualLog().Seal(ctx); err != nil {
+		t.Fatalf("VirtualLog.Seal: %v", err)
+	}
+	if err := host2.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(_ *treedb.DB) error {
+		return nil
+	}); !errors.Is(err, virtuallog.ErrEpochSealed) {
+		t.Fatalf("ReadLinearizable on locally sealed descriptor: got %v, want ErrEpochSealed", err)
+	}
+
+	// 3. Loglet without LinearizableWatermarkReader fails closed with ErrFenced + ErrUnsupported.
+	plain := &plainLoglet{inner: newStubLoglet(virtuallog.TierHotSafekeeper, "p-plain", 1)}
+	hostPlain, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            "p-plain",
+		OwnerID:                "replica-plain",
+		DBDir:                  filepath.Join(t.TempDir(), "replica-plain"),
+		AllowNoSnapshotBackend: true,
+		Loglet:                 plain,
+		ApplyFunc:              kvApplyFunc,
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	if err != nil {
+		t.Fatalf("OpenReplicaHost plain: %v", err)
+	}
+	defer func() { _ = hostPlain.CloseLocalOnly() }()
+
+	err = hostPlain.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(_ *treedb.DB) error {
+		return nil
+	})
+	if !errors.Is(err, virtuallog.ErrFenced) || !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("ReadLinearizable on plain Loglet: got %v, want ErrFenced + ErrUnsupported", err)
+	}
+}
+
+func TestReplica_ConcurrentFollowEpochAndPromoteToPrimaryNeverSkipsEpoch(t *testing.T) {
+	ctx := context.Background()
+
+	// Subcase A: FollowEpoch(epoch 2) enters first and pauses in l1.Watermark
+	// while PromoteToPrimary(epoch 3) starts concurrently. transitionMu MUST
+	// serialize them so PromoteToPrimary seals and drains epoch 2 (never skipping
+	// epoch 2's committed writes!).
+	t.Run("FollowEpochFirstThenPromoteSealsAndDrainsEpoch2", func(t *testing.T) {
+		l1 := newInstrumentedLoglet(virtuallog.TierHotSafekeeper, "p-race-a", 1)
+		if _, err := l1.Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: "p-race-a", Epoch: 1},
+			IdempotencyKey: "k-e1",
+			Payload:        []byte("v-e1"),
+		}); err != nil {
+			t.Fatalf("Append e1: %v", err)
+		}
+
+		l2 := newInstrumentedLoglet(virtuallog.TierHotSafekeeper, "p-race-a", 2)
+		if _, err := l2.Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: "p-race-a", Epoch: 2},
+			IdempotencyKey: "k-e2",
+			Payload:        []byte("v-e2"),
+		}); err != nil {
+			t.Fatalf("Append e2: %v", err)
+		}
+		l3 := newStubLoglet(virtuallog.TierHotSafekeeper, "p-race-a", 3)
+
+		replica, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID:            "p-race-a",
+			OwnerID:                "replica-a",
+			DBDir:                  filepath.Join(t.TempDir(), "replica-a"),
+			AllowNoSnapshotBackend: true,
+			Loglet:                 l1,
+			ApplyFunc:              kvApplyFunc,
+		}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+		if err != nil {
+			t.Fatalf("OpenReplicaHost: %v", err)
+		}
+		defer func() { _ = replica.CloseLocalOnly() }()
+
+		followEntered := make(chan struct{})
+		followRelease := make(chan struct{})
+		l1.hookMu.Lock()
+		l1.onWatermark = func(rctx context.Context) error {
+			close(followEntered)
+			select {
+			case <-followRelease:
+				return nil
+			case <-rctx.Done():
+				return rctx.Err()
+			}
+		}
+		l1.hookMu.Unlock()
+
+		followErrCh := make(chan error, 1)
+		go func() {
+			followErrCh <- replica.FollowEpoch(ctx, l2)
+		}()
+
+		select {
+		case <-followEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("FollowEpoch did not enter l1.Watermark")
+		}
+
+		// Launch PromoteToPrimary(epoch 3) concurrently while FollowEpoch(epoch 2) is in flight.
+		promoteErrCh := make(chan error, 1)
+		go func() {
+			promoteErrCh <- replica.PromoteToPrimary(ctx, l3)
+		}()
+
+		// Give PromoteToPrimary time to contend on transitionMu, then commit one
+		// more write to l2 and release FollowEpoch.
+		time.Sleep(20 * time.Millisecond)
+		if _, err := l2.Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: "p-race-a", Epoch: 2},
+			IdempotencyKey: "k-e2-late",
+			Payload:        []byte("v-e2-late"),
+		}); err != nil {
+			t.Fatalf("Append e2 late: %v", err)
+		}
+		close(followRelease)
+
+		if err := <-followErrCh; err != nil {
+			t.Fatalf("FollowEpoch(l2): %v", err)
+		}
+		if err := <-promoteErrCh; err != nil {
+			t.Fatalf("PromoteToPrimary(l3): %v", err)
+		}
+
+		// Verify epoch 2 was sealed (NOT skipped!) and all epoch 2 writes are present.
+		if _, err := l2.Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: "p-race-a", Epoch: 2},
+			IdempotencyKey: "k-e2-after-promote",
+			Payload:        []byte("BAD"),
+		}); !errors.Is(err, virtuallog.ErrEpochSealed) {
+			t.Fatalf("expected epoch 2 loglet to be sealed by PromoteToPrimary, got %v", err)
+		}
+		if replica.Role() != virtuallog.RolePrimary || replica.VirtualLog().Epoch() != 3 {
+			t.Fatalf("unexpected post-promote state: role=%q epoch=%d", replica.Role(), replica.VirtualLog().Epoch())
+		}
+		if err := replica.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(db *treedb.DB) error {
+			for k, want := range map[string]string{
+				"k/k-e1":      "v-e1",
+				"k/k-e2":      "v-e2",
+				"k/k-e2-late": "v-e2-late",
+			} {
+				got, err := db.Get([]byte(k))
+				if err != nil {
+					return err
+				}
+				if string(got) != want {
+					return fmt.Errorf("%s = %q, want %q", k, string(got), want)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("verify epoch 1+2 data after serialized FollowEpoch+PromoteToPrimary: %v", err)
+		}
+	})
+
+	// Subcase B: PromoteToPrimary(epoch 3) enters first and pauses in l1.Seal
+	// while FollowEpoch(epoch 2) starts concurrently. FollowEpoch MUST serialize
+	// behind PromoteToPrimary and fail cleanly once host is RolePrimary at epoch 3.
+	t.Run("PromoteFirstSerializesFollowEpoch", func(t *testing.T) {
+		l1 := newInstrumentedLoglet(virtuallog.TierHotSafekeeper, "p-race-b", 1)
+		l2 := newStubLoglet(virtuallog.TierHotSafekeeper, "p-race-b", 2)
+		l3 := newStubLoglet(virtuallog.TierHotSafekeeper, "p-race-b", 3)
+
+		replica, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID:            "p-race-b",
+			OwnerID:                "replica-b",
+			DBDir:                  filepath.Join(t.TempDir(), "replica-b"),
+			AllowNoSnapshotBackend: true,
+			Loglet:                 l1,
+			ApplyFunc:              kvApplyFunc,
+		}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+		if err != nil {
+			t.Fatalf("OpenReplicaHost: %v", err)
+		}
+		defer func() { _ = replica.CloseLocalOnly() }()
+
+		sealEntered := make(chan struct{})
+		sealRelease := make(chan struct{})
+		l1.hookMu.Lock()
+		l1.onSeal = func(rctx context.Context) error {
+			close(sealEntered)
+			select {
+			case <-sealRelease:
+				return nil
+			case <-rctx.Done():
+				return rctx.Err()
+			}
+		}
+		l1.hookMu.Unlock()
+
+		promoteErrCh := make(chan error, 1)
+		go func() {
+			promoteErrCh <- replica.PromoteToPrimary(ctx, l3)
+		}()
+
+		select {
+		case <-sealEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("PromoteToPrimary did not enter l1.Seal")
+		}
+
+		followErrCh := make(chan error, 1)
+		go func() {
+			followErrCh <- replica.FollowEpoch(ctx, l2)
+		}()
+
+		time.Sleep(20 * time.Millisecond)
+		close(sealRelease)
+
+		if err := <-promoteErrCh; err != nil {
+			t.Fatalf("PromoteToPrimary(l3): %v", err)
+		}
+		if err := <-followErrCh; !errors.Is(err, virtuallog.ErrInvalidConfig) {
+			t.Fatalf("expected FollowEpoch after PromoteToPrimary to fail with ErrInvalidConfig, got %v", err)
+		}
+		if replica.Role() != virtuallog.RolePrimary || replica.VirtualLog().Epoch() != 3 {
+			t.Fatalf("unexpected state: role=%q epoch=%d", replica.Role(), replica.VirtualLog().Epoch())
+		}
+	})
+
+	// Subcase C (defense-in-depth): If h.VirtualLog() is advanced out-of-band
+	// while PromoteToPrimary is draining oldLoglet, PromoteToPrimary MUST fail
+	// closed with ErrFenced instead of publishing nextEpochLoglet.
+	t.Run("PromoteFailsClosedWithErrFencedIfActiveLogletMutated", func(t *testing.T) {
+		l1 := newInstrumentedLoglet(virtuallog.TierHotSafekeeper, "p-race-c", 1)
+		l2 := newStubLoglet(virtuallog.TierHotSafekeeper, "p-race-c", 2)
+		l3 := newStubLoglet(virtuallog.TierHotSafekeeper, "p-race-c", 3)
+
+		replica, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID:            "p-race-c",
+			OwnerID:                "replica-c",
+			DBDir:                  filepath.Join(t.TempDir(), "replica-c"),
+			AllowNoSnapshotBackend: true,
+			Loglet:                 l1,
+			ApplyFunc:              kvApplyFunc,
+		}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+		if err != nil {
+			t.Fatalf("OpenReplicaHost: %v", err)
+		}
+		defer func() { _ = replica.CloseLocalOnly() }()
+
+		var triggered atomic.Bool
+		l1.hookMu.Lock()
+		l1.onWatermark = func(rctx context.Context) error {
+			// Advance the underlying VirtualLog to l2 out-of-band right after l1.Seal!
+			if triggered.CompareAndSwap(false, true) {
+				_, herr := replica.VirtualLog().Handoff(rctx, func(_ context.Context, _ uint64) (virtuallog.Loglet, error) {
+					return l2, nil
+				}, nil)
+				return herr
+			}
+			return nil
+		}
+		l1.hookMu.Unlock()
+
+		err = replica.PromoteToPrimary(ctx, l3)
+		if !errors.Is(err, virtuallog.ErrFenced) {
+			t.Fatalf("expected ErrFenced when active loglet changed mid-promotion, got %v", err)
+		}
+		if replica.Role() != virtuallog.RoleFollower {
+			t.Fatalf("Role() = %q, want RoleFollower after fenced PromoteToPrimary", replica.Role())
+		}
+	})
+}
+
+func TestReplica_VirtualLogSafeInsideProposeApplyCallback(t *testing.T) {
+	ctx := context.Background()
+	l1 := newStubLoglet(virtuallog.TierHotSafekeeper, "p-vcb", 1)
+
+	var host *virtuallog.PartitionHost
+	var observedEpoch atomic.Uint64
+	var err error
+	host, err = virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            "p-vcb",
+		OwnerID:                "primary",
+		DBDir:                  filepath.Join(t.TempDir(), "primary"),
+		AllowNoSnapshotBackend: true,
+		Loglet:                 l1,
+		ApplyFunc: func(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
+			if host != nil {
+				observedEpoch.Store(host.VirtualLog().Epoch())
+				_ = host.Role()
+				_ = host.CurrentETag()
+			}
+			return []byte("ok"), batch.Set([]byte("k/"+env.IdempotencyKey), env.Payload)
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost: %v", err)
+	}
+	defer func() { _ = host.CloseLocalOnly() }()
+
+	done := make(chan error, 1)
+	go func() {
+		_, perr := host.Propose(ctx, "k1", []byte("v1"), nil)
+		done <- perr
+	}()
+	select {
+	case perr := <-done:
+		if perr != nil {
+			t.Fatalf("Propose: %v", perr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Propose deadlocked when ApplyFunc called host.VirtualLog()")
+	}
+	if observedEpoch.Load() != 1 {
+		t.Fatalf("observedEpoch = %d, want 1", observedEpoch.Load())
+	}
+}
+
+func TestPartitionHost_NoBackendSwitchLogletRejectsBeforeSealingUnappliedTail(t *testing.T) {
+	ctx := context.Background()
+	l1 := newStubLoglet(virtuallog.TierHotSafekeeper, "p-nobackend-tail", 1)
+
+	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            "p-nobackend-tail",
+		OwnerID:                "primary",
+		DBDir:                  filepath.Join(t.TempDir(), "primary"),
+		AllowNoSnapshotBackend: true,
+		Loglet:                 l1,
+		ApplyFunc:              kvApplyFunc,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost: %v", err)
+	}
+	defer func() { _ = host.CloseLocalOnly() }()
+
+	// Commit a record directly to l1 so local applied watermark is still 0,
+	// while l1's committed watermark is 1.
+	if _, err := l1.Append(ctx, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: "p-nobackend-tail", Epoch: 1},
+		IdempotencyKey: "k1",
+		Payload:        []byte("v1"),
+	}); err != nil {
+		t.Fatalf("Append l1: %v", err)
+	}
+
+	_, err = host.SwitchLoglet(ctx, func(_ context.Context, nextEpoch uint64) (virtuallog.Loglet, error) {
+		return newStubLoglet(virtuallog.TierHotSafekeeper, "p-nobackend-tail", nextEpoch), nil
+	})
+	if !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("SwitchLoglet with unapplied tail on no-backend host: got %v, want ErrInvalidConfig", err)
+	}
+
+	// Active loglet l1 MUST NOT have been sealed before failing!
+	if _, err := l1.Append(ctx, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: "p-nobackend-tail", Epoch: 1},
+		IdempotencyKey: "k2",
+		Payload:        []byte("v2"),
+	}); err != nil {
+		t.Fatalf("expected l1 to remain unsealed after rejected SwitchLoglet, got %v", err)
+	}
+}
+
+func TestReplica_OnTailErrorAsyncCallbacksNeverDeadlock(t *testing.T) {
+	ctx := context.Background()
+	injectedErr := errors.New("transient tail read error")
+
+	for _, tc := range []struct {
+		name      string
+		callClose bool
+	}{
+		{name: "StopTailing", callClose: false},
+		{name: "Close", callClose: true},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			l1 := newInstrumentedLoglet(virtuallog.TierHotSafekeeper, "p-tailerr-"+tc.name, 1)
+
+			var replica *virtuallog.PartitionHost
+			doneCh := make(chan struct{})
+			var once sync.Once
+			var err error
+			replica, err = virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+				PartitionID:            "p-tailerr-" + tc.name,
+				OwnerID:                "replica",
+				DBDir:                  filepath.Join(t.TempDir(), "replica"),
+				AllowNoSnapshotBackend: true,
+				Loglet:                 l1,
+				ApplyFunc:              kvApplyFunc,
+			}, virtuallog.ReplicaOptions{
+				PollInterval:     2 * time.Millisecond,
+				AutoStartTailing: false,
+				OnTailError: func(_ error) {
+					once.Do(func() {
+						if tc.callClose {
+							_ = replica.Close()
+						} else {
+							replica.StopTailing()
+						}
+						close(doneCh)
+					})
+				},
+			})
+			if err != nil {
+				t.Fatalf("OpenReplicaHost: %v", err)
+			}
+			defer func() { _ = replica.CloseLocalOnly() }()
+
+			l1.hookMu.Lock()
+			l1.onReadRange = func(_ context.Context) error { return injectedErr }
+			l1.hookMu.Unlock()
+
+			if err := replica.StartTailing(); err != nil {
+				t.Fatalf("StartTailing: %v", err)
+			}
+
+			select {
+			case <-doneCh:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("OnTailError calling %s deadlocked", tc.name)
+			}
+		})
+	}
+}
+
+func TestReplica_ReadConsistentPointInTimeAcrossMultiKeyWrites(t *testing.T) {
+	ctx := context.Background()
+	l1 := newStubLoglet(virtuallog.TierHotSafekeeper, "p-atomic-read", 1)
+
+	pairApply := func(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
+		if err := batch.Set([]byte("pair/a"), env.Payload); err != nil {
+			return nil, err
+		}
+		if err := batch.Set([]byte("pair/b"), env.Payload); err != nil {
+			return nil, err
+		}
+		return env.Payload, nil
+	}
+
+	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            "p-atomic-read",
+		OwnerID:                "primary",
+		DBDir:                  filepath.Join(t.TempDir(), "primary"),
+		AllowNoSnapshotBackend: true,
+		Loglet:                 l1,
+		ApplyFunc:              pairApply,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost: %v", err)
+	}
+	defer func() { _ = host.CloseLocalOnly() }()
+
+	stop := make(chan struct{})
+	errCh := make(chan error, 4)
+	var wg sync.WaitGroup
+
+	for r := 0; r < 3; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err := host.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(db *treedb.DB) error {
+					a, err := db.Get([]byte("pair/a"))
+					if err != nil && !errors.Is(err, treedb.ErrKeyNotFound) {
+						return err
+					}
+					b, err := db.Get([]byte("pair/b"))
+					if err != nil && !errors.Is(err, treedb.ErrKeyNotFound) {
+						return err
+					}
+					if string(a) != string(b) {
+						return fmt.Errorf("torn multi-key read: pair/a=%q != pair/b=%q", string(a), string(b))
+					}
+					return nil
+				}); err != nil {
+					select {
+					case errCh <- err:
+					default:
+					}
+					return
+				}
+			}
+		}()
+	}
+
+	for i := 1; i <= 50; i++ {
+		val := fmt.Sprintf("gen-%04d", i)
+		if _, err := host.Propose(ctx, fmt.Sprintf("pair-%d", i), []byte(val), nil); err != nil {
+			t.Fatalf("Propose %d: %v", i, err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+
+	select {
+	case rerr := <-errCh:
+		t.Fatalf("multi-key read consistency violation: %v", rerr)
+	default:
+	}
+}
+
+func TestReplica_IncompleteOldEpochDrainFailsClosed(t *testing.T) {
+	ctx := context.Background()
+
+	for _, isPromote := range []bool{false, true} {
+		name := "FollowEpoch"
+		if isPromote {
+			name = "PromoteToPrimary"
+		}
+		t.Run(name, func(t *testing.T) {
+			l1 := newInstrumentedLoglet(virtuallog.TierHotSafekeeper, "p-trunc-"+name, 1)
+			for i := 1; i <= 3; i++ {
+				if _, err := l1.Append(ctx, replication.CommandEnvelope{
+					Watermark:      replication.Watermark{PartitionID: "p-trunc-" + name, Epoch: 1},
+					IdempotencyKey: fmt.Sprintf("k%d", i),
+					Payload:        []byte(fmt.Sprintf("v%d", i)),
+				}); err != nil {
+					t.Fatalf("Append %d: %v", i, err)
+				}
+			}
+
+			// Simulate a truncated ReadRange returning only index 1 while Watermark reports index 3.
+			l1.hookMu.Lock()
+			l1.truncateReadRange = 1
+			l1.hookMu.Unlock()
+
+			replica, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+				PartitionID:            "p-trunc-" + name,
+				OwnerID:                "replica",
+				DBDir:                  filepath.Join(t.TempDir(), "replica"),
+				AllowNoSnapshotBackend: true,
+				Loglet:                 l1,
+				ApplyFunc:              kvApplyFunc,
+			}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+			if err != nil {
+				t.Fatalf("OpenReplicaHost: %v", err)
+			}
+			defer func() { _ = replica.CloseLocalOnly() }()
+
+			l2 := newStubLoglet(virtuallog.TierHotSafekeeper, "p-trunc-"+name, 2)
+			if isPromote {
+				err = replica.PromoteToPrimary(ctx, l2)
+			} else {
+				err = replica.FollowEpoch(ctx, l2)
+			}
+			if err == nil {
+				t.Fatalf("expected %s to fail closed on incomplete drain of epoch 1", name)
+			}
+			if replica.Role() != virtuallog.RoleFollower || replica.VirtualLog().Epoch() != 1 {
+				t.Fatalf("host mutated state after incomplete drain: role=%q epoch=%d", replica.Role(), replica.VirtualLog().Epoch())
+			}
+		})
+	}
+}
+
+func TestReplica_WrongPartitionSuccessorRejectedBeforeSealAndBadRecordFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	l1 := newStubLoglet(virtuallog.TierHotSafekeeper, "p-good", 1)
+
+	replica, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            "p-good",
+		OwnerID:                "replica",
+		DBDir:                  filepath.Join(t.TempDir(), "replica"),
+		AllowNoSnapshotBackend: true,
+		Loglet:                 l1,
+		ApplyFunc:              kvApplyFunc,
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	if err != nil {
+		t.Fatalf("OpenReplicaHost: %v", err)
+	}
+	defer func() { _ = replica.CloseLocalOnly() }()
+
+	wrongPartL2 := newStubLoglet(virtuallog.TierHotSafekeeper, "p-other", 2)
+
+	// PromoteToPrimary MUST reject wrong-partition successor BEFORE sealing l1.
+	if err := replica.PromoteToPrimary(ctx, wrongPartL2); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("PromoteToPrimary wrong partition: got %v, want ErrInvalidConfig", err)
+	}
+	if _, err := l1.Append(ctx, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: "p-good", Epoch: 1},
+		IdempotencyKey: "still-open",
+		Payload:        []byte("ok"),
+	}); err != nil {
+		t.Fatalf("expected l1 to remain unsealed after wrong-partition PromoteToPrimary, got %v", err)
+	}
+
+	// FollowEpoch MUST also reject wrong-partition successor with ErrInvalidConfig.
+	if err := replica.FollowEpoch(ctx, wrongPartL2); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("FollowEpoch wrong partition: got %v, want ErrInvalidConfig", err)
+	}
+
+	// Even when PartitionIDProvider is NOT implemented (plainLoglet), a record
+	// belonging to another partition MUST fail closed during catch-up!
+	if _, err := wrongPartL2.Append(ctx, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: "p-other", Epoch: 2},
+		IdempotencyKey: "foreign",
+		Payload:        []byte("BAD"),
+	}); err != nil {
+		t.Fatalf("Append wrongPartL2: %v", err)
+	}
+	if err := replica.FollowEpoch(ctx, &plainLoglet{inner: wrongPartL2}); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("FollowEpoch plainLoglet with foreign record: got %v, want ErrInvalidConfig", err)
+	}
+	if replica.VirtualLog().Epoch() != 1 || replica.Role() != virtuallog.RoleFollower {
+		t.Fatalf("unexpected state after foreign-record rejection: role=%q epoch=%d", replica.Role(), replica.VirtualLog().Epoch())
+	}
+}
+
+func TestReplica_RetryUnambiguousAfterSuccessorReadRangeFailure(t *testing.T) {
+	ctx := context.Background()
+	transientErr := errors.New("transient successor ReadRange error")
+
+	for _, isPromote := range []bool{false, true} {
+		name := "FollowEpoch"
+		if isPromote {
+			name = "PromoteToPrimary"
+		}
+		t.Run(name, func(t *testing.T) {
+			partID := "p-retry-" + name
+			l1 := newStubLoglet(virtuallog.TierHotSafekeeper, partID, 1)
+			if _, err := l1.Append(ctx, replication.CommandEnvelope{
+				Watermark:      replication.Watermark{PartitionID: partID, Epoch: 1},
+				IdempotencyKey: "k1",
+				Payload:        []byte("v1"),
+			}); err != nil {
+				t.Fatalf("Append l1: %v", err)
+			}
+
+			l2 := newInstrumentedLoglet(virtuallog.TierHotSafekeeper, partID, 2)
+			if _, err := l2.Append(ctx, replication.CommandEnvelope{
+				Watermark:      replication.Watermark{PartitionID: partID, Epoch: 2},
+				IdempotencyKey: "k2",
+				Payload:        []byte("v2"),
+			}); err != nil {
+				t.Fatalf("Append l2: %v", err)
+			}
+
+			var failOnce atomic.Bool
+			failOnce.Store(true)
+			l2.hookMu.Lock()
+			l2.onReadRange = func(_ context.Context) error {
+				if failOnce.Swap(false) {
+					return transientErr
+				}
+				return nil
+			}
+			l2.hookMu.Unlock()
+
+			replica, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+				PartitionID:            partID,
+				OwnerID:                "replica",
+				DBDir:                  filepath.Join(t.TempDir(), "replica"),
+				AllowNoSnapshotBackend: true,
+				Loglet:                 l1,
+				ApplyFunc:              kvApplyFunc,
+			}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+			if err != nil {
+				t.Fatalf("OpenReplicaHost: %v", err)
+			}
+			defer func() { _ = replica.CloseLocalOnly() }()
+
+			// Attempt 1 fails on transient successor ReadRange error while keeping
+			// role=RoleFollower and epoch=1 intact.
+			if isPromote {
+				err = replica.PromoteToPrimary(ctx, l2)
+			} else {
+				err = replica.FollowEpoch(ctx, l2)
+			}
+			if !errors.Is(err, transientErr) {
+				t.Fatalf("attempt 1 %s: got %v, want %v", name, err, transientErr)
+			}
+			if replica.Role() != virtuallog.RoleFollower || replica.VirtualLog().Epoch() != 1 {
+				t.Fatalf("attempt 1 mutated state: role=%q epoch=%d", replica.Role(), replica.VirtualLog().Epoch())
+			}
+
+			// Attempt 2 retries cleanly and succeeds!
+			if isPromote {
+				err = replica.PromoteToPrimary(ctx, l2)
+			} else {
+				err = replica.FollowEpoch(ctx, l2)
+			}
+			if err != nil {
+				t.Fatalf("attempt 2 %s retry failed: %v", name, err)
+			}
+
+			wantRole := virtuallog.RoleFollower
+			if isPromote {
+				wantRole = virtuallog.RolePrimary
+			}
+			if replica.Role() != wantRole || replica.VirtualLog().Epoch() != 2 {
+				t.Fatalf("post-retry state: role=%q epoch=%d, want role=%q epoch=2", replica.Role(), replica.VirtualLog().Epoch(), wantRole)
+			}
+			if err := replica.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(db *treedb.DB) error {
+				got, err := db.Get([]byte("k/k2"))
+				if err != nil {
+					return err
+				}
+				if string(got) != "v2" {
+					return fmt.Errorf("k/k2 = %q, want v2", string(got))
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("verify k2 after retry: %v", err)
+			}
+		})
 	}
 }
