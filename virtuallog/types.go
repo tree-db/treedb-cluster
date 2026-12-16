@@ -166,6 +166,14 @@ type PartitionIDProvider interface {
 	PartitionID() string
 }
 
+// ReadOnlyProvider is an optional interface implemented by Loglets that can
+// report whether the handle was opened read-only. PromoteToPrimary checks this
+// upfront before sealing the old epoch so promoting onto a read-only successor
+// fails closed without mutating the old epoch.
+type ReadOnlyProvider interface {
+	IsReadOnly() bool
+}
+
 // LogletFactory constructs the Loglet for nextEpoch during an epoch handoff.
 type LogletFactory func(ctx context.Context, nextEpoch uint64) (Loglet, error)
 

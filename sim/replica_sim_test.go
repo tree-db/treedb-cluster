@@ -671,8 +671,8 @@ func TestSim_S3CASStaleEpochReadLinearizableFencedAndFollowEpoch(t *testing.T) {
 		t.Fatalf("active Epoch 1 standbySuperseded ReadLinearizable failed: %v", err)
 	}
 
-	// Open a ReadOnly placeholder for Epoch 2 (does not mutate manifest) to prove
-	// a ReadOnly follower on unsealed Epoch 1 fails PromoteToPrimary with ErrFenced.
+	// 1a. Passing a ReadOnly successor Loglet to PromoteToPrimary fails upfront
+	//     with ErrInvalidConfig BEFORE attempting to seal oldLoglet.
 	roE2Pre, err := s3cas.Open(ctx, s3cas.Config{
 		PartitionID: partID,
 		Epoch:       2,
@@ -685,7 +685,18 @@ func TestSim_S3CASStaleEpochReadLinearizableFencedAndFollowEpoch(t *testing.T) {
 	}
 	defer func() { _ = roE2Pre.Close() }()
 
-	if err := standbySealed.PromoteToPrimary(ctx, roE2Pre); !errors.Is(err, virtuallog.ErrFenced) {
+	if err := standbySealed.PromoteToPrimary(ctx, roE2Pre); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("expected PromoteToPrimary with ReadOnly successor to fail with ErrInvalidConfig, got %v", err)
+	}
+	if standbySealed.Role() != virtuallog.RoleFollower || standbySealed.VirtualLog().Epoch() != 1 {
+		t.Fatalf("unexpected standbySealed state after ReadOnly successor rejection: role=%q epoch=%d", standbySealed.Role(), standbySealed.VirtualLog().Epoch())
+	}
+
+	// 1b. Passing a writable successor Loglet while oldLoglet is a ReadOnly
+	//     unsealed S3CAS handle fails closed at Seal() with ErrFenced.
+	writableE2 := newSimSafekeeper(t, ctx, partID, 2, seed+10)
+	defer func() { _ = writableE2.Close() }()
+	if err := standbySealed.PromoteToPrimary(ctx, writableE2); !errors.Is(err, virtuallog.ErrFenced) {
 		t.Fatalf("expected ReadOnly unsealed PromoteToPrimary to fail closed with ErrFenced, got %v", err)
 	}
 	if standbySealed.Role() != virtuallog.RoleFollower || standbySealed.VirtualLog().Epoch() != 1 {
@@ -778,5 +789,208 @@ func TestSim_S3CASStaleEpochReadLinearizableFencedAndFollowEpoch(t *testing.T) {
 	}
 	if err := standbySuperseded.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, model.VerifyDB); err != nil {
 		t.Fatalf("standbySuperseded ReadLinearizable after FollowEpoch failed: %v", err)
+	}
+}
+
+// TestSim_S3CASLaggingFollowerDrainsSealedEpochManifestAndFailsClosedIfMissing
+// verifies that:
+//  1. A lagging S3CAS follower opened at Epoch 1 Index 2 (which never observed
+//     Epoch 1 Index 3 before Epoch 2 rolled epoch_manifest.json) drains Index 3
+//     cleanly via the authoritative <prefix>/wal/sealed_epoch_1.json snapshot
+//     during FollowEpoch and applies Epoch 2 writes with zero lost writes.
+//  2. If sealed_epoch_1.json is missing after epoch_manifest.json rolled to
+//     Epoch 2 on a lagging unsealed handle, FollowEpoch fails closed with
+//     ErrFenced rather than silently falling back to a stale local manifest.
+func TestSim_S3CASLaggingFollowerDrainsSealedEpochManifestAndFailsClosedIfMissing(t *testing.T) {
+	const (
+		seed   int64 = 2026121504
+		partID       = "sim-s3cas-lag-p1"
+		prefix       = "cluster/sim-s3cas-lag-p1"
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	backend := sim.NewFaultyBackend(seed)
+	model := sim.NewKVModel()
+
+	s3PrimaryE1, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID: partID,
+		Epoch:       1,
+		OwnerID:     "primary-e1",
+		Prefix:      prefix,
+		Backend:     backend,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open primary epoch 1: %v", err)
+	}
+	defer func() { _ = s3PrimaryE1.Close() }()
+
+	primary, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:      partID,
+		OwnerID:          "primary-e1",
+		DBDir:            filepath.Join(t.TempDir(), "primary"),
+		Backend:          backend,
+		Prefix:           prefix,
+		Loglet:           s3PrimaryE1,
+		ApplyFuncFactory: sim.NewKVApplyFunc,
+		ApplierOpts:      replication.Options{Sync: true},
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost primary: %v", err)
+	}
+	defer func() { _ = primary.CloseLocalOnly() }()
+
+	for i := 1; i <= 2; i++ {
+		op := sim.KVOp{Op: "put", Key: fmt.Sprintf("k%d", i), Value: fmt.Sprintf("v%d", i)}
+		if _, err := primary.Propose(ctx, fmt.Sprintf("e1-%d", i), sim.EncodeKVOp(op), nil); err != nil {
+			t.Fatalf("Propose e1-%d: %v", i, err)
+		}
+		model.Apply(op)
+	}
+	if _, _, err := primary.CheckpointCut(ctx); err != nil {
+		t.Fatalf("CheckpointCut: %v", err)
+	}
+
+	// Open two lagging ReadOnly followers at Epoch 1 Index 2 (neither will sync
+	// Index 3 before Epoch 2 overwrites epoch_manifest.json).
+	roLag, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID: partID,
+		Epoch:       1,
+		Prefix:      prefix,
+		Backend:     backend,
+		ReadOnly:    true,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open roLag: %v", err)
+	}
+	defer func() { _ = roLag.Close() }()
+
+	roMissing, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID: partID,
+		Epoch:       1,
+		Prefix:      prefix,
+		Backend:     backend,
+		ReadOnly:    true,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open roMissing: %v", err)
+	}
+	defer func() { _ = roMissing.Close() }()
+
+	standbyLag, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:      partID,
+		OwnerID:          "standby-lag",
+		DBDir:            filepath.Join(t.TempDir(), "standby-lag"),
+		Backend:          backend,
+		Prefix:           prefix,
+		Loglet:           roLag,
+		ApplyFuncFactory: sim.NewKVApplyFunc,
+		ApplierOpts:      replication.Options{Sync: true},
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	if err != nil {
+		t.Fatalf("OpenReplicaHost standbyLag: %v", err)
+	}
+	defer func() { _ = standbyLag.CloseLocalOnly() }()
+
+	standbyMissing, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:      partID,
+		OwnerID:          "standby-missing",
+		DBDir:            filepath.Join(t.TempDir(), "standby-missing"),
+		Backend:          backend,
+		Prefix:           prefix,
+		Loglet:           roMissing,
+		ApplyFuncFactory: sim.NewKVApplyFunc,
+		ApplierOpts:      replication.Options{Sync: true},
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	if err != nil {
+		t.Fatalf("OpenReplicaHost standbyMissing: %v", err)
+	}
+	defer func() { _ = standbyMissing.CloseLocalOnly() }()
+
+	// Primary commits Epoch 1 Index 3 (never observed by standbyLag/standbyMissing),
+	// seals Epoch 1 (persisting sealed_epoch_1.json), and promotes to Epoch 2.
+	op3 := sim.KVOp{Op: "put", Key: "k3", Value: "v3-lagging-tail"}
+	if _, err := primary.Propose(ctx, "e1-3", sim.EncodeKVOp(op3), nil); err != nil {
+		t.Fatalf("Propose e1-3: %v", err)
+	}
+	model.Apply(op3)
+
+	standbyPromote, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:      partID,
+		OwnerID:          "standby-promote",
+		DBDir:            filepath.Join(t.TempDir(), "standby-promote"),
+		Backend:          backend,
+		Prefix:           prefix,
+		Loglet:           s3PrimaryE1,
+		ApplyFuncFactory: sim.NewKVApplyFunc,
+		ApplierOpts:      replication.Options{Sync: true},
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	if err != nil {
+		t.Fatalf("OpenReplicaHost standbyPromote: %v", err)
+	}
+	defer func() { _ = standbyPromote.CloseLocalOnly() }()
+
+	if err := primary.CloseLocalOnly(); err != nil {
+		t.Fatalf("primary.CloseLocalOnly: %v", err)
+	}
+
+	if _, err := s3PrimaryE1.Seal(ctx); err != nil {
+		t.Fatalf("s3PrimaryE1.Seal: %v", err)
+	}
+
+	s3Epoch2, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID: partID,
+		Epoch:       2,
+		OwnerID:     "standby-promote",
+		Prefix:      prefix,
+		Backend:     backend,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open epoch 2: %v", err)
+	}
+	defer func() { _ = s3Epoch2.Close() }()
+
+	if err := standbyPromote.PromoteToPrimary(ctx, s3Epoch2); err != nil {
+		t.Fatalf("standbyPromote.PromoteToPrimary(s3Epoch2): %v", err)
+	}
+
+	op4 := sim.KVOp{Op: "put", Key: "k4", Value: "v4-epoch2"}
+	if _, err := standbyPromote.Propose(ctx, "e2-1", sim.EncodeKVOp(op4), nil); err != nil {
+		t.Fatalf("standbyPromote Propose e2-1: %v", err)
+	}
+	model.Apply(op4)
+
+	roE2, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID: partID,
+		Epoch:       2,
+		Prefix:      prefix,
+		Backend:     backend,
+		ReadOnly:    true,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open roE2: %v", err)
+	}
+	defer func() { _ = roE2.Close() }()
+
+	// Case 1: Lagging follower drains Epoch 1 Index 3 cleanly via sealed_epoch_1.json
+	// even though epoch_manifest.json already rolled to Epoch 2, and applies Epoch 2 writes!
+	if err := standbyLag.FollowEpoch(ctx, roE2); err != nil {
+		t.Fatalf("standbyLag.FollowEpoch(roE2): %v", err)
+	}
+	if err := standbyLag.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, model.VerifyDB); err != nil {
+		t.Fatalf("standbyLag VerifyDB after FollowEpoch failed (lost lagging tail?): %v", err)
+	}
+
+	// Case 2: If sealed_epoch_1.json is absent after epoch_manifest.json rolled to
+	// Epoch 2 on an unsealed cached handle, FollowEpoch MUST fail closed with ErrFenced!
+	sealedKey := s3cas.SealedEpochManifestKey(prefix, 1)
+	if err := backend.Delete(ctx, sealedKey); err != nil {
+		t.Fatalf("Delete(%q): %v", sealedKey, err)
+	}
+	if err := standbyMissing.FollowEpoch(ctx, roE2); !errors.Is(err, virtuallog.ErrFenced) {
+		t.Fatalf("expected FollowEpoch with missing %q to fail closed with ErrFenced, got %v", sealedKey, err)
+	}
+	if standbyMissing.VirtualLog().Epoch() != 1 || standbyMissing.Role() != virtuallog.RoleFollower {
+		t.Fatalf("unexpected standbyMissing state after fenced FollowEpoch: role=%q epoch=%d", standbyMissing.Role(), standbyMissing.VirtualLog().Epoch())
 	}
 }

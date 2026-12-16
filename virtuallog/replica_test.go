@@ -2047,3 +2047,90 @@ func TestReplica_FollowEpochRejectsUnsealedOldEpoch(t *testing.T) {
 		}
 	})
 }
+
+type readOnlyStubLoglet struct {
+	*stubLoglet
+}
+
+func (r *readOnlyStubLoglet) IsReadOnly() bool { return true }
+
+type condWithoutGetWithETagBackend struct {
+	inner *objstore.MemoryBackend
+}
+
+func (b *condWithoutGetWithETagBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *condWithoutGetWithETagBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *condWithoutGetWithETagBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *condWithoutGetWithETagBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+func (b *condWithoutGetWithETagBackend) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return b.inner.PutIfAbsent(ctx, key, data, contentType)
+}
+func (b *condWithoutGetWithETagBackend) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	return b.inner.PutIfMatch(ctx, key, data, contentType, expectedETag)
+}
+
+func TestReplica_PromoteToPrimaryRejectsReadOnlySuccessorBeforeSealAndNonAtomicConditionalBackend(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. ReadOnlyProvider successor rejected upfront with ErrInvalidConfig WITHOUT sealing oldLoglet.
+	l1 := newStubLoglet(virtuallog.TierHotSafekeeper, "p-ro-succ", 1)
+	replica, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            "p-ro-succ",
+		OwnerID:                "replica",
+		DBDir:                  filepath.Join(t.TempDir(), "replica"),
+		AllowNoSnapshotBackend: true,
+		Loglet:                 l1,
+		ApplyFunc:              kvApplyFunc,
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	if err != nil {
+		t.Fatalf("OpenReplicaHost: %v", err)
+	}
+	defer func() { _ = replica.CloseLocalOnly() }()
+
+	roL2 := &readOnlyStubLoglet{stubLoglet: newStubLoglet(virtuallog.TierHotSafekeeper, "p-ro-succ", 2)}
+	if err := replica.PromoteToPrimary(ctx, roL2); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("PromoteToPrimary with ReadOnlyProvider successor: got %v, want ErrInvalidConfig", err)
+	}
+	if _, err := l1.Append(ctx, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: "p-ro-succ", Epoch: 1},
+		IdempotencyKey: "still-unsealed",
+		Payload:        []byte("ok"),
+	}); err != nil {
+		t.Fatalf("expected l1 to remain unsealed after ReadOnlyProvider rejection, got %v", err)
+	}
+
+	// 2. Conditional backend without GetWithETagBackend fails closed in PromoteToPrimary
+	//    rather than using a racy Get+Stat fallback.
+	noGWE := &condWithoutGetWithETagBackend{inner: objstore.NewMemoryBackend()}
+	l1Cond := newStubLoglet(virtuallog.TierHotSafekeeper, "p-no-gwe", 1)
+	replicaCond, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: "p-no-gwe",
+		OwnerID:     "replica-cond",
+		DBDir:       filepath.Join(t.TempDir(), "replica-cond"),
+		Backend:     noGWE,
+		Prefix:      "cluster/p-no-gwe",
+		Loglet:      l1Cond,
+		ApplyFunc:   kvApplyFunc,
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	if err != nil {
+		t.Fatalf("OpenReplicaHost cond without GetWithETag: %v", err)
+	}
+	defer func() { _ = replicaCond.CloseLocalOnly() }()
+
+	l2Cond := newStubLoglet(virtuallog.TierHotSafekeeper, "p-no-gwe", 2)
+	err = replicaCond.PromoteToPrimary(ctx, l2Cond)
+	if !errors.Is(err, virtuallog.ErrInvalidConfig) || !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("PromoteToPrimary on conditional backend without GetWithETag: got %v, want ErrInvalidConfig + ErrUnsupported", err)
+	}
+	if replicaCond.Role() != virtuallog.RoleFollower {
+		t.Fatalf("replicaCond Role() = %q, want RoleFollower", replicaCond.Role())
+	}
+}

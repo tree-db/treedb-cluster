@@ -106,8 +106,14 @@ type PartitionHost struct {
 	tailDone      chan struct{}
 	tailRunning   bool
 	onTailError   func(error)
-	tailErrQueue  []error
+	tailErrGen    uint64
+	tailErrQueue  []queuedTailError
 	tailErrActive bool
+}
+
+type queuedTailError struct {
+	gen uint64
+	err error
 }
 
 func roleToCode(r Role) int32 {
@@ -759,6 +765,9 @@ func (h *PartitionHost) closeHost(localOnly bool) error {
 	tailDone := h.tailDone
 	h.tailCancel = nil
 	h.tailRunning = false
+	h.tailErrGen++
+	clear(h.tailErrQueue)
+	h.tailErrQueue = h.tailErrQueue[:0]
 	h.tailMu.Unlock()
 
 	defer func() {

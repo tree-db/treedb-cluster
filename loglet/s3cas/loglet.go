@@ -119,20 +119,28 @@ type Loglet struct {
 	flushMu  sync.Mutex
 	nonceSeq atomic.Uint64
 
-	stateMu       sync.RWMutex
-	manifest      EpochManifest
-	manifestETag  string
-	compactedUpTo uint64
-	sealed        bool
-	fenced        bool
-	closed        bool
+	stateMu         sync.RWMutex
+	manifest        EpochManifest
+	manifestETag    string
+	compactedUpTo   uint64
+	sealed          bool
+	sealedPersisted bool
+	fenced          bool
+	closed          bool
 }
 
 var (
 	_ virtuallog.Loglet                      = (*Loglet)(nil)
 	_ virtuallog.LinearizableWatermarkReader = (*Loglet)(nil)
 	_ virtuallog.PartitionIDProvider         = (*Loglet)(nil)
+	_ virtuallog.ReadOnlyProvider            = (*Loglet)(nil)
 )
+
+// SealedEpochManifestKey returns the canonical GC-safe object key for the
+// immutable sealed manifest snapshot of epoch: <prefix>/wal/sealed_epoch_<epoch>.json.
+func SealedEpochManifestKey(prefix string, epoch uint64) string {
+	return joinPrefix(prefix, fmt.Sprintf("%s/sealed_epoch_%d.json", walSubdirName, epoch))
+}
 
 // Open constructs and initializes an S3 CAS Loglet for (cfg.PartitionID, cfg.Epoch).
 //
@@ -302,8 +310,17 @@ func (l *Loglet) claimOrLoadManifest(ctx context.Context) error {
 		l.manifestETag = etag
 		return nil
 	default:
-		// existing.Epoch < l.epoch: claim the new epoch via CAS PutIfMatch so
-		// any stale owner holding the previous ETag is immediately fenced.
+		// existing.Epoch < l.epoch: if the prior epoch was sealed, ensure its
+		// immutable sealed manifest snapshot is persisted under
+		// <prefix>/wal/sealed_epoch_<epoch>.json before rolling epoch_manifest.json
+		// to l.epoch so lagging followers can still drain the retired epoch.
+		if existing.Sealed {
+			if err := l.putObjectWithRetry(ctx, SealedEpochManifestKey(l.prefix, existing.Epoch), raw, "application/json"); err != nil {
+				return fmt.Errorf("s3cas: persist sealed epoch %d manifest before advancing to epoch %d: %w", existing.Epoch, l.epoch, err)
+			}
+		}
+		// Claim the new epoch via CAS PutIfMatch so any stale owner holding the
+		// previous ETag is immediately fenced.
 		next := EpochManifest{
 			Version:     1,
 			PartitionID: l.partitionID,
@@ -339,6 +356,11 @@ func (l *Loglet) Epoch() uint64 {
 // PartitionID returns the partition identifier owned by this Loglet.
 func (l *Loglet) PartitionID() string {
 	return l.partitionID
+}
+
+// IsReadOnly reports whether this Loglet handle was opened in ReadOnly mode.
+func (l *Loglet) IsReadOnly() bool {
+	return l.readOnly
 }
 
 // ManifestETag returns the currently tracked CAS ETag of epoch_manifest.json.
@@ -738,8 +760,10 @@ func (l *Loglet) commitBatch(ctx context.Context, batch []*pendingAppend) {
 	}
 }
 
-// Seal marks epoch_manifest.json as sealed via CAS PutIfMatch and rejects all
-// subsequent appends to this epoch.
+// Seal marks epoch_manifest.json as sealed via CAS PutIfMatch, persists the
+// immutable per-epoch sealed manifest at <prefix>/wal/sealed_epoch_<epoch>.json
+// so lagging followers can still drain the retired epoch after epoch_manifest.json
+// rolls forward, and rejects all subsequent appends to this epoch.
 func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -752,7 +776,9 @@ func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
 	defer l.flushMu.Unlock()
 
 	l.stateMu.RLock()
-	if l.sealed {
+	alreadySealed := l.sealed
+	alreadyPersisted := l.sealedPersisted
+	if alreadySealed && alreadyPersisted {
 		idx := l.manifest.LastIndex
 		l.stateMu.RUnlock()
 		return idx, nil
@@ -782,30 +808,110 @@ func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
 		return 0, err
 	}
 
-	newETag, err := l.putIfMatchManifestWithRetry(ctx, enc, curETag)
-	if err != nil {
-		if errors.Is(err, virtuallog.ErrEpochSealed) {
-			l.stateMu.Lock()
-			l.sealed = true
-			l.stateMu.Unlock()
-		} else if errors.Is(err, virtuallog.ErrFenced) || errors.Is(err, objstore.ErrPreconditionFailed) {
-			l.stateMu.Lock()
-			l.fenced = true
-			l.stateMu.Unlock()
+	if !alreadySealed {
+		newETag, err := l.putIfMatchManifestWithRetry(ctx, enc, curETag)
+		if err != nil {
+			if errors.Is(err, virtuallog.ErrEpochSealed) {
+				l.stateMu.Lock()
+				l.sealed = true
+				l.stateMu.Unlock()
+			} else if errors.Is(err, virtuallog.ErrFenced) || errors.Is(err, objstore.ErrPreconditionFailed) {
+				l.stateMu.Lock()
+				l.fenced = true
+				l.stateMu.Unlock()
+			}
+			return 0, err
 		}
-		return 0, err
+		l.stateMu.Lock()
+		l.manifest = nextManifest
+		l.manifestETag = newETag
+		l.sealed = true
+		l.stateMu.Unlock()
+	}
+
+	// Persist immutable sealed_epoch_<epoch>.json under <prefix>/wal/... so
+	// followers draining this epoch after epoch_manifest.json rolls to epoch+1
+	// always read the complete authoritative sealed manifest.
+	if err := l.putObjectWithRetry(ctx, SealedEpochManifestKey(l.prefix, l.epoch), enc, "application/json"); err != nil {
+		return 0, fmt.Errorf("s3cas: persist sealed epoch %d manifest: %w", l.epoch, err)
 	}
 
 	l.stateMu.Lock()
-	l.manifest = nextManifest
-	l.manifestETag = newETag
-	l.sealed = true
+	l.sealedPersisted = true
 	l.stateMu.Unlock()
 	return nextManifest.LastIndex, nil
 }
 
-// ReadRange performs cold-safe reads directly from epoch_manifest.json and the
-// ordered immutable WAL segments stored under <prefix>/wal/e<epoch>/...
+// resolveEpochManifest returns the authoritative EpochManifest for l.epoch.
+// If remote epoch_manifest.json matches l.epoch and is sealed, it caches that
+// sealed manifest locally. If remote epoch_manifest.json has already rolled to
+// a different epoch, it serves the cached sealed manifest if present, otherwise
+// loads <prefix>/wal/sealed_epoch_<epoch>.json and fails closed with ErrFenced
+// if the sealed manifest is absent or invalid.
+func (l *Loglet) resolveEpochManifest(ctx context.Context) (EpochManifest, bool, error) {
+	rawManifest, _, err := l.getManifestWithRetry(ctx)
+	if errors.Is(err, objstore.ErrNotFound) {
+		return EpochManifest{}, false, nil
+	}
+	if err != nil {
+		return EpochManifest{}, false, err
+	}
+
+	var cur EpochManifest
+	if err := json.Unmarshal(rawManifest, &cur); err != nil {
+		return EpochManifest{}, false, fmt.Errorf("s3cas: decode epoch manifest: %w", err)
+	}
+	if cur.Epoch == l.epoch {
+		if cur.Sealed {
+			l.stateMu.Lock()
+			l.manifest = cloneManifest(cur)
+			l.sealed = true
+			l.stateMu.Unlock()
+		}
+		return cur, true, nil
+	}
+
+	// Remote epoch_manifest.json has already moved to another epoch.
+	l.stateMu.RLock()
+	cached := cloneManifest(l.manifest)
+	l.stateMu.RUnlock()
+	if cached.Epoch == l.epoch && cached.Sealed {
+		return cached, true, nil
+	}
+
+	sealedKey := SealedEpochManifestKey(l.prefix, l.epoch)
+	rawSealed, err := l.getObjectWithRetry(ctx, sealedKey)
+	if errors.Is(err, objstore.ErrNotFound) {
+		l.stateMu.Lock()
+		l.fenced = true
+		l.stateMu.Unlock()
+		return EpochManifest{}, false, fmt.Errorf("%w: remote manifest rolled to epoch %d and sealed manifest %q is missing", virtuallog.ErrFenced, cur.Epoch, sealedKey)
+	}
+	if err != nil {
+		return EpochManifest{}, false, fmt.Errorf("s3cas: read sealed manifest %q: %w", sealedKey, err)
+	}
+
+	var sealed EpochManifest
+	if err := json.Unmarshal(rawSealed, &sealed); err != nil {
+		return EpochManifest{}, false, fmt.Errorf("s3cas: decode sealed manifest %q: %w", sealedKey, err)
+	}
+	if sealed.Epoch != l.epoch || !sealed.Sealed || (sealed.PartitionID != "" && sealed.PartitionID != l.partitionID) {
+		l.stateMu.Lock()
+		l.fenced = true
+		l.stateMu.Unlock()
+		return EpochManifest{}, false, fmt.Errorf("%w: invalid sealed manifest %q (partition=%q epoch=%d sealed=%v)", virtuallog.ErrFenced, sealedKey, sealed.PartitionID, sealed.Epoch, sealed.Sealed)
+	}
+
+	l.stateMu.Lock()
+	l.manifest = cloneManifest(sealed)
+	l.sealed = true
+	l.stateMu.Unlock()
+	return sealed, true, nil
+}
+
+// ReadRange performs cold-safe reads directly from epoch_manifest.json (or the
+// immutable sealed_epoch_<epoch>.json once superseded) and the ordered WAL
+// segments stored under <prefix>/wal/e<epoch>/...
 func (l *Loglet) ReadRange(ctx context.Context, fromIndex uint64, limit int) ([]virtuallog.Record, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -821,24 +927,12 @@ func (l *Loglet) ReadRange(ctx context.Context, fromIndex uint64, limit int) ([]
 		return nil, virtuallog.ErrClosed
 	}
 
-	rawManifest, _, err := l.getManifestWithRetry(ctx)
-	if errors.Is(err, objstore.ErrNotFound) {
-		return nil, nil
-	}
+	manifest, found, err := l.resolveEpochManifest(ctx)
 	if err != nil {
 		return nil, err
 	}
-
-	var manifest EpochManifest
-	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
-		return nil, fmt.Errorf("s3cas: decode epoch manifest: %w", err)
-	}
-	if manifest.Epoch != l.epoch {
-		// Manifest has moved to a newer epoch; return any local records known for
-		// our epoch or empty if none.
-		l.stateMu.RLock()
-		manifest = cloneManifest(l.manifest)
-		l.stateMu.RUnlock()
+	if !found {
+		return nil, nil
 	}
 
 	segs := make([]SegmentDescriptor, 0, len(manifest.Segments))
@@ -882,6 +976,9 @@ func (l *Loglet) ReadRange(ctx context.Context, fromIndex uint64, limit int) ([]
 }
 
 // Watermark returns the latest committed watermark for this s3cas epoch.
+// Once epoch_manifest.json rolls to a newer epoch, Watermark reads the
+// authoritative sealed_epoch_<epoch>.json snapshot and fails closed with
+// virtuallog.ErrFenced if it is absent and not already cached as sealed.
 func (l *Loglet) Watermark(ctx context.Context) (replication.Watermark, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -898,14 +995,12 @@ func (l *Loglet) Watermark(ctx context.Context) (replication.Watermark, error) {
 		return replication.Watermark{}, virtuallog.ErrClosed
 	}
 
-	rawManifest, _, err := l.getManifestWithRetry(ctx)
-	if err == nil {
-		var m EpochManifest
-		if json.Unmarshal(rawManifest, &m) == nil && m.Epoch == l.epoch {
-			localIdx = m.LastIndex
-		}
-	} else if !errors.Is(err, objstore.ErrNotFound) {
+	manifest, found, err := l.resolveEpochManifest(ctx)
+	if err != nil {
 		return replication.Watermark{}, err
+	}
+	if found {
+		localIdx = manifest.LastIndex
 	}
 
 	return replication.Watermark{
@@ -969,6 +1064,7 @@ func (l *Loglet) LinearizableWatermark(ctx context.Context) (replication.Waterma
 	}
 	if cur.Sealed {
 		l.stateMu.Lock()
+		l.manifest = cloneManifest(cur)
 		l.sealed = true
 		l.stateMu.Unlock()
 		return replication.Watermark{}, fmt.Errorf("%w: epoch %d is sealed at index %d", virtuallog.ErrEpochSealed, cur.Epoch, cur.SealedIndex)
@@ -1028,6 +1124,26 @@ func (l *Loglet) getObjectWithRetry(ctx context.Context, key string) ([]byte, er
 		}
 	}
 	return nil, lastErr
+}
+
+func (l *Loglet) putObjectWithRetry(ctx context.Context, key string, data []byte, contentType string) error {
+	var lastErr error
+	for attempt := 0; attempt <= l.maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := l.backend.Put(ctx, key, data, contentType)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if attempt < l.maxRetries {
+			if err := sleepCtx(ctx, l.retryBackoff); err != nil {
+				return err
+			}
+		}
+	}
+	return lastErr
 }
 
 func (l *Loglet) putIfAbsentWithRetry(ctx context.Context, key string, data []byte, contentType string) (string, error) {

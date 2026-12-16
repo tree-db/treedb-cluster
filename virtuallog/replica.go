@@ -107,9 +107,10 @@ func (h *PartitionHost) StartTailing() error {
 		h.tailCancel = cancel
 		h.tailDone = done
 		h.tailRunning = true
+		gen := h.tailErrGen
 		h.tailMu.Unlock()
 
-		go h.runTailLoop(tailCtx, interval, done)
+		go h.runTailLoop(tailCtx, interval, gen, done)
 		return nil
 	}
 }
@@ -127,6 +128,9 @@ func (h *PartitionHost) stopTailing() (wasRunning bool) {
 	done := h.tailDone
 	h.tailRunning = false
 	h.tailCancel = nil
+	h.tailErrGen++
+	clear(h.tailErrQueue)
+	h.tailErrQueue = h.tailErrQueue[:0]
 	h.tailMu.Unlock()
 
 	if cancel != nil {
@@ -138,7 +142,7 @@ func (h *PartitionHost) stopTailing() (wasRunning bool) {
 	return wasRunning
 }
 
-func (h *PartitionHost) runTailLoop(ctx context.Context, interval time.Duration, done chan struct{}) {
+func (h *PartitionHost) runTailLoop(ctx context.Context, interval time.Duration, gen uint64, done chan struct{}) {
 	defer close(done)
 
 	ticker := time.NewTicker(interval)
@@ -159,7 +163,7 @@ func (h *PartitionHost) runTailLoop(ctx context.Context, interval time.Duration,
 			cb := h.onTailError
 			h.tailMu.Unlock()
 			if cb != nil {
-				h.dispatchTailError(cb, err)
+				h.dispatchTailError(gen, cb, err)
 			}
 		}
 	}
@@ -167,15 +171,20 @@ func (h *PartitionHost) runTailLoop(ctx context.Context, interval time.Duration,
 
 // dispatchTailError delivers background tailing errors asynchronously on a
 // bounded, single-worker helper goroutine that is NOT joined by stopTailing or
-// Close. This prevents deadlocks if OnTailError calls StopTailing, Close,
-// FollowEpoch, or PromoteToPrimary while bounding goroutines and memory.
-func (h *PartitionHost) dispatchTailError(cb func(error), err error) {
+// Close. Queued errors are tagged with tailErrGen and discarded whenever
+// stopTailing or Close retires the tailer so stale errors from a previous epoch
+// are never delivered after transition or shutdown.
+func (h *PartitionHost) dispatchTailError(gen uint64, cb func(error), err error) {
 	if cb == nil || err == nil {
 		return
 	}
 	h.tailMu.Lock()
+	if gen != h.tailErrGen {
+		h.tailMu.Unlock()
+		return
+	}
 	if len(h.tailErrQueue) < maxQueuedTailErrors {
-		h.tailErrQueue = append(h.tailErrQueue, err)
+		h.tailErrQueue = append(h.tailErrQueue, queuedTailError{gen: gen, err: err})
 	}
 	if h.tailErrActive {
 		h.tailMu.Unlock()
@@ -192,13 +201,17 @@ func (h *PartitionHost) dispatchTailError(cb func(error), err error) {
 				h.tailMu.Unlock()
 				return
 			}
-			nextErr := h.tailErrQueue[0]
+			next := h.tailErrQueue[0]
 			copy(h.tailErrQueue, h.tailErrQueue[1:])
-			h.tailErrQueue[len(h.tailErrQueue)-1] = nil
+			h.tailErrQueue[len(h.tailErrQueue)-1] = queuedTailError{}
 			h.tailErrQueue = h.tailErrQueue[:len(h.tailErrQueue)-1]
+			stale := next.gen != h.tailErrGen
 			h.tailMu.Unlock()
 
-			cb(nextErr)
+			if stale {
+				continue
+			}
+			cb(next.err)
 		}
 	}()
 }
@@ -410,6 +423,9 @@ func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet)
 	if err := validateLogletPartition(nextEpochLoglet, h.partitionID); err != nil {
 		return err
 	}
+	if ro, ok := nextEpochLoglet.(ReadOnlyProvider); ok && ro.IsReadOnly() {
+		return fmt.Errorf("%w: nextEpochLoglet is read-only", ErrInvalidConfig)
+	}
 
 	h.transitionMu.Lock()
 	defer h.transitionMu.Unlock()
@@ -590,6 +606,9 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 	if err := validateLogletPartition(nextEpochLoglet, h.partitionID); err != nil {
 		return err
 	}
+	if ro, ok := nextEpochLoglet.(ReadOnlyProvider); ok && ro.IsReadOnly() {
+		return fmt.Errorf("%w: nextEpochLoglet is read-only", ErrInvalidConfig)
+	}
 
 	h.transitionMu.Lock()
 	defer h.transitionMu.Unlock()
@@ -748,32 +767,28 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 	return nil
 }
 
-// refreshManifestETag reads the current published <prefix>/manifest.json and
-// its ETag (a single tiny pointer read — zero snapshot archive/object download)
-// after oldLoglet has been sealed and drained to finalWM. It fails closed with
-// ErrFenced if a newer epoch or higher index already published a manifest ahead
-// of our sealed state.
+// refreshManifestETag atomically reads the current published
+// <prefix>/manifest.json and its ETag via objstore.GetWithETagBackend (a single
+// tiny pointer read — zero snapshot archive/object download) after oldLoglet
+// has been sealed and drained to finalWM. It fails closed if a conditional
+// backend does not implement GetWithETagBackend (never falling back to a racy
+// Get+Stat pair) or if a newer epoch or higher index already published a
+// manifest ahead of our sealed state.
 func (h *PartitionHost) refreshManifestETag(ctx context.Context, oldEpoch uint64, finalWM replication.Watermark) (string, error) {
 	if h.backend == nil {
 		return "", nil
 	}
+	gwe, ok := h.backend.(objstore.GetWithETagBackend)
+	if !ok {
+		if objstore.SupportsConditional(h.backend) {
+			return "", fmt.Errorf("%w: %w: conditional backend does not implement GetWithETagBackend for atomic manifest ETag refresh", ErrInvalidConfig, errors.ErrUnsupported)
+		}
+		// Non-conditional backend: skip ETag refresh and preserve existing expectedETag.
+		return h.CurrentETag(), nil
+	}
 	manifestKey := joinObjstoreKey(h.prefix, objstore.DefaultManifestFileName)
 
-	var (
-		raw  []byte
-		etag string
-		err  error
-	)
-	if gwe, ok := h.backend.(objstore.GetWithETagBackend); ok {
-		raw, etag, err = gwe.GetWithETag(ctx, manifestKey)
-	} else {
-		raw, err = h.backend.Get(ctx, manifestKey)
-		if err == nil {
-			if meta, statErr := h.backend.Stat(ctx, manifestKey); statErr == nil {
-				etag = meta.ETag
-			}
-		}
-	}
+	raw, etag, err := gwe.GetWithETag(ctx, manifestKey)
 	if errors.Is(err, objstore.ErrNotFound) {
 		return "", nil
 	}
