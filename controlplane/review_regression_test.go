@@ -2009,3 +2009,646 @@ func TestController_ValidatePlannedActionRechecksTieringThresholds(t *testing.T)
 		t.Fatalf("partition must remain Active TierHot, got %+v", after)
 	}
 }
+
+// =============================================================================
+// Final Review Fix #1 (Codex P1): Persist MigrationIrreversible independently
+// of caller context cancellation.
+// =============================================================================
+
+type cancelThenIrreversibleExecutor struct {
+	controlplane.NoopExecutor
+	cancel func()
+}
+
+func (e *cancelThenIrreversibleExecutor) DemoteToCold(_ context.Context, _ *controlplane.PartitionDescriptor, _ uint64) error {
+	if e.cancel != nil {
+		e.cancel()
+	}
+	return controlplane.WrapIrreversible(context.Canceled)
+}
+
+func TestController_PersistsMigrationIrreversibleWhenRequestCtxCanceled(t *testing.T) {
+	setupCtx := context.Background()
+	store := controlplane.NewMemoryStore()
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	exec := &cancelThenIrreversibleExecutor{cancel: cancelReq}
+
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store:    store,
+		Executor: exec,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	register3AZNodes(t, setupCtx, ctrl)
+	if _, err := ctrl.CreatePartition(setupCtx, "p-cancel-irrev", controlplane.TierHot); err != nil {
+		t.Fatalf("CreatePartition: %v", err)
+	}
+
+	_, migErr := ctrl.MigrateTier(reqCtx, "p-cancel-irrev", controlplane.TierCold)
+	if !controlplane.IsIrreversibleTransition(migErr) {
+		t.Fatalf("expected ErrIrreversibleTransition, got %v", migErr)
+	}
+
+	// Even though reqCtx was already canceled before cleanup ran, cleanup MUST
+	// have persisted MigrationIrreversible=true and released the claim lease!
+	part, err := ctrl.GetPartition(setupCtx, "p-cancel-irrev")
+	if err != nil {
+		t.Fatalf("GetPartition: %v", err)
+	}
+	if part.State != controlplane.PartitionMigrating || !part.MigrationIrreversible {
+		t.Fatalf("expected PartitionMigrating + MigrationIrreversible=true despite canceled ctx, got %+v", part)
+	}
+	if part.MigrationOwner != "" || !part.MigrationLeaseUntil.IsZero() {
+		t.Fatalf("expected migration claim released despite canceled ctx, got owner=%q lease=%v", part.MigrationOwner, part.MigrationLeaseUntil)
+	}
+}
+
+// =============================================================================
+// Final Review Fix #2 (Codex P1): Reconcile runtime state + replay when
+// PromoteToHot fails after VirtualLog already transitioned to nextEpoch.
+// =============================================================================
+
+type failFirstReadRangeLoglet struct {
+	virtuallog.Loglet
+	failedOnce atomic.Bool
+}
+
+func (f *failFirstReadRangeLoglet) PartitionID() string {
+	if p, ok := f.Loglet.(virtuallog.PartitionIDProvider); ok {
+		return p.PartitionID()
+	}
+	return ""
+}
+
+func (f *failFirstReadRangeLoglet) LinearizableWatermark(ctx context.Context) (replication.Watermark, error) {
+	if lwr, ok := f.Loglet.(virtuallog.LinearizableWatermarkReader); ok {
+		return lwr.LinearizableWatermark(ctx)
+	}
+	return f.Loglet.Watermark(ctx)
+}
+
+func (f *failFirstReadRangeLoglet) ReadRange(ctx context.Context, fromIndex uint64, limit int) ([]virtuallog.Record, error) {
+	if f.failedOnce.CompareAndSwap(false, true) {
+		return nil, errors.New("injected post-handoff replay ReadRange failure")
+	}
+	return f.Loglet.ReadRange(ctx, fromIndex, limit)
+}
+
+func TestLocalExecutor_PromoteToHotPostHandoffReplayFailureReconcilesAndAddsReplicas(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	clk := newTestClock(time.Date(2026, 12, 17, 2, 0, 0, 0, time.UTC))
+	backend := objstore.NewMemoryBackend()
+	store := controlplane.NewMemoryStore()
+
+	var hotOpens atomic.Int32
+	exec, err := controlplane.NewLocalVirtualLogExecutor(controlplane.LocalVirtualLogExecutorConfig{
+		BaseDir:     t.TempDir(),
+		Backend:     backend,
+		Prefix:      "promote-replay",
+		ApplyFunc:   kvApplyFunc,
+		ApplierOpts: replication.Options{Sync: true},
+		ReplicaPoll: 10 * time.Millisecond,
+		OpenColdLoglet: func(ctx context.Context, partID string, epoch uint64, ownerID string, b objstore.Backend, pfx string) (virtuallog.Loglet, error) {
+			return s3cas.Open(ctx, s3cas.Config{
+				PartitionID: partID,
+				Epoch:       epoch,
+				OwnerID:     ownerID,
+				Prefix:      pfx,
+				Backend:     b,
+			})
+		},
+		OpenHotLoglet: func(ctx context.Context, partID string, epoch uint64, _ []string) (virtuallog.Loglet, error) {
+			n := hotOpens.Add(1)
+			sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+				PartitionID:   partID,
+				Epoch:         epoch,
+				NodeIDs:       []uint64{1, 2, 3},
+				TickInterval:  10 * time.Millisecond,
+				ElectionTick:  8,
+				HeartbeatTick: 1,
+				Transport:     safekeeper.NewMemoryTransport(int64(700 + n)),
+			})
+			if err != nil {
+				return nil, err
+			}
+			if _, err := sk.WaitLeader(ctx); err != nil {
+				_ = sk.Close()
+				return nil, err
+			}
+			// Fail the very first ReadRange during PartitionHost.switchTier's
+			// post-handoff replay right after VirtualLog.Promote attaches sk!
+			return &failFirstReadRangeLoglet{Loglet: sk}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewLocalVirtualLogExecutor: %v", err)
+	}
+	t.Cleanup(func() { _ = exec.Close() })
+
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store:    store,
+		Executor: exec,
+		Clock:    clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	register3AZNodes(t, ctx, ctrl)
+
+	const partID = "p-prom-rep"
+	desc1, err := ctrl.CreatePartition(ctx, partID, controlplane.TierCold)
+	if err != nil {
+		t.Fatalf("CreatePartition Cold: %v", err)
+	}
+	primary, err := exec.MountPartition(ctx, desc1)
+	if err != nil {
+		t.Fatalf("MountPartition: %v", err)
+	}
+	if _, err := primary.Propose(ctx, "c-1", []byte("k/e1=v1"), nil); err != nil {
+		t.Fatalf("Propose Cold: %v", err)
+	}
+
+	// Attempt 1: VirtualLog.Promote switches to Epoch 2 Hot Safekeeper, then
+	// replayFromLogletLocked fails on ReadRange -> returns ErrIrreversibleTransition!
+	_, migErr := ctrl.MigrateTier(ctx, partID, controlplane.TierHot)
+	if !controlplane.IsIrreversibleTransition(migErr) {
+		t.Fatalf("expected ErrIrreversibleTransition on post-handoff replay failure, got %v", migErr)
+	}
+
+	// Attempt 2: ReconcileOnce resumes, reconciles rt.activeLoglet onto the live
+	// Hot Safekeeper Loglet, completes primary.SyncOnce, and mounts BOTH warm standbys!
+	if _, err := ctrl.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("ReconcileOnce recovery: %v", err)
+	}
+
+	desc2, err := ctrl.GetPartition(ctx, partID)
+	if err != nil {
+		t.Fatalf("GetPartition: %v", err)
+	}
+	if desc2.State != controlplane.PartitionActive || desc2.Tier != controlplane.TierHot || desc2.Epoch != 2 {
+		t.Fatalf("expected Active TierHot Epoch=2, got %+v", desc2)
+	}
+	if len(desc2.ReplicaNodeIDs) != 2 {
+		t.Fatalf("expected both warm standbys mounted on live Hot Loglet, got %v", desc2.ReplicaNodeIDs)
+	}
+	if hotOpens.Load() != 1 {
+		t.Fatalf("expected single Hot Loglet reused across recovery, got %d opens", hotOpens.Load())
+	}
+
+	// Propose a write on Epoch 2 and verify warm standby tails it from the live Hot Loglet!
+	if _, err := primary.Propose(ctx, "h-1", []byte("k/e2=v2"), nil); err != nil {
+		t.Fatalf("Propose Hot Epoch 2: %v", err)
+	}
+	repHost, ok := exec.ReplicaHost(partID, desc2.ReplicaNodeIDs[0])
+	if !ok {
+		t.Fatalf("warm standby %s missing from executor", desc2.ReplicaNodeIDs[0])
+	}
+	if _, err := repHost.SyncOnce(ctx); err != nil {
+		t.Fatalf("warm standby SyncOnce on live Hot Loglet failed: %v", err)
+	}
+	if err := repHost.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(db *treedb.DB) error {
+		for _, tc := range [][2]string{{"k/e1", "v1"}, {"k/e2", "v2"}} {
+			got, err := db.Get([]byte(tc[0]))
+			if err != nil || string(got) != tc[1] {
+				return fmt.Errorf("%s=%q err=%v", tc[0], string(got), err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("warm standby missing Epoch 1/2 writes after post-handoff recovery: %v", err)
+	}
+}
+
+// =============================================================================
+// Final Review Fix #3: Background lease renewer cancels execCtx if store
+// outage prevents lease renewal past confirmedLeaseUntil.
+// =============================================================================
+
+type outageMetadataStore struct {
+	controlplane.MetadataStore
+	outage atomic.Bool
+}
+
+func (s *outageMetadataStore) Load(ctx context.Context) (*controlplane.ClusterState, string, error) {
+	if s.outage.Load() {
+		return nil, "", errors.New("simulated metadata store outage")
+	}
+	return s.MetadataStore.Load(ctx)
+}
+
+func (s *outageMetadataStore) CompareAndSwap(ctx context.Context, expectedToken string, next *controlplane.ClusterState) (string, error) {
+	if s.outage.Load() {
+		return "", errors.New("simulated metadata store outage")
+	}
+	return s.MetadataStore.CompareAndSwap(ctx, expectedToken, next)
+}
+
+func TestController_LeaseRenewerCancelsExecutionOnStoreOutagePastExpiry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	store := &outageMetadataStore{MetadataStore: controlplane.NewMemoryStore()}
+	exec := &slowDemoteExecutor{
+		delay:   3 * time.Second, // far longer than 60ms TTL
+		started: make(chan struct{}),
+	}
+
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store:             store,
+		Executor:          exec,
+		MigrationLeaseTTL: 60 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	register3AZNodes(t, ctx, ctrl)
+	if _, err := ctrl.CreatePartition(ctx, "p-outage", controlplane.TierHot); err != nil {
+		t.Fatalf("CreatePartition: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, merr := ctrl.MigrateTier(ctx, "p-outage", controlplane.TierCold)
+		done <- merr
+	}()
+
+	<-exec.started
+	// Trigger metadata store outage while executor is blocked.
+	store.outage.Store(true)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected execCtx canceled when lease expired during store outage, got %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("executor was not canceled after lease expired during store outage")
+	}
+}
+
+// =============================================================================
+// Final Review Fix #4: Partially completed ActionReplaceReplica (AddReplica
+// succeeded, RemoveReplica failed) is marked irreversible and retries cleanly.
+// =============================================================================
+
+type failRemoveOnceReplicaExecutor struct {
+	controlplane.NoopExecutor
+	mu             sync.Mutex
+	addCalls       int
+	removeCalls    int
+	failNextRemove bool
+}
+
+func (e *failRemoveOnceReplicaExecutor) AddReplica(_ context.Context, _ *controlplane.PartitionDescriptor, _ string) error {
+	e.mu.Lock()
+	e.addCalls++
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *failRemoveOnceReplicaExecutor) RemoveReplica(_ context.Context, _ *controlplane.PartitionDescriptor, _ string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.removeCalls++
+	if e.failNextRemove {
+		e.failNextRemove = false
+		return errors.New("injected RemoveReplica failure after AddReplica succeeded")
+	}
+	return nil
+}
+
+func TestController_ReplaceReplicaPartialFailureIsIrreversibleAndRetriesRemove(t *testing.T) {
+	ctx := context.Background()
+	clk := newTestClock(time.Date(2026, 12, 17, 3, 0, 0, 0, time.UTC))
+	store := controlplane.NewMemoryStore()
+	exec := &failRemoveOnceReplicaExecutor{failNextRemove: true}
+
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store:    store,
+		Executor: exec,
+		Clock:    clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	register3AZNodes(t, ctx, ctrl)
+	if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+		NodeID: "node-a2", AZ: "az-a", Addr: "10.0.1.2:7000", Role: controlplane.NodeRoleCompute,
+		CapacityPartitions: 64, DiskCapacityBytes: 1000,
+	}); err != nil {
+		t.Fatalf("RegisterNode node-a2: %v", err)
+	}
+
+	// Seed a Hot partition with compute AZ violation: primary=node-a (az-a),
+	// replicas=[node-a2 (az-a), node-b (az-b)] -> PlanReconcile emits
+	// ActionReplaceReplica(Old=node-a2, New=node-c)!
+	st, tok, err := store.Load(ctx)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	st.Partitions["p-rep-partial"] = &controlplane.PartitionDescriptor{
+		PartitionID:       "p-rep-partial",
+		Tier:              controlplane.TierHot,
+		Epoch:             1,
+		PrimaryNodeID:     "node-a",
+		ReplicaNodeIDs:    []string{"node-a2", "node-b"},
+		SafekeeperNodeIDs: []string{"node-a", "node-b", "node-c"},
+		State:             controlplane.PartitionActive,
+		LastMovedAt:       clk.Now(),
+		LastWriteAt:       clk.Now(),
+		Version:           1,
+	}
+	st.Version++
+	if _, err := store.CompareAndSwap(ctx, tok, st); err != nil {
+		t.Fatalf("seed partition: %v", err)
+	}
+
+	// Attempt 1: AddReplica(node-c) succeeds, RemoveReplica(node-a2) fails ->
+	// MUST return ErrIrreversibleTransition and persist MigrationIrreversible=true!
+	_, rerr := ctrl.ReconcileOnce(ctx)
+	if !controlplane.IsIrreversibleTransition(rerr) {
+		t.Fatalf("expected ErrIrreversibleTransition on RemoveReplica failure after AddReplica, got %v", rerr)
+	}
+	mid, err := ctrl.GetPartition(ctx, "p-rep-partial")
+	if err != nil {
+		t.Fatalf("GetPartition mid: %v", err)
+	}
+	if mid.State != controlplane.PartitionMigrating || !mid.MigrationIrreversible {
+		t.Fatalf("expected PartitionMigrating + MigrationIrreversible=true, got %+v", mid)
+	}
+
+	// Attempt 2: Retry completes RemoveReplica and commits [node-b, node-c]!
+	if _, err := ctrl.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("retry ReconcileOnce: %v", err)
+	}
+	done, err := ctrl.GetPartition(ctx, "p-rep-partial")
+	if err != nil {
+		t.Fatalf("GetPartition done: %v", err)
+	}
+	if done.State != controlplane.PartitionActive {
+		t.Fatalf("expected PartitionActive after retry, got %+v", done)
+	}
+	hasB, hasC, hasA2 := false, false, false
+	for _, r := range done.ReplicaNodeIDs {
+		switch r {
+		case "node-b":
+			hasB = true
+		case "node-c":
+			hasC = true
+		case "node-a2":
+			hasA2 = true
+		}
+	}
+	if !hasB || !hasC || hasA2 {
+		t.Fatalf("expected replicas [node-b, node-c], got %v", done.ReplicaNodeIDs)
+	}
+}
+
+// =============================================================================
+// Final Review Fix #5: Completed ReplaceSafekeeper is idempotent across
+// metadata commit retries without re-invoking AddVoter / RemoveNode.
+// =============================================================================
+
+type failActiveCommitForPartStore struct {
+	controlplane.MetadataStore
+	mu     sync.Mutex
+	partID string
+	armed  bool
+	fired  bool
+}
+
+func (s *failActiveCommitForPartStore) CompareAndSwap(ctx context.Context, expectedToken string, next *controlplane.ClusterState) (string, error) {
+	s.mu.Lock()
+	shouldFail := false
+	if s.armed && !s.fired && next != nil {
+		if p := next.Partitions[s.partID]; p != nil && p.State == controlplane.PartitionActive {
+			s.fired = true
+			shouldFail = true
+		}
+	}
+	s.mu.Unlock()
+	if shouldFail {
+		return "", errors.New("injected transient safekeeper commit failure")
+	}
+	return s.MetadataStore.CompareAndSwap(ctx, expectedToken, next)
+}
+
+func TestLocalExecutor_ReplaceSafekeeper_IdempotentAcrossCommitRetry(t *testing.T) {
+	ctx := context.Background()
+	clk := newTestClock(time.Date(2026, 12, 17, 4, 0, 0, 0, time.UTC))
+	backend := objstore.NewMemoryBackend()
+	store := &failActiveCommitForPartStore{
+		MetadataStore: controlplane.NewMemoryStore(),
+		partID:        "p-sk-idem",
+	}
+
+	stub := &voterChangingLoglet{partID: "p-sk-idem", epoch: 1}
+	exec, err := controlplane.NewLocalVirtualLogExecutor(controlplane.LocalVirtualLogExecutorConfig{
+		BaseDir:     t.TempDir(),
+		Backend:     backend,
+		Prefix:      "sk-idem",
+		ApplyFunc:   kvApplyFunc,
+		ApplierOpts: replication.Options{Sync: true},
+		OpenHotLoglet: func(_ context.Context, _ string, _ uint64, _ []string) (virtuallog.Loglet, error) {
+			return stub, nil
+		},
+		SafekeeperAddrResolver: func(nodeID string) string { return nodeID + ":7100" },
+	})
+	if err != nil {
+		t.Fatalf("NewLocalVirtualLogExecutor: %v", err)
+	}
+	t.Cleanup(func() { _ = exec.Close() })
+
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store:             store,
+		Executor:          exec,
+		MigrationLeaseTTL: 10 * time.Second,
+		SuspectTimeout:    10 * time.Second,
+		DeadTimeout:       30 * time.Second,
+		Clock:             clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	register3AZNodes(t, ctx, ctrl)
+	if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+		NodeID: "sk-spare", AZ: "az-a", SafekeeperAddr: "10.0.1.9:7100",
+		Role: controlplane.NodeRoleSafekeeper, DiskCapacityBytes: 1000,
+	}); err != nil {
+		t.Fatalf("RegisterNode sk-spare: %v", err)
+	}
+
+	desc, err := ctrl.CreatePartition(ctx, "p-sk-idem", controlplane.TierHot)
+	if err != nil {
+		t.Fatalf("CreatePartition: %v", err)
+	}
+	if _, err := exec.MountPartition(ctx, desc); err != nil {
+		t.Fatalf("MountPartition: %v", err)
+	}
+
+	deadSK := ""
+	for _, id := range desc.SafekeeperNodeIDs {
+		if id != desc.PrimaryNodeID {
+			deadSK = id
+			break
+		}
+	}
+	clk.Advance(40 * time.Second)
+	for _, nid := range []string{"node-a", "node-b", "node-c", "sk-spare"} {
+		if nid == deadSK {
+			continue
+		}
+		_, _ = ctrl.Heartbeat(ctx, controlplane.HeartbeatRequest{NodeID: nid})
+	}
+
+	// Arm transient commit failure so ReplaceSafekeeper succeeds locally on attempt 1
+	// while metadata commit fails.
+	store.mu.Lock()
+	store.armed = true
+	store.mu.Unlock()
+	if _, err := ctrl.ReconcileOnce(ctx); err == nil {
+		t.Fatalf("expected transient commit error on attempt 1")
+	}
+
+	// Expire lease and retry ReconcileOnce: ReplaceSafekeeper MUST return nil
+	// immediately without re-invoking AddVoter / RemoveNode!
+	clk.Advance(15 * time.Second)
+	for _, nid := range []string{"node-a", "node-b", "node-c", "sk-spare"} {
+		if nid == deadSK {
+			continue
+		}
+		_, _ = ctrl.Heartbeat(ctx, controlplane.HeartbeatRequest{NodeID: nid})
+	}
+	if _, err := ctrl.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("retry ReconcileOnce: %v", err)
+	}
+
+	stub.mu.Lock()
+	ops := append([]string(nil), stub.ops...)
+	stub.mu.Unlock()
+	if len(ops) != 2 || ops[0] != "add:sk-spare@sk-spare:7100" || ops[1] != "remove:"+deadSK {
+		t.Fatalf("expected AddVoter+RemoveNode invoked exactly once across commit retry, got %v", ops)
+	}
+}
+
+// =============================================================================
+// Final Review Fix #6: Concurrent/duplicate MountPartition fails closed with
+// ErrConflict instead of overwriting a live runtime.
+// =============================================================================
+
+func TestLocalExecutor_ConcurrentMountPartitionRejectsDuplicate(t *testing.T) {
+	ctx := context.Background()
+	backend := objstore.NewMemoryBackend()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce sync.Once
+
+	exec, err := controlplane.NewLocalVirtualLogExecutor(controlplane.LocalVirtualLogExecutorConfig{
+		BaseDir:     t.TempDir(),
+		Backend:     backend,
+		Prefix:      "dup-mount",
+		ApplyFunc:   kvApplyFunc,
+		ApplierOpts: replication.Options{Sync: true},
+		OpenHotLoglet: func(_ context.Context, partID string, epoch uint64, _ []string) (virtuallog.Loglet, error) {
+			enterOnce.Do(func() { close(entered) })
+			<-release
+			return &voterChangingLoglet{partID: partID, epoch: epoch}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewLocalVirtualLogExecutor: %v", err)
+	}
+	t.Cleanup(func() { _ = exec.Close() })
+
+	desc := &controlplane.PartitionDescriptor{
+		PartitionID:       "p-dup",
+		Tier:              controlplane.TierHot,
+		Epoch:             1,
+		PrimaryNodeID:     "node-a",
+		SafekeeperNodeIDs: []string{"node-a", "node-b", "node-c"},
+	}
+
+	err1 := make(chan error, 1)
+	go func() {
+		_, merr := exec.MountPartition(ctx, desc)
+		err1 <- merr
+	}()
+
+	<-entered
+
+	// Concurrent second MountPartition while first is in progress MUST fail with ErrConflict.
+	if _, err := exec.MountPartition(ctx, desc); !errors.Is(err, controlplane.ErrConflict) {
+		t.Fatalf("expected ErrConflict for concurrent MountPartition, got %v", err)
+	}
+
+	close(release)
+	if err := <-err1; err != nil {
+		t.Fatalf("first MountPartition failed: %v", err)
+	}
+
+	// Post-mount duplicate MountPartition MUST also fail with ErrConflict.
+	if _, err := exec.MountPartition(ctx, desc); !errors.Is(err, controlplane.ErrConflict) {
+		t.Fatalf("expected ErrConflict for duplicate post-mount MountPartition, got %v", err)
+	}
+}
+
+// =============================================================================
+// Final Review Fix #7: Heartbeat-reported load (ReportedActivePartitions) is
+// retained separately from metadata recomputation and enforced in placement.
+// =============================================================================
+
+func TestController_HeartbeatReportedLoadRetainedAcrossMetadataRecompute(t *testing.T) {
+	ctx := context.Background()
+	store := controlplane.NewMemoryStore()
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store: store,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+
+	for _, n := range []controlplane.NodeInfo{
+		{NodeID: "node-a", AZ: "az-a", Role: controlplane.NodeRoleCompute, CapacityPartitions: 5, DiskCapacityBytes: 1000},
+		{NodeID: "node-b", AZ: "az-b", Role: controlplane.NodeRoleCompute, CapacityPartitions: 5, DiskCapacityBytes: 1000},
+	} {
+		if _, err := ctrl.RegisterNode(ctx, n); err != nil {
+			t.Fatalf("RegisterNode(%s): %v", n.NodeID, err)
+		}
+	}
+
+	// node-a reports 5 active partitions via Heartbeat (at full capacity 5/5!).
+	reported := 5
+	hb, err := ctrl.Heartbeat(ctx, controlplane.HeartbeatRequest{
+		NodeID:           "node-a",
+		ActivePartitions: &reported,
+	})
+	if err != nil {
+		t.Fatalf("Heartbeat node-a: %v", err)
+	}
+	if hb.ReportedActivePartitions != 5 {
+		t.Fatalf("expected ReportedActivePartitions=5, got %+v", hb)
+	}
+
+	// Register an unrelated node-c (invokes recomputeActivePartitions(st)!).
+	// node-a's ReportedActivePartitions MUST NOT be wiped out!
+	if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+		NodeID: "node-c", AZ: "az-c", Role: controlplane.NodeRoleCompute, CapacityPartitions: 5, DiskCapacityBytes: 1000,
+	}); err != nil {
+		t.Fatalf("RegisterNode node-c: %v", err)
+	}
+
+	// Place a new Cold partition: node-a is lexicographically smallest but its
+	// ReportedActivePartitions (5/5) is at capacity, so it MUST NOT be chosen!
+	desc, err := ctrl.CreatePartition(ctx, "p-respect-hb", controlplane.TierCold)
+	if err != nil {
+		t.Fatalf("CreatePartition: %v", err)
+	}
+	if desc.PrimaryNodeID == "node-a" {
+		t.Fatalf("placement ignored retained Heartbeat ReportedActivePartitions=5/5 and placed on full node-a")
+	}
+}

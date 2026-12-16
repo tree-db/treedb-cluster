@@ -1073,8 +1073,14 @@ func computeEffectiveLoads(state *ClusterState) (computeLoad map[string]int, skL
 	}
 
 	for id, n := range state.Nodes {
-		if n != nil && n.ActivePartitions > computeLoad[id] {
+		if n == nil {
+			continue
+		}
+		if n.ActivePartitions > computeLoad[id] {
 			computeLoad[id] = n.ActivePartitions
+		}
+		if n.ReportedActivePartitions > computeLoad[id] {
+			computeLoad[id] = n.ReportedActivePartitions
 		}
 	}
 	return computeLoad, skLoad

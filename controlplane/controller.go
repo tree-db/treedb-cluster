@@ -17,6 +17,7 @@ const (
 	defaultMaxCASRetries     = 16
 	defaultMigrationLeaseTTL = 30 * time.Second
 	minLeaseRenewInterval    = 5 * time.Millisecond
+	defaultCleanupTimeout    = 5 * time.Second
 )
 
 var (
@@ -211,6 +212,9 @@ func (c *Controller) RegisterNode(ctx context.Context, info NodeInfo) (*NodeInfo
 			if node.ActivePartitions == 0 {
 				node.ActivePartitions = prev.ActivePartitions
 			}
+			if node.ReportedActivePartitions == 0 {
+				node.ReportedActivePartitions = prev.ReportedActivePartitions
+			}
 		}
 		st.Nodes[node.NodeID] = node
 		recomputeActivePartitions(st)
@@ -246,7 +250,7 @@ func (c *Controller) Heartbeat(ctx context.Context, req HeartbeatRequest) (*Node
 			node.DiskCapacityBytes = req.DiskCapacityBytes
 		}
 		if req.ActivePartitions != nil && *req.ActivePartitions >= 0 {
-			node.ActivePartitions = *req.ActivePartitions
+			node.ReportedActivePartitions = *req.ActivePartitions
 		}
 		for partID, metrics := range req.PartitionMetrics {
 			part, exists := st.Partitions[partID]
@@ -948,6 +952,11 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 	if renewInterval < minLeaseRenewInterval {
 		renewInterval = minLeaseRenewInterval
 	}
+	confirmedLeaseUntil := prepared.MigrationLeaseUntil
+	if confirmedLeaseUntil.IsZero() {
+		confirmedLeaseUntil = c.now().Add(c.migrationLeaseTTL)
+	}
+	safetyMargin := renewInterval / 2
 	renewWG.Add(1)
 	go func() {
 		defer renewWG.Done()
@@ -958,8 +967,21 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 			case <-renewCtx.Done():
 				return
 			case <-ticker.C:
-				stillOwned, rerr := c.renewMigrationLease(renewCtx, prepared)
-				if rerr == nil && !stillOwned {
+				stillOwned, newLeaseUntil, rerr := c.renewMigrationLease(renewCtx, prepared)
+				if rerr == nil {
+					if !stillOwned {
+						cancelExec()
+						return
+					}
+					if !newLeaseUntil.IsZero() {
+						confirmedLeaseUntil = newLeaseUntil
+					}
+					continue
+				}
+				// If lease renewal fails and our last confirmed lease is expired or
+				// within the safety margin of expiring, abort execution immediately
+				// so a store outage never lets an unleased worker keep mutating state.
+				if !c.now().Add(safetyMargin).Before(confirmedLeaseUntil) {
 					cancelExec()
 					return
 				}
@@ -1035,11 +1057,24 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 		}
 
 	case ActionReplaceReplica:
+		addedNew := false
 		if prepared.PendingNewNodeID != "" {
 			execErr = c.executor.AddReplica(execCtx, prepared.Clone(), prepared.PendingNewNodeID)
+			if execErr == nil {
+				addedNew = true
+			}
 		}
 		if execErr == nil && prepared.PendingOldNodeID != "" {
-			execErr = c.executor.RemoveReplica(execCtx, prepared.Clone(), prepared.PendingOldNodeID)
+			if rerr := c.executor.RemoveReplica(execCtx, prepared.Clone(), prepared.PendingOldNodeID); rerr != nil {
+				if addedNew {
+					// New replica is already mounted: preserve PartitionMigrating +
+					// MigrationIrreversible=true so recovery retries RemoveReplica
+					// idempotently instead of rolling back metadata.
+					execErr = WrapIrreversible(rerr)
+				} else {
+					execErr = rerr
+				}
+			}
 		}
 
 	case ActionReplaceSafekeeper:
@@ -1052,17 +1087,31 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 	stopLeaseRenewer()
 
 	if execErr != nil {
+		// Use a fresh bounded non-canceled cleanup context so a canceled or
+		// timed-out caller context never prevents persisting MigrationIrreversible
+		// or rolling back a safe pre-fence failure.
+		baseCleanupCtx := ctx
+		if baseCleanupCtx == nil {
+			baseCleanupCtx = context.Background()
+		}
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(baseCleanupCtx), defaultCleanupTimeout)
+		defer cancelCleanup()
+
+		var cleanupErr error
 		if IsIrreversibleTransition(execErr) || prepared.MigrationIrreversible {
 			// Predecessor epoch/membership was already irreversibly mutated:
 			// persist MigrationIrreversible = true, keep State == PartitionMigrating,
 			// and release only the execution lease so recovery can resume without
 			// ever rolling back to PartitionActive.
-			_ = c.releaseMigrationClaim(ctx, prepared, true)
+			cleanupErr = c.releaseMigrationClaim(cleanupCtx, prepared, true)
 		} else {
 			// Safe pre-fence rollback: verify exact claim ownership (and that the
 			// stored descriptor is not marked MigrationIrreversible) before
 			// returning the partition to PartitionActive.
-			_ = c.rollbackMigration(ctx, prepared)
+			cleanupErr = c.rollbackMigration(cleanupCtx, prepared)
+		}
+		if cleanupErr != nil {
+			return nil, errors.Join(execErr, fmt.Errorf("controlplane: cleanup migration state: %w", cleanupErr))
 		}
 		return nil, execErr
 	}
@@ -1164,10 +1213,14 @@ func (c *Controller) shouldMountFormerPrimaryAsReplica(ctx context.Context, prep
 	return oldNode.Health == NodeHealthy && oldNode.Role.SupportsCompute() && oldNode.DiskUtilization() < c.planner.Config().MaxDiskUtilization
 }
 
-func (c *Controller) renewMigrationLease(ctx context.Context, prepared *PartitionDescriptor) (bool, error) {
-	stillOwned := false
+func (c *Controller) renewMigrationLease(ctx context.Context, prepared *PartitionDescriptor) (bool, time.Time, error) {
+	var (
+		stillOwned    bool
+		newLeaseUntil time.Time
+	)
 	err := c.mutateState(ctx, func(st *ClusterState) (bool, error) {
 		stillOwned = false
+		newLeaseUntil = time.Time{}
 		part, ok := st.Partitions[prepared.PartitionID]
 		if !ok || part == nil {
 			return false, nil
@@ -1175,11 +1228,12 @@ func (c *Controller) renewMigrationLease(ctx context.Context, prepared *Partitio
 		if !migrationClaimMatches(part, prepared) {
 			return false, nil
 		}
-		part.MigrationLeaseUntil = c.now().Add(c.migrationLeaseTTL)
+		newLeaseUntil = c.now().Add(c.migrationLeaseTTL)
+		part.MigrationLeaseUntil = newLeaseUntil
 		stillOwned = true
 		return true, nil
 	})
-	return stillOwned, err
+	return stillOwned, newLeaseUntil, err
 }
 
 func (c *Controller) rollbackMigration(ctx context.Context, prepared *PartitionDescriptor) error {

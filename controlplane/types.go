@@ -232,17 +232,18 @@ const (
 
 // NodeInfo describes a registered node in the cluster.
 type NodeInfo struct {
-	NodeID             string     `json:"node_id"`
-	AZ                 string     `json:"az"`
-	Addr               string     `json:"addr,omitempty"`
-	SafekeeperAddr     string     `json:"safekeeper_addr,omitempty"`
-	Role               NodeRole   `json:"role"`
-	CapacityPartitions int        `json:"capacity_partitions"`
-	ActivePartitions   int        `json:"active_partitions"`
-	DiskUsedBytes      uint64     `json:"disk_used_bytes"`
-	DiskCapacityBytes  uint64     `json:"disk_capacity_bytes"`
-	LastHeartbeat      time.Time  `json:"last_heartbeat"`
-	Health             NodeHealth `json:"health"`
+	NodeID                   string     `json:"node_id"`
+	AZ                       string     `json:"az"`
+	Addr                     string     `json:"addr,omitempty"`
+	SafekeeperAddr           string     `json:"safekeeper_addr,omitempty"`
+	Role                     NodeRole   `json:"role"`
+	CapacityPartitions       int        `json:"capacity_partitions"`
+	ActivePartitions         int        `json:"active_partitions"`
+	ReportedActivePartitions int        `json:"reported_active_partitions,omitempty"`
+	DiskUsedBytes            uint64     `json:"disk_used_bytes"`
+	DiskCapacityBytes        uint64     `json:"disk_capacity_bytes"`
+	LastHeartbeat            time.Time  `json:"last_heartbeat"`
+	Health                   NodeHealth `json:"health"`
 }
 
 // DiskUtilization returns the node's disk utilization ratio in [0, +inf).

@@ -78,20 +78,24 @@ type LocalVirtualLogExecutorConfig struct {
 }
 
 type localPartitionRuntime struct {
-	partID                string
-	primaryNodeID         string
-	primary               *virtuallog.PartitionHost
-	replicas              map[string]*virtuallog.PartitionHost
-	activeLoglet          virtuallog.Loglet
-	safekeeperIDs         []string
-	addedSafekeeperVoters map[string]bool
-	lastMigrationID       string
-	lastMigrationAttempt  uint64
-	pendingCutEpoch       uint64
-	pendingRetireLoglet   virtuallog.Loglet
-	lastPromoteEpoch      uint64
-	lastPromotePrimary    string
-	lastDroppedReplicas   []string
+	partID                        string
+	primaryNodeID                 string
+	primary                       *virtuallog.PartitionHost
+	replicas                      map[string]*virtuallog.PartitionHost
+	activeLoglet                  virtuallog.Loglet
+	safekeeperIDs                 []string
+	epoch                         uint64
+	tier                          Tier
+	pendingReplay                 bool
+	addedSafekeeperVoters         map[string]bool
+	completedSafekeeperMigrations map[string]bool
+	lastMigrationID               string
+	lastMigrationAttempt          uint64
+	pendingCutEpoch               uint64
+	pendingRetireLoglet           virtuallog.Loglet
+	lastPromoteEpoch              uint64
+	lastPromotePrimary            string
+	lastDroppedReplicas           []string
 }
 
 func checkAndRecordMigrationAttemptLocked(rt *localPartitionRuntime, part *PartitionDescriptor) error {
@@ -114,8 +118,9 @@ type LocalVirtualLogExecutor struct {
 	baseDir  string
 	mountSeq atomic.Uint64
 
-	mu    sync.Mutex
-	parts map[string]*localPartitionRuntime
+	mu       sync.Mutex
+	parts    map[string]*localPartitionRuntime
+	mounting map[string]bool
 }
 
 var (
@@ -135,9 +140,10 @@ func NewLocalVirtualLogExecutor(cfg LocalVirtualLogExecutorConfig) (*LocalVirtua
 		cfg.ReplicaPoll = 10 * time.Millisecond
 	}
 	return &LocalVirtualLogExecutor{
-		cfg:     cfg,
-		baseDir: filepath.Clean(cfg.BaseDir),
-		parts:   make(map[string]*localPartitionRuntime),
+		cfg:      cfg,
+		baseDir:  filepath.Clean(cfg.BaseDir),
+		parts:    make(map[string]*localPartitionRuntime),
+		mounting: make(map[string]bool),
 	}, nil
 }
 
@@ -208,6 +214,26 @@ func (e *LocalVirtualLogExecutor) MountPartition(ctx context.Context, part *Part
 		ctx = context.Background()
 	}
 
+	// Reserve PartitionID under e.mu before opening hosts so duplicate or
+	// concurrent MountPartition calls fail closed with ErrConflict instead of
+	// overwriting and leaking a live runtime.
+	e.mu.Lock()
+	if _, exists := e.parts[part.PartitionID]; exists || e.mounting[part.PartitionID] {
+		e.mu.Unlock()
+		return nil, fmt.Errorf("%w: partition %q is already mounted or mounting", ErrConflict, part.PartitionID)
+	}
+	e.mounting[part.PartitionID] = true
+	e.mu.Unlock()
+
+	mounted := false
+	defer func() {
+		if !mounted {
+			e.mu.Lock()
+			delete(e.mounting, part.PartitionID)
+			e.mu.Unlock()
+		}
+	}()
+
 	primaryDir, err := e.nextMountDir(part.PartitionID, part.PrimaryNodeID)
 	if err != nil {
 		return nil, err
@@ -274,6 +300,7 @@ func (e *LocalVirtualLogExecutor) MountPartition(ctx context.Context, part *Part
 	}
 
 	e.mu.Lock()
+	delete(e.mounting, part.PartitionID)
 	e.parts[part.PartitionID] = &localPartitionRuntime{
 		partID:        part.PartitionID,
 		primaryNodeID: part.PrimaryNodeID,
@@ -281,7 +308,10 @@ func (e *LocalVirtualLogExecutor) MountPartition(ctx context.Context, part *Part
 		replicas:      replicas,
 		activeLoglet:  loglet,
 		safekeeperIDs: append([]string(nil), part.SafekeeperNodeIDs...),
+		epoch:         part.Epoch,
+		tier:          part.Tier,
 	}
+	mounted = true
 	e.mu.Unlock()
 	return primary, nil
 }
@@ -338,14 +368,38 @@ func (e *LocalVirtualLogExecutor) DemoteToCold(ctx context.Context, part *Partit
 		return err
 	}
 	primary := rt.primary
+	pendingReplay := rt.pendingReplay
 	var reps []*virtuallog.PartitionHost
 	for _, r := range rt.replicas {
 		reps = append(reps, r)
 	}
 	e.mu.Unlock()
 
-	// Idempotent check for crash-recovery retries: if already at nextEpoch on Cold, succeed.
+	// Idempotent recovery path: if primary already transitioned to nextEpoch on
+	// TierCold, reconcile runtime state and finish any pending post-handoff replay
+	// BEFORE returning success.
 	if vl := primary.VirtualLog(); vl != nil && vl.Epoch() >= nextEpoch && vl.Tier() == virtuallog.TierColdS3CAS {
+		liveLoglet := vl.ActiveLoglet()
+		e.mu.Lock()
+		if cur, exists := e.parts[part.PartitionID]; exists {
+			if liveLoglet != nil {
+				cur.activeLoglet = liveLoglet
+			}
+			cur.safekeeperIDs = nil
+			cur.epoch = vl.Epoch()
+			cur.tier = TierCold
+		}
+		e.mu.Unlock()
+		if pendingReplay {
+			if _, serr := primary.SyncOnce(ctx); serr != nil {
+				return WrapIrreversible(fmt.Errorf("controlplane: finish post-demote replay for epoch %d: %w", vl.Epoch(), serr))
+			}
+			e.mu.Lock()
+			if cur, exists := e.parts[part.PartitionID]; exists {
+				cur.pendingReplay = false
+			}
+			e.mu.Unlock()
+		}
 		return nil
 	}
 
@@ -354,14 +408,37 @@ func (e *LocalVirtualLogExecutor) DemoteToCold(ctx context.Context, part *Partit
 	}
 
 	prefix := e.partitionPrefix(part.PartitionID)
+	var createdNext virtuallog.Loglet
 	desc, err := primary.Demote(ctx, func(fctx context.Context, ep uint64) (virtuallog.Loglet, error) {
 		if ep != nextEpoch {
 			return nil, fmt.Errorf("%w: expected nextEpoch %d, got %d", ErrInvalidArgument, nextEpoch, ep)
 		}
-		return e.cfg.OpenColdLoglet(fctx, part.PartitionID, ep, part.PrimaryNodeID, e.cfg.Backend, prefix)
+		next, oerr := e.cfg.OpenColdLoglet(fctx, part.PartitionID, ep, part.PrimaryNodeID, e.cfg.Backend, prefix)
+		if oerr == nil {
+			createdNext = next
+		}
+		return next, oerr
 	})
 	if err != nil {
 		vl := primary.VirtualLog()
+		if vl != nil && vl.Epoch() >= nextEpoch && vl.Tier() == virtuallog.TierColdS3CAS {
+			liveLoglet := vl.ActiveLoglet()
+			if liveLoglet == nil {
+				liveLoglet = createdNext
+			}
+			e.mu.Lock()
+			if cur, exists := e.parts[part.PartitionID]; exists {
+				if liveLoglet != nil {
+					cur.activeLoglet = liveLoglet
+				}
+				cur.safekeeperIDs = nil
+				cur.epoch = vl.Epoch()
+				cur.tier = TierCold
+				cur.pendingReplay = true
+			}
+			e.mu.Unlock()
+			return WrapIrreversible(err)
+		}
 		if vl != nil && (vl.Descriptor().Sealed || vl.Epoch() >= nextEpoch) {
 			return WrapIrreversible(err)
 		}
@@ -379,6 +456,9 @@ func (e *LocalVirtualLogExecutor) DemoteToCold(ctx context.Context, part *Partit
 	if cur, exists := e.parts[part.PartitionID]; exists {
 		cur.activeLoglet = primary.VirtualLog().ActiveLoglet()
 		cur.safekeeperIDs = nil
+		cur.epoch = desc.Epoch
+		cur.tier = TierCold
+		cur.pendingReplay = false
 	}
 	e.mu.Unlock()
 	return nil
@@ -411,20 +491,68 @@ func (e *LocalVirtualLogExecutor) PromoteToHot(ctx context.Context, part *Partit
 		return err
 	}
 	primary := rt.primary
+	pendingReplay := rt.pendingReplay
 	e.mu.Unlock()
 
+	// Idempotent recovery path: reconcile runtime state onto the live successor
+	// loglet and complete any pending post-handoff replay BEFORE returning nil so
+	// subsequent AddReplica calls attach to the live Hot Loglet.
 	if vl := primary.VirtualLog(); vl != nil && vl.Epoch() >= nextEpoch && vl.Tier() == virtuallog.TierHotSafekeeper {
+		liveLoglet := vl.ActiveLoglet()
+		e.mu.Lock()
+		if cur, exists := e.parts[part.PartitionID]; exists {
+			if liveLoglet != nil {
+				cur.activeLoglet = liveLoglet
+			}
+			cur.safekeeperIDs = append([]string(nil), safekeeperIDs...)
+			cur.epoch = vl.Epoch()
+			cur.tier = TierHot
+		}
+		e.mu.Unlock()
+		if pendingReplay {
+			if _, serr := primary.SyncOnce(ctx); serr != nil {
+				return WrapIrreversible(fmt.Errorf("controlplane: finish post-promote replay for epoch %d: %w", vl.Epoch(), serr))
+			}
+			e.mu.Lock()
+			if cur, exists := e.parts[part.PartitionID]; exists {
+				cur.pendingReplay = false
+			}
+			e.mu.Unlock()
+		}
 		return nil
 	}
 
+	var createdNext virtuallog.Loglet
 	desc, err := primary.Promote(ctx, func(fctx context.Context, ep uint64) (virtuallog.Loglet, error) {
 		if ep != nextEpoch {
 			return nil, fmt.Errorf("%w: expected nextEpoch %d, got %d", ErrInvalidArgument, nextEpoch, ep)
 		}
-		return e.cfg.OpenHotLoglet(fctx, part.PartitionID, ep, append([]string(nil), safekeeperIDs...))
+		next, oerr := e.cfg.OpenHotLoglet(fctx, part.PartitionID, ep, append([]string(nil), safekeeperIDs...))
+		if oerr == nil {
+			createdNext = next
+		}
+		return next, oerr
 	})
 	if err != nil {
 		vl := primary.VirtualLog()
+		if vl != nil && vl.Epoch() >= nextEpoch && vl.Tier() == virtuallog.TierHotSafekeeper {
+			liveLoglet := vl.ActiveLoglet()
+			if liveLoglet == nil {
+				liveLoglet = createdNext
+			}
+			e.mu.Lock()
+			if cur, exists := e.parts[part.PartitionID]; exists {
+				if liveLoglet != nil {
+					cur.activeLoglet = liveLoglet
+				}
+				cur.safekeeperIDs = append([]string(nil), safekeeperIDs...)
+				cur.epoch = vl.Epoch()
+				cur.tier = TierHot
+				cur.pendingReplay = true
+			}
+			e.mu.Unlock()
+			return WrapIrreversible(err)
+		}
 		if vl != nil && (vl.Descriptor().Sealed || vl.Epoch() >= nextEpoch) {
 			return WrapIrreversible(err)
 		}
@@ -438,6 +566,9 @@ func (e *LocalVirtualLogExecutor) PromoteToHot(ctx context.Context, part *Partit
 	if cur, exists := e.parts[part.PartitionID]; exists {
 		cur.activeLoglet = primary.VirtualLog().ActiveLoglet()
 		cur.safekeeperIDs = append([]string(nil), safekeeperIDs...)
+		cur.epoch = desc.Epoch
+		cur.tier = TierHot
+		cur.pendingReplay = false
 	}
 	e.mu.Unlock()
 	return nil
@@ -989,12 +1120,18 @@ func (e *LocalVirtualLogExecutor) RemoveReplica(_ context.Context, part *Partiti
 		return err
 	}
 	rep, exists := rt.replicas[nodeID]
-	delete(rt.replicas, nodeID)
 	e.mu.Unlock()
 
 	if exists && rep != nil {
 		rep.StopTailing()
-		return rep.CloseLocalOnly()
+		if err := rep.CloseLocalOnly(); err != nil && !errors.Is(err, virtuallog.ErrClosed) {
+			return err
+		}
+		e.mu.Lock()
+		if cur, still := e.parts[part.PartitionID]; still && cur.replicas[nodeID] == rep {
+			delete(cur.replicas, nodeID)
+		}
+		e.mu.Unlock()
 	}
 	return nil
 }
@@ -1030,6 +1167,14 @@ func (e *LocalVirtualLogExecutor) ReplaceSafekeeper(ctx context.Context, part *P
 	if err := checkAndRecordMigrationAttemptLocked(rt, part); err != nil {
 		e.mu.Unlock()
 		return err
+	}
+	// Idempotent check across commit retries: if this replacement already
+	// completed locally, return nil immediately without re-invoking AddVoter /
+	// RemoveNode.
+	if (part.MigrationID != "" && rt.completedSafekeeperMigrations != nil && rt.completedSafekeeperMigrations[part.MigrationID]) ||
+		(containsString(rt.safekeeperIDs, newNodeID) && !containsString(rt.safekeeperIDs, oldNodeID)) {
+		e.mu.Unlock()
+		return nil
 	}
 	activeLoglet := rt.activeLoglet
 	alreadyAdded := rt.addedSafekeeperVoters != nil && rt.addedSafekeeperVoters[newNodeID]
@@ -1079,6 +1224,12 @@ func (e *LocalVirtualLogExecutor) ReplaceSafekeeper(ctx context.Context, part *P
 	e.mu.Lock()
 	if cur, exists := e.parts[part.PartitionID]; exists {
 		delete(cur.addedSafekeeperVoters, newNodeID)
+		if part.MigrationID != "" {
+			if cur.completedSafekeeperMigrations == nil {
+				cur.completedSafekeeperMigrations = make(map[string]bool)
+			}
+			cur.completedSafekeeperMigrations[part.MigrationID] = true
+		}
 		replaced := false
 		for i, id := range cur.safekeeperIDs {
 			if id == oldNodeID {
