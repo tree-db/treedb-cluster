@@ -2077,6 +2077,27 @@ func (b *condWithoutGetWithETagBackend) PutIfMatch(ctx context.Context, key stri
 	return b.inner.PutIfMatch(ctx, key, data, contentType, expectedETag)
 }
 
+type nonCondWithoutGetWithETagBackend struct {
+	inner     *objstore.MemoryBackend
+	getCalls  atomic.Int64
+	statCalls atomic.Int64
+}
+
+func (b *nonCondWithoutGetWithETagBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *nonCondWithoutGetWithETagBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	b.getCalls.Add(1)
+	return b.inner.Get(ctx, key)
+}
+func (b *nonCondWithoutGetWithETagBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *nonCondWithoutGetWithETagBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	b.statCalls.Add(1)
+	return b.inner.Stat(ctx, key)
+}
+
 func TestReplica_PromoteToPrimaryRejectsReadOnlySuccessorBeforeSealAndNonAtomicConditionalBackend(t *testing.T) {
 	ctx := context.Background()
 
@@ -2107,11 +2128,21 @@ func TestReplica_PromoteToPrimaryRejectsReadOnlySuccessorBeforeSealAndNonAtomicC
 		t.Fatalf("expected l1 to remain unsealed after ReadOnlyProvider rejection, got %v", err)
 	}
 
-	// 2. Conditional backend without GetWithETagBackend fails closed in PromoteToPrimary
-	//    rather than using a racy Get+Stat fallback.
+	// FollowEpoch MUST still accept a ReadOnlyProvider successor once oldLoglet is sealed!
+	if _, err := l1.Seal(ctx); err != nil {
+		t.Fatalf("l1.Seal: %v", err)
+	}
+	if err := replica.FollowEpoch(ctx, roL2); err != nil {
+		t.Fatalf("FollowEpoch with ReadOnlyProvider successor should succeed, got %v", err)
+	}
+	if replica.Role() != virtuallog.RoleFollower || replica.VirtualLog().Epoch() != 2 {
+		t.Fatalf("post-FollowEpoch(roL2) state: role=%q epoch=%d", replica.Role(), replica.VirtualLog().Epoch())
+	}
+
+	// 2a. Conditional backend without GetWithETagBackend fails closed on mount.
 	noGWE := &condWithoutGetWithETagBackend{inner: objstore.NewMemoryBackend()}
 	l1Cond := newStubLoglet(virtuallog.TierHotSafekeeper, "p-no-gwe", 1)
-	replicaCond, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+	if _, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
 		PartitionID: "p-no-gwe",
 		OwnerID:     "replica-cond",
 		DBDir:       filepath.Join(t.TempDir(), "replica-cond"),
@@ -2119,18 +2150,39 @@ func TestReplica_PromoteToPrimaryRejectsReadOnlySuccessorBeforeSealAndNonAtomicC
 		Prefix:      "cluster/p-no-gwe",
 		Loglet:      l1Cond,
 		ApplyFunc:   kvApplyFunc,
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false}); err == nil {
+		t.Fatalf("expected OpenReplicaHost on conditional backend without GetWithETagBackend to fail closed")
+	}
+
+	// 2b. Non-conditional backend without GetWithETagBackend skips ETag refresh
+	//     during PromoteToPrimary with zero Get/Stat calls (no racy Get+Stat fallback).
+	nonCond := &nonCondWithoutGetWithETagBackend{inner: objstore.NewMemoryBackend()}
+	l1NonCond := newStubLoglet(virtuallog.TierHotSafekeeper, "p-noncond", 1)
+	replicaNonCond, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: "p-noncond",
+		OwnerID:     "replica-noncond",
+		DBDir:       filepath.Join(t.TempDir(), "replica-noncond"),
+		Backend:     nonCond,
+		Prefix:      "cluster/p-noncond",
+		Loglet:      l1NonCond,
+		ApplyFunc:   kvApplyFunc,
 	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
 	if err != nil {
-		t.Fatalf("OpenReplicaHost cond without GetWithETag: %v", err)
+		t.Fatalf("OpenReplicaHost non-conditional backend: %v", err)
 	}
-	defer func() { _ = replicaCond.CloseLocalOnly() }()
+	defer func() { _ = replicaNonCond.CloseLocalOnly() }()
 
-	l2Cond := newStubLoglet(virtuallog.TierHotSafekeeper, "p-no-gwe", 2)
-	err = replicaCond.PromoteToPrimary(ctx, l2Cond)
-	if !errors.Is(err, virtuallog.ErrInvalidConfig) || !errors.Is(err, errors.ErrUnsupported) {
-		t.Fatalf("PromoteToPrimary on conditional backend without GetWithETag: got %v, want ErrInvalidConfig + ErrUnsupported", err)
+	getsBefore := nonCond.getCalls.Load()
+	statsBefore := nonCond.statCalls.Load()
+	l2NonCond := newStubLoglet(virtuallog.TierHotSafekeeper, "p-noncond", 2)
+	if err := replicaNonCond.PromoteToPrimary(ctx, l2NonCond); err != nil {
+		t.Fatalf("PromoteToPrimary on non-conditional backend: %v", err)
 	}
-	if replicaCond.Role() != virtuallog.RoleFollower {
-		t.Fatalf("replicaCond Role() = %q, want RoleFollower", replicaCond.Role())
+	if nonCond.getCalls.Load() != getsBefore || nonCond.statCalls.Load() != statsBefore {
+		t.Fatalf("expected zero Get/Stat calls during PromoteToPrimary on non-conditional backend, got gets=%d stats=%d",
+			nonCond.getCalls.Load()-getsBefore, nonCond.statCalls.Load()-statsBefore)
+	}
+	if replicaNonCond.Role() != virtuallog.RolePrimary {
+		t.Fatalf("replicaNonCond Role() = %q, want RolePrimary", replicaNonCond.Role())
 	}
 }

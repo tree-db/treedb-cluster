@@ -423,9 +423,6 @@ func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet)
 	if err := validateLogletPartition(nextEpochLoglet, h.partitionID); err != nil {
 		return err
 	}
-	if ro, ok := nextEpochLoglet.(ReadOnlyProvider); ok && ro.IsReadOnly() {
-		return fmt.Errorf("%w: nextEpochLoglet is read-only", ErrInvalidConfig)
-	}
 
 	h.transitionMu.Lock()
 	defer h.transitionMu.Unlock()
