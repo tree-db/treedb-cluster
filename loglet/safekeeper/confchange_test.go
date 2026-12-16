@@ -1,6 +1,7 @@
 package safekeeper_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -1503,5 +1504,394 @@ func TestSafekeeper_ConfChange_ExistingVoterAddrUpdatePreservesRouteOnTimeout(t 
 	assertMembersEqual(t, m2, []safekeeper.Member{
 		{ID: 1, Addr: "127.0.0.1:58401"},
 		{ID: 2, Addr: "127.0.0.1:59999"},
+	})
+}
+
+func TestSafekeeper_ConfChange_ReadRangeMetadataOnlyRetainedWindow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const (
+		partID = "cc-meta-only-retained"
+		epoch  = uint64(1)
+	)
+	baseDir := t.TempDir()
+	nodeDir := func(id uint64) string {
+		return filepath.Join(baseDir, fmt.Sprintf("n%d", id))
+	}
+	openNode := func(tr *safekeeper.MemoryTransport, id uint64, nodeIDs []uint64, join bool) *safekeeper.Loglet {
+		t.Helper()
+		w, err := safekeeper.OpenDiskWALStore(nodeDir(id), safekeeper.DiskWALOptions{DisableSync: true})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore(%d): %v", id, err)
+		}
+		sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID:   partID,
+			Epoch:         epoch,
+			NodeIDs:       nodeIDs,
+			LocalNodeID:   id,
+			Join:          join,
+			TickInterval:  10 * time.Millisecond,
+			ElectionTick:  8,
+			HeartbeatTick: 1,
+			Transport:     tr,
+			WALFactory:    func(uint64) safekeeper.WALStore { return w },
+		})
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("NewClusterLoglet(%d): %v", id, err)
+		}
+		return sk
+	}
+
+	tr1 := safekeeper.NewMemoryTransport(801)
+	n1 := openNode(tr1, 1, []uint64{1, 2, 3}, false)
+	n2 := openNode(tr1, 2, []uint64{1, 2, 3}, false)
+	n3 := openNode(tr1, 3, []uint64{1, 2, 3}, false)
+
+	if _, err := n1.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+
+	// Write 5 records and compact strictly through C = wms1[4].Index.
+	wms1 := mustAppendRecords(t, ctx, n1, partID, epoch, "pre", 1, 5)
+	compactC := wms1[len(wms1)-1].Index
+	for _, l := range []*safekeeper.Loglet{n1, n2, n3} {
+		waitCompactBefore(t, ctx, l, compactC)
+	}
+
+	// Immediately admit joiner 4 with NO commands between compactC and AddVoter
+	// so the transfer snapshot window (compactC .. J] contains ONLY ConfChange
+	// metadata (zero command records -> empty RetainedRecords).
+	n4 := openNode(tr1, 4, nil, true)
+	if err := n1.AddVoter(ctx, 4, "127.0.0.1:60404"); err != nil {
+		t.Fatalf("AddVoter(4): %v", err)
+	}
+
+	// Append subsequent commands strictly after AddVoter(4).
+	postWMs := mustAppendRecords(t, ctx, n1, partID, epoch, "post", 6, 4)
+
+	// Joiner 4 must return ErrCompacted for compactC, and MUST succeed on
+	// ReadRange(compactC+1) returning all subsequent commands (NOT ErrCompacted!).
+	if _, err := n4.ReadRange(ctx, compactC, 0); !errors.Is(err, safekeeper.ErrCompacted) {
+		t.Fatalf("live n4.ReadRange(compactC=%d) err=%v, want ErrCompacted", compactC, err)
+	}
+	recs, err := n4.ReadRange(ctx, compactC+1, 0)
+	if err != nil {
+		t.Fatalf("live n4.ReadRange(compactC+1=%d): %v", compactC+1, err)
+	}
+	if len(recs) != len(postWMs) {
+		t.Fatalf("live n4.ReadRange(compactC+1) got %d records, want %d", len(recs), len(postWMs))
+	}
+	for i, wantWM := range postWMs {
+		if recs[i].Watermark != wantWM {
+			t.Fatalf("live n4 rec[%d] watermark=%+v, want %+v", i, recs[i].Watermark, wantWM)
+		}
+	}
+
+	// Verify the same invariant holds after full DiskWALStore restart.
+	_ = n1.Close()
+	_ = n2.Close()
+	_ = n3.Close()
+	_ = n4.Close()
+
+	tr2 := safekeeper.NewMemoryTransport(802)
+	r1 := openNode(tr2, 1, []uint64{1, 2, 3}, false)
+	r2 := openNode(tr2, 2, []uint64{1, 2, 3}, false)
+	r3 := openNode(tr2, 3, []uint64{1, 2, 3}, false)
+	r4 := openNode(tr2, 4, nil, true)
+	defer func() {
+		_ = r1.Close()
+		_ = r2.Close()
+		_ = r3.Close()
+		_ = r4.Close()
+	}()
+
+	if _, err := r4.WaitLeader(ctx); err != nil {
+		t.Fatalf("reopen WaitLeader: %v", err)
+	}
+	if _, err := r4.ReadRange(ctx, compactC, 0); !errors.Is(err, safekeeper.ErrCompacted) {
+		t.Fatalf("reopened n4.ReadRange(compactC=%d) err=%v, want ErrCompacted", compactC, err)
+	}
+	reopenRecs, err := r4.ReadRange(ctx, compactC+1, 0)
+	if err != nil {
+		t.Fatalf("reopened n4.ReadRange(compactC+1=%d): %v", compactC+1, err)
+	}
+	if len(reopenRecs) != len(postWMs) {
+		t.Fatalf("reopened n4.ReadRange(compactC+1) got %d records, want %d", len(reopenRecs), len(postWMs))
+	}
+}
+
+func TestSafekeeper_ConfChange_SnapshotInstallRemovesDepartedPeerRoutes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const (
+		partID = "cc-snap-remove-departed"
+		epoch  = uint64(1)
+	)
+	baseDir := t.TempDir()
+	nodeDir := func(id uint64) string {
+		return filepath.Join(baseDir, fmt.Sprintf("n%d", id))
+	}
+	initAddrs := map[uint64]string{
+		1: "127.0.0.1:61401",
+		2: "127.0.0.1:61402",
+		3: "127.0.0.1:61403",
+	}
+	baseTr := safekeeper.NewMemoryTransport(803)
+
+	openNode := func(id uint64, tr safekeeper.Transport, nodeIDs []uint64, peerAddrs map[uint64]string, join bool) *safekeeper.Loglet {
+		t.Helper()
+		w, err := safekeeper.OpenDiskWALStore(nodeDir(id), safekeeper.DiskWALOptions{DisableSync: true})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore(%d): %v", id, err)
+		}
+		sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID:   partID,
+			Epoch:         epoch,
+			NodeIDs:       nodeIDs,
+			LocalNodeID:   id,
+			PeerAddrs:     peerAddrs,
+			Join:          join,
+			TickInterval:  10 * time.Millisecond,
+			ElectionTick:  8,
+			HeartbeatTick: 1,
+			Transport:     tr,
+			WALFactory:    func(uint64) safekeeper.WALStore { return w },
+		})
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("NewClusterLoglet(%d): %v", id, err)
+		}
+		return sk
+	}
+
+	n1 := openNode(1, baseTr, []uint64{1, 2, 3}, initAddrs, false)
+	n2 := openNode(2, baseTr, []uint64{1, 2, 3}, initAddrs, false)
+	recTr3Init := newRecordingPeerTransport(baseTr)
+	n3 := openNode(3, recTr3Init, []uint64{1, 2, 3}, initAddrs, false)
+	defer func() {
+		_ = n1.Close()
+		_ = n2.Close()
+	}()
+
+	if _, err := n1.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+	mustAppendRecords(t, ctx, n1, partID, epoch, "init", 1, 3)
+
+	// Shut down node 3 so it misses AddVoter(4) and RemoveNode(2).
+	if err := n3.Close(); err != nil {
+		t.Fatalf("Close node 3: %v", err)
+	}
+
+	// Admit node 4, remove node 2, write records, and compact {1, 4} past the
+	// removal so node 3 MUST catch up via MsgSnap carrying {1, 3, 4}.
+	n4 := openNode(4, baseTr, nil, initAddrs, true)
+	defer func() { _ = n4.Close() }()
+	if err := n1.AddVoter(ctx, 4, "127.0.0.1:61404"); err != nil {
+		t.Fatalf("AddVoter(4): %v", err)
+	}
+	if err := n1.RemoveNode(ctx, 2); err != nil {
+		t.Fatalf("RemoveNode(2): %v", err)
+	}
+	wmsPost := mustAppendRecords(t, ctx, n1, partID, epoch, "post", 4, 5)
+	compactIdx := wmsPost[len(wmsPost)-1].Index
+	for _, l := range []*safekeeper.Loglet{n1, n4} {
+		waitCompactBefore(t, ctx, l, compactIdx)
+	}
+
+	// Reopen lagging node 3 with a recording transport seeded with old {1,2,3}:
+	// before snapshot install it holds peer 2; after snapshot install it MUST
+	// remove obsolete peer 2 and register active peer 4!
+	recTr3 := newRecordingPeerTransport(baseTr)
+	n3Reopen := openNode(3, recTr3, []uint64{1, 2, 3}, initAddrs, false)
+	defer func() { _ = n3Reopen.Close() }()
+
+	gotMembers, err := n3Reopen.Members(ctx)
+	if err != nil {
+		t.Fatalf("n3Reopen.Members: %v", err)
+	}
+	assertMembersEqual(t, gotMembers, []safekeeper.Member{
+		{ID: 1, Addr: "127.0.0.1:61401"},
+		{ID: 3, Addr: "127.0.0.1:61403"},
+		{ID: 4, Addr: "127.0.0.1:61404"},
+	})
+
+	if _, stillHas2 := recTr3.peerAddr(2); stillHas2 {
+		t.Fatalf("expected snapshot install on lagging node 3 to remove departed peer 2 route")
+	}
+	if addr4, has4 := recTr3.peerAddr(4); !has4 || addr4 != "127.0.0.1:61404" {
+		t.Fatalf("expected snapshot install on lagging node 3 to add peer 4 route, got (%q, %v)", addr4, has4)
+	}
+}
+
+func TestSafekeeper_ConfChange_IdempotentNoOpsDoNotMutatePeerRoutes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	const (
+		partID = "cc-idempotent-noop-routes"
+		epoch  = uint64(1)
+	)
+	baseTr := safekeeper.NewMemoryTransport(804)
+	recTr := newRecordingPeerTransport(baseTr)
+
+	sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:   partID,
+		Epoch:         epoch,
+		NodeIDs:       []uint64{1, 2, 3},
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     recTr,
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet: %v", err)
+	}
+	defer func() { _ = sk.Close() }()
+
+	if _, err := sk.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+
+	sk4, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:   partID,
+		Epoch:         epoch,
+		LocalNodeID:   4,
+		Join:          true,
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     baseTr,
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet(4): %v", err)
+	}
+	defer func() { _ = sk4.Close() }()
+
+	if err := sk.AddVoter(ctx, 4, "127.0.0.1:62404"); err != nil {
+		t.Fatalf("AddVoter(4): %v", err)
+	}
+	// Ensure all 3 local nodes in sk have applied AddVoter(4) before snapshotting
+	// PeerUpdater call counts.
+	if _, err := sk.Members(ctx); err != nil {
+		t.Fatalf("Members: %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	addedBefore, removedBefore := recTr.snapshotCounts()
+
+	// Idempotent AddVoter (same addr) and idempotent RemoveNode (absent node)
+	// MUST NOT mutate PeerUpdater routes from the caller goroutine.
+	if err := sk.AddVoter(ctx, 4, "127.0.0.1:62404"); err != nil {
+		t.Fatalf("idempotent AddVoter(4): %v", err)
+	}
+	if err := sk.RemoveNode(ctx, 99); err != nil {
+		t.Fatalf("idempotent RemoveNode(99): %v", err)
+	}
+
+	addedAfter, removedAfter := recTr.snapshotCounts()
+	if addedAfter != addedBefore || removedAfter != removedBefore {
+		t.Fatalf("idempotent conf-change no-ops mutated PeerUpdater: added %d->%d, removed %d->%d",
+			addedBefore, addedAfter, removedBefore, removedAfter)
+	}
+}
+
+func TestSafekeeper_ConfChange_TransferSnapshotSizeBudgetFailClosedAndRecoversAfterCompact(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const (
+		partID = "cc-transfer-snap-budget"
+		epoch  = uint64(1)
+	)
+	baseTr := safekeeper.NewMemoryTransport(805)
+	recTr := newRecordingPeerTransport(baseTr)
+
+	sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:              partID,
+		Epoch:                    epoch,
+		NodeIDs:                  []uint64{1, 2, 3},
+		TickInterval:             10 * time.Millisecond,
+		ElectionTick:             8,
+		HeartbeatTick:            1,
+		MaxTransferSnapshotBytes: 2048, // Tight 2 KiB cap to trigger budget check
+		Transport:                recTr,
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet: %v", err)
+	}
+	defer func() { _ = sk.Close() }()
+
+	if _, err := sk.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+
+	// Compact once so g.compactedIndex > 0 (new joiners will need a transfer snapshot).
+	wmsPre := mustAppendRecords(t, ctx, sk, partID, epoch, "pre", 1, 3)
+	waitCompactBefore(t, ctx, sk, wmsPre[len(wmsPre)-1].Index)
+
+	// Append uncompacted payloads exceeding the 2 KiB transfer snapshot budget.
+	bigPayload := bytes.Repeat([]byte("A"), 512)
+	var latestWM replication.Watermark
+	for i := 1; i <= 6; i++ {
+		wm, err := sk.Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: partID, Epoch: epoch},
+			IdempotencyKey: fmt.Sprintf("big-%d", i),
+			Payload:        bigPayload,
+		})
+		if err != nil {
+			t.Fatalf("Append big-%d: %v", i, err)
+		}
+		latestWM = wm
+	}
+
+	sk4, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:              partID,
+		Epoch:                    epoch,
+		LocalNodeID:              4,
+		Join:                     true,
+		TickInterval:             10 * time.Millisecond,
+		ElectionTick:             8,
+		HeartbeatTick:            1,
+		MaxTransferSnapshotBytes: 2048,
+		Transport:                baseTr,
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet(4): %v", err)
+	}
+	defer func() { _ = sk4.Close() }()
+
+	// AddVoter(4) MUST fail closed with ErrTransferSnapshotTooLarge without
+	// admitting node 4 or leaving behind a stale provisional peer route.
+	if err := sk.AddVoter(ctx, 4, "127.0.0.1:63404"); !errors.Is(err, safekeeper.ErrTransferSnapshotTooLarge) {
+		t.Fatalf("AddVoter(4) with oversized retained tail err=%v, want ErrTransferSnapshotTooLarge", err)
+	}
+	if _, ok := recTr.peerAddr(4); ok {
+		t.Fatalf("expected provisional peer route for 4 to roll back on ErrTransferSnapshotTooLarge")
+	}
+	mBefore, err := sk.Members(ctx)
+	if err != nil {
+		t.Fatalf("Members before compact: %v", err)
+	}
+	assertMembersEqual(t, mBefore, []safekeeper.Member{{ID: 1}, {ID: 2}, {ID: 3}})
+
+	// Compact through latestWM so the retained tail shrinks within budget, then
+	// retry AddVoter(4): it must now succeed cleanly!
+	waitCompactBefore(t, ctx, sk, latestWM.Index)
+	if err := sk.AddVoter(ctx, 4, "127.0.0.1:63404"); err != nil {
+		t.Fatalf("AddVoter(4) after CompactBefore: %v", err)
+	}
+	mAfter, err := sk4.Members(ctx)
+	if err != nil {
+		t.Fatalf("sk4.Members: %v", err)
+	}
+	assertMembersEqual(t, mAfter, []safekeeper.Member{
+		{ID: 1},
+		{ID: 2},
+		{ID: 3},
+		{ID: 4, Addr: "127.0.0.1:63404"},
 	})
 }

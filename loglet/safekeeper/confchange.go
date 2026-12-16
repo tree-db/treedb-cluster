@@ -24,7 +24,19 @@ var (
 	// ErrNodeEvicted indicates that the local Safekeeper node(s) have been
 	// removed from the Raft quorum via a committed membership change.
 	ErrNodeEvicted = errors.New("safekeeper: local node evicted from quorum")
+
+	// ErrTransferSnapshotTooLarge indicates that admitting a new voter after a
+	// prior compaction would require a transfer snapshot carrying retained
+	// uncompacted records larger than Config.MaxTransferSnapshotBytes; callers
+	// should checkpoint and call CompactBefore before retrying AddVoter.
+	ErrTransferSnapshotTooLarge = errors.New("safekeeper: transfer snapshot exceeds maximum size")
 )
+
+// DefaultMaxTransferSnapshotBytes is the default maximum serialized metadata
+// size (including retained uncompacted command records) permitted for a Raft
+// transfer snapshot when admitting a new voter past a compacted prefix. It
+// stays safely within TCPTransport's 16 MiB frame limit.
+const DefaultMaxTransferSnapshotBytes = 8 << 20
 
 // Member describes a Raft voting member of a Safekeeper quorum.
 type Member struct {
@@ -334,6 +346,58 @@ func hasMembersNotIn(current, base *raftpb.ConfState) bool {
 	return false
 }
 
+func addsNewMember(cs *raftpb.ConfState, cc *raftpb.ConfChangeV2) bool {
+	if cc == nil {
+		return false
+	}
+	for _, ch := range cc.GetChanges() {
+		nid := ch.GetNodeId()
+		if nid == 0 {
+			continue
+		}
+		if ch.GetType() == raftpb.ConfChangeAddNode || ch.GetType() == raftpb.ConfChangeAddLearnerNode {
+			if !isMemberInConfState(cs, nid) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func departedRemoteMembers(selfID uint64, prevCS, newCS *raftpb.ConfState, prevAddrs map[uint64]string) []uint64 {
+	var departed []uint64
+	seen := make(map[uint64]struct{})
+	check := func(id uint64) {
+		if id == 0 || id == selfID {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		if !isMemberInConfState(newCS, id) {
+			departed = append(departed, id)
+		}
+	}
+	if prevCS != nil {
+		for _, set := range [][]uint64{
+			prevCS.GetVoters(),
+			prevCS.GetVotersOutgoing(),
+			prevCS.GetLearners(),
+			prevCS.GetLearnersNext(),
+		} {
+			for _, id := range set {
+				check(id)
+			}
+		}
+	}
+	for id := range prevAddrs {
+		check(id)
+	}
+	slices.Sort(departed)
+	return departed
+}
+
 func wouldRemoveAllVoters(cs *raftpb.ConfState, cc *raftpb.ConfChangeV2) bool {
 	if cc == nil || len(cc.GetChanges()) == 0 {
 		return false
@@ -543,38 +607,6 @@ func (l *Loglet) commitPeerRouteRemove(nodeID uint64, pu PeerUpdater) {
 	}
 }
 
-func (l *Loglet) syncExistingPeerRoute(nodeID uint64, addr string) {
-	if l.localNodeID != 0 && nodeID == l.localNodeID {
-		return
-	}
-	updaters := l.allPeerUpdaters()
-
-	l.peerRouteMu.Lock()
-	defer l.peerRouteMu.Unlock()
-	l.committedRoutes[nodeID] = addr
-	delete(l.provisionalRoutes, nodeID)
-	for _, pu := range updaters {
-		_ = pu.AddPeer(nodeID, addr)
-	}
-}
-
-func (l *Loglet) notifyAllPeerUpdatersRemove(nodeID uint64) {
-	if l.localNodeID != 0 && nodeID == l.localNodeID {
-		return
-	}
-	updaters := l.allPeerUpdaters()
-
-	l.peerRouteMu.Lock()
-	defer l.peerRouteMu.Unlock()
-	delete(l.committedRoutes, nodeID)
-	if _, hasProv := l.provisionalRoutes[nodeID]; hasProv {
-		return
-	}
-	for _, pu := range updaters {
-		_ = pu.RemovePeer(nodeID)
-	}
-}
-
 func (l *Loglet) registerConfWaiter(opID uint64) *confWaiter {
 	w := &confWaiter{
 		ch: make(chan error, 1),
@@ -773,23 +805,14 @@ func (l *Loglet) AddVoter(ctx context.Context, nodeID uint64, addr string) error
 		return err
 	}
 	var isExistingVoter bool
-	var effectiveAddr string
 	for _, m := range rep.members {
 		if m.ID == nodeID {
 			isExistingVoter = true
-			effectiveAddr = m.Addr
 			break
 		}
 	}
 	consensusAddr := rep.consensusAddrs[nodeID]
 	if isExistingVoter && (addr == "" || consensusAddr == addr) {
-		targetAddr := effectiveAddr
-		if addr != "" {
-			targetAddr = addr
-		}
-		if targetAddr != "" {
-			l.syncExistingPeerRoute(nodeID, targetAddr)
-		}
 		return nil
 	}
 
@@ -900,7 +923,6 @@ func (l *Loglet) RemoveNode(ctx context.Context, nodeID uint64) error {
 		}
 	}
 	if !found {
-		l.notifyAllPeerUpdatersRemove(nodeID)
 		return nil
 	}
 	if len(members) <= 1 {
@@ -992,7 +1014,7 @@ func (l *Loglet) proposeAndWaitConfChange(ctx context.Context, opID uint64, cc *
 					}
 					return err
 				}
-				if errors.Is(err, ErrLastVoter) || errors.Is(err, virtuallog.ErrInvalidConfig) || errors.Is(err, virtuallog.ErrEpochSealed) {
+				if errors.Is(err, ErrLastVoter) || errors.Is(err, ErrTransferSnapshotTooLarge) || errors.Is(err, virtuallog.ErrInvalidConfig) || errors.Is(err, virtuallog.ErrEpochSealed) {
 					return err
 				}
 				if errors.Is(err, ErrNodeEvicted) && l.allNodesEvicted() {

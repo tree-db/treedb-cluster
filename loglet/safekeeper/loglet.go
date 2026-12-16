@@ -86,6 +86,13 @@ type Config struct {
 	// until CompactBefore is called explicitly).
 	MaxRetainedEntries uint64
 
+	// MaxTransferSnapshotBytes bounds the maximum serialized metadata payload
+	// (including retained uncompacted command records) permitted when admitting
+	// a new voter via AddVoter after a prior compaction. Defaults to
+	// DefaultMaxTransferSnapshotBytes (8 MiB) when <= 0 so transfer snapshots
+	// stay safely within TCPTransport's 16 MiB frame limit.
+	MaxTransferSnapshotBytes int
+
 	// PeerAddrs optionally maps initial NodeIDs (or seed peers when Join is
 	// true) to local fallback network addresses for PeerUpdater routing and
 	// Members() reporting before consensus-replicated addresses are established
@@ -630,24 +637,25 @@ func (b *skNodeBinding) enqueue(cmd skCmd) bool {
 // Loglet implements virtuallog.Loglet over a disaggregated WAL-only
 // go.etcd.io/raft/v3 Safekeeper quorum.
 type Loglet struct {
-	partitionID        string
-	epoch              uint64
-	groupKey           string
-	nodeIDs            []uint64
-	localNodeID        uint64
-	join               bool
-	seedPeerAddrs      map[uint64]string
-	peerUpdater        PeerUpdater
-	peers              []raft.Peer
-	workerCount        int
-	tickInterval       time.Duration
-	electionTick       int
-	heartbeatTick      int
-	quiesceIdleTicks   int
-	maxRetainedEntries uint64
-	transport          Transport
-	cfgTransport       Transport
-	engines            map[uint64]*Engine
+	partitionID              string
+	epoch                    uint64
+	groupKey                 string
+	nodeIDs                  []uint64
+	localNodeID              uint64
+	join                     bool
+	seedPeerAddrs            map[uint64]string
+	peerUpdater              PeerUpdater
+	peers                    []raft.Peer
+	workerCount              int
+	tickInterval             time.Duration
+	electionTick             int
+	heartbeatTick            int
+	quiesceIdleTicks         int
+	maxRetainedEntries       uint64
+	maxTransferSnapshotBytes int
+	transport                Transport
+	cfgTransport             Transport
+	engines                  map[uint64]*Engine
 
 	nodesMu sync.RWMutex
 	nodes   map[uint64]*skNodeBinding
@@ -861,35 +869,41 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 		return nil, err
 	}
 
+	maxTransferSnapBytes := cfg.MaxTransferSnapshotBytes
+	if maxTransferSnapBytes <= 0 {
+		maxTransferSnapBytes = DefaultMaxTransferSnapshotBytes
+	}
+
 	l := &Loglet{
-		partitionID:        cfg.PartitionID,
-		epoch:              cfg.Epoch,
-		groupKey:           groupKey,
-		nodeIDs:            cleanIDs,
-		localNodeID:        localNodeID,
-		join:               cfg.Join,
-		seedPeerAddrs:      seedPeerAddrs,
-		peerUpdater:        cfg.PeerUpdater,
-		peers:              peers,
-		workerCount:        workerCount,
-		tickInterval:       tickInterval,
-		electionTick:       electionTick,
-		heartbeatTick:      heartbeatTick,
-		quiesceIdleTicks:   quiesceIdleTicks,
-		maxRetainedEntries: cfg.MaxRetainedEntries,
-		transport:          logletTransport,
-		cfgTransport:       cfg.Transport,
-		engines:            engines,
-		nodes:              make(map[uint64]*skNodeBinding, len(startIDs)),
-		wals:               make(map[uint64]WALStore, len(startIDs)),
-		confChangeSem:      make(chan struct{}, 1),
-		confWaiters:        make(map[uint64]*confWaiter),
-		committedRoutes:    make(map[uint64]string),
-		provisionalRoutes:  make(map[uint64]provisionalPeerRoute),
-		waiters:            make(map[uint64]*propWaiter),
-		propIDMask:         propIDMask,
-		closedCh:           make(chan struct{}),
-		evictedCh:          make(chan struct{}),
+		partitionID:              cfg.PartitionID,
+		epoch:                    cfg.Epoch,
+		groupKey:                 groupKey,
+		nodeIDs:                  cleanIDs,
+		localNodeID:              localNodeID,
+		join:                     cfg.Join,
+		seedPeerAddrs:            seedPeerAddrs,
+		peerUpdater:              cfg.PeerUpdater,
+		peers:                    peers,
+		workerCount:              workerCount,
+		tickInterval:             tickInterval,
+		electionTick:             electionTick,
+		heartbeatTick:            heartbeatTick,
+		quiesceIdleTicks:         quiesceIdleTicks,
+		maxRetainedEntries:       cfg.MaxRetainedEntries,
+		maxTransferSnapshotBytes: maxTransferSnapBytes,
+		transport:                logletTransport,
+		cfgTransport:             cfg.Transport,
+		engines:                  engines,
+		nodes:                    make(map[uint64]*skNodeBinding, len(startIDs)),
+		wals:                     make(map[uint64]WALStore, len(startIDs)),
+		confChangeSem:            make(chan struct{}, 1),
+		confWaiters:              make(map[uint64]*confWaiter),
+		committedRoutes:          make(map[uint64]string),
+		provisionalRoutes:        make(map[uint64]provisionalPeerRoute),
+		waiters:                  make(map[uint64]*propWaiter),
+		propIDMask:               propIDMask,
+		closedCh:                 make(chan struct{}),
+		evictedCh:                make(chan struct{}),
 	}
 
 	for _, id := range startIDs {
@@ -2674,6 +2688,12 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 			cmd.propErrCh <- fmt.Errorf("%w: %w", virtuallog.ErrInvalidConfig, ErrLastVoter)
 			return
 		}
+		if g.compactedIndex > 0 && addsNewMember(g.confState, cmd.confChange) {
+			if err := g.loglet.checkTransferSnapshotBudget(g, cmd.confChange); err != nil {
+				cmd.propErrCh <- err
+				return
+			}
+		}
 		w.wakeGroup(g)
 		err := g.rn.ProposeConfChange(cmd.confChange)
 		dirty[g.key] = g
@@ -3066,6 +3086,43 @@ func (l *Loglet) collectRetainedCommandRecords(g *skGroup, afterIndex, upToIndex
 	return out, nil
 }
 
+func (l *Loglet) buildTransferSnapshotPayload(g *skGroup) ([]byte, *raftpb.ConfState, error) {
+	meta, csAtApplied, err := l.snapshotMetaAtIndex(g, g.appliedIndex)
+	if err != nil {
+		return nil, nil, err
+	}
+	retained, err := l.collectRetainedCommandRecords(g, g.compactedIndex, g.appliedIndex)
+	if err != nil {
+		return nil, nil, err
+	}
+	meta.CompactedIndex = g.compactedIndex
+	meta.RetainedRecords = retained
+	metaBytes, err := encodeSnapshotMeta(meta)
+	if err != nil {
+		return nil, nil, err
+	}
+	return metaBytes, csAtApplied, nil
+}
+
+func (l *Loglet) checkTransferSnapshotBudget(g *skGroup, cc *raftpb.ConfChangeV2) error {
+	limit := l.maxTransferSnapshotBytes
+	if limit <= 0 || g.compactedIndex == 0 {
+		return nil
+	}
+	metaBytes, _, err := l.buildTransferSnapshotPayload(g)
+	if err != nil {
+		return err
+	}
+	// Include a modest overhead allowance for the incoming ConfChangeV2's
+	// member address + opID entry and protobuf snapshot framing.
+	projected := len(metaBytes) + len(cc.GetContext()) + 128
+	if projected > limit {
+		return fmt.Errorf("%w: projected transfer snapshot %d bytes exceeds limit %d bytes (compacted through %d, applied %d); call CompactBefore before AddVoter",
+			ErrTransferSnapshotTooLarge, projected, limit, g.compactedIndex, g.appliedIndex)
+	}
+	return nil
+}
+
 // refreshTransferSnapshot advances ONLY the in-memory Raft transfer snapshot
 // (g.storage.CreateSnapshot) to g.appliedIndex with current g.confState,
 // CompactedIndex = g.compactedIndex, and RetainedRecords covering
@@ -3098,17 +3155,7 @@ func (l *Loglet) refreshTransferSnapshot(g *skGroup) {
 	if err != nil || g.appliedIndex > lastIdx {
 		return
 	}
-	meta, csAtApplied, err := l.snapshotMetaAtIndex(g, g.appliedIndex)
-	if err != nil {
-		return
-	}
-	retained, err := l.collectRetainedCommandRecords(g, g.compactedIndex, g.appliedIndex)
-	if err != nil {
-		return
-	}
-	meta.CompactedIndex = g.compactedIndex
-	meta.RetainedRecords = retained
-	metaBytes, err := encodeSnapshotMeta(meta)
+	metaBytes, csAtApplied, err := l.buildTransferSnapshotPayload(g)
 	if err != nil {
 		return
 	}
@@ -3372,6 +3419,8 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 		var snapOutcomes map[uint64]replication.Watermark
 		var snapPeerUpdates []peerUpdate
 		if !raft.IsEmptySnap(rd.Snapshot) {
+			prevConfState := g.confState
+			prevMemberAddrs := g.memberAddrs
 			_ = g.storage.ApplySnapshot(rd.Snapshot)
 			clear(g.seenPropFirstIdx)
 			snapIdx := rd.Snapshot.GetMetadata().GetIndex()
@@ -3385,6 +3434,14 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 				g.confState = csClone
 				csCompactClone, _ := proto.Clone(cs).(*raftpb.ConfState)
 				g.compactedConfState = csCompactClone
+			}
+			// Remove obsolete peer routes for any remote member present prior to
+			// snapshot install that is absent from the newly installed ConfState.
+			for _, depID := range departedRemoteMembers(g.nodeID, prevConfState, g.confState, prevMemberAddrs) {
+				snapPeerUpdates = append(snapPeerUpdates, peerUpdate{
+					nodeID: depID,
+					remove: true,
+				})
 			}
 			if hasSnapMeta {
 				g.snapMeta = snapMeta
@@ -3401,7 +3458,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 				// Adopt the exact deterministic seenConfOps state from the snapshot.
 				g.seenConfOps = cloneConfOpIndexMap(g.compactedSeenConfOps)
 				for id, addr := range g.memberAddrs {
-					if id != g.nodeID && addr != "" {
+					if id != g.nodeID && addr != "" && isMemberInConfState(g.confState, id) {
 						snapPeerUpdates = append(snapPeerUpdates, peerUpdate{
 							nodeID: id,
 							addr:   addr,
@@ -3744,12 +3801,9 @@ func (l *Loglet) readCommittedRecords(ctx context.Context, g *skGroup, fromIndex
 	if fromIndex > 0 && g.compactedIndex > 0 && fromIndex <= g.compactedIndex {
 		return nil, fmt.Errorf("%w: requested index %d <= compacted index %d", ErrCompacted, fromIndex, g.compactedIndex)
 	}
-	if fromIndex > 0 && len(g.snapshotRetainedRecords) == 0 && fromIndex < firstIdx && g.compactedIndex > 0 {
-		return nil, fmt.Errorf("%w: requested index %d < first available index %d (compacted through %d)", ErrCompacted, fromIndex, firstIdx, g.compactedIndex)
-	}
 
 	start := firstIdx
-	if g.compactedIndex > 0 && len(g.snapshotRetainedRecords) > 0 && g.compactedIndex+1 < start {
+	if g.compactedIndex > 0 && g.compactedIndex+1 < start {
 		start = g.compactedIndex + 1
 	}
 	if fromIndex > start {
