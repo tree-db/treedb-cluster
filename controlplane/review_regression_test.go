@@ -3896,3 +3896,684 @@ func TestLocalExecutor_ReclaimsRetiredMountDirsOnMoveAndClose(t *testing.T) {
 		t.Fatalf("expected 0 orphaned mount dirs after Close(), got %v", dirs)
 	}
 }
+
+// =============================================================================
+// Pre-Merge Final 4 Automated Review Items — Targeted Regression Tests
+// =============================================================================
+
+// Item #1: Priority-1 disk-pressure eviction for overloaded Safekeepers and
+// overloaded Warm Standby Replicas (preserving 3-AZ coverage & bypassing cooldown).
+func TestPlanner_Priority1DiskPressureEvictsOverloadedSafekeeperAndWarmStandby(t *testing.T) {
+	t0 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	p := controlplane.NewPlanner(controlplane.DefaultPlannerConfig())
+
+	t.Run("OverloadedSafekeeper", func(t *testing.T) {
+		st := &controlplane.ClusterState{
+			Version: 1,
+			Nodes: map[string]*controlplane.NodeInfo{
+				"node-a": {NodeID: "node-a", AZ: "az-a", Role: controlplane.NodeRoleCombined, Health: controlplane.NodeHealthy, CapacityPartitions: 64, DiskUsedBytes: 100, DiskCapacityBytes: 1000},
+				"node-b": {NodeID: "node-b", AZ: "az-b", Role: controlplane.NodeRoleCombined, Health: controlplane.NodeHealthy, CapacityPartitions: 64, DiskUsedBytes: 100, DiskCapacityBytes: 1000},
+				"node-c": {NodeID: "node-c", AZ: "az-c", Role: controlplane.NodeRoleCombined, Health: controlplane.NodeHealthy, CapacityPartitions: 64, DiskUsedBytes: 100, DiskCapacityBytes: 1000},
+				"sk-a1":  {NodeID: "sk-a1", AZ: "az-a", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy, DiskUsedBytes: 900, DiskCapacityBytes: 1000}, // 0.90 >= 0.85!
+				"sk-a2":  {NodeID: "sk-a2", AZ: "az-a", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy, DiskUsedBytes: 100, DiskCapacityBytes: 1000},
+				"sk-b2":  {NodeID: "sk-b2", AZ: "az-b", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy, DiskUsedBytes: 100, DiskCapacityBytes: 1000},
+			},
+			Partitions: map[string]*controlplane.PartitionDescriptor{
+				"p-sk-disk": {
+					PartitionID:       "p-sk-disk",
+					Tier:              controlplane.TierHot,
+					Epoch:             1,
+					PrimaryNodeID:     "node-a",
+					ReplicaNodeIDs:    []string{"node-b", "node-c"},
+					SafekeeperNodeIDs: []string{"sk-a1", "node-b", "node-c"},
+					State:             controlplane.PartitionActive,
+					LastMovedAt:       t0.Add(-10 * time.Second), // within MoveCooldown (5m)
+					LastWriteAt:       t0,
+					Version:           1,
+				},
+			},
+		}
+
+		actions := p.PlanReconcile(st, t0)
+		if len(actions) != 1 {
+			t.Fatalf("expected 1 Priority-1 safekeeper disk eviction action, got %+v", actions)
+		}
+		act := actions[0]
+		if act.Type != controlplane.ActionReplaceSafekeeper || act.Priority != 1 || act.OldNodeID != "sk-a1" {
+			t.Fatalf("unexpected action for overloaded safekeeper: %+v", act)
+		}
+		if st.Nodes[act.NewNodeID].AZ != "az-a" {
+			t.Fatalf("expected az-a replacement preserving 3-AZ spread, got %s (%s)", act.NewNodeID, st.Nodes[act.NewNodeID].AZ)
+		}
+	})
+
+	t.Run("OverloadedWarmStandby", func(t *testing.T) {
+		st := &controlplane.ClusterState{
+			Version: 1,
+			Nodes: map[string]*controlplane.NodeInfo{
+				"node-a":  {NodeID: "node-a", AZ: "az-a", Role: controlplane.NodeRoleCombined, Health: controlplane.NodeHealthy, CapacityPartitions: 64, DiskUsedBytes: 100, DiskCapacityBytes: 1000},
+				"node-b":  {NodeID: "node-b", AZ: "az-b", Role: controlplane.NodeRoleCompute, Health: controlplane.NodeHealthy, CapacityPartitions: 64, DiskUsedBytes: 910, DiskCapacityBytes: 1000}, // 0.91 >= 0.85!
+				"node-c":  {NodeID: "node-c", AZ: "az-c", Role: controlplane.NodeRoleCombined, Health: controlplane.NodeHealthy, CapacityPartitions: 64, DiskUsedBytes: 100, DiskCapacityBytes: 1000},
+				"sk-b":    {NodeID: "sk-b", AZ: "az-b", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy, DiskUsedBytes: 100, DiskCapacityBytes: 1000},
+				"comp-b2": {NodeID: "comp-b2", AZ: "az-b", Role: controlplane.NodeRoleCompute, Health: controlplane.NodeHealthy, CapacityPartitions: 64, DiskUsedBytes: 100, DiskCapacityBytes: 1000},
+				"comp-c2": {NodeID: "comp-c2", AZ: "az-c", Role: controlplane.NodeRoleCompute, Health: controlplane.NodeHealthy, CapacityPartitions: 64, DiskUsedBytes: 100, DiskCapacityBytes: 1000},
+			},
+			Partitions: map[string]*controlplane.PartitionDescriptor{
+				"p-rep-disk": {
+					PartitionID:       "p-rep-disk",
+					Tier:              controlplane.TierHot,
+					Epoch:             1,
+					PrimaryNodeID:     "node-a",
+					ReplicaNodeIDs:    []string{"node-b", "node-c"},
+					SafekeeperNodeIDs: []string{"node-a", "sk-b", "node-c"},
+					State:             controlplane.PartitionActive,
+					LastMovedAt:       t0.Add(-10 * time.Second), // within MoveCooldown (5m)
+					LastWriteAt:       t0,
+					Version:           1,
+				},
+			},
+		}
+
+		actions := p.PlanReconcile(st, t0)
+		if len(actions) != 1 {
+			t.Fatalf("expected 1 Priority-1 warm-standby disk eviction action, got %+v", actions)
+		}
+		act := actions[0]
+		if act.Type != controlplane.ActionReplaceReplica || act.Priority != 1 || act.OldNodeID != "node-b" || act.NewNodeID != "comp-b2" {
+			t.Fatalf("expected ActionReplaceReplica(Old=node-b, New=comp-b2, Priority=1), got %+v", act)
+		}
+	})
+}
+
+// Item #2: validatePlannedActionLocked for ActionReplaceReplica rejects stale
+// actions when oldReplica revived (no AZ violation) OR when an uncovered
+// healthy compute AZ appears making a same-AZ replacement suboptimal.
+type recordingReplicaExecutor struct {
+	controlplane.NoopExecutor
+	mu       sync.Mutex
+	added    []string
+	removed  []string
+	promoted []string
+}
+
+func (e *recordingReplicaExecutor) AddReplica(_ context.Context, _ *controlplane.PartitionDescriptor, nodeID string) error {
+	e.mu.Lock()
+	e.added = append(e.added, nodeID)
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *recordingReplicaExecutor) RemoveReplica(_ context.Context, _ *controlplane.PartitionDescriptor, nodeID string) error {
+	e.mu.Lock()
+	e.removed = append(e.removed, nodeID)
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *recordingReplicaExecutor) PromoteReplica(_ context.Context, _ *controlplane.PartitionDescriptor, newPrimaryNodeID string, _ uint64) error {
+	e.mu.Lock()
+	e.promoted = append(e.promoted, newPrimaryNodeID)
+	e.mu.Unlock()
+	return nil
+}
+
+func TestController_ReplaceReplicaRevalidationRejectsStaleRevivedOrSuboptimalAZ(t *testing.T) {
+	t.Run("RevivedOldReplicaRejected", func(t *testing.T) {
+		ctx := context.Background()
+		t0 := time.Date(2026, 12, 17, 10, 30, 0, 0, time.UTC)
+		clk := newTestClock(t0)
+		baseStore := controlplane.NewMemoryStore()
+		exec := &recordingReplicaExecutor{}
+
+		ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+			Store:          baseStore,
+			Executor:       exec,
+			SuspectTimeout: 10 * time.Second,
+			DeadTimeout:    30 * time.Second,
+			Clock:          clk.Now,
+		})
+		if err != nil {
+			t.Fatalf("NewController: %v", err)
+		}
+		register3AZNodes(t, ctx, ctrl)
+		if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+			NodeID: "comp-c2", AZ: "az-c", Addr: "10.0.3.2:7000",
+			Role: controlplane.NodeRoleCompute, CapacityPartitions: 64, DiskCapacityBytes: 1000,
+		}); err != nil {
+			t.Fatalf("RegisterNode comp-c2: %v", err)
+		}
+		if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+			NodeID: "sk-c", AZ: "az-c", SafekeeperAddr: "10.0.3.9:7100",
+			Role: controlplane.NodeRoleSafekeeper, DiskCapacityBytes: 1000,
+		}); err != nil {
+			t.Fatalf("RegisterNode sk-c: %v", err)
+		}
+
+		st, tok, err := baseStore.Load(ctx)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		st.Nodes["node-c"].Health = controlplane.NodeDead
+		st.Nodes["node-c"].LastHeartbeat = t0.Add(-60 * time.Second)
+		st.Partitions["p-rep-revive"] = &controlplane.PartitionDescriptor{
+			PartitionID:       "p-rep-revive",
+			Tier:              controlplane.TierHot,
+			Epoch:             1,
+			PrimaryNodeID:     "node-a",
+			ReplicaNodeIDs:    []string{"node-b", "node-c"},
+			SafekeeperNodeIDs: []string{"node-a", "node-b", "sk-c"},
+			State:             controlplane.PartitionActive,
+			LastMovedAt:       t0,
+			LastWriteAt:       t0,
+			Version:           1,
+		}
+		st.Version++
+		if _, err := baseStore.CompareAndSwap(ctx, tok, st); err != nil {
+			t.Fatalf("seed state: %v", err)
+		}
+
+		hookStore := &mutateOnNthLoadStore{
+			MetadataStore: baseStore,
+			target:        4,
+			mutate: func(ctx context.Context, base controlplane.MetadataStore) error {
+				cur, tkn, lerr := base.Load(ctx)
+				if lerr != nil {
+					return lerr
+				}
+				cur.Nodes["node-c"].Health = controlplane.NodeHealthy
+				cur.Nodes["node-c"].LastHeartbeat = clk.Now()
+				cur.Version++
+				_, cerr := base.CompareAndSwap(ctx, tkn, cur)
+				return cerr
+			},
+		}
+		hookCtrl, err := controlplane.NewController(controlplane.ControllerConfig{
+			Store:          hookStore,
+			Executor:       exec,
+			SuspectTimeout: 10 * time.Second,
+			DeadTimeout:    30 * time.Second,
+			Clock:          clk.Now,
+		})
+		if err != nil {
+			t.Fatalf("NewController hookCtrl: %v", err)
+		}
+
+		if _, err := hookCtrl.ReconcileOnce(ctx); err != nil {
+			t.Fatalf("ReconcileOnce: %v", err)
+		}
+		if !hookStore.mutated {
+			t.Fatalf("expected hook to fire right before CAS prepare (Load #4), saw %d loads", hookStore.loads)
+		}
+		if len(exec.added) != 0 || len(exec.removed) != 0 {
+			t.Fatalf("expected stale ActionReplaceReplica skipped after node-c revived, got added=%v removed=%v", exec.added, exec.removed)
+		}
+	})
+
+	t.Run("UncoveredHealthyAZAppearsRejectsSuboptimalSameAZPlan", func(t *testing.T) {
+		ctx := context.Background()
+		t0 := time.Date(2026, 12, 17, 10, 45, 0, 0, time.UTC)
+		clk := newTestClock(t0)
+		baseStore := controlplane.NewMemoryStore()
+		exec := &recordingReplicaExecutor{}
+
+		ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+			Store:          baseStore,
+			Executor:       exec,
+			SuspectTimeout: 10 * time.Second,
+			DeadTimeout:    30 * time.Second,
+			Clock:          clk.Now,
+		})
+		if err != nil {
+			t.Fatalf("NewController: %v", err)
+		}
+		register3AZNodes(t, ctx, ctrl)
+		if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+			NodeID: "comp-b2", AZ: "az-b", Addr: "10.0.2.2:7000",
+			Role: controlplane.NodeRoleCompute, CapacityPartitions: 64, DiskCapacityBytes: 1000,
+		}); err != nil {
+			t.Fatalf("RegisterNode comp-b2: %v", err)
+		}
+		if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+			NodeID: "sk-c", AZ: "az-c", SafekeeperAddr: "10.0.3.9:7100",
+			Role: controlplane.NodeRoleSafekeeper, DiskCapacityBytes: 1000,
+		}); err != nil {
+			t.Fatalf("RegisterNode sk-c: %v", err)
+		}
+
+		st, tok, err := baseStore.Load(ctx)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		st.Nodes["node-c"].Health = controlplane.NodeDead
+		st.Nodes["node-c"].LastHeartbeat = t0.Add(-60 * time.Second)
+		st.Partitions["p-rep-az"] = &controlplane.PartitionDescriptor{
+			PartitionID:       "p-rep-az",
+			Tier:              controlplane.TierHot,
+			Epoch:             1,
+			PrimaryNodeID:     "node-a",
+			ReplicaNodeIDs:    []string{"node-b", "node-c"},
+			SafekeeperNodeIDs: []string{"node-a", "node-b", "sk-c"},
+			State:             controlplane.PartitionActive,
+			LastMovedAt:       t0,
+			LastWriteAt:       t0,
+			Version:           1,
+		}
+		st.Version++
+		if _, err := baseStore.CompareAndSwap(ctx, tok, st); err != nil {
+			t.Fatalf("seed state: %v", err)
+		}
+
+		// Right before CAS prepare (Load #4), healthy az-c compute node comp-c2 joins!
+		hookStore := &mutateOnNthLoadStore{
+			MetadataStore: baseStore,
+			target:        4,
+			mutate: func(ctx context.Context, base controlplane.MetadataStore) error {
+				cur, tkn, lerr := base.Load(ctx)
+				if lerr != nil {
+					return lerr
+				}
+				cur.Nodes["comp-c2"] = &controlplane.NodeInfo{
+					NodeID:             "comp-c2",
+					AZ:                 "az-c",
+					Addr:               "10.0.3.99:7000",
+					Role:               controlplane.NodeRoleCompute,
+					CapacityPartitions: 64,
+					DiskCapacityBytes:  1000,
+					Health:             controlplane.NodeHealthy,
+					LastHeartbeat:      clk.Now(),
+				}
+				cur.Version++
+				_, cerr := base.CompareAndSwap(ctx, tkn, cur)
+				return cerr
+			},
+		}
+		hookCtrl, err := controlplane.NewController(controlplane.ControllerConfig{
+			Store:          hookStore,
+			Executor:       exec,
+			SuspectTimeout: 10 * time.Second,
+			DeadTimeout:    30 * time.Second,
+			Clock:          clk.Now,
+		})
+		if err != nil {
+			t.Fatalf("NewController hookCtrl: %v", err)
+		}
+
+		// Pass 1: stale same-AZ plan (node-c -> comp-b2) MUST be skipped!
+		if _, err := hookCtrl.ReconcileOnce(ctx); err != nil {
+			t.Fatalf("ReconcileOnce pass 1: %v", err)
+		}
+		if !hookStore.mutated {
+			t.Fatalf("expected hook to fire right before CAS prepare (Load #4), saw %d loads", hookStore.loads)
+		}
+		if len(exec.added) != 0 || len(exec.removed) != 0 {
+			t.Fatalf("expected suboptimal same-AZ ReplaceReplica skipped once comp-c2 joined, got added=%v removed=%v", exec.added, exec.removed)
+		}
+
+		// Pass 2: fresh plan picks comp-c2 achieving full 3-AZ compute spread!
+		if _, err := hookCtrl.ReconcileOnce(ctx); err != nil {
+			t.Fatalf("ReconcileOnce pass 2: %v", err)
+		}
+		if len(exec.added) != 1 || exec.added[0] != "comp-c2" {
+			t.Fatalf("expected fresh replacement adding comp-c2, got added=%v removed=%v", exec.added, exec.removed)
+		}
+	})
+}
+
+// Item #3: validatePlannedActionLocked for Priority-3 ActionRebalancePrimary
+// revalidates MinImbalanceDelta on live primary loads AND preservesAZSafetyOnMove.
+func TestController_RebalancePrimaryRevalidationRejectsStaleImbalanceOrAZDegradation(t *testing.T) {
+	t.Run("StaleImbalanceDeltaRejected", func(t *testing.T) {
+		ctx := context.Background()
+		t0 := time.Date(2026, 12, 17, 11, 0, 0, 0, time.UTC)
+		clk := newTestClock(t0)
+		baseStore := controlplane.NewMemoryStore()
+		exec := &recordingReplicaExecutor{}
+
+		cfg := controlplane.DefaultPlannerConfig()
+		cfg.MinImbalanceDelta = 2
+		cfg.MoveCooldown = 5 * time.Minute
+
+		ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+			Store:         baseStore,
+			Executor:      exec,
+			PlannerConfig: cfg,
+			Clock:         clk.Now,
+		})
+		if err != nil {
+			t.Fatalf("NewController: %v", err)
+		}
+		register3AZNodes(t, ctx, ctrl)
+
+		// Seed 3 Cold partitions on node-a (0 on node-b, 0 on node-c) past cooldown.
+		st, tok, err := baseStore.Load(ctx)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		for _, pid := range []string{"p-1", "p-2", "p-3"} {
+			st.Partitions[pid] = &controlplane.PartitionDescriptor{
+				PartitionID:   pid,
+				Tier:          controlplane.TierCold,
+				Epoch:         1,
+				PrimaryNodeID: "node-a",
+				State:         controlplane.PartitionActive,
+				LastMovedAt:   t0.Add(-10 * time.Minute),
+				LastWriteAt:   t0,
+				Version:       1,
+			}
+		}
+		st.Version++
+		if _, err := baseStore.CompareAndSwap(ctx, tok, st); err != nil {
+			t.Fatalf("seed state: %v", err)
+		}
+
+		// Right before CAS prepare (Load #4) of p-1's rebalance (node-a -> node-b),
+		// concurrently balance p-2 -> node-b and p-3 -> node-c so node-a now has
+		// only 1 primary (delta 0 < MinImbalanceDelta 2)!
+		hookStore := &mutateOnNthLoadStore{
+			MetadataStore: baseStore,
+			target:        4,
+			mutate: func(ctx context.Context, base controlplane.MetadataStore) error {
+				cur, tkn, lerr := base.Load(ctx)
+				if lerr != nil {
+					return lerr
+				}
+				cur.Partitions["p-2"].PrimaryNodeID = "node-b"
+				cur.Partitions["p-2"].Version++
+				cur.Partitions["p-3"].PrimaryNodeID = "node-c"
+				cur.Partitions["p-3"].Version++
+				cur.Version++
+				_, cerr := base.CompareAndSwap(ctx, tkn, cur)
+				return cerr
+			},
+		}
+		hookCtrl, err := controlplane.NewController(controlplane.ControllerConfig{
+			Store:         hookStore,
+			Executor:      exec,
+			PlannerConfig: cfg,
+			Clock:         clk.Now,
+		})
+		if err != nil {
+			t.Fatalf("NewController hookCtrl: %v", err)
+		}
+
+		if _, err := hookCtrl.ReconcileOnce(ctx); err != nil {
+			t.Fatalf("ReconcileOnce: %v", err)
+		}
+		if !hookStore.mutated {
+			t.Fatalf("expected hook to fire right before CAS prepare (Load #4), saw %d loads", hookStore.loads)
+		}
+		if len(exec.promoted) != 0 {
+			t.Fatalf("expected stale Priority-3 rebalance skipped once imbalance dropped below delta, got promotions=%v", exec.promoted)
+		}
+	})
+
+	t.Run("StaleAZSafetyDegradationRejected", func(t *testing.T) {
+		ctx := context.Background()
+		t0 := time.Date(2026, 12, 17, 11, 15, 0, 0, time.UTC)
+		clk := newTestClock(t0)
+		baseStore := controlplane.NewMemoryStore()
+		exec := &recordingReplicaExecutor{}
+
+		cfg := controlplane.DefaultPlannerConfig()
+		cfg.MinImbalanceDelta = 2
+		cfg.MoveCooldown = 5 * time.Minute
+		cfg.MaxMovesPerCycle = 1
+
+		ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+			Store:         baseStore,
+			Executor:      exec,
+			PlannerConfig: cfg,
+			Clock:         clk.Now,
+		})
+		if err != nil {
+			t.Fatalf("NewController: %v", err)
+		}
+		register3AZNodes(t, ctx, ctrl)
+		if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+			NodeID: "node-a2", AZ: "az-a", Addr: "10.0.1.2:7000",
+			Role: controlplane.NodeRoleCompute, CapacityPartitions: 64, DiskCapacityBytes: 1000,
+		}); err != nil {
+			t.Fatalf("RegisterNode node-a2: %v", err)
+		}
+
+		// node-a has 3 primaries (p-hot with 3-AZ replicas [node-b, node-c], plus
+		// 2 recent partitions still within cooldown); node-b and node-c each have
+		// 2 primaries; node-a2 (az-a) has 0 primaries -> PlanReconcile plans moving
+		// p-hot from node-a (az-a) to node-a2 (az-a), which preserves 3-AZ coverage.
+		st, tok, err := baseStore.Load(ctx)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		st.Partitions["p-hot"] = &controlplane.PartitionDescriptor{
+			PartitionID:       "p-hot",
+			Tier:              controlplane.TierHot,
+			Epoch:             1,
+			PrimaryNodeID:     "node-a",
+			ReplicaNodeIDs:    []string{"node-b", "node-c"},
+			SafekeeperNodeIDs: []string{"node-a", "node-b", "node-c"},
+			State:             controlplane.PartitionActive,
+			LastMovedAt:       t0.Add(-10 * time.Minute),
+			LastWriteAt:       t0,
+			Version:           1,
+		}
+		for _, tc := range []struct{ id, prim string }{
+			{"p-a2", "node-a"},
+			{"p-a3", "node-a"},
+			{"p-b1", "node-b"},
+			{"p-b2", "node-b"},
+			{"p-c1", "node-c"},
+			{"p-c2", "node-c"},
+		} {
+			st.Partitions[tc.id] = &controlplane.PartitionDescriptor{
+				PartitionID:   tc.id,
+				Tier:          controlplane.TierCold,
+				Epoch:         1,
+				PrimaryNodeID: tc.prim,
+				State:         controlplane.PartitionActive,
+				LastMovedAt:   t0, // within cooldown so only p-hot is movable
+				LastWriteAt:   t0,
+				Version:       1,
+			}
+		}
+		st.Version++
+		if _, err := baseStore.CompareAndSwap(ctx, tok, st); err != nil {
+			t.Fatalf("seed state: %v", err)
+		}
+
+		// Right before CAS prepare (Load #4), node-a2's AZ changes to az-b so
+		// moving p-hot onto node-a2 would degrade 3-AZ {az-a, az-b, az-c} -> 2-AZ {az-b, az-c}!
+		hookStore := &mutateOnNthLoadStore{
+			MetadataStore: baseStore,
+			target:        4,
+			mutate: func(ctx context.Context, base controlplane.MetadataStore) error {
+				cur, tkn, lerr := base.Load(ctx)
+				if lerr != nil {
+					return lerr
+				}
+				cur.Nodes["node-a2"].AZ = "az-b"
+				cur.Version++
+				_, cerr := base.CompareAndSwap(ctx, tkn, cur)
+				return cerr
+			},
+		}
+		hookCtrl, err := controlplane.NewController(controlplane.ControllerConfig{
+			Store:         hookStore,
+			Executor:      exec,
+			PlannerConfig: cfg,
+			Clock:         clk.Now,
+		})
+		if err != nil {
+			t.Fatalf("NewController hookCtrl: %v", err)
+		}
+
+		if _, err := hookCtrl.ReconcileOnce(ctx); err != nil {
+			t.Fatalf("ReconcileOnce: %v", err)
+		}
+		if !hookStore.mutated {
+			t.Fatalf("expected hook to fire right before CAS prepare (Load #4), saw %d loads", hookStore.loads)
+		}
+		if len(exec.promoted) != 0 {
+			t.Fatalf("expected stale rebalance degrading 3-AZ -> 2-AZ skipped, got promotions=%v", exec.promoted)
+		}
+	})
+}
+
+// Item #4: AddReplica verifies cur == rt under e.mu after opening repHost; if
+// the partition was unmounted or remounted concurrently, AddReplica cleans up
+// repHost + repDir and returns ErrNotFound / ErrConflict instead of nil.
+type hookOnReplicaReadRangeLoglet struct {
+	virtuallog.Loglet
+	mu        sync.Mutex
+	armed     bool
+	fired     bool
+	onRead    func()
+	closeOnce sync.Once
+}
+
+func (l *hookOnReplicaReadRangeLoglet) PartitionID() string {
+	if p, ok := l.Loglet.(virtuallog.PartitionIDProvider); ok {
+		return p.PartitionID()
+	}
+	return ""
+}
+
+func (l *hookOnReplicaReadRangeLoglet) LinearizableWatermark(ctx context.Context) (replication.Watermark, error) {
+	if lwr, ok := l.Loglet.(virtuallog.LinearizableWatermarkReader); ok {
+		return lwr.LinearizableWatermark(ctx)
+	}
+	return l.Loglet.Watermark(ctx)
+}
+
+func (l *hookOnReplicaReadRangeLoglet) ReadRange(ctx context.Context, fromIdx uint64, limit int) ([]virtuallog.Record, error) {
+	recs, err := l.Loglet.ReadRange(ctx, fromIdx, limit)
+	if err != nil {
+		return recs, err
+	}
+	l.mu.Lock()
+	var fn func()
+	if l.armed && l.onRead != nil {
+		l.armed = false
+		l.fired = true
+		fn = l.onRead
+	}
+	l.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return recs, nil
+}
+
+func (l *hookOnReplicaReadRangeLoglet) Close() error {
+	var cerr error
+	l.closeOnce.Do(func() {
+		cerr = l.Loglet.Close()
+	})
+	return cerr
+}
+
+func TestLocalExecutor_AddReplicaFailsWhenPartitionUnmountedOrRemountedDuringOpen(t *testing.T) {
+	runCase := func(t *testing.T, remount bool, wantErr error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		baseDir := t.TempDir()
+		backend := objstore.NewMemoryBackend()
+		var (
+			mu      sync.Mutex
+			wrapped *hookOnReplicaReadRangeLoglet
+			seq     atomic.Int64
+		)
+		exec, err := controlplane.NewLocalVirtualLogExecutor(controlplane.LocalVirtualLogExecutorConfig{
+			BaseDir:     baseDir,
+			Backend:     backend,
+			Prefix:      "addrep-race",
+			ApplyFunc:   kvApplyFunc,
+			ApplierOpts: replication.Options{Sync: true},
+			ReplicaPoll: 50 * time.Millisecond,
+			OpenHotLoglet: func(ctx context.Context, partID string, epoch uint64, _ []string) (virtuallog.Loglet, error) {
+				sk, oerr := safekeeper.NewClusterLoglet(safekeeper.Config{
+					PartitionID:   partID,
+					Epoch:         epoch,
+					NodeIDs:       []uint64{1, 2, 3},
+					WorkerCount:   2,
+					TickInterval:  10 * time.Millisecond,
+					ElectionTick:  8,
+					HeartbeatTick: 1,
+					Transport:     safekeeper.NewMemoryTransport(9300 + seq.Add(1)),
+				})
+				if oerr != nil {
+					return nil, oerr
+				}
+				if _, werr := sk.WaitLeader(ctx); werr != nil {
+					_ = sk.Close()
+					return nil, werr
+				}
+				hl := &hookOnReplicaReadRangeLoglet{Loglet: sk}
+				mu.Lock()
+				if wrapped == nil {
+					wrapped = hl
+				}
+				mu.Unlock()
+				return hl, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewLocalVirtualLogExecutor: %v", err)
+		}
+		t.Cleanup(func() { _ = exec.Close() })
+
+		desc := &controlplane.PartitionDescriptor{
+			PartitionID:       "p-addrep-race",
+			Tier:              controlplane.TierHot,
+			Epoch:             1,
+			PrimaryNodeID:     "node-a",
+			SafekeeperNodeIDs: []string{"node-a", "node-b", "node-c"},
+		}
+		if _, err := exec.MountPartition(ctx, desc); err != nil {
+			t.Fatalf("MountPartition: %v", err)
+		}
+
+		// Arm the hook so that while AddReplica is inside OpenReplicaHost, the
+		// partition is unmounted (via exec.Close) and optionally remounted!
+		wrapped.mu.Lock()
+		wrapped.armed = true
+		wrapped.onRead = func() {
+			_ = exec.Close()
+			if remount {
+				_, _ = exec.MountPartition(ctx, desc)
+			}
+		}
+		wrapped.mu.Unlock()
+
+		addErr := exec.AddReplica(ctx, desc, "node-b")
+		wrapped.mu.Lock()
+		fired := wrapped.fired
+		wrapped.mu.Unlock()
+		if !fired {
+			t.Fatalf("expected ReadRange hook to fire inside OpenReplicaHost")
+		}
+		if !errors.Is(addErr, wantErr) {
+			t.Fatalf("expected %v when partition modified during AddReplica, got %v", wantErr, addErr)
+		}
+
+		// Verify the aborted replica's temp mount dir was cleaned up.
+		entries, rerr := os.ReadDir(filepath.Join(baseDir, desc.PartitionID))
+		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			t.Fatalf("ReadDir: %v", rerr)
+		}
+		wantDirs := 0
+		if remount {
+			wantDirs = 1 // only the newly remounted primary's dir
+		}
+		if len(entries) != wantDirs {
+			t.Fatalf("expected %d dirs after aborted AddReplica cleanup, got %d", wantDirs, len(entries))
+		}
+	}
+
+	t.Run("UnmountedDuringOpenReturnsErrNotFound", func(t *testing.T) {
+		runCase(t, false, controlplane.ErrNotFound)
+	})
+	t.Run("RemountedDuringOpenReturnsErrConflict", func(t *testing.T) {
+		runCase(t, true, controlplane.ErrConflict)
+	})
+}

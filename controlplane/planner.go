@@ -421,7 +421,8 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 			}
 		}
 
-		// 1e. Overloaded primary disk safety eviction (bypasses inertia).
+		// 1e. Overloaded disk safety eviction (bypasses inertia) for primary,
+		// safekeepers, and warm standby replicas.
 		if primNode != nil && primNode.DiskUtilization() >= p.cfg.MaxDiskUtilization {
 			if targetID, ok := p.pickFailoverPrimary(state, part, computeLoad); ok && targetID != part.PrimaryNodeID {
 				actions = append(actions, PlanAction{
@@ -442,8 +443,62 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 					primaryLoad[part.PrimaryNodeID]--
 				}
 				primaryLoad[targetID]++
-				computeLoad[targetID]++
+				if !containsString(part.ReplicaNodeIDs, targetID) {
+					computeLoad[targetID]++
+				}
 				continue
+			}
+		}
+
+		if part.Tier == TierHot || part.Tier == TierSelfHosted {
+			if overloadedSK, ok := findOverloadedNode(state, part.SafekeeperNodeIDs, p.cfg.MaxDiskUtilization); ok {
+				if newSK, found := p.pickReplacementSafekeeper(state, part.SafekeeperNodeIDs, overloadedSK, skLoad); found {
+					skNode := state.Nodes[overloadedSK]
+					actions = append(actions, PlanAction{
+						Type:             ActionReplaceSafekeeper,
+						Priority:         1,
+						PartitionID:      part.PartitionID,
+						PartitionVersion: part.Version,
+						Epoch:            part.Epoch,
+						SourcePrimary:    part.PrimaryNodeID,
+						SourceNodeID:     overloadedSK,
+						SourceTier:       part.Tier,
+						OldNodeID:        overloadedSK,
+						NewNodeID:        newSK,
+						Reason:           fmt.Sprintf("safekeeper disk utilization %.2f >= %.2f", skNode.DiskUtilization(), p.cfg.MaxDiskUtilization),
+					})
+					plannedPart[part.PartitionID] = true
+					skLoad[newSK]++
+					if skLoad[overloadedSK] > 0 {
+						skLoad[overloadedSK]--
+					}
+					continue
+				}
+			}
+
+			if overloadedRep, ok := findOverloadedNode(state, part.ReplicaNodeIDs, p.cfg.MaxDiskUtilization); ok {
+				if newRep, found := p.pickReplacementReplica(state, part, overloadedRep, computeLoad); found {
+					repNode := state.Nodes[overloadedRep]
+					actions = append(actions, PlanAction{
+						Type:             ActionReplaceReplica,
+						Priority:         1,
+						PartitionID:      part.PartitionID,
+						PartitionVersion: part.Version,
+						Epoch:            part.Epoch,
+						SourcePrimary:    part.PrimaryNodeID,
+						SourceNodeID:     overloadedRep,
+						SourceTier:       part.Tier,
+						OldNodeID:        overloadedRep,
+						NewNodeID:        newRep,
+						Reason:           fmt.Sprintf("warm standby disk utilization %.2f >= %.2f", repNode.DiskUtilization(), p.cfg.MaxDiskUtilization),
+					})
+					plannedPart[part.PartitionID] = true
+					computeLoad[newRep]++
+					if computeLoad[overloadedRep] > 0 {
+						computeLoad[overloadedRep]--
+					}
+					continue
+				}
 			}
 		}
 	}
@@ -761,7 +816,7 @@ func (p *Planner) pickReplacementSafekeeper(state *ClusterState, current []strin
 		if id == replacingID {
 			continue
 		}
-		if n, ok := state.Nodes[id]; ok && n != nil && n.Health == NodeHealthy {
+		if n, ok := state.Nodes[id]; ok && n != nil && n.Health == NodeHealthy && n.DiskUtilization() < p.cfg.MaxDiskUtilization {
 			seedAZs[n.AZ]++
 		}
 	}
@@ -778,7 +833,7 @@ func (p *Planner) pickReplacementReplica(state *ClusterState, part *PartitionDes
 	seedAZs := make(map[string]int)
 	if part.PrimaryNodeID != "" {
 		exclude[part.PrimaryNodeID] = true
-		if n, ok := state.Nodes[part.PrimaryNodeID]; ok && n != nil && n.Health == NodeHealthy {
+		if n, ok := state.Nodes[part.PrimaryNodeID]; ok && n != nil && n.Health == NodeHealthy && n.DiskUtilization() < p.cfg.MaxDiskUtilization {
 			seedAZs[n.AZ]++
 		}
 	}
@@ -787,7 +842,7 @@ func (p *Planner) pickReplacementReplica(state *ClusterState, part *PartitionDes
 		if id == replacingID {
 			continue
 		}
-		if n, ok := state.Nodes[id]; ok && n != nil && n.Health == NodeHealthy {
+		if n, ok := state.Nodes[id]; ok && n != nil && n.Health == NodeHealthy && n.DiskUtilization() < p.cfg.MaxDiskUtilization {
 			seedAZs[n.AZ]++
 		}
 	}
@@ -1139,6 +1194,15 @@ func findDeadNode(state *ClusterState, ids []string) (string, bool) {
 	for _, id := range ids {
 		n, ok := state.Nodes[id]
 		if !ok || n == nil || n.Health == NodeDead {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+func findOverloadedNode(state *ClusterState, ids []string, maxDisk float64) (string, bool) {
+	for _, id := range ids {
+		if n := state.Nodes[id]; n != nil && n.DiskUtilization() >= maxDisk {
 			return id, true
 		}
 	}

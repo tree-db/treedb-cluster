@@ -1215,21 +1215,32 @@ func (e *LocalVirtualLogExecutor) AddReplica(ctx context.Context, part *Partitio
 	}
 
 	e.mu.Lock()
-	if cur, exists := e.parts[part.PartitionID]; exists {
-		if _, dup := cur.replicas[nodeID]; dup {
-			e.mu.Unlock()
-			repHost.StopTailing()
-			if cerr := repHost.CloseLocalOnly(); cerr == nil || errors.Is(cerr, virtuallog.ErrClosed) {
-				e.reclaimMountDir(repDir)
-			}
-			return nil
+	cur, exists := e.parts[part.PartitionID]
+	if !exists {
+		e.mu.Unlock()
+		repHost.StopTailing()
+		if cerr := repHost.CloseLocalOnly(); cerr == nil || errors.Is(cerr, virtuallog.ErrClosed) {
+			e.reclaimMountDir(repDir)
 		}
-		if cur.replicaDirs == nil {
-			cur.replicaDirs = make(map[string]string)
+		return fmt.Errorf("%w: partition %q unmounted during AddReplica", ErrNotFound, part.PartitionID)
+	}
+	if cur != rt {
+		e.mu.Unlock()
+		repHost.StopTailing()
+		if cerr := repHost.CloseLocalOnly(); cerr == nil || errors.Is(cerr, virtuallog.ErrClosed) {
+			e.reclaimMountDir(repDir)
 		}
-		cur.replicas[nodeID] = repHost
-		cur.replicaDirs[nodeID] = repDir
-	} else {
+		return fmt.Errorf("%w: partition %q remounted during AddReplica", ErrConflict, part.PartitionID)
+	}
+	if cur.activeLoglet != loglet {
+		e.mu.Unlock()
+		repHost.StopTailing()
+		if cerr := repHost.CloseLocalOnly(); cerr == nil || errors.Is(cerr, virtuallog.ErrClosed) {
+			e.reclaimMountDir(repDir)
+		}
+		return fmt.Errorf("%w: partition %q active loglet changed during AddReplica", ErrConflict, part.PartitionID)
+	}
+	if _, dup := cur.replicas[nodeID]; dup {
 		e.mu.Unlock()
 		repHost.StopTailing()
 		if cerr := repHost.CloseLocalOnly(); cerr == nil || errors.Is(cerr, virtuallog.ErrClosed) {
@@ -1237,6 +1248,11 @@ func (e *LocalVirtualLogExecutor) AddReplica(ctx context.Context, part *Partitio
 		}
 		return nil
 	}
+	if cur.replicaDirs == nil {
+		cur.replicaDirs = make(map[string]string)
+	}
+	cur.replicas[nodeID] = repHost
+	cur.replicaDirs[nodeID] = repDir
 	e.mu.Unlock()
 	return nil
 }

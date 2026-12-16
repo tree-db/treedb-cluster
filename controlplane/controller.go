@@ -759,9 +759,23 @@ func (c *Controller) validatePlannedActionLocked(st *ClusterState, part *Partiti
 		if !containsString(part.ReplicaNodeIDs, act.NewNodeID) && !hasComputeCapacity(act.NewNodeID) {
 			return errStaleAction
 		}
-		// If Priority 1 disk-pressure eviction, verify source primary still exceeds disk ceiling.
 		if act.Priority == 1 {
+			// Priority 1 disk-pressure eviction: verify source primary still exceeds disk ceiling.
 			if oldNode := st.Nodes[part.PrimaryNodeID]; oldNode == nil || oldNode.DiskUtilization() < cfg.MaxDiskUtilization {
+				return errStaleAction
+			}
+		} else {
+			// Priority 3 efficiency rebalance: revalidate cooldown, MinImbalanceDelta
+			// on current primary loads, and AZ safety.
+			if !c.planner.cooldownElapsed(part, c.now()) {
+				return errStaleAction
+			}
+			primaryLoad := computePrimaryLoads(st)
+			if primaryLoad[part.PrimaryNodeID]-primaryLoad[act.NewNodeID] < cfg.MinImbalanceDelta {
+				return errStaleAction
+			}
+			healthyComputeAZs := distinctHealthyAZs(st, true, cfg.MaxDiskUtilization)
+			if !c.planner.preservesAZSafetyOnMove(st, part, act.NewNodeID, healthyComputeAZs) {
 				return errStaleAction
 			}
 		}
@@ -773,6 +787,93 @@ func (c *Controller) validatePlannedActionLocked(st *ClusterState, part *Partiti
 		if act.NewNodeID != "" {
 			if !isHealthyCompute(act.NewNodeID) || !hasComputeCapacity(act.NewNodeID) || act.NewNodeID == part.PrimaryNodeID || containsString(part.ReplicaNodeIDs, act.NewNodeID) {
 				return errStaleAction
+			}
+		}
+		computeMembers := make([]string, 0, 1+len(part.ReplicaNodeIDs))
+		if part.PrimaryNodeID != "" {
+			computeMembers = append(computeMembers, part.PrimaryNodeID)
+		}
+		computeMembers = append(computeMembers, part.ReplicaNodeIDs...)
+		currentAZCounts := make(map[string]int, len(computeMembers))
+		currentHealthyAZs := make(map[string]bool, len(computeMembers))
+		remainingHealthyAZs := make(map[string]bool, len(computeMembers))
+		for _, id := range computeMembers {
+			n := st.Nodes[id]
+			if n == nil || n.AZ == "" {
+				continue
+			}
+			currentAZCounts[n.AZ]++
+			if isHealthyCompute(id) {
+				currentHealthyAZs[n.AZ] = true
+				if id != act.OldNodeID {
+					remainingHealthyAZs[n.AZ] = true
+				}
+			}
+		}
+		hasEligibleUncoveredComputeAZ := func() bool {
+			for id, n := range st.Nodes {
+				if n == nil || n.AZ == "" || remainingHealthyAZs[n.AZ] {
+					continue
+				}
+				if id == part.PrimaryNodeID || containsString(part.ReplicaNodeIDs, id) {
+					continue
+				}
+				if isHealthyCompute(id) && hasComputeCapacity(id) {
+					return true
+				}
+			}
+			return false
+		}
+		resultingHealthyAZs := make(map[string]bool, len(remainingHealthyAZs)+1)
+		for az := range remainingHealthyAZs {
+			resultingHealthyAZs[az] = true
+		}
+		if act.NewNodeID != "" {
+			if newNode := st.Nodes[act.NewNodeID]; newNode != nil && newNode.AZ != "" {
+				resultingHealthyAZs[newNode.AZ] = true
+			}
+		}
+
+		if act.OldNodeID == "" {
+			// Add-only under-replicated warm standby action.
+			if act.NewNodeID == "" {
+				return errStaleAction
+			}
+			if (part.Tier != TierHot && part.Tier != TierSelfHosted) || len(part.ReplicaNodeIDs) >= cfg.warmStandbysForTier(part.Tier) {
+				return errStaleAction
+			}
+			maxStepAZs := len(remainingHealthyAZs)
+			if hasEligibleUncoveredComputeAZ() {
+				maxStepAZs++
+			}
+			if len(resultingHealthyAZs) < maxStepAZs {
+				return errStaleAction
+			}
+		} else {
+			oldUnhealthy := !isHealthyCompute(act.OldNodeID)
+			oldNode := st.Nodes[act.OldNodeID]
+			oldDuplicatesAZ := oldNode != nil && oldNode.AZ != "" && currentAZCounts[oldNode.AZ] > 1
+			if !oldUnhealthy && !oldDuplicatesAZ {
+				return errStaleAction
+			}
+			if act.NewNodeID != "" {
+				if !oldUnhealthy {
+					// Healthy replica replacement is only valid when repairing a compute
+					// AZ anti-affinity violation by strictly improving healthy AZ spread.
+					if len(resultingHealthyAZs) <= len(currentHealthyAZs) {
+						return errStaleAction
+					}
+				} else {
+					// Unhealthy/missing/overloaded replica replacement must preserve or
+					// achieve the best attainable AZ spread in this step.
+					maxStepAZs := len(remainingHealthyAZs)
+					if hasEligibleUncoveredComputeAZ() {
+						maxStepAZs++
+					}
+					if len(resultingHealthyAZs) < maxStepAZs {
+						return errStaleAction
+					}
+				}
 			}
 		}
 
