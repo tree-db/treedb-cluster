@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"go.etcd.io/raft/v3"
@@ -11,6 +12,22 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"treedb.dev/replication"
+
+	"github.com/tree-db/treedb-cluster/virtuallog"
+)
+
+var (
+	// ErrCorruptWAL indicates that a persisted WAL segment contains corrupt or
+	// non-trailing truncated framing data.
+	ErrCorruptWAL = errors.New("safekeeper: corrupt WAL")
+
+	// ErrCompacted indicates that requested Raft log entries have already been
+	// compacted away by a snapshot.
+	ErrCompacted = errors.New("safekeeper: log entries compacted")
+
+	// ErrWALLocked indicates that another writer already holds the exclusive
+	// directory lock on the target DiskWALStore directory.
+	ErrWALLocked = errors.New("safekeeper: WAL directory already locked")
 )
 
 const (
@@ -36,17 +53,33 @@ type WALStore interface {
 	Close() error
 }
 
+// CompactableWALStore is an optional extension implemented by WALStore backends
+// that support local snapshot-backed log compaction. SaveCompactSnapshot
+// persists a locally created snapshot and HardState while preserving retained
+// entries strictly after snap.Metadata.Index (unlike WALStore.Save with a
+// remote snapshot, which replaces the log and discards any divergent suffix).
+// Compact then reclaims persisted entries/segments at or below upToIndex.
+type CompactableWALStore interface {
+	WALStore
+	SaveCompactSnapshot(hs *raftpb.HardState, snap *raftpb.Snapshot) error
+	Compact(upToIndex uint64) error
+}
+
 // MemoryWALStore is an in-memory durable WALStore that survives node crashes
 // and restarts while cloning protobuf state defensively.
 type MemoryWALStore struct {
-	mu       sync.Mutex
-	hs       []byte
-	snap     []byte
-	entries  map[uint64][]byte
-	maxIndex uint64
+	mu              sync.Mutex
+	hs              []byte
+	snap            []byte
+	latestSnapIndex uint64
+	entries         map[uint64][]byte
+	maxIndex        uint64
 }
 
-var _ WALStore = (*MemoryWALStore)(nil)
+var (
+	_ WALStore            = (*MemoryWALStore)(nil)
+	_ CompactableWALStore = (*MemoryWALStore)(nil)
+)
 
 // NewMemoryWALStore constructs an empty MemoryWALStore.
 func NewMemoryWALStore() *MemoryWALStore {
@@ -56,6 +89,10 @@ func NewMemoryWALStore() *MemoryWALStore {
 }
 
 // Save atomically persists hs, snap, and entries into the in-memory WAL.
+// When snap is non-empty (remote snapshot installation from Raft Ready), all
+// prior entries—including any divergent uncommitted suffix above snapIdx—are
+// discarded before appending entries from the same batch, mirroring
+// raft.MemoryStorage.ApplySnapshot.
 func (s *MemoryWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entries []*raftpb.Entry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -67,26 +104,32 @@ func (s *MemoryWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entri
 		}
 		s.snap = raw
 		snapIdx := snap.GetMetadata().GetIndex()
-		for idx := range s.entries {
-			if idx <= snapIdx {
-				delete(s.entries, idx)
-			}
-		}
-		if snapIdx > s.maxIndex {
-			s.maxIndex = snapIdx
-		}
+		s.latestSnapIndex = snapIdx
+		clear(s.entries)
+		s.maxIndex = snapIdx
 	}
 
 	if len(entries) > 0 {
 		first := entries[0].GetIndex()
-		// Truncate any conflicting suffix from a superseded term.
-		for idx := range s.entries {
-			if idx >= first {
-				delete(s.entries, idx)
+		// Truncate any conflicting suffix from a superseded term without
+		// scanning the entire map on sequential appends.
+		if first <= s.maxIndex {
+			if s.maxIndex-first < uint64(len(s.entries)) {
+				for idx := first; idx <= s.maxIndex; idx++ {
+					delete(s.entries, idx)
+				}
+			} else {
+				for idx := range s.entries {
+					if idx >= first {
+						delete(s.entries, idx)
+					}
+				}
 			}
-		}
-		if first > 0 && first-1 < s.maxIndex {
-			s.maxIndex = first - 1
+			if first > 0 {
+				s.maxIndex = first - 1
+			} else {
+				s.maxIndex = 0
+			}
 		}
 		for _, e := range entries {
 			raw, err := proto.Marshal(e)
@@ -133,18 +176,14 @@ func (s *MemoryWALStore) Load() (WALState, error) {
 	}
 
 	if len(s.entries) > 0 {
-		var minIdx uint64
+		indices := make([]uint64, 0, len(s.entries))
 		for idx := range s.entries {
-			if minIdx == 0 || idx < minIdx {
-				minIdx = idx
-			}
+			indices = append(indices, idx)
 		}
-		st.Entries = make([]*raftpb.Entry, 0, len(s.entries))
-		for idx := minIdx; idx <= s.maxIndex; idx++ {
-			raw, ok := s.entries[idx]
-			if !ok {
-				continue
-			}
+		slices.Sort(indices)
+		st.Entries = make([]*raftpb.Entry, 0, len(indices))
+		for _, idx := range indices {
+			raw := s.entries[idx]
 			e := &raftpb.Entry{}
 			if err := proto.Unmarshal(raw, e); err != nil {
 				return WALState{}, fmt.Errorf("safekeeper wal: unmarshal entry %d: %w", idx, err)
@@ -153,6 +192,71 @@ func (s *MemoryWALStore) Load() (WALState, error) {
 		}
 	}
 	return st, nil
+}
+
+// SaveCompactSnapshot persists a locally created compaction snapshot and
+// HardState while preserving retained entries with index > snap.Metadata.Index.
+func (s *MemoryWALStore) SaveCompactSnapshot(hs *raftpb.HardState, snap *raftpb.Snapshot) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !raft.IsEmptySnap(snap) {
+		raw, err := proto.Marshal(snap)
+		if err != nil {
+			return fmt.Errorf("safekeeper wal: marshal compact snapshot: %w", err)
+		}
+		s.snap = raw
+		snapIdx := snap.GetMetadata().GetIndex()
+		s.latestSnapIndex = snapIdx
+		var newMax uint64 = snapIdx
+		for idx := range s.entries {
+			if idx <= snapIdx {
+				delete(s.entries, idx)
+				continue
+			}
+			if idx > newMax {
+				newMax = idx
+			}
+		}
+		s.maxIndex = newMax
+	}
+	if !raft.IsEmptyHardState(hs) {
+		raw, err := proto.Marshal(hs)
+		if err != nil {
+			return fmt.Errorf("safekeeper wal: marshal hardstate: %w", err)
+		}
+		s.hs = raw
+	}
+	return nil
+}
+
+// Compact removes persisted entries with index <= upToIndex while preserving
+// the latest HardState and Snapshot. Rejects any upToIndex > saved snapshot
+// index so callers can never compact away entries not covered by a snapshot.
+func (s *MemoryWALStore) Compact(upToIndex uint64) error {
+	if upToIndex == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if upToIndex > s.latestSnapIndex {
+		return fmt.Errorf("%w: cannot compact index %d beyond saved snapshot index %d",
+			virtuallog.ErrInvalidConfig, upToIndex, s.latestSnapIndex)
+	}
+
+	newMax := s.latestSnapIndex
+	for idx := range s.entries {
+		if idx <= upToIndex {
+			delete(s.entries, idx)
+			continue
+		}
+		if idx > newMax {
+			newMax = idx
+		}
+	}
+	s.maxIndex = newMax
+	return nil
 }
 
 // Close is a no-op for MemoryWALStore so crashed nodes can restart from it.
