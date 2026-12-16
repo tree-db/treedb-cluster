@@ -3,6 +3,7 @@ package safekeeper
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"math"
 	"path/filepath"
@@ -312,25 +313,43 @@ func TestSafekeeper_ConfChange_SeenConfOpsDeterministicAcrossCompaction(t *testi
 }
 
 type mockPeerUpdater struct {
-	mu    sync.Mutex
-	peers map[uint64]string
+	mu          sync.Mutex
+	peers       map[uint64]string
+	failNextAdd map[uint64]int
+	failNextRem map[uint64]int
+	addAttempts int
+	remAttempts int
 }
 
 func newMockPeerUpdater() *mockPeerUpdater {
-	return &mockPeerUpdater{peers: make(map[uint64]string)}
+	return &mockPeerUpdater{
+		peers:       make(map[uint64]string),
+		failNextAdd: make(map[uint64]int),
+		failNextRem: make(map[uint64]int),
+	}
 }
 
 func (m *mockPeerUpdater) AddPeer(nodeID uint64, addr string) error {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.addAttempts++
+	if rem := m.failNextAdd[nodeID]; rem > 0 {
+		m.failNextAdd[nodeID] = rem - 1
+		return errors.New("injected AddPeer failure")
+	}
 	m.peers[nodeID] = addr
-	m.mu.Unlock()
 	return nil
 }
 
 func (m *mockPeerUpdater) RemovePeer(nodeID uint64) error {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.remAttempts++
+	if rem := m.failNextRem[nodeID]; rem > 0 {
+		m.failNextRem[nodeID] = rem - 1
+		return errors.New("injected RemovePeer failure")
+	}
 	delete(m.peers, nodeID)
-	m.mu.Unlock()
 	return nil
 }
 
@@ -344,10 +363,10 @@ func (m *mockPeerUpdater) get(nodeID uint64) (string, bool) {
 func TestSafekeeper_ConfChange_ProvisionalRollbackPreservesConcurrentlyCommittedRoute(t *testing.T) {
 	pu := newMockPeerUpdater()
 	l := &Loglet{
-		peerUpdater:       pu,
-		committedRoutes:   make(map[uint64]string),
-		appliedRoutes:     make(map[uint64]string),
-		provisionalRoutes: make(map[uint64]provisionalPeerRoute),
+		peerUpdater:         pu,
+		committedRoutes:     make(map[uint64]string),
+		appliedRoutesByNode: make(map[uint64]map[uint64]string),
+		provisionalRoutes:   make(map[uint64]provisionalPeerRoute),
 	}
 
 	// 1. Concurrent race between rollback of op1 and commit of peer 4:
@@ -363,7 +382,7 @@ func TestSafekeeper_ConfChange_ProvisionalRollbackPreservesConcurrentlyCommitted
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			l.commitPeerRouteAdd(nodeID, "127.0.0.1:60004", pu)
+			l.commitPeerRouteAdd(1, nodeID, "127.0.0.1:60004", pu, false)
 		}()
 		go func() {
 			defer wg.Done()
@@ -391,6 +410,106 @@ func TestSafekeeper_ConfChange_ProvisionalRollbackPreservesConcurrentlyCommitted
 	l.rollbackProvisionalPeerRoute(2, peerID)
 	if _, ok := pu.get(peerID); ok {
 		t.Fatalf("active op2 rollback failed to clear uncommitted provisional route")
+	}
+}
+
+func TestSafekeeper_ConfChange_PerUpdaterRouteRetryConvergence(t *testing.T) {
+	u1 := newMockPeerUpdater()
+	u2 := newMockPeerUpdater()
+	u1.failNextAdd[4] = 1
+	u1.failNextRem[4] = 1
+
+	l := &Loglet{
+		committedRoutes:      make(map[uint64]string),
+		appliedRoutesByNode:  map[uint64]map[uint64]string{1: {}, 2: {}},
+		scopedUpdaters:       make(map[uint64]PeerUpdater),
+		scopedInstalledPeers: make(map[uint64]map[uint64]struct{}),
+		provisionalRoutes:    make(map[uint64]provisionalPeerRoute),
+	}
+
+	// Phase 1 (Add): updater 1 fails once while updater 2 succeeds.
+	// peerRouteRetryPending MUST stay true until updater 1 also converges!
+	l.commitPeerRouteAdd(1, 4, "127.0.0.1:60004", u1, true)
+	if !l.peerRouteRetryPending.Load() {
+		t.Fatalf("expected peerRouteRetryPending=true after u1 AddPeer failure")
+	}
+	l.commitPeerRouteAdd(2, 4, "127.0.0.1:60004", u2, true)
+	if !l.peerRouteRetryPending.Load() {
+		t.Fatalf("expected peerRouteRetryPending to remain true after u2 succeeded while u1 still lagged")
+	}
+	if _, ok := u1.get(4); ok {
+		t.Fatalf("expected u1 not to have peer 4 before retry")
+	}
+	if addr, ok := u2.get(4); !ok || addr != "127.0.0.1:60004" {
+		t.Fatalf("expected u2 to have peer 4, got (%q, %v)", addr, ok)
+	}
+
+	// Reconciling u2 alone must NOT clear peerRouteRetryPending while u1 lags.
+	l.reconcileCommittedPeerRoutes(2, u2, true)
+	if !l.peerRouteRetryPending.Load() {
+		t.Fatalf("reconciling already-converged u2 prematurely cleared peerRouteRetryPending")
+	}
+
+	// Reconciling u1 succeeds and clears peerRouteRetryPending.
+	l.reconcileCommittedPeerRoutes(1, u1, true)
+	if l.peerRouteRetryPending.Load() {
+		t.Fatalf("expected peerRouteRetryPending=false after both u1 and u2 converged on add")
+	}
+	if addr, ok := u1.get(4); !ok || addr != "127.0.0.1:60004" {
+		t.Fatalf("expected u1 to converge to peer 4 addr, got (%q, %v)", addr, ok)
+	}
+
+	// Phase 2 (Remove): updater 1 fails RemovePeer once while updater 2 succeeds.
+	l.commitPeerRouteRemove(1, 4, u1, true)
+	if !l.peerRouteRetryPending.Load() {
+		t.Fatalf("expected peerRouteRetryPending=true after u1 RemovePeer failure")
+	}
+	l.commitPeerRouteRemove(2, 4, u2, true)
+	if !l.peerRouteRetryPending.Load() {
+		t.Fatalf("expected peerRouteRetryPending to remain true after u2 removed peer 4 while u1 failed")
+	}
+	if _, ok := u2.get(4); ok {
+		t.Fatalf("expected u2 to have removed peer 4")
+	}
+	if _, ok := u1.get(4); !ok {
+		t.Fatalf("expected u1 to still hold peer 4 before removal retry")
+	}
+
+	// Reconciling u1 completes removal and clears peerRouteRetryPending.
+	l.reconcileCommittedPeerRoutes(1, u1, true)
+	if l.peerRouteRetryPending.Load() {
+		t.Fatalf("expected peerRouteRetryPending=false after both u1 and u2 converged on remove")
+	}
+	if _, ok := u1.get(4); ok {
+		t.Fatalf("expected u1 to have removed peer 4 after reconciliation")
+	}
+
+	// Phase 3 (Race check): concurrent add/reconcile across both updaters.
+	var wg sync.WaitGroup
+	for iter := 0; iter < 50; iter++ {
+		id := uint64(500 + iter)
+		addr := fmt.Sprintf("127.0.0.1:%d", 61000+iter)
+		u1.mu.Lock()
+		u1.failNextAdd[id] = 1
+		u1.mu.Unlock()
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			l.commitPeerRouteAdd(1, id, addr, u1, true)
+			l.reconcileCommittedPeerRoutes(1, u1, true)
+		}()
+		go func() {
+			defer wg.Done()
+			l.commitPeerRouteAdd(2, id, addr, u2, true)
+			l.reconcileCommittedPeerRoutes(2, u2, true)
+		}()
+		wg.Wait()
+		if got, ok := u1.get(id); !ok || got != addr {
+			t.Fatalf("concurrent iter %d: u1 missing peer %d, got (%q, %v)", iter, id, got, ok)
+		}
+		if got, ok := u2.get(id); !ok || got != addr {
+			t.Fatalf("concurrent iter %d: u2 missing peer %d, got (%q, %v)", iter, id, got, ok)
+		}
 	}
 }
 

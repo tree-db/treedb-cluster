@@ -1975,12 +1975,15 @@ func TestSafekeeper_ConfChange_LeaderRejectsOversizedFollowerForwardedAddVoter(t
 	defer func() { _ = sk4.Close() }()
 
 	// Propose AddVoter(4) via the UNCOMPACTED follower: the leader MUST reject
-	// the forwarded MsgProp so the oversized admission is NEVER committed!
-	shortCtx, shortCancel := context.WithTimeout(ctx, 300*time.Millisecond)
-	addErr := nodes[followerID].AddVoter(shortCtx, 4, "127.0.0.1:64404")
-	shortCancel()
-	if addErr == nil {
-		t.Fatalf("expected follower-forwarded AddVoter(4) to be rejected while leader transfer snapshot is over budget")
+	// the forwarded MsgProp AND immediately propagate ErrTransferSnapshotTooLarge
+	// back to the proposing follower without waiting for a timeout!
+	start := time.Now()
+	addErr := nodes[followerID].AddVoter(ctx, 4, "127.0.0.1:64404")
+	if !errors.Is(addErr, safekeeper.ErrTransferSnapshotTooLarge) {
+		t.Fatalf("follower-forwarded AddVoter(4) err=%v, want ErrTransferSnapshotTooLarge", addErr)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("follower-forwarded rejection took %v; expected immediate propagation", elapsed)
 	}
 
 	// Verify node 4 was NOT admitted to the cluster.
@@ -2152,5 +2155,290 @@ func TestSafekeeper_ConfChange_FailedCommittedAddPeerSelfHeals(t *testing.T) {
 			t.Fatalf("node 2 failed to self-heal AddPeer(4): ok=%v addr=%q attempts=%d", ok, addr, attempts)
 		}
 		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func TestSafekeeper_ConfChange_PendingUnappliedCommandsCountTowardSnapshotBudget(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const (
+		partID = "cc-pending-unapplied-budget"
+		epoch  = uint64(1)
+	)
+	tr := safekeeper.NewMemoryTransport(808)
+	nodes := make(map[uint64]*safekeeper.Loglet, 3)
+	for _, id := range []uint64{1, 2, 3} {
+		sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID:              partID,
+			Epoch:                    epoch,
+			NodeIDs:                  []uint64{1, 2, 3},
+			LocalNodeID:              id,
+			TickInterval:             10 * time.Millisecond,
+			ElectionTick:             8,
+			HeartbeatTick:            1,
+			MaxTransferSnapshotBytes: 2048,
+			Transport:                tr,
+		})
+		if err != nil {
+			t.Fatalf("NewClusterLoglet(%d): %v", id, err)
+		}
+		nodes[id] = sk
+		defer func(l *safekeeper.Loglet) { _ = l.Close() }(sk)
+	}
+
+	leaderID, err := nodes[1].WaitLeader(ctx)
+	if err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+	wmsPre := mustAppendRecords(t, ctx, nodes[leaderID], partID, epoch, "pre", 1, 3)
+	compactIdx := wmsPre[len(wmsPre)-1].Index
+	for _, id := range []uint64{1, 2, 3} {
+		waitCompactBefore(t, ctx, nodes[id], compactIdx)
+	}
+
+	// Drop MsgAppResp (while allowing MsgHeartbeat/MsgHeartbeatResp so the
+	// leader retains quorum and linearizable ReadIndex succeeds) so large
+	// command proposals sit UNAPPLIED in the leader's Raft log!
+	tr.SetDropPredicate(func(msg *raftpb.Message) bool {
+		return msg.GetType() == raftpb.MsgAppResp
+	})
+
+	bigPayload := bytes.Repeat([]byte("P"), 512)
+	const pendingCount = 6
+	errCh := make(chan error, pendingCount)
+	for i := 1; i <= pendingCount; i++ {
+		i := i
+		go func() {
+			_, err := nodes[leaderID].AppendToNode(ctx, leaderID, replication.CommandEnvelope{
+				Watermark:      replication.Watermark{PartitionID: partID, Epoch: epoch},
+				IdempotencyKey: fmt.Sprintf("pending-%d", i),
+				Payload:        bigPayload,
+			})
+			errCh <- err
+		}()
+	}
+	// Allow the leader's worker to receive and buffer the unapplied proposals.
+	time.Sleep(80 * time.Millisecond)
+
+	// Even though appliedIndex == compactIdx (zero commands applied since
+	// compaction!), AddVoter(4) MUST account for the pending unapplied commands
+	// in g.storage/Ready and fail closed with ErrTransferSnapshotTooLarge!
+	addErr := nodes[leaderID].AddVoter(ctx, 4, "127.0.0.1:65504")
+	tr.Heal()
+	if !errors.Is(addErr, safekeeper.ErrTransferSnapshotTooLarge) {
+		t.Fatalf("AddVoter(4) with pending unapplied commands err=%v, want ErrTransferSnapshotTooLarge", addErr)
+	}
+
+	// All 6 pending appends must commit cleanly once MsgAppResp heals.
+	for i := 0; i < pendingCount; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("pending append %d failed after heal: %v", i+1, err)
+		}
+	}
+	members, err := nodes[leaderID].Members(ctx)
+	if err != nil {
+		t.Fatalf("Members: %v", err)
+	}
+	assertMembersEqual(t, members, []safekeeper.Member{{ID: 1}, {ID: 2}, {ID: 3}})
+}
+
+// scopedEngineTransport wraps MemoryTransport and implements both default
+// unscoped routes (AddPeer/RemovePeer) and group-scoped routes
+// (AddScopedPeer/RemoveScopedPeer, mirroring transport.TCPTransport).
+type scopedEngineTransport struct {
+	*safekeeper.MemoryTransport
+	mu           sync.Mutex
+	defaultPeers map[uint64]string
+	scopedPeers  map[string]map[uint64]string
+}
+
+func newScopedEngineTransport(base *safekeeper.MemoryTransport) *scopedEngineTransport {
+	return &scopedEngineTransport{
+		MemoryTransport: base,
+		defaultPeers:    make(map[uint64]string),
+		scopedPeers:     make(map[string]map[uint64]string),
+	}
+}
+
+func (s *scopedEngineTransport) AddPeer(nodeID uint64, addr string) {
+	s.mu.Lock()
+	s.defaultPeers[nodeID] = addr
+	s.mu.Unlock()
+}
+
+func (s *scopedEngineTransport) RemovePeer(nodeID uint64) {
+	s.mu.Lock()
+	delete(s.defaultPeers, nodeID)
+	s.mu.Unlock()
+}
+
+func (s *scopedEngineTransport) AddScopedPeer(groupKey string, nodeID uint64, addr string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.scopedPeers[groupKey]
+	if m == nil {
+		m = make(map[uint64]string)
+		s.scopedPeers[groupKey] = m
+	}
+	m[nodeID] = addr
+}
+
+func (s *scopedEngineTransport) RemoveScopedPeer(groupKey string, nodeID uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if m := s.scopedPeers[groupKey]; m != nil {
+		delete(m, nodeID)
+		if len(m) == 0 {
+			delete(s.scopedPeers, groupKey)
+		}
+	}
+}
+
+func (s *scopedEngineTransport) snapshotScoped(groupKey string) map[uint64]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[uint64]string)
+	for k, v := range s.scopedPeers[groupKey] {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *scopedEngineTransport) defaultPeerAddr(nodeID uint64) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	addr, ok := s.defaultPeers[nodeID]
+	return addr, ok
+}
+
+func TestSafekeeper_ConfChange_ScopedPeerRoutesCleanedUpOnTeardownAndEviction(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const (
+		partID   = "cc-scoped-cleanup"
+		epoch    = uint64(1)
+		groupKey = "cc-scoped-cleanup#1"
+	)
+	baseTr := safekeeper.NewMemoryTransport(809)
+	initAddrs := map[uint64]string{
+		1: "127.0.0.1:66401",
+		2: "127.0.0.1:66402",
+		3: "127.0.0.1:66403",
+	}
+
+	transports := make(map[uint64]*scopedEngineTransport, 4)
+	engines := make(map[uint64]*safekeeper.Engine, 4)
+	loglets := make(map[uint64]*safekeeper.Loglet, 4)
+
+	startEngineNode := func(id uint64, nodeIDs []uint64, join bool) {
+		t.Helper()
+		st := newScopedEngineTransport(baseTr)
+		// Seed a caller-owned default route that MUST survive group teardown/eviction.
+		st.AddPeer(99, "127.0.0.1:66999")
+		transports[id] = st
+
+		eng, err := safekeeper.NewEngine(safekeeper.EngineConfig{
+			LocalNodeID:  id,
+			Workers:      2,
+			TickInterval: 10 * time.Millisecond,
+			Transport:    st,
+		})
+		if err != nil {
+			t.Fatalf("NewEngine(%d): %v", id, err)
+		}
+		engines[id] = eng
+
+		sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID:   partID,
+			Epoch:         epoch,
+			NodeIDs:       nodeIDs,
+			LocalNodeID:   id,
+			PeerAddrs:     initAddrs,
+			Join:          join,
+			TickInterval:  10 * time.Millisecond,
+			ElectionTick:  8,
+			HeartbeatTick: 1,
+			Engine:        eng,
+		})
+		if err != nil {
+			t.Fatalf("NewClusterLoglet(%d): %v", id, err)
+		}
+		loglets[id] = sk
+	}
+
+	defer func() {
+		for _, l := range loglets {
+			if l != nil {
+				_ = l.Close()
+			}
+		}
+		for _, e := range engines {
+			if e != nil {
+				_ = e.Close()
+			}
+		}
+	}()
+
+	for _, id := range []uint64{1, 2, 3} {
+		startEngineNode(id, []uint64{1, 2, 3}, false)
+	}
+	if _, err := loglets[1].WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+
+	// Verify initial scoped peer routes were installed on node 3.
+	if got := transports[3].snapshotScoped(groupKey); len(got) != 2 {
+		t.Fatalf("node 3 initial scoped routes = %+v, want 2 peers {1,2}", got)
+	}
+
+	// Admit joiner 4 on a shared Engine with scoped routes.
+	startEngineNode(4, nil, true)
+	if err := loglets[1].AddVoter(ctx, 4, "127.0.0.1:66404"); err != nil {
+		t.Fatalf("AddVoter(4): %v", err)
+	}
+	if _, err := loglets[4].Members(ctx); err != nil {
+		t.Fatalf("node 4 Members: %v", err)
+	}
+	if got := transports[4].snapshotScoped(groupKey); len(got) == 0 {
+		t.Fatalf("expected node 4 to have dynamically installed scoped routes before Close")
+	}
+
+	// 1. Self-eviction cleanup: remove node 3 and verify ALL scoped routes for
+	// groupKey are cleaned up on node 3 while its caller-owned default route
+	// (peer 99) remains intact!
+	if err := loglets[1].RemoveNode(ctx, 3); err != nil {
+		t.Fatalf("RemoveNode(3): %v", err)
+	}
+	evictDeadline := time.Now().Add(5 * time.Second)
+	for {
+		_, err := loglets[3].Members(ctx)
+		if errors.Is(err, safekeeper.ErrNodeEvicted) {
+			break
+		}
+		if time.Now().After(evictDeadline) {
+			t.Fatalf("node 3 did not reach ErrNodeEvicted: last err=%v", err)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := transports[3].snapshotScoped(groupKey); len(got) != 0 {
+		t.Fatalf("evicted node 3 leaked scoped routes for %s: %+v", groupKey, got)
+	}
+	if addr, ok := transports[3].defaultPeerAddr(99); !ok || addr != "127.0.0.1:66999" {
+		t.Fatalf("evicted node 3 clobbered caller-owned default route 99: (%q, %v)", addr, ok)
+	}
+
+	// 2. Teardown cleanup: Close node 4's Loglet and verify ALL scoped routes
+	// for groupKey are cleaned up while caller-owned default route 99 survives!
+	if err := loglets[4].Close(); err != nil {
+		t.Fatalf("Close node 4: %v", err)
+	}
+	loglets[4] = nil
+	if got := transports[4].snapshotScoped(groupKey); len(got) != 0 {
+		t.Fatalf("closed node 4 leaked scoped routes for %s: %+v", groupKey, got)
+	}
+	if addr, ok := transports[4].defaultPeerAddr(99); !ok || addr != "127.0.0.1:66999" {
+		t.Fatalf("closed node 4 clobbered caller-owned default route 99: (%q, %v)", addr, ok)
 	}
 }
