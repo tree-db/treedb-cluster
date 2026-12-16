@@ -43,13 +43,15 @@ const (
 )
 
 const (
-	defaultReadHeaderTimeout = 10 * time.Second
-	defaultMaxBodyBytes      = 16 << 20 // 16 MiB
-	defaultTickInterval      = 10 * time.Millisecond
-	defaultElectionTick      = 10
-	defaultHeartbeatTick     = 1
-	defaultPollInterval      = 10 * time.Millisecond
-	maxPartitionIDPathBytes  = 256
+	defaultReadHeaderTimeout      = 10 * time.Second
+	defaultMaxBodyBytes           = 8 << 20  // 8 MiB max KV PUT body on Node (fits single base64 JSON append + 16 MiB TCP Raft frame)
+	defaultSafekeeperMaxBodyBytes = 24 << 20 // 24 MiB max HTTP append body on SafekeeperServer (comfortably above base64-encoded 8 MiB payload)
+	defaultMaxReadResponseBytes   = 16 << 20 // 16 MiB server-side page cap for Safekeeper /read responses
+	defaultTickInterval           = 10 * time.Millisecond
+	defaultElectionTick           = 10
+	defaultHeartbeatTick          = 1
+	defaultPollInterval           = 10 * time.Millisecond
+	maxPartitionIDPathBytes       = 256
 )
 
 // ParseMode parses a case-insensitive deployment mode string.
@@ -124,18 +126,19 @@ type S3Config struct {
 // SafekeeperServerConfig configures a standalone disaggregated Safekeeper Raft
 // WAL daemon (cmd/treedb-safekeeper) for Mode B cloud-hot pools.
 type SafekeeperServerConfig struct {
-	NodeID            uint64            `json:"node_id"`
-	HTTPAddr          string            `json:"http_addr"`
-	RaftAddr          string            `json:"raft_addr"`
-	DataDir           string            `json:"data_dir"`
-	Peers             map[uint64]string `json:"peers"`
-	NodeIDs           []uint64          `json:"node_ids,omitempty"`
-	TickInterval      time.Duration     `json:"tick_interval,omitempty"`
-	ElectionTick      int               `json:"election_tick,omitempty"`
-	HeartbeatTick     int               `json:"heartbeat_tick,omitempty"`
-	DisableWALSync    bool              `json:"disable_wal_sync,omitempty"`
-	ReadHeaderTimeout time.Duration     `json:"read_header_timeout,omitempty"`
-	MaxBodyBytes      int64             `json:"max_body_bytes,omitempty"`
+	NodeID               uint64            `json:"node_id"`
+	HTTPAddr             string            `json:"http_addr"`
+	RaftAddr             string            `json:"raft_addr"`
+	DataDir              string            `json:"data_dir"`
+	Peers                map[uint64]string `json:"peers"`
+	NodeIDs              []uint64          `json:"node_ids,omitempty"`
+	TickInterval         time.Duration     `json:"tick_interval,omitempty"`
+	ElectionTick         int               `json:"election_tick,omitempty"`
+	HeartbeatTick        int               `json:"heartbeat_tick,omitempty"`
+	DisableWALSync       bool              `json:"disable_wal_sync,omitempty"`
+	ReadHeaderTimeout    time.Duration     `json:"read_header_timeout,omitempty"`
+	MaxBodyBytes         int64             `json:"max_body_bytes,omitempty"`
+	MaxReadResponseBytes int               `json:"max_read_response_bytes,omitempty"`
 }
 
 // Validate checks cfg and fills in safe defaults on a returned copy.
@@ -170,7 +173,10 @@ func (cfg SafekeeperServerConfig) withDefaultsAndValidate() (SafekeeperServerCon
 		out.ReadHeaderTimeout = defaultReadHeaderTimeout
 	}
 	if out.MaxBodyBytes <= 0 {
-		out.MaxBodyBytes = defaultMaxBodyBytes
+		out.MaxBodyBytes = defaultSafekeeperMaxBodyBytes
+	}
+	if out.MaxReadResponseBytes <= 0 {
+		out.MaxReadResponseBytes = defaultMaxReadResponseBytes
 	}
 
 	peersCopy := make(map[uint64]string, len(out.Peers))

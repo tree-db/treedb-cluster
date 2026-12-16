@@ -843,17 +843,18 @@ func TestMultiProcess_ModeC_CloudCold_S3HTTP_CrashRecovery(t *testing.T) {
 	// Hard-crash cold1 via SIGKILL!
 	cold1.Kill()
 
-	// Boot a brand-new treedb-node --mode=cloud-cold process with a fresh empty data-dir
-	// against the same S3-compatible HTTP server.
+	// Restart treedb-node --mode=cloud-cold on the SAME existing non-empty data-dir
+	// (verifying stale local dbDir is cleanly replaced by the authoritative remote
+	// snapshot + S3 CAS WAL tail without failing with "already exists and is not empty").
 	http2 := reserveLoopbackAddr(t)
 	url2 := "http://" + http2
-	cold2 := startProcess(t, "cloud-cold-2", builtNodeBin,
+	cold2 := startProcess(t, "cloud-cold-2-same-dir", builtNodeBin,
 		"--mode=cloud-cold",
 		"--owner-id=cold-owner-1",
 		"--partition=p-mode-c",
 		"--epoch=1",
 		"--role=primary",
-		"--data-dir="+filepath.Join(baseDir, "cold2-fresh"),
+		"--data-dir="+filepath.Join(baseDir, "cold1"),
 		"--http-addr="+http2,
 		"--s3-endpoint="+s3Srv.URL(),
 		"--s3-prefix=cluster/p-mode-c",
@@ -866,7 +867,7 @@ func TestMultiProcess_ModeC_CloudCold_S3HTTP_CrashRecovery(t *testing.T) {
 		want := fmt.Sprintf("val-%02d", i)
 		got, status := kvGetHTTP(t, url2, k, "consistency=linearizable")
 		if status != http.StatusOK || got != want {
-			t.Fatalf("cloud-cold recovery read %s: status=%d got=%q, want 200 %q", k, status, got, want)
+			t.Fatalf("cloud-cold same-dir recovery read %s: status=%d got=%q, want 200 %q", k, status, got, want)
 		}
 	}
 
@@ -877,5 +878,32 @@ func TestMultiProcess_ModeC_CloudCold_S3HTTP_CrashRecovery(t *testing.T) {
 	}
 	if got, status := kvGetHTTP(t, url2, "cold-40", "consistency=linearizable"); status != http.StatusOK || got != "val-40" {
 		t.Fatalf("cloud-cold post-recovery read cold-40: status=%d got=%q, want 200 val-40", status, got)
+	}
+
+	// Hard-crash cold2 and also verify fresh empty-dir cold recovery of all 41 keys.
+	cold2.Kill()
+
+	http3 := reserveLoopbackAddr(t)
+	url3 := "http://" + http3
+	cold3 := startProcess(t, "cloud-cold-3-fresh-dir", builtNodeBin,
+		"--mode=cloud-cold",
+		"--owner-id=cold-owner-1",
+		"--partition=p-mode-c",
+		"--epoch=1",
+		"--role=primary",
+		"--data-dir="+filepath.Join(baseDir, "cold3-fresh"),
+		"--http-addr="+http3,
+		"--s3-endpoint="+s3Srv.URL(),
+		"--s3-prefix=cluster/p-mode-c",
+	)
+	waitHealthy(t, url3, cold3, 20*time.Second)
+
+	for i := 0; i <= 40; i++ {
+		k := fmt.Sprintf("cold-%02d", i)
+		want := fmt.Sprintf("val-%02d", i)
+		got, status := kvGetHTTP(t, url3, k, "consistency=linearizable")
+		if status != http.StatusOK || got != want {
+			t.Fatalf("cloud-cold fresh-dir recovery read %s: status=%d got=%q, want 200 %q", k, status, got, want)
+		}
 	}
 }

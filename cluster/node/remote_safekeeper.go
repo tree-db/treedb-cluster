@@ -30,13 +30,16 @@ const (
 	remoteFailoverBackoff          = 50 * time.Millisecond
 )
 
+var errResponseTooLarge = errors.New("remote safekeeper: response exceeded max size")
+
 // RemoteSafekeeperConfig configures a RemoteSafekeeperLoglet talking over
 // HTTP/JSON to a pool of standalone cmd/treedb-safekeeper daemons.
 type RemoteSafekeeperConfig struct {
-	PartitionID string
-	Epoch       uint64
-	Addrs       []string
-	Client      *http.Client
+	PartitionID      string
+	Epoch            uint64
+	Addrs            []string
+	Client           *http.Client
+	MaxResponseBytes int64
 }
 
 // RemoteSafekeeperLoglet implements virtuallog.Loglet,
@@ -44,12 +47,13 @@ type RemoteSafekeeperConfig struct {
 // over HTTP/JSON against a pool of standalone SafekeeperServer daemons with
 // automatic peer failover on transport/5xx errors.
 type RemoteSafekeeperLoglet struct {
-	partitionID  string
-	epoch        uint64
-	addrs        []string
-	client       *http.Client
-	preferredIdx atomic.Uint64
-	closed       atomic.Bool
+	partitionID      string
+	epoch            uint64
+	addrs            []string
+	client           *http.Client
+	maxResponseBytes int64
+	preferredIdx     atomic.Uint64
+	closed           atomic.Bool
 }
 
 var (
@@ -87,11 +91,17 @@ func NewRemoteSafekeeperLoglet(ctx context.Context, cfg RemoteSafekeeperConfig) 
 		client = newBoundedHTTPClient(defaultRemoteDialTimeout, defaultRemoteRespHeaderTimeout)
 	}
 
+	maxRespBytes := cfg.MaxResponseBytes
+	if maxRespBytes <= 0 {
+		maxRespBytes = defaultRemoteMaxResponseBytes
+	}
+
 	r := &RemoteSafekeeperLoglet{
-		partitionID: cfg.PartitionID,
-		epoch:       cfg.Epoch,
-		addrs:       addrs,
-		client:      client,
+		partitionID:      cfg.PartitionID,
+		epoch:            cfg.Epoch,
+		addrs:            addrs,
+		client:           client,
+		maxResponseBytes: maxRespBytes,
 	}
 	r.ensurePeers(ctx)
 	return r, nil
@@ -176,27 +186,54 @@ func (r *RemoteSafekeeperLoglet) Append(ctx context.Context, env replication.Com
 }
 
 // ReadRange fetches up to limit committed records with Index >= fromIndex.
+// If a response exceeds maxResponseBytes when limit > 1, ReadRange halves the
+// requested page size and retries cleanly.
 func (r *RemoteSafekeeperLoglet) ReadRange(ctx context.Context, fromIndex uint64, limit int) ([]virtuallog.Record, error) {
-	q := url.Values{}
-	q.Set("from", strconv.FormatUint(fromIndex, 10))
-	if limit > 0 {
-		q.Set("limit", strconv.Itoa(limit))
+	curLimit := limit
+	if curLimit <= 0 {
+		curLimit = defaultReadRangeLimit
 	}
+	for {
+		q := url.Values{}
+		q.Set("from", strconv.FormatUint(fromIndex, 10))
+		q.Set("limit", strconv.Itoa(curLimit))
 
-	var resp safekeeperReadResponse
-	if err := r.doWithFailover(ctx, http.MethodGet, "read", q.Encode(), nil, &resp); err != nil {
-		return nil, err
-	}
-	recs := make([]virtuallog.Record, len(resp.Records))
-	for i, item := range resp.Records {
-		recs[i] = virtuallog.Record{
-			Watermark:      item.Watermark,
-			IdempotencyKey: item.IdempotencyKey,
-			Payload:        item.Payload,
-			RawEnvelope:    item.RawEnvelope,
+		var resp safekeeperReadResponse
+		err := r.doWithFailover(ctx, http.MethodGet, "read", q.Encode(), nil, &resp)
+		if err != nil {
+			if errors.Is(err, errResponseTooLarge) && curLimit > 1 {
+				curLimit /= 2
+				if curLimit < 1 {
+					curLimit = 1
+				}
+				continue
+			}
+			return nil, err
 		}
+
+		recs := make([]virtuallog.Record, len(resp.Records))
+		for i, item := range resp.Records {
+			if len(item.RawEnvelope) > 0 {
+				env, decErr := replication.DecodeEnvelope(item.RawEnvelope)
+				if decErr != nil {
+					return nil, fmt.Errorf("remote safekeeper: decode record %d envelope: %w", i, decErr)
+				}
+				recs[i] = virtuallog.Record{
+					Watermark:      env.Watermark,
+					IdempotencyKey: env.IdempotencyKey,
+					Payload:        env.Payload,
+					RawEnvelope:    item.RawEnvelope,
+				}
+				continue
+			}
+			recs[i] = virtuallog.Record{
+				Watermark:      item.Watermark,
+				IdempotencyKey: item.IdempotencyKey,
+				Payload:        item.Payload,
+			}
+		}
+		return recs, nil
 	}
-	return recs, nil
 }
 
 // Seal durably seals this epoch on the remote Safekeeper Raft quorum.
@@ -355,15 +392,15 @@ func (r *RemoteSafekeeperLoglet) doOnce(
 		_ = resp.Body.Close()
 	}()
 
-	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, defaultRemoteMaxResponseBytes+1))
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, r.maxResponseBytes+1))
 	if readErr != nil {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
 		return true, fmt.Errorf("remote safekeeper read body (%s): %w", baseURL, readErr)
 	}
-	if int64(len(raw)) > defaultRemoteMaxResponseBytes {
-		return false, fmt.Errorf("remote safekeeper response exceeded %d bytes (%s)", defaultRemoteMaxResponseBytes, baseURL)
+	if int64(len(raw)) > r.maxResponseBytes {
+		return false, fmt.Errorf("%w (%d bytes limit, peer %s)", errResponseTooLarge, r.maxResponseBytes, baseURL)
 	}
 
 	if resp.StatusCode == http.StatusOK {

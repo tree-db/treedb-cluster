@@ -355,3 +355,383 @@ func TestNode_InProcess_KVAndAdminAPI(t *testing.T) {
 		t.Fatalf("PUT follower status = %d, want 409", roResp.StatusCode)
 	}
 }
+
+func startInProcessSafekeeperPool(t *testing.T, maxReadRespBytes int) []string {
+	t.Helper()
+	raftAddrs := []string{
+		reserveLoopbackAddr(t),
+		reserveLoopbackAddr(t),
+		reserveLoopbackAddr(t),
+	}
+	peers := map[uint64]string{
+		1: raftAddrs[0],
+		2: raftAddrs[1],
+		3: raftAddrs[2],
+	}
+	urls := make([]string, 3)
+	for i := 0; i < 3; i++ {
+		srv, err := NewSafekeeperServer(SafekeeperServerConfig{
+			NodeID:               uint64(i + 1),
+			HTTPAddr:             "127.0.0.1:0",
+			RaftAddr:             raftAddrs[i],
+			DataDir:              filepath.Join(t.TempDir(), fmt.Sprintf("sk%d", i+1)),
+			Peers:                peers,
+			DisableWALSync:       true,
+			MaxReadResponseBytes: maxReadRespBytes,
+		})
+		if err != nil {
+			t.Fatalf("NewSafekeeperServer %d: %v", i+1, err)
+		}
+		urls[i] = srv.HTTPURL()
+		t.Cleanup(func() {
+			_ = srv.Close(context.Background())
+		})
+	}
+	return urls
+}
+
+// Regression test for Codex P1 #4940237499:
+// Checkpoint in Epoch 1 -> write extra uncheckpointed Epoch 1 key -> promote
+// to Epoch 2 -> write Epoch 2 key -> restart in Epoch 2 BEFORE cutting an
+// Epoch 2 checkpoint -> verify BOTH the uncheckpointed Epoch 1 key and Epoch 2
+// key are recovered across both ModeCloudHot and ModeCloudCold.
+func TestNode_RestartAfterPromotion_RecoversUncheckpointedPredecessorEpoch(t *testing.T) {
+	t.Run("cloud-hot", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+
+		skURLs := startInProcessSafekeeperPool(t, 0)
+		s3Srv := newTestS3HTTPServer()
+		defer s3Srv.Close()
+
+		mkCfg := func(owner string, epoch uint64, role virtuallog.Role, dir string) NodeConfig {
+			return NodeConfig{
+				Mode:            ModeCloudHot,
+				OwnerID:         owner,
+				PartitionID:     "p-rec-hot",
+				Epoch:           epoch,
+				Role:            role,
+				DataDir:         dir,
+				HTTPAddr:        "127.0.0.1:0",
+				SafekeeperAddrs: skURLs,
+				S3: S3Config{
+					Endpoint: s3Srv.URL(),
+					Prefix:   "cluster/p-rec-hot",
+				},
+			}
+		}
+
+		dir1 := filepath.Join(t.TempDir(), "n1")
+		n1, err := NewNode(ctx, mkCfg("hot-1", 1, virtuallog.RolePrimary, dir1))
+		if err != nil {
+			t.Fatalf("NewNode n1: %v", err)
+		}
+		kvPutHTTP(t, n1.HTTPURL(), "k-e1-snap", "v-e1-snap")
+		if _, _, _, err := n1.Checkpoint(ctx); err != nil {
+			t.Fatalf("n1 Checkpoint: %v", err)
+		}
+		// Extra Epoch 1 write committed AFTER Epoch 1 checkpoint (uncheckpointed).
+		kvPutHTTP(t, n1.HTTPURL(), "k-e1-tail", "v-e1-tail")
+
+		dir2 := filepath.Join(t.TempDir(), "n2")
+		n2, err := NewNode(ctx, mkCfg("hot-2", 1, virtuallog.RoleFollower, dir2))
+		if err != nil {
+			t.Fatalf("NewNode n2: %v", err)
+		}
+		if _, err := n2.Promote(ctx, 2); err != nil {
+			t.Fatalf("n2 Promote(2): %v", err)
+		}
+		// Write an Epoch 2 key WITHOUT cutting an Epoch 2 checkpoint.
+		kvPutHTTP(t, n2.HTTPURL(), "k-e2-only", "v-e2-only")
+
+		_ = n1.Close(ctx)
+		_ = n2.Close(ctx)
+
+		// Restart on the SAME non-empty data_dir (exercises both Fix 1 & Fix 4).
+		n3, err := NewNode(ctx, mkCfg("hot-2", 2, virtuallog.RolePrimary, dir2))
+		if err != nil {
+			t.Fatalf("NewNode n3 restart in epoch 2: %v", err)
+		}
+		defer func() { _ = n3.Close(context.Background()) }()
+
+		for k, want := range map[string]string{
+			"k-e1-snap": "v-e1-snap",
+			"k-e1-tail": "v-e1-tail",
+			"k-e2-only": "v-e2-only",
+		} {
+			got, status := kvGetHTTP(t, n3.HTTPURL(), k, "consistency=linearizable")
+			if status != http.StatusOK || got != want {
+				t.Fatalf("cloud-hot recovered GET %s: status=%d got=%q, want 200 %q", k, status, got, want)
+			}
+		}
+
+		// Verify recovered Epoch 2 primary can accept new writes and checkpoint.
+		kvPutHTTP(t, n3.HTTPURL(), "k-e2-after", "v-e2-after")
+		if _, _, _, err := n3.Checkpoint(ctx); err != nil {
+			t.Fatalf("n3 Checkpoint after recovery: %v", err)
+		}
+	})
+
+	t.Run("cloud-cold", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+
+		s3Srv := newTestS3HTTPServer()
+		defer s3Srv.Close()
+
+		mkCfg := func(owner string, epoch uint64, role virtuallog.Role, dir string) NodeConfig {
+			return NodeConfig{
+				Mode:        ModeCloudCold,
+				OwnerID:     owner,
+				PartitionID: "p-rec-cold",
+				Epoch:       epoch,
+				Role:        role,
+				DataDir:     dir,
+				HTTPAddr:    "127.0.0.1:0",
+				S3: S3Config{
+					Endpoint: s3Srv.URL(),
+					Prefix:   "cluster/p-rec-cold",
+				},
+			}
+		}
+
+		dir1 := filepath.Join(t.TempDir(), "c1")
+		c1, err := NewNode(ctx, mkCfg("cold-1", 1, virtuallog.RolePrimary, dir1))
+		if err != nil {
+			t.Fatalf("NewNode c1: %v", err)
+		}
+		kvPutHTTP(t, c1.HTTPURL(), "cold-e1-snap", "v-e1-snap")
+		if _, _, _, err := c1.Checkpoint(ctx); err != nil {
+			t.Fatalf("c1 Checkpoint: %v", err)
+		}
+		// Uncheckpointed Epoch 1 write.
+		kvPutHTTP(t, c1.HTTPURL(), "cold-e1-tail", "v-e1-tail")
+
+		dir2 := filepath.Join(t.TempDir(), "c2")
+		c2, err := NewNode(ctx, mkCfg("cold-2", 1, virtuallog.RoleFollower, dir2))
+		if err != nil {
+			t.Fatalf("NewNode c2: %v", err)
+		}
+		if _, err := c2.Promote(ctx, 2); err != nil {
+			t.Fatalf("c2 Promote(2): %v", err)
+		}
+		kvPutHTTP(t, c2.HTTPURL(), "cold-e2-only", "v-e2-only")
+
+		_ = c1.Close(ctx)
+		_ = c2.Close(ctx)
+
+		// Restart in Epoch 2 on a fresh empty data_dir before any Epoch 2 checkpoint.
+		c3, err := NewNode(ctx, mkCfg("cold-2", 2, virtuallog.RolePrimary, filepath.Join(t.TempDir(), "c3")))
+		if err != nil {
+			t.Fatalf("NewNode c3 restart in epoch 2: %v", err)
+		}
+		defer func() { _ = c3.Close(context.Background()) }()
+
+		for k, want := range map[string]string{
+			"cold-e1-snap": "v-e1-snap",
+			"cold-e1-tail": "v-e1-tail",
+			"cold-e2-only": "v-e2-only",
+		} {
+			got, status := kvGetHTTP(t, c3.HTTPURL(), k, "consistency=linearizable")
+			if status != http.StatusOK || got != want {
+				t.Fatalf("cloud-cold recovered GET %s: status=%d got=%q, want 200 %q", k, status, got, want)
+			}
+		}
+
+		kvPutHTTP(t, c3.HTTPURL(), "cold-e2-after", "v-e2-after")
+		if _, _, _, err := c3.Checkpoint(ctx); err != nil {
+			t.Fatalf("c3 Checkpoint after recovery: %v", err)
+		}
+	})
+}
+
+// Regression test for Codex P1 #4940237504 (server-side & client-side WAL read
+// pagination without duplicating Payload + RawEnvelope) and Codex P2 #4940251285
+// (aligning 8 MiB KV PUT limit with binary kvCommand + Safekeeper 24 MiB limit
+// + 16 MiB TCPTransport frame limit).
+func TestRemoteSafekeeper_ReadPaginationAndLargePayloadLimits(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	// Cap server /read response to 512 KiB so multiple 256 KiB records MUST paginate.
+	skURLs := startInProcessSafekeeperPool(t, 512<<10)
+	s3Srv := newTestS3HTTPServer()
+	defer s3Srv.Close()
+
+	primary, err := NewNode(ctx, NodeConfig{
+		Mode:            ModeCloudHot,
+		OwnerID:         "big-primary",
+		PartitionID:     "p-big",
+		Epoch:           1,
+		Role:            virtuallog.RolePrimary,
+		DataDir:         filepath.Join(t.TempDir(), "primary"),
+		HTTPAddr:        "127.0.0.1:0",
+		SafekeeperAddrs: skURLs,
+		S3: S3Config{
+			Endpoint: s3Srv.URL(),
+			Prefix:   "cluster/p-big",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode primary: %v", err)
+	}
+	defer func() { _ = primary.Close(context.Background()) }()
+
+	// 1. Write 6 × 256 KiB values (exceeding the 512 KiB /read page cap).
+	const numChunkKeys = 6
+	chunkVals := make([][]byte, numChunkKeys)
+	for i := 0; i < numChunkKeys; i++ {
+		chunkVals[i] = bytes.Repeat([]byte{byte('a' + i)}, 256<<10)
+		req, err := http.NewRequest(http.MethodPut, fmt.Sprintf("%s/kv/chunk-%d", primary.HTTPURL(), i), bytes.NewReader(chunkVals[i]))
+		if err != nil {
+			t.Fatalf("new PUT chunk-%d: %v", i, err)
+		}
+		resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatalf("PUT chunk-%d: %v", i, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT chunk-%d status=%d body=%s", i, resp.StatusCode, string(body))
+		}
+	}
+
+	// 2. Write an exact 8 MiB value (the max accepted KV PUT body) and verify it
+	// round-trips cleanly through Node -> RemoteSafekeeperLoglet -> SafekeeperServer
+	// -> TCPTransport without HTTP 413 or frame-size failure!
+	bigVal := bytes.Repeat([]byte("Z"), defaultMaxBodyBytes)
+	bigReq, err := http.NewRequest(http.MethodPut, primary.HTTPURL()+"/kv/big-8m", bytes.NewReader(bigVal))
+	if err != nil {
+		t.Fatalf("new PUT big-8m: %v", err)
+	}
+	bigResp, err := (&http.Client{Timeout: 30 * time.Second}).Do(bigReq)
+	if err != nil {
+		t.Fatalf("PUT big-8m: %v", err)
+	}
+	bigBody, _ := io.ReadAll(bigResp.Body)
+	_ = bigResp.Body.Close()
+	if bigResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT 8 MiB value failed: status=%d body=%s", bigResp.StatusCode, string(bigBody))
+	}
+
+	// Verify 8 MiB + 1 byte is rejected cleanly with 413 Request Entity Too Large.
+	overVal := make([]byte, defaultMaxBodyBytes+1)
+	overReq, _ := http.NewRequest(http.MethodPut, primary.HTTPURL()+"/kv/too-big", bytes.NewReader(overVal))
+	overResp, err := (&http.Client{Timeout: 15 * time.Second}).Do(overReq)
+	if err != nil {
+		t.Fatalf("PUT too-big: %v", err)
+	}
+	_ = overResp.Body.Close()
+	if overResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("PUT >8 MiB status = %d, want 413", overResp.StatusCode)
+	}
+
+	// 3. Verify RemoteSafekeeperLoglet.ReadRange paginates across multiple pages
+	// (respecting server's 512 KiB cap while still returning the single 8 MiB record).
+	rl, err := NewRemoteSafekeeperLoglet(ctx, RemoteSafekeeperConfig{
+		PartitionID: "p-big",
+		Epoch:       1,
+		Addrs:       skURLs,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteSafekeeperLoglet: %v", err)
+	}
+	defer func() { _ = rl.Close() }()
+
+	var (
+		fromIdx  uint64 = 1
+		pages    int
+		totalRec int
+	)
+	for {
+		recs, err := rl.ReadRange(ctx, fromIdx, 100)
+		if err != nil {
+			t.Fatalf("paginated ReadRange(from=%d): %v", fromIdx, err)
+		}
+		if len(recs) == 0 {
+			break
+		}
+		pages++
+		totalRec += len(recs)
+		fromIdx = recs[len(recs)-1].Watermark.Index + 1
+	}
+	if totalRec != numChunkKeys+1 {
+		t.Fatalf("paginated ReadRange returned %d records, want %d", totalRec, numChunkKeys+1)
+	}
+	if pages < 4 {
+		t.Fatalf("expected multi-page server pagination (>=4 pages), got %d pages", pages)
+	}
+
+	// 4. Verify a fresh follower PartitionHost replays ALL paginated records
+	// including the 8 MiB value with exact byte-for-byte fidelity!
+	follower, err := NewNode(ctx, NodeConfig{
+		Mode:            ModeCloudHot,
+		OwnerID:         "big-follower",
+		PartitionID:     "p-big",
+		Epoch:           1,
+		Role:            virtuallog.RoleFollower,
+		DataDir:         filepath.Join(t.TempDir(), "follower"),
+		HTTPAddr:        "127.0.0.1:0",
+		SafekeeperAddrs: skURLs,
+		S3: S3Config{
+			Endpoint: s3Srv.URL(),
+			Prefix:   "cluster/p-big",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode follower replay: %v", err)
+	}
+	defer func() { _ = follower.Close(context.Background()) }()
+
+	for i := 0; i < numChunkKeys; i++ {
+		got, status := kvGetHTTP(t, follower.HTTPURL(), fmt.Sprintf("chunk-%d", i), "consistency=linearizable")
+		if status != http.StatusOK || !bytes.Equal([]byte(got), chunkVals[i]) {
+			t.Fatalf("follower chunk-%d mismatch: status=%d len=%d want=%d", i, status, len(got), len(chunkVals[i]))
+		}
+	}
+	gotBig, bigStatus := kvGetHTTP(t, follower.HTTPURL(), "big-8m", "consistency=linearizable")
+	if bigStatus != http.StatusOK || !bytes.Equal([]byte(gotBig), bigVal) {
+		t.Fatalf("follower big-8m mismatch: status=%d len=%d want=%d", bigStatus, len(gotBig), len(bigVal))
+	}
+
+	// 5. Verify client-side limit halving when client MaxResponseBytes is tighter
+	// than the server's page size.
+	skURLsLargePage := startInProcessSafekeeperPool(t, 16<<20)
+	rlWriter, err := NewRemoteSafekeeperLoglet(ctx, RemoteSafekeeperConfig{
+		PartitionID: "p-halve",
+		Epoch:       1,
+		Addrs:       skURLsLargePage,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteSafekeeperLoglet writer: %v", err)
+	}
+	defer func() { _ = rlWriter.Close() }()
+	for i := 0; i < 6; i++ {
+		if _, err := rlWriter.Append(ctx, replication.CommandEnvelope{
+			IdempotencyKey: fmt.Sprintf("h-%d", i),
+			Payload:        bytes.Repeat([]byte("H"), 150<<10),
+		}); err != nil {
+			t.Fatalf("Append h-%d: %v", i, err)
+		}
+	}
+
+	rlTight, err := NewRemoteSafekeeperLoglet(ctx, RemoteSafekeeperConfig{
+		PartitionID:      "p-halve",
+		Epoch:            1,
+		Addrs:            skURLsLargePage,
+		MaxResponseBytes: 350 << 10, // Fits 1 record (~200 KiB base64) but not all 6 (~1.2 MiB)
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteSafekeeperLoglet tight: %v", err)
+	}
+	defer func() { _ = rlTight.Close() }()
+
+	recs, err := rlTight.ReadRange(ctx, 1, 64)
+	if err != nil {
+		t.Fatalf("tight client ReadRange limit-halving failed: %v", err)
+	}
+	if len(recs) == 0 || len(recs) >= 6 {
+		t.Fatalf("expected halved page (1..5 records), got %d", len(recs))
+	}
+}

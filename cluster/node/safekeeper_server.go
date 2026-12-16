@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -471,16 +472,14 @@ func (s *SafekeeperServer) handleSafekeeper(w http.ResponseWriter, r *http.Reque
 			writeMappedError(w, err)
 			return
 		}
-		out := make([]safekeeperRecordJSON, len(recs))
-		for i, rec := range recs {
-			out[i] = safekeeperRecordJSON{
-				Watermark:      rec.Watermark,
-				IdempotencyKey: rec.IdempotencyKey,
-				Payload:        rec.Payload,
-				RawEnvelope:    rec.RawEnvelope,
-			}
+		rawResp, err := encodePaginatedReadResponse(recs, s.cfg.MaxReadResponseBytes)
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, errCodeInternal, err.Error())
+			return
 		}
-		writeJSON(w, http.StatusOK, safekeeperReadResponse{Records: out})
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(rawResp)
 
 	case "seal":
 		if r.Method != http.MethodPost {
@@ -642,6 +641,53 @@ func writeAPIError(w http.ResponseWriter, status int, code, msg string) {
 		Code:  code,
 		Error: msg,
 	})
+}
+
+func encodePaginatedReadResponse(recs []virtuallog.Record, maxBytes int) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxReadResponseBytes
+	}
+	var buf bytes.Buffer
+	buf.WriteString(`{"records":[`)
+	// Account for closing `]}`.
+	const closingBytes = 2
+	included := 0
+	for _, rec := range recs {
+		var item safekeeperRecordJSON
+		if len(rec.RawEnvelope) > 0 {
+			// Avoid duplicating Payload + IdempotencyKey on the wire when
+			// RawEnvelope already carries the full authenticated envelope.
+			item = safekeeperRecordJSON{
+				Watermark:   rec.Watermark,
+				RawEnvelope: rec.RawEnvelope,
+			}
+		} else {
+			item = safekeeperRecordJSON{
+				Watermark:      rec.Watermark,
+				IdempotencyKey: rec.IdempotencyKey,
+				Payload:        rec.Payload,
+			}
+		}
+		itemBytes, err := json.Marshal(item)
+		if err != nil {
+			return nil, fmt.Errorf("marshal read record: %w", err)
+		}
+		sepBytes := 0
+		if included > 0 {
+			sepBytes = 1
+		}
+		// Always return at least 1 record when recs is non-empty so progress never stalls.
+		if included > 0 && buf.Len()+sepBytes+len(itemBytes)+closingBytes > maxBytes {
+			break
+		}
+		if included > 0 {
+			buf.WriteByte(',')
+		}
+		buf.Write(itemBytes)
+		included++
+	}
+	buf.WriteString(`]}`)
+	return buf.Bytes(), nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

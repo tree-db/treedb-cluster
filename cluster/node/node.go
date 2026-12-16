@@ -3,11 +3,13 @@ package node
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -37,34 +39,66 @@ const (
 	defaultObjHeaderTimeout = 30 * time.Second
 )
 
-type kvOp string
-
 const (
-	kvOpPut    kvOp = "put"
-	kvOpDelete kvOp = "delete"
+	kvCommandVersionV1 byte = 1
+	kvCommandHeaderLen      = 1 + 1 + 4 // version + op + keyLen
 )
 
-type kvCommand struct {
-	Op    kvOp   `json:"op"`
-	Key   string `json:"key"`
-	Value []byte `json:"value,omitempty"`
+type kvOp byte
+
+const (
+	kvOpPut    kvOp = 1
+	kvOpDelete kvOp = 2
+)
+
+// encodeKVCommand serializes a KV mutation in compact binary form
+// ([version:1B][op:1B][keyLen:4B big-endian][key][value]) to avoid base64 JSON
+// payload inflation before envelope and Safekeeper framing.
+func encodeKVCommand(op kvOp, key string, val []byte) ([]byte, error) {
+	if key == "" {
+		return nil, fmt.Errorf("%w: kv command key is empty", virtuallog.ErrInvalidConfig)
+	}
+	if uint64(len(key)) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: kv command key length %d exceeds uint32", virtuallog.ErrInvalidConfig, len(key))
+	}
+	buf := make([]byte, kvCommandHeaderLen+len(key)+len(val))
+	buf[0] = kvCommandVersionV1
+	buf[1] = byte(op)
+	binary.BigEndian.PutUint32(buf[2:6], uint32(len(key)))
+	copy(buf[6:6+len(key)], key)
+	copy(buf[6+len(key):], val)
+	return buf, nil
+}
+
+func decodeKVCommand(raw []byte) (kvOp, string, []byte, error) {
+	if len(raw) < kvCommandHeaderLen {
+		return 0, "", nil, fmt.Errorf("kv apply: truncated command (%d bytes)", len(raw))
+	}
+	if raw[0] != kvCommandVersionV1 {
+		return 0, "", nil, fmt.Errorf("kv apply: unsupported command version %d", raw[0])
+	}
+	op := kvOp(raw[1])
+	keyLen := int(binary.BigEndian.Uint32(raw[2:6]))
+	if keyLen <= 0 || kvCommandHeaderLen+keyLen > len(raw) {
+		return 0, "", nil, fmt.Errorf("kv apply: invalid key length %d for payload size %d", keyLen, len(raw))
+	}
+	key := string(raw[kvCommandHeaderLen : kvCommandHeaderLen+keyLen])
+	val := raw[kvCommandHeaderLen+keyLen:]
+	return op, key, val, nil
 }
 
 func kvApplyFunc(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
-	var cmd kvCommand
-	if err := json.Unmarshal(env.Payload, &cmd); err != nil {
-		return nil, fmt.Errorf("kv apply: decode command: %w", err)
+	op, key, val, err := decodeKVCommand(env.Payload)
+	if err != nil {
+		return nil, err
 	}
-	if cmd.Key == "" {
-		return nil, fmt.Errorf("%w: kv command key is empty", virtuallog.ErrInvalidConfig)
-	}
-	dbKey := make([]byte, len(kvKeyPrefix)+len(cmd.Key))
+	dbKey := make([]byte, len(kvKeyPrefix)+len(key))
 	copy(dbKey, kvKeyPrefix)
-	copy(dbKey[len(kvKeyPrefix):], cmd.Key)
+	copy(dbKey[len(kvKeyPrefix):], key)
 
-	switch cmd.Op {
+	switch op {
 	case kvOpPut:
-		if err := batch.Set(dbKey, cmd.Value); err != nil {
+		if err := batch.Set(dbKey, val); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -74,7 +108,7 @@ func kvApplyFunc(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, e
 		}
 		return nil, nil
 	default:
-		return nil, fmt.Errorf("%w: unsupported kv op %q", virtuallog.ErrInvalidConfig, cmd.Op)
+		return nil, fmt.Errorf("%w: unsupported kv op %d", virtuallog.ErrInvalidConfig, op)
 	}
 }
 
@@ -244,11 +278,6 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		n.objBackend = backend
 	}
 
-	initialLoglet, err := n.openLoglet(ctx, normCfg.Epoch, normCfg.Role == virtuallog.RoleFollower)
-	if err != nil {
-		return nil, fmt.Errorf("node: open initial epoch %d loglet: %w", normCfg.Epoch, err)
-	}
-
 	// In ModeSelfHosted, PartitionHost opens the local dbDir directly
 	// (AllowNoSnapshotBackend: true) so restarts with existing local state and
 	// P2P-bootstrapped directories work seamlessly without InstallSnapshotCut
@@ -261,28 +290,28 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		allowNoSnap = true
 	}
 
-	hostCfg := virtuallog.PartitionHostConfig{
-		PartitionID:            normCfg.PartitionID,
-		OwnerID:                normCfg.OwnerID,
-		DBDir:                  dbDir,
-		Backend:                hostBackend,
-		Prefix:                 normCfg.S3.Prefix,
-		Loglet:                 initialLoglet,
-		ApplyFunc:              kvApplyFunc,
-		AllowNoSnapshotBackend: allowNoSnap,
+	// Determine whether the restored snapshot or existing local DB sits at a
+	// predecessor epoch (< normCfg.Epoch) BEFORE clearing any stale cloud-mode
+	// dbDir cache.
+	baseEpoch, err := detectBaseEpoch(ctx, normCfg, dbDir, hostBackend)
+	if err != nil {
+		return nil, fmt.Errorf("node: detect base epoch: %w", err)
 	}
 
-	var host *virtuallog.PartitionHost
-	if normCfg.Role == virtuallog.RoleFollower {
-		host, err = virtuallog.OpenReplicaHost(ctx, hostCfg, virtuallog.ReplicaOptions{
-			PollInterval:     normCfg.PollInterval,
-			AutoStartTailing: true,
-		})
-	} else {
-		host, err = virtuallog.OpenPartitionHost(ctx, hostCfg)
+	// In cloud modes (ModeCloudHot / ModeCloudCold), dbDir is a disposable local
+	// cache materialized from the remote snapshot + durable WAL. Clear any
+	// pre-existing non-empty dbDir before OpenPartitionHost/OpenReplicaHost so
+	// InstallSnapshotCutWithPrefix (which requires an empty target directory)
+	// cleanly restores the authoritative remote snapshot + ETag fence (or starts
+	// fresh for full WAL replay when no manifest exists yet).
+	if hostBackend != nil {
+		if err := prepareCloudDBDir(ctx, hostBackend, normCfg.S3.Prefix, dbDir); err != nil {
+			return nil, err
+		}
 	}
+
+	host, err := n.openHostWithRecovery(ctx, normCfg, dbDir, hostBackend, allowNoSnap, baseEpoch)
 	if err != nil {
-		_ = initialLoglet.Close()
 		return nil, fmt.Errorf("node: open partition host: %w", err)
 	}
 	n.host = host
@@ -567,6 +596,218 @@ func (n *Node) Close(ctx context.Context) error {
 	return n.closeErr
 }
 
+func (n *Node) openRecoveryLoglet(ctx context.Context, epoch uint64) (virtuallog.Loglet, error) {
+	if n.cfg.Mode == ModeCloudCold {
+		l, err := n.openLoglet(ctx, epoch, true)
+		if err == nil {
+			return l, nil
+		}
+		if errors.Is(err, virtuallog.ErrStaleEpoch) {
+			return openArchivedS3CASLoglet(ctx, n.objBackend, n.cfg.S3.Prefix, n.cfg.PartitionID, epoch)
+		}
+		return nil, err
+	}
+	return n.openLoglet(ctx, epoch, true)
+}
+
+func (n *Node) openHostWithRecovery(
+	ctx context.Context,
+	normCfg NodeConfig,
+	dbDir string,
+	hostBackend objstore.Backend,
+	allowNoSnap bool,
+	baseEpoch uint64,
+) (*virtuallog.PartitionHost, error) {
+	// Standard single-epoch open when no predecessor epoch needs recovery.
+	if baseEpoch == 0 || baseEpoch >= normCfg.Epoch {
+		initialLoglet, err := n.openLoglet(ctx, normCfg.Epoch, normCfg.Role == virtuallog.RoleFollower)
+		if err != nil {
+			return nil, fmt.Errorf("open initial epoch %d loglet: %w", normCfg.Epoch, err)
+		}
+		hostCfg := virtuallog.PartitionHostConfig{
+			PartitionID:            normCfg.PartitionID,
+			OwnerID:                normCfg.OwnerID,
+			DBDir:                  dbDir,
+			Backend:                hostBackend,
+			Prefix:                 normCfg.S3.Prefix,
+			Loglet:                 initialLoglet,
+			ApplyFunc:              kvApplyFunc,
+			AllowNoSnapshotBackend: allowNoSnap,
+		}
+		var host *virtuallog.PartitionHost
+		if normCfg.Role == virtuallog.RoleFollower {
+			host, err = virtuallog.OpenReplicaHost(ctx, hostCfg, virtuallog.ReplicaOptions{
+				PollInterval:     normCfg.PollInterval,
+				AutoStartTailing: true,
+			})
+		} else {
+			host, err = virtuallog.OpenPartitionHost(ctx, hostCfg)
+		}
+		if err != nil {
+			_ = initialLoglet.Close()
+			return nil, err
+		}
+		return host, nil
+	}
+
+	// Predecessor-epoch recovery walk: start as a follower at baseEpoch to
+	// install the base snapshot and drain any uncheckpointed baseEpoch tail,
+	// then advance consecutively through baseEpoch+1..normCfg.Epoch.
+	baseLoglet, err := n.openRecoveryLoglet(ctx, baseEpoch)
+	if err != nil {
+		return nil, fmt.Errorf("open base epoch %d recovery loglet: %w", baseEpoch, err)
+	}
+	hostCfg := virtuallog.PartitionHostConfig{
+		PartitionID:            normCfg.PartitionID,
+		OwnerID:                normCfg.OwnerID,
+		DBDir:                  dbDir,
+		Backend:                hostBackend,
+		Prefix:                 normCfg.S3.Prefix,
+		Loglet:                 baseLoglet,
+		ApplyFunc:              kvApplyFunc,
+		AllowNoSnapshotBackend: allowNoSnap,
+	}
+	host, err := virtuallog.OpenReplicaHost(ctx, hostCfg, virtuallog.ReplicaOptions{
+		PollInterval:     normCfg.PollInterval,
+		AutoStartTailing: false,
+	})
+	if err != nil {
+		_ = baseLoglet.Close()
+		return nil, fmt.Errorf("open base epoch %d replica host: %w", baseEpoch, err)
+	}
+
+	for e := baseEpoch + 1; e <= normCfg.Epoch; e++ {
+		prevLoglet := host.VirtualLog().ActiveLoglet()
+		if e == normCfg.Epoch && normCfg.Role == virtuallog.RolePrimary {
+			nextLoglet, err := n.openLoglet(ctx, e, false)
+			if err != nil {
+				_ = host.Close()
+				return nil, fmt.Errorf("open target epoch %d loglet: %w", e, err)
+			}
+			if err := host.PromoteToPrimary(ctx, nextLoglet); err != nil {
+				if cur := host.VirtualLog(); cur == nil || cur.ActiveLoglet() != nextLoglet {
+					_ = nextLoglet.Close()
+				}
+				_ = host.Close()
+				return nil, fmt.Errorf("promote recovery host to epoch %d: %w", e, err)
+			}
+			if prevLoglet != nil {
+				_ = prevLoglet.Close()
+			}
+		} else {
+			var (
+				nextLoglet virtuallog.Loglet
+				err        error
+			)
+			if e < normCfg.Epoch {
+				nextLoglet, err = n.openRecoveryLoglet(ctx, e)
+			} else {
+				nextLoglet, err = n.openLoglet(ctx, e, true)
+			}
+			if err != nil {
+				_ = host.Close()
+				return nil, fmt.Errorf("open recovery epoch %d loglet: %w", e, err)
+			}
+			if err := host.FollowEpoch(ctx, nextLoglet); err != nil {
+				if cur := host.VirtualLog(); cur == nil || cur.ActiveLoglet() != nextLoglet {
+					_ = nextLoglet.Close()
+				}
+				_ = host.Close()
+				return nil, fmt.Errorf("follow recovery epoch %d: %w", e, err)
+			}
+			if prevLoglet != nil {
+				_ = prevLoglet.Close()
+			}
+		}
+	}
+
+	if normCfg.Role == virtuallog.RoleFollower {
+		if err := host.StartTailing(); err != nil {
+			_ = host.Close()
+			return nil, fmt.Errorf("start tailing after recovery: %w", err)
+		}
+	}
+	return host, nil
+}
+
+func detectBaseEpoch(ctx context.Context, cfg NodeConfig, dbDir string, hostBackend objstore.Backend) (uint64, error) {
+	if cfg.Epoch <= 1 {
+		return cfg.Epoch, nil
+	}
+	if hostBackend != nil {
+		manifestKey := path.Join(cfg.S3.Prefix, objstore.DefaultManifestFileName)
+		raw, err := hostBackend.Get(ctx, manifestKey)
+		if err == nil {
+			var manifest objstore.SnapshotManifest
+			if uerr := json.Unmarshal(raw, &manifest); uerr != nil {
+				return 0, fmt.Errorf("decode snapshot manifest %q: %w", manifestKey, uerr)
+			}
+			if manifest.ConsensusEpoch > 0 && manifest.ConsensusEpoch < cfg.Epoch {
+				return manifest.ConsensusEpoch, nil
+			}
+			return cfg.Epoch, nil
+		}
+		if !errors.Is(err, objstore.ErrNotFound) {
+			return 0, fmt.Errorf("read snapshot manifest %q: %w", manifestKey, err)
+		}
+	}
+
+	empty, err := isDirMissingOrEmpty(dbDir)
+	if err != nil {
+		return 0, fmt.Errorf("inspect db dir %q: %w", dbDir, err)
+	}
+	if empty {
+		return cfg.Epoch, nil
+	}
+
+	roDB, err := treedb.Open(treedb.Options{
+		Dir:      dbDir,
+		ReadOnly: true,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("open local db %q read-only: %w", dbDir, err)
+	}
+	applier, err := replication.NewStateApplier(roDB, replication.Options{})
+	if err != nil {
+		_ = roDB.Close()
+		return 0, fmt.Errorf("create read-only state applier: %w", err)
+	}
+	wm, wmErr := applier.AppliedWatermark(cfg.PartitionID)
+	closeErr := roDB.Close()
+	if wmErr != nil {
+		return 0, fmt.Errorf("read local applied watermark: %w", wmErr)
+	}
+	if closeErr != nil {
+		return 0, fmt.Errorf("close read-only db %q: %w", dbDir, closeErr)
+	}
+	if wm.Epoch > 0 && wm.Epoch < cfg.Epoch {
+		return wm.Epoch, nil
+	}
+	return cfg.Epoch, nil
+}
+
+func prepareCloudDBDir(ctx context.Context, backend objstore.Backend, prefix, dbDir string) error {
+	empty, err := isDirMissingOrEmpty(dbDir)
+	if err != nil {
+		return fmt.Errorf("node: inspect db dir %q: %w", dbDir, err)
+	}
+	if empty {
+		return nil
+	}
+	manifestKey := path.Join(prefix, objstore.DefaultManifestFileName)
+	_, statErr := backend.Stat(ctx, manifestKey)
+	if statErr != nil && !errors.Is(statErr, objstore.ErrNotFound) {
+		return fmt.Errorf("node: stat remote manifest %q before dbDir reset: %w", manifestKey, statErr)
+	}
+	if err := os.RemoveAll(dbDir); err != nil {
+		return fmt.Errorf("node: clear stale cloud db dir %q: %w", dbDir, err)
+	}
+	if err := os.MkdirAll(dbDir, 0o755); err != nil {
+		return fmt.Errorf("node: recreate cloud db dir %q: %w", dbDir, err)
+	}
+	return nil
+}
+
 func (n *Node) openLoglet(ctx context.Context, epoch uint64, readOnly bool) (virtuallog.Loglet, error) {
 	switch n.cfg.Mode {
 	case ModeSelfHosted:
@@ -804,25 +1045,18 @@ func (n *Node) handleKVPut(w http.ResponseWriter, r *http.Request, key string) {
 		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, fmt.Sprintf("read body: %v", err))
 		return
 	}
-	payload, err := json.Marshal(kvCommand{
-		Op:    kvOpPut,
-		Key:   key,
-		Value: val,
-	})
+	payload, err := encodeKVCommand(kvOpPut, key, val)
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, errCodeInternal, err.Error())
+		writeMappedError(w, err)
 		return
 	}
 	n.proposeKV(w, r, payload)
 }
 
 func (n *Node) handleKVDelete(w http.ResponseWriter, r *http.Request, key string) {
-	payload, err := json.Marshal(kvCommand{
-		Op:  kvOpDelete,
-		Key: key,
-	})
+	payload, err := encodeKVCommand(kvOpDelete, key, nil)
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, errCodeInternal, err.Error())
+		writeMappedError(w, err)
 		return
 	}
 	n.proposeKV(w, r, payload)
