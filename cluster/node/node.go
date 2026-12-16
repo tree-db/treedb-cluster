@@ -568,7 +568,10 @@ func (n *Node) restoreAssignedPartitions(ctx context.Context) (reachable bool, e
 			}
 		}
 
-		if p.State != controlplane.PartitionActive {
+		isInPlaceMigration := p.State == controlplane.PartitionMigrating &&
+			(p.PendingAction == controlplane.ActionReplaceSafekeeper ||
+				p.PendingAction == controlplane.ActionReplaceReplica)
+		if p.State != controlplane.PartitionActive && !isInPlaceMigration {
 			continue
 		}
 		var role virtuallog.Role
@@ -578,6 +581,9 @@ func (n *Node) restoreAssignedPartitions(ctx context.Context) (reachable bool, e
 		default:
 			for _, repID := range p.ReplicaNodeIDs {
 				if repID == selfID {
+					if isInPlaceMigration && p.PendingAction == controlplane.ActionReplaceReplica && p.PendingOldNodeID == selfID {
+						break
+					}
 					role = virtuallog.RoleFollower
 					break
 				}
@@ -588,9 +594,14 @@ func (n *Node) restoreAssignedPartitions(ctx context.Context) (reachable bool, e
 		}
 
 		var skAddrs []string
+		skNodeIDs := append([]string(nil), p.SafekeeperNodeIDs...)
 		if p.Tier == controlplane.TierHot || p.Tier == controlplane.TierSelfHosted {
 			var rerr error
-			skAddrs, rerr = n.resolvePartitionSafekeeperURLs(ctx, p.PartitionID)
+			if isInPlaceMigration && p.PendingAction == controlplane.ActionReplaceSafekeeper {
+				skNodeIDs, skAddrs, rerr = n.resolveSafekeeperUnionURLs(ctx, p.SafekeeperNodeIDs, p.PendingOldNodeID, p.PendingNewNodeID)
+			} else {
+				skAddrs, rerr = n.resolvePartitionSafekeeperURLs(ctx, p.PartitionID)
+			}
 			if rerr != nil {
 				return true, rerr
 			}
@@ -607,7 +618,7 @@ func (n *Node) restoreAssignedPartitions(ctx context.Context) (reachable bool, e
 			Tier:              p.Tier,
 			Role:              role,
 			SafekeeperAddrs:   skAddrs,
-			SafekeeperNodeIDs: append([]string(nil), p.SafekeeperNodeIDs...),
+			SafekeeperNodeIDs: skNodeIDs,
 			Prefix:            meta.ObjstorePrefix,
 		}); merr != nil {
 			return true, fmt.Errorf("mount assigned partition %q (epoch=%d role=%s tier=%s): %w", p.PartitionID, p.Epoch, role, p.Tier, merr)
@@ -657,6 +668,69 @@ func (n *Node) resolveNodeIDsToHTTPURLs(ctx context.Context, nodeIDs []string) (
 		out = append(out, u)
 	}
 	return out, nil
+}
+
+// resolveSafekeeperUnionURLs resolves the deduplicated union of current
+// SafekeeperNodeIDs and pendingNewID during an in-flight ActionReplaceSafekeeper,
+// ordering healthy surviving/replacement voters first so a restarted primary or
+// standby immediately connects to the live quorum even if pendingOldID is dead.
+func (n *Node) resolveSafekeeperUnionURLs(ctx context.Context, currentIDs []string, pendingOldID, pendingNewID string) ([]string, []string, error) {
+	nodes, err := n.cpClient.ListNodes(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	byID := make(map[string]*controlplane.NodeInfo, len(nodes))
+	for _, nd := range nodes {
+		if nd != nil {
+			byID[nd.NodeID] = nd
+		}
+	}
+
+	seen := make(map[string]struct{}, len(currentIDs)+1)
+	var unionIDs []string
+	for _, id := range currentIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unionIDs = append(unionIDs, id)
+	}
+	if id := strings.TrimSpace(pendingNewID); id != "" {
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			unionIDs = append(unionIDs, id)
+		}
+	}
+
+	var prefIDs, prefAddrs []string
+	var fallIDs, fallAddrs []string
+	for _, id := range unionIDs {
+		nd := byID[id]
+		if nd == nil {
+			continue
+		}
+		u, uerr := NormalizeHTTPURL(nd.Addr)
+		if uerr != nil || u == "" {
+			continue
+		}
+		if nd.Health == controlplane.NodeHealthy && id != pendingOldID {
+			prefIDs = append(prefIDs, id)
+			prefAddrs = append(prefAddrs, u)
+		} else {
+			fallIDs = append(fallIDs, id)
+			fallAddrs = append(fallAddrs, u)
+		}
+	}
+	ids := append(prefIDs, fallIDs...)
+	addrs := append(prefAddrs, fallAddrs...)
+	if len(addrs) == 0 {
+		return nil, nil, fmt.Errorf("no resolved safekeeper endpoints for safekeeper union %v", unionIDs)
+	}
+	return ids, addrs, nil
 }
 
 // AdvertiseHTTPURL returns the advertised HTTP base URL registered with the

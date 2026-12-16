@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1829,5 +1830,275 @@ func TestTierMigration_PrimaryRestartWhileMigrating_ReconcileCompletesLosslessly
 	}
 	if got := jepsenReadMust(t, unmountedNode.HTTPURL(), 0, partID, "mr-e3", "linearizable"); !got.Found || got.Value != "hot-e3-ok" {
 		t.Fatalf("unmounted demote read mr-e3: got %+v, want hot-e3-ok", got)
+	}
+}
+
+// Regression test for Round-5 Codex P1 (PRRT_kwDOWU5c2M7E-oAI):
+// When a dynamic compute primary (or warm standby) restarts during an in-place
+// PartitionMigrating operation (ActionReplaceSafekeeper or ActionReplaceReplica),
+// startup restoreAssignedPartitions must restore the current-epoch primary (and
+// non-removed standby) using persisted mount_meta.json prefix and (for
+// ActionReplaceSafekeeper) the deduplicated union of SafekeeperNodeIDs +
+// PendingNewNodeID so ReconcileOnce completes ReplaceSafekeeper +
+// /v1/admin/update-safekeepers cleanly with 0 lost writes.
+func TestReplaceSafekeeper_PrimaryRestartWhileMigrating_RestoresAndCompletes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	baseDir := t.TempDir()
+	objDir := filepath.Join(baseDir, "objstore")
+	node1Dir := filepath.Join(baseDir, "node-1")
+	node2Dir := filepath.Join(baseDir, "node-2")
+
+	store := controlplane.NewMemoryStore()
+	exec, err := NewRemoteClusterExecutor(RemoteClusterExecutorConfig{
+		Store:  store,
+		Prefix: "skmig-custom",
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteClusterExecutor: %v", err)
+	}
+	plannerCfg := controlplane.DefaultPlannerConfig()
+	plannerCfg.WarmStandbyCount = 1
+	plannerCfg.MoveCooldown = 0
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store:          store,
+		Executor:       exec,
+		PlannerConfig:  plannerCfg,
+		SuspectTimeout: 30 * time.Second,
+		DeadTimeout:    60 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	cpSrv, err := controlplane.NewServer(ctrl, controlplane.ServerConfig{})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	cpHTTP := httptest.NewServer(cpSrv.Handler())
+	defer cpHTTP.Close()
+
+	// Start 3 Safekeepers (sk-1, sk-2, sk-3) across 3 AZs.
+	skIDs := []string{"sk-1", "sk-2", "sk-3"}
+	azs := []string{"az-1", "az-2", "az-3"}
+	skSrvs := make([]*SafekeeperServer, 3)
+	for i := 0; i < 3; i++ {
+		srv, err := NewSafekeeperServer(SafekeeperServerConfig{
+			ControlPlaneURL:    cpHTTP.URL,
+			ControlPlaneNodeID: skIDs[i],
+			AZ:                 azs[i],
+			HTTPAddr:           "127.0.0.1:0",
+			RaftAddr:           "127.0.0.1:0",
+			DataDir:            filepath.Join(baseDir, skIDs[i]),
+			HeartbeatInterval:  time.Hour,
+			DisableWALSync:     true,
+		})
+		if err != nil {
+			t.Fatalf("NewSafekeeperServer %s: %v", skIDs[i], err)
+		}
+		skSrvs[i] = srv
+		iCopy := i
+		t.Cleanup(func() {
+			if skSrvs[iCopy] != nil {
+				_ = skSrvs[iCopy].Close(context.Background())
+			}
+		})
+	}
+
+	node1Addr := reserveLoopbackAddr(t)
+	node2Addr := reserveLoopbackAddr(t)
+	startCompute := func(nodeID, az, dir, addr string) *Node {
+		n, err := NewNode(ctx, NodeConfig{
+			ControlPlaneURL:    cpHTTP.URL,
+			ControlPlaneNodeID: nodeID,
+			AZ:                 az,
+			DataDir:            dir,
+			HTTPAddr:           addr,
+			AdvertiseHTTPAddr:  "http://" + addr,
+			S3:                 S3Config{FSDir: objDir},
+			HeartbeatInterval:  time.Hour,
+			DisableWALSync:     true,
+		})
+		if err != nil {
+			t.Fatalf("NewNode(%s): %v", nodeID, err)
+		}
+		return n
+	}
+
+	n1 := startCompute("node-1", "az-1", node1Dir, node1Addr)
+	n2 := startCompute("node-2", "az-2", node2Dir, node2Addr)
+
+	const partID = "p-sk-mig"
+	part, err := ctrl.CreatePartition(ctx, partID, controlplane.TierHot)
+	if err != nil {
+		_ = n1.Close(context.Background())
+		_ = n2.Close(context.Background())
+		t.Fatalf("CreatePartition: %v", err)
+	}
+	if err := exec.MountPartition(ctx, part); err != nil {
+		_ = n1.Close(context.Background())
+		_ = n2.Close(context.Background())
+		t.Fatalf("MountPartition: %v", err)
+	}
+
+	// Determine which compute node was chosen as primary vs warm standby.
+	primaryNode, standbyNode := n1, n2
+	primaryID, primaryAZ, primaryDir, primaryAddr := "node-1", "az-1", node1Dir, node1Addr
+	standbyID, standbyAZ, standbyDir, standbyAddr := "node-2", "az-2", node2Dir, node2Addr
+	if part.PrimaryNodeID == "node-2" {
+		primaryNode, standbyNode = n2, n1
+		primaryID, primaryAZ, primaryDir, primaryAddr = "node-2", "az-2", node2Dir, node2Addr
+		standbyID, standbyAZ, standbyDir, standbyAddr = "node-1", "az-1", node1Dir, node1Addr
+	}
+
+	// Write 10 KV keys + TxnAppend before Safekeeper replacement.
+	for i := 0; i < 10; i++ {
+		jepsenWriteMust(t, primaryNode.HTTPURL(), 0, partID, fmt.Sprintf("skm-%02d", i), fmt.Sprintf("pre-%02d", i))
+	}
+	if txn := jepsenTxnAppendMust(t, primaryNode.HTTPURL(), JepsenTxnAppendRequest{
+		PartitionID: partID,
+		Ops: []JepsenTxnAppendOpRequest{
+			{Type: "append", Key: "skm-list", Value: int64Ptr(10)},
+			{Type: "r", Key: "skm-list"},
+		},
+	}); len(txn.Ops) != 2 || txn.Ops[1].Result == nil || !reflect.DeepEqual(*txn.Ops[1].Result, []int64{10}) {
+		_ = primaryNode.Close(context.Background())
+		_ = standbyNode.Close(context.Background())
+		t.Fatalf("pre-migration TxnAppend failed: %+v", txn)
+	}
+
+	// Stop sk-1 and boot replacement sk-4 (Join: true) in az-1.
+	_ = skSrvs[0].Close(ctx)
+	skSrvs[0] = nil
+
+	sk4, err := NewSafekeeperServer(SafekeeperServerConfig{
+		ControlPlaneURL:    cpHTTP.URL,
+		ControlPlaneNodeID: "sk-4",
+		AZ:                 "az-1",
+		HTTPAddr:           "127.0.0.1:0",
+		RaftAddr:           "127.0.0.1:0",
+		DataDir:            filepath.Join(baseDir, "sk-4"),
+		Join:               true,
+		HeartbeatInterval:  time.Hour,
+		DisableWALSync:     true,
+	})
+	if err != nil {
+		_ = primaryNode.Close(context.Background())
+		_ = standbyNode.Close(context.Background())
+		t.Fatalf("NewSafekeeperServer sk-4: %v", err)
+	}
+	t.Cleanup(func() { _ = sk4.Close(context.Background()) })
+
+	// Put sk-1 into NodeDead and p-sk-mig into PartitionMigrating with
+	// PendingAction == ActionReplaceSafekeeper (sk-1 -> sk-4).
+	st, tok, err := store.Load(ctx)
+	if err != nil {
+		_ = primaryNode.Close(context.Background())
+		_ = standbyNode.Close(context.Background())
+		t.Fatalf("store.Load: %v", err)
+	}
+	st.Nodes["sk-1"].Health = controlplane.NodeDead
+	pMut := st.Partitions[partID]
+	pMut.State = controlplane.PartitionMigrating
+	pMut.PendingAction = controlplane.ActionReplaceSafekeeper
+	pMut.PendingOldNodeID = "sk-1"
+	pMut.PendingNewNodeID = "sk-4"
+	pMut.MigrationID = "mig-replace-sk-1-to-4"
+	pMut.MigrationAttempt = 1
+	pMut.MigrationIrreversible = true
+	pMut.MigrationOwner = ""
+	pMut.MigrationLeaseUntil = time.Time{}
+	pMut.Version++
+	if _, err := store.CompareAndSwap(ctx, tok, st); err != nil {
+		_ = primaryNode.Close(context.Background())
+		_ = standbyNode.Close(context.Background())
+		t.Fatalf("store.CAS PartitionMigrating ActionReplaceSafekeeper: %v", err)
+	}
+
+	// Restart BOTH primary and warm standby while ActionReplaceSafekeeper is in flight!
+	if err := primaryNode.Close(ctx); err != nil {
+		t.Fatalf("close primary: %v", err)
+	}
+	if err := standbyNode.Close(ctx); err != nil {
+		t.Fatalf("close standby: %v", err)
+	}
+	primaryNode = startCompute(primaryID, primaryAZ, primaryDir, primaryAddr)
+	t.Cleanup(func() { _ = primaryNode.Close(context.Background()) })
+	standbyNode = startCompute(standbyID, standbyAZ, standbyDir, standbyAddr)
+	t.Cleanup(func() { _ = standbyNode.Close(context.Background()) })
+
+	// Both primary and standby must have restored p-sk-mig on startup!
+	primMP := primaryNode.getPartition(partID)
+	if primMP == nil {
+		t.Fatalf("restarted primary did not restore %q during ActionReplaceSafekeeper", partID)
+	}
+	if standbyNode.getPartition(partID) == nil {
+		t.Fatalf("restarted standby did not restore %q during ActionReplaceSafekeeper", partID)
+	}
+	primMP.mu.Lock()
+	gotPrefix := primMP.prefix
+	primMP.mu.Unlock()
+	if gotPrefix != "skmig-custom/"+partID {
+		t.Fatalf("restarted primary prefix = %q, want %q", gotPrefix, "skmig-custom/"+partID)
+	}
+
+	// ReconcileOnce must complete ReplaceSafekeeper (AddVoter + RemoveNode +
+	// /v1/admin/update-safekeepers on primary & standby) and commit PartitionActive!
+	if _, err := ctrl.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("ReconcileOnce ActionReplaceSafekeeper recovery failed: %v", err)
+	}
+	pAfter, err := ctrl.GetPartition(ctx, partID)
+	if err != nil {
+		t.Fatalf("GetPartition after ReplaceSafekeeper: %v", err)
+	}
+	if pAfter.State != controlplane.PartitionActive ||
+		!slices.Contains(pAfter.SafekeeperNodeIDs, "sk-4") ||
+		slices.Contains(pAfter.SafekeeperNodeIDs, "sk-1") {
+		t.Fatalf("unexpected partition after ReplaceSafekeeper recovery: %+v", pAfter)
+	}
+
+	// Verify 0 lost writes and continued linearizable writes/reads/TxnAppend!
+	for i := 0; i < 10; i++ {
+		got := jepsenReadMust(t, primaryNode.HTTPURL(), 0, partID, fmt.Sprintf("skm-%02d", i), "linearizable")
+		if !got.Found || got.Value != fmt.Sprintf("pre-%02d", i) {
+			t.Fatalf("post-recovery read skm-%02d: got %+v", i, got)
+		}
+	}
+	for i := 10; i < 15; i++ {
+		jepsenWriteMust(t, primaryNode.HTTPURL(), 0, partID, fmt.Sprintf("skm-%02d", i), fmt.Sprintf("post-%02d", i))
+	}
+	if txn := jepsenTxnAppendMust(t, primaryNode.HTTPURL(), JepsenTxnAppendRequest{
+		PartitionID: partID,
+		Ops: []JepsenTxnAppendOpRequest{
+			{Type: "append", Key: "skm-list", Value: int64Ptr(20)},
+			{Type: "r", Key: "skm-list"},
+		},
+	}); len(txn.Ops) != 2 || txn.Ops[1].Result == nil || !reflect.DeepEqual(*txn.Ops[1].Result, []int64{10, 20}) {
+		t.Fatalf("post-recovery TxnAppend failed: %+v", txn)
+	}
+
+	// Also verify ActionReplaceReplica skips restoring PendingOldNodeID while
+	// still restoring the primary on restart.
+	st3, tok3, err := store.Load(ctx)
+	if err != nil {
+		t.Fatalf("store.Load for ActionReplaceReplica: %v", err)
+	}
+	pMut3 := st3.Partitions[partID]
+	pMut3.State = controlplane.PartitionMigrating
+	pMut3.PendingAction = controlplane.ActionReplaceReplica
+	pMut3.PendingOldNodeID = standbyID
+	pMut3.PendingNewNodeID = ""
+	pMut3.MigrationID = "mig-remove-standby"
+	pMut3.Version++
+	if _, err := store.CompareAndSwap(ctx, tok3, st3); err != nil {
+		t.Fatalf("store.CAS ActionReplaceReplica: %v", err)
+	}
+	if err := standbyNode.Close(ctx); err != nil {
+		t.Fatalf("close standby before ActionReplaceReplica restart: %v", err)
+	}
+	standbyAfterRemove := startCompute(standbyID, standbyAZ, standbyDir, standbyAddr)
+	t.Cleanup(func() { _ = standbyAfterRemove.Close(context.Background()) })
+	if standbyAfterRemove.getPartition(partID) != nil {
+		t.Fatalf("removed standby %q should NOT be restored during ActionReplaceReplica", standbyID)
 	}
 }
