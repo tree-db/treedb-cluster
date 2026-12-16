@@ -85,6 +85,24 @@ type Config struct {
 	// readers and followers. Defaults to 0 (disabled; entries are retained
 	// until CompactBefore is called explicitly).
 	MaxRetainedEntries uint64
+
+	// PeerAddrs optionally maps initial NodeIDs (or seed peers when Join is
+	// true) to their network addresses so Members(), bootstrap entries, and
+	// snapshots carry full member addresses from startup.
+	PeerAddrs map[uint64]string
+
+	// PeerUpdater optionally receives AddPeer/RemovePeer notifications when
+	// Raft membership changes are proposed or committed. When nil, Loglet
+	// automatically detects if Transport implements PeerUpdater (or
+	// AddPeer/RemovePeer).
+	PeerUpdater PeerUpdater
+
+	// Join, when true, starts LocalNodeID as a brand-new joining replica of an
+	// existing Safekeeper quorum without bootstrapping an initial Raft log.
+	// Requires LocalNodeID != 0 (or Engine != nil). Once the existing cluster
+	// admits LocalNodeID via AddVoter, the joiner catches up via leader
+	// snapshot and/or WAL tail and becomes a full voting member.
+	Join bool
 }
 
 type discardRaftLogger struct{}
@@ -145,10 +163,12 @@ type deferredNotification struct {
 }
 
 type applySummary struct {
-	notifications    []deferredNotification
-	sealed           bool
-	sealBarrierIndex uint64
-	sealedCmdIndex   uint64
+	notifications     []deferredNotification
+	confNotifications []confNotification
+	peerUpdates       []peerUpdate
+	sealed            bool
+	sealBarrierIndex  uint64
+	sealedCmdIndex    uint64
 }
 
 type skCmdKind uint8
@@ -156,9 +176,11 @@ type skCmdKind uint8
 const (
 	skCmdStep skCmdKind = iota + 1
 	skCmdPropose
+	skCmdProposeConfChange
 	skCmdReadIndex
 	skCmdReadRange
 	skCmdWatermark
+	skCmdMembers
 	skCmdWake
 	skCmdCampaign
 	skCmdCompact
@@ -176,6 +198,7 @@ type skCmd struct {
 	group        *skGroup
 	msg          *raftpb.Message
 	data         []byte
+	confChange   *raftpb.ConfChangeV2
 	fromIndex    uint64
 	limit        int
 	readCtx      readCtxKey
@@ -184,6 +207,7 @@ type skCmd struct {
 	readIdxCh    chan readIndexReply
 	rangeCh      chan readRangeReply
 	wmCh         chan wmReply
+	membersCh    chan membersReply
 	compactErrCh chan error
 	addErrCh     chan error
 	removeDoneCh chan struct{}
@@ -217,6 +241,8 @@ type safekeeperSnapshotMeta struct {
 	SealBarrierIndex uint64                `json:"seal_barrier_index"`
 	SeenProps        []uint64              `json:"seen_props,omitempty"`
 	SeenOutcomes     []snapshotPropOutcome `json:"seen_outcomes,omitempty"`
+	MemberAddrs      map[uint64]string     `json:"member_addrs,omitempty"`
+	SeenConfOps      []uint64              `json:"seen_conf_ops,omitempty"`
 }
 
 // sortedPropOutcomes returns bounded proposal deduplication metadata for a
@@ -359,6 +385,19 @@ func encodeSnapshotMeta(meta safekeeperSnapshotMeta) ([]byte, error) {
 			return a.PropID == b.PropID
 		})
 	}
+	if len(meta.MemberAddrs) > 0 {
+		clean := cloneMemberAddrs(meta.MemberAddrs)
+		if len(clean) == 0 {
+			meta.MemberAddrs = nil
+		} else {
+			meta.MemberAddrs = clean
+		}
+	}
+	if len(meta.SeenConfOps) > 0 {
+		dedup := append([]uint64(nil), meta.SeenConfOps...)
+		slices.Sort(dedup)
+		meta.SeenConfOps = slices.Compact(dedup)
+	}
 	raw, err := json.Marshal(meta)
 	if err != nil {
 		return nil, fmt.Errorf("safekeeper: marshal snapshot metadata: %w", err)
@@ -402,6 +441,12 @@ type skGroup struct {
 	storage              *raft.MemoryStorage
 	wal                  WALStore
 	confState            *raftpb.ConfState
+	memberAddrs          map[uint64]string
+	seenConfOps          map[uint64]struct{}
+	compactedSeenConfOps map[uint64]struct{}
+	peerUpdater          PeerUpdater
+	evicted              bool
+	evictionHandled      bool
 	snapMeta             safekeeperSnapshotMeta
 	appliedIndex         uint64
 	commitIndex          uint64
@@ -449,12 +494,29 @@ type skNodeBinding struct {
 	transport  Transport
 	doneCh     chan struct{}
 	detachOnce sync.Once
+	unregOnce  sync.Once
 
 	isLeader     atomic.Bool
 	leadID       atomic.Uint64
 	quiescent    atomic.Bool
+	evicted      atomic.Bool
 	commitIndex  atomic.Uint64
 	appliedIndex atomic.Uint64
+}
+
+func (b *skNodeBinding) markEvicted() {
+	b.evicted.Store(true)
+	b.isLeader.Store(false)
+	b.leadID.Store(0)
+	b.quiescent.Store(false)
+}
+
+func (b *skNodeBinding) unregisterTransport() {
+	b.unregOnce.Do(func() {
+		if b.transport != nil {
+			b.transport.Unregister(b.id)
+		}
+	})
 }
 
 func (b *skNodeBinding) markDetached() {
@@ -486,6 +548,9 @@ type Loglet struct {
 	groupKey           string
 	nodeIDs            []uint64
 	localNodeID        uint64
+	join               bool
+	initialPeerAddrs   map[uint64]string
+	peerUpdater        PeerUpdater
 	peers              []raft.Peer
 	workerCount        int
 	tickInterval       time.Duration
@@ -508,6 +573,13 @@ type Loglet struct {
 	sealedCmdIndex   uint64
 	closed           bool
 	closedCh         chan struct{}
+
+	evictedOnce sync.Once
+	evictedCh   chan struct{}
+
+	confChangeSem chan struct{}
+	confWaitersMu sync.Mutex
+	confWaiters   map[uint64]*confWaiter
 
 	waitersMu  sync.Mutex
 	waiters    map[uint64]*propWaiter
@@ -561,24 +633,6 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 	if cfg.Epoch == 0 {
 		return nil, fmt.Errorf("%w: epoch must be >= 1", virtuallog.ErrInvalidConfig)
 	}
-	nodeIDs := cfg.NodeIDs
-	if len(nodeIDs) == 0 {
-		nodeIDs = []uint64{1, 2, 3}
-	}
-	seen := make(map[uint64]struct{}, len(nodeIDs))
-	peers := make([]raft.Peer, 0, len(nodeIDs))
-	cleanIDs := make([]uint64, 0, len(nodeIDs))
-	for _, id := range nodeIDs {
-		if id == 0 {
-			return nil, fmt.Errorf("%w: node ID must be >= 1", virtuallog.ErrInvalidConfig)
-		}
-		if _, dup := seen[id]; dup {
-			return nil, fmt.Errorf("%w: duplicate node ID %d", virtuallog.ErrInvalidConfig, id)
-		}
-		seen[id] = struct{}{}
-		cleanIDs = append(cleanIDs, id)
-		peers = append(peers, raft.Peer{ID: id})
-	}
 	if cfg.Engine != nil && len(cfg.Engines) > 0 {
 		return nil, fmt.Errorf("%w: cannot specify both Engine and Engines", virtuallog.ErrInvalidConfig)
 	}
@@ -612,10 +666,55 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 		}
 	}
 
+	if cfg.Join && localNodeID == 0 {
+		return nil, fmt.Errorf("%w: Join requires LocalNodeID >= 1 (or Engine)", virtuallog.ErrInvalidConfig)
+	}
+
+	nodeIDs := cfg.NodeIDs
+	if len(nodeIDs) == 0 && !cfg.Join {
+		nodeIDs = []uint64{1, 2, 3}
+	}
+	initialPeerAddrs := cloneMemberAddrs(cfg.PeerAddrs)
+
+	seen := make(map[uint64]struct{}, len(nodeIDs)+1)
+	peers := make([]raft.Peer, 0, len(nodeIDs))
+	cleanIDs := make([]uint64, 0, len(nodeIDs)+1)
+	for _, id := range nodeIDs {
+		if id == 0 {
+			return nil, fmt.Errorf("%w: node ID must be >= 1", virtuallog.ErrInvalidConfig)
+		}
+		if _, dup := seen[id]; dup {
+			return nil, fmt.Errorf("%w: duplicate node ID %d", virtuallog.ErrInvalidConfig, id)
+		}
+		seen[id] = struct{}{}
+		cleanIDs = append(cleanIDs, id)
+		if !cfg.Join {
+			var peerCtx []byte
+			if addr := initialPeerAddrs[id]; addr != "" {
+				var err error
+				peerCtx, err = encodeConfChangeContext(confChangeContext{
+					Version:     confChangeContextVersion,
+					NodeID:      id,
+					Addr:        addr,
+					PartitionID: cfg.PartitionID,
+					Epoch:       cfg.Epoch,
+				})
+				if err != nil {
+					return nil, err
+				}
+			}
+			peers = append(peers, raft.Peer{ID: id, Context: peerCtx})
+		}
+	}
+
 	startIDs := cleanIDs
 	if localNodeID != 0 {
 		if _, ok := seen[localNodeID]; !ok {
-			return nil, fmt.Errorf("%w: local_node_id %d not in node_ids", virtuallog.ErrInvalidConfig, localNodeID)
+			if !cfg.Join {
+				return nil, fmt.Errorf("%w: local_node_id %d not in node_ids", virtuallog.ErrInvalidConfig, localNodeID)
+			}
+			seen[localNodeID] = struct{}{}
+			cleanIDs = append(cleanIDs, localNodeID)
 		}
 		startIDs = []uint64{localNodeID}
 	}
@@ -689,6 +788,9 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 		groupKey:           groupKey,
 		nodeIDs:            cleanIDs,
 		localNodeID:        localNodeID,
+		join:               cfg.Join,
+		initialPeerAddrs:   initialPeerAddrs,
+		peerUpdater:        cfg.PeerUpdater,
 		peers:              peers,
 		workerCount:        workerCount,
 		tickInterval:       tickInterval,
@@ -701,9 +803,12 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 		engines:            engines,
 		nodes:              make(map[uint64]*skNodeBinding, len(startIDs)),
 		wals:               make(map[uint64]WALStore, len(startIDs)),
+		confChangeSem:      make(chan struct{}, 1),
+		confWaiters:        make(map[uint64]*confWaiter),
 		waiters:            make(map[uint64]*propWaiter),
 		propIDMask:         propIDMask,
 		closedCh:           make(chan struct{}),
+		evictedCh:          make(chan struct{}),
 	}
 
 	for _, id := range startIDs {
@@ -743,12 +848,21 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 		return nil, virtuallog.ErrClosed
 	}
 
-	// Nudge node 1 to campaign promptly so fresh clusters elect rapidly.
-	l.nodesMu.RLock()
-	first := l.nodes[cleanIDs[0]]
-	l.nodesMu.RUnlock()
-	if first != nil {
-		first.enqueue(skCmd{kind: skCmdCampaign, groupKey: l.groupKey})
+	if l.allNodesEvicted() {
+		l.evictedOnce.Do(func() {
+			close(l.evictedCh)
+		})
+	}
+
+	// Nudge the first non-evicted node to campaign promptly so fresh clusters
+	// elect rapidly. Never nudge a fresh joining replica (Config.Join == true).
+	if !l.join && len(cleanIDs) > 0 {
+		l.nodesMu.RLock()
+		first := l.nodes[cleanIDs[0]]
+		l.nodesMu.RUnlock()
+		if first != nil && !first.evicted.Load() {
+			first.enqueue(skCmd{kind: skCmdCampaign, groupKey: l.groupKey})
+		}
 	}
 	return l, nil
 }
@@ -780,13 +894,13 @@ func (l *Loglet) NodeIDs() []uint64 {
 	return out
 }
 
-// LiveNodeIDs returns the IDs of currently running Safekeeper nodes.
+// LiveNodeIDs returns the IDs of currently running, non-evicted Safekeeper nodes.
 func (l *Loglet) LiveNodeIDs() []uint64 {
 	l.nodesMu.RLock()
 	defer l.nodesMu.RUnlock()
 	out := make([]uint64, 0, len(l.nodes))
 	for _, id := range l.nodeIDs {
-		if l.nodes[id] != nil {
+		if n := l.nodes[id]; n != nil && !n.evicted.Load() {
 			out = append(out, id)
 		}
 	}
@@ -794,20 +908,22 @@ func (l *Loglet) LiveNodeIDs() []uint64 {
 }
 
 // LeaderID returns the currently elected Raft leader node ID, or 0 if unknown.
-// In single-node multi-process mode (Config.LocalNodeID != 0), this returns the
-// known remote leader ID even though that leader does not run in this process.
+// In single-node multi-process mode (Config.LocalNodeID != 0) or when a remote
+// dynamically joined peer leads the quorum, this returns the known remote
+// leader ID even though that leader does not run in this Loglet.
 func (l *Loglet) LeaderID() uint64 {
 	l.nodesMu.RLock()
 	defer l.nodesMu.RUnlock()
 	for _, id := range l.nodeIDs {
-		if n := l.nodes[id]; n != nil && n.isLeader.Load() {
+		if n := l.nodes[id]; n != nil && !n.evicted.Load() && n.isLeader.Load() {
 			return id
 		}
 	}
 	for _, id := range l.nodeIDs {
-		if n := l.nodes[id]; n != nil {
+		if n := l.nodes[id]; n != nil && !n.evicted.Load() {
 			if lead := n.leadID.Load(); lead != 0 {
-				if l.localNodeID != 0 || l.nodes[lead] != nil {
+				_, isLocal := l.wals[lead]
+				if l.localNodeID != 0 || !isLocal || (l.nodes[lead] != nil && !l.nodes[lead].evicted.Load()) {
 					return lead
 				}
 			}
@@ -816,7 +932,8 @@ func (l *Loglet) LeaderID() uint64 {
 	return 0
 }
 
-// WaitLeader blocks until a quorum leader is elected, the Loglet closes, or ctx expires.
+// WaitLeader blocks until a quorum leader is elected, the Loglet closes or is
+// evicted, or ctx expires.
 func (l *Loglet) WaitLeader(ctx context.Context) (uint64, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -827,15 +944,22 @@ func (l *Loglet) WaitLeader(ctx context.Context) (uint64, error) {
 		select {
 		case <-l.closedCh:
 			return 0, virtuallog.ErrClosed
+		case <-l.evictedCh:
+			return 0, ErrNodeEvicted
 		default:
 		}
 		if id := l.LeaderID(); id != 0 {
 			return id, nil
 		}
+		if l.allNodesEvicted() {
+			return 0, ErrNodeEvicted
+		}
 		l.WakeAll()
 		select {
 		case <-l.closedCh:
 			return 0, virtuallog.ErrClosed
+		case <-l.evictedCh:
+			return 0, ErrNodeEvicted
 		case <-ctx.Done():
 			return 0, ctx.Err()
 		case <-ticker.C:
@@ -882,7 +1006,7 @@ func (l *Loglet) KillNode(nodeID uint64) error {
 	delete(l.nodes, nodeID)
 	l.nodesMu.Unlock()
 
-	binding.transport.Unregister(nodeID)
+	binding.unregisterTransport()
 	if binding.shared {
 		binding.engine.detachGroup(binding.groupKey)
 	} else {
@@ -954,6 +1078,9 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 		return replication.Watermark{}, virtuallog.ErrClosed
 	}
 	l.stateMu.RUnlock()
+	if l.allNodesEvicted() {
+		return replication.Watermark{}, ErrNodeEvicted
+	}
 
 	if env.Watermark.PartitionID == "" {
 		env.Watermark.PartitionID = l.partitionID
@@ -1029,6 +1156,14 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 			return replication.Watermark{}, virtuallog.ErrClosed
 		}
 		l.stateMu.RUnlock()
+		if l.allNodesEvicted() {
+			select {
+			case out := <-waiter.ch:
+				return out.wm, out.err
+			default:
+			}
+			return replication.Watermark{}, ErrNodeEvicted
+		}
 
 		node := l.pickProposalNode()
 		if node != nil {
@@ -1041,6 +1176,13 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 			return out.wm, out.err
 		case <-l.closedCh:
 			return replication.Watermark{}, virtuallog.ErrClosed
+		case <-l.evictedCh:
+			select {
+			case out := <-waiter.ch:
+				return out.wm, out.err
+			default:
+			}
+			return replication.Watermark{}, ErrNodeEvicted
 		case <-ctx.Done():
 			return replication.Watermark{}, ctx.Err()
 		case <-retryTimer.C:
@@ -1115,6 +1257,13 @@ func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
 			}
 			l.stateMu.Unlock()
 			return 0, virtuallog.ErrClosed
+		case <-l.evictedCh:
+			l.stateMu.Lock()
+			if !l.sealed {
+				l.sealing = false
+			}
+			l.stateMu.Unlock()
+			return 0, ErrNodeEvicted
 		case <-ctx.Done():
 			l.stateMu.Lock()
 			if !l.sealed {
@@ -1243,6 +1392,9 @@ func (l *Loglet) LinearizableWatermark(ctx context.Context) (replication.Waterma
 		return replication.Watermark{}, virtuallog.ErrClosed
 	}
 	l.stateMu.RUnlock()
+	if l.allNodesEvicted() {
+		return replication.Watermark{}, ErrNodeEvicted
+	}
 
 	node, err := l.linearizableReadNode(ctx, false)
 	if err != nil {
@@ -1310,13 +1462,21 @@ func (l *Loglet) CompactBefore(ctx context.Context, upToIndex uint64) error {
 
 	l.nodesMu.RLock()
 	liveNodes := make([]*skNodeBinding, 0, len(l.nodes))
+	hasEvicted := false
 	for _, id := range l.nodeIDs {
 		if n := l.nodes[id]; n != nil {
+			if n.evicted.Load() {
+				hasEvicted = true
+				continue
+			}
 			liveNodes = append(liveNodes, n)
 		}
 	}
 	l.nodesMu.RUnlock()
 	if len(liveNodes) == 0 {
+		if hasEvicted {
+			return ErrNodeEvicted
+		}
 		return virtuallog.ErrClosed
 	}
 
@@ -1371,7 +1531,7 @@ func (l *Loglet) Close() error {
 	// blocking) and detach shared-Engine groups cleanly, then wait for all
 	// standalone worker pools to drain and exit.
 	for _, n := range nodes {
-		n.transport.Unregister(n.id)
+		n.unregisterTransport()
 		if n.shared {
 			n.engine.detachGroup(n.groupKey)
 			n.markDetached()
@@ -1392,6 +1552,13 @@ func (l *Loglet) Close() error {
 		delete(l.waiters, id)
 	}
 	l.waitersMu.Unlock()
+
+	l.confWaitersMu.Lock()
+	for id, w := range l.confWaiters {
+		w.resolve(virtuallog.ErrClosed)
+		delete(l.confWaiters, id)
+	}
+	l.confWaitersMu.Unlock()
 
 	l.nodesMu.Lock()
 	for _, wal := range l.wals {
@@ -1416,9 +1583,7 @@ func (l *Loglet) detachClosedEngine(nodeID uint64, binding *skNodeBinding) {
 	l.nodesMu.Unlock()
 
 	if binding != nil {
-		if binding.transport != nil {
-			binding.transport.Unregister(nodeID)
-		}
+		binding.unregisterTransport()
 		binding.markDetached()
 	}
 	if remaining == 0 {
@@ -1444,11 +1609,16 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 
 			l.nodesMu.RLock()
 			liveCount := 0
+			hasEvicted := false
 			var best *skNodeBinding
 			var bestCommit uint64
 			for _, id := range l.nodeIDs {
 				n := l.nodes[id]
 				if n == nil {
+					continue
+				}
+				if n.evicted.Load() {
+					hasEvicted = true
 					continue
 				}
 				liveCount++
@@ -1468,6 +1638,9 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 				return best, nil
 			}
 			if liveCount == 0 {
+				if hasEvicted {
+					return nil, ErrNodeEvicted
+				}
 				return nil, virtuallog.ErrClosed
 			}
 			l.WakeAll()
@@ -1491,16 +1664,21 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 			return nil, err
 		}
 		node := l.getNode(leaderID)
-		if node == nil {
-			// In single-node multi-process mode (LocalNodeID != 0), the Raft
-			// leader may run in a remote process; forward MsgReadIndex through
-			// our local follower node (go.etcd.io/raft/v3 handles forwarding).
+		if node == nil || node.evicted.Load() {
+			// In single-node multi-process mode (LocalNodeID != 0) or when a
+			// remote dynamically joined peer leads, forward MsgReadIndex through
+			// an active local follower node (go.etcd.io/raft/v3 handles forwarding).
 			node = l.pickProposalNode()
 		}
 		if node == nil {
+			if l.allNodesEvicted() {
+				return nil, ErrNodeEvicted
+			}
 			select {
 			case <-l.closedCh:
 				return nil, virtuallog.ErrClosed
+			case <-l.evictedCh:
+				return nil, ErrNodeEvicted
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-time.After(l.tickInterval):
@@ -1544,6 +1722,9 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 		case <-l.closedCh:
 			timer.Stop()
 			return nil, virtuallog.ErrClosed
+		case <-l.evictedCh:
+			timer.Stop()
+			return nil, ErrNodeEvicted
 		case <-node.doneCh:
 			timer.Stop()
 		case <-ctx.Done():
@@ -1573,14 +1754,14 @@ func (l *Loglet) getNode(id uint64) *skNodeBinding {
 
 func (l *Loglet) pickProposalNode() *skNodeBinding {
 	if leaderID := l.LeaderID(); leaderID != 0 {
-		if n := l.getNode(leaderID); n != nil {
+		if n := l.getNode(leaderID); n != nil && !n.evicted.Load() {
 			return n
 		}
 	}
 	l.nodesMu.RLock()
 	defer l.nodesMu.RUnlock()
 	for _, id := range l.nodeIDs {
-		if n := l.nodes[id]; n != nil {
+		if n := l.nodes[id]; n != nil && !n.evicted.Load() {
 			return n
 		}
 	}
@@ -1764,7 +1945,7 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 	}
 
 	lastIdx, _ := storage.LastIndex()
-	needBootstrap := st.HardState == nil && lastIdx == 0 && snapIndex == 0
+	needBootstrap := !l.join && st.HardState == nil && lastIdx == 0 && snapIndex == 0
 
 	rcfg := &raft.Config{
 		ID:                        nodeID,
@@ -1777,6 +1958,7 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 		CheckQuorum:               true,
 		PreVote:                   true,
 		DisableProposalForwarding: false,
+		StepDownOnRemoval:         true,
 		Logger:                    discardRaftLogger{},
 	}
 	rn, err := raft.NewRawNode(rcfg)
@@ -1790,28 +1972,40 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 	}
 
 	nodeTransport := l.transportForNode(nodeID)
+	nodePeerUpdater := l.peerUpdaterForNode(nodeID, nodeTransport)
 	eng := l.engines[nodeID]
 
 	compactedSeen := propOutcomeMap(snapMeta, l.partitionID, l.epoch)
+	compactedConfOps := confOpSet(snapMeta.SeenConfOps)
+	var initialAddrs map[uint64]string
+	if snapIndex > 0 {
+		initialAddrs = cloneMemberAddrs(snapMeta.MemberAddrs)
+	} else {
+		initialAddrs = cloneMemberAddrs(l.initialPeerAddrs)
+	}
 	g := &skGroup{
-		key:                l.groupKey,
-		nodeID:             nodeID,
-		partitionID:        l.partitionID,
-		epoch:              l.epoch,
-		loglet:             l,
-		rn:                 rn,
-		storage:            storage,
-		wal:                wal,
-		snapMeta:           snapMeta,
-		appliedIndex:       snapIndex,
-		commitIndex:        snapIndex,
-		sealed:             snapMeta.Sealed,
-		sealBarrierIndex:   snapMeta.SealBarrierIndex,
-		lastCmdWM:          snapMeta.LastCmdWM,
-		compactedSeenProps: compactedSeen,
-		seenProps:          clonePropOutcomeMap(compactedSeen),
-		seenPropFirstIdx:   make(map[uint64]uint64),
-		pendingReads:       make(map[readCtxKey]*pendingRead),
+		key:                  l.groupKey,
+		nodeID:               nodeID,
+		partitionID:          l.partitionID,
+		epoch:                l.epoch,
+		loglet:               l,
+		rn:                   rn,
+		storage:              storage,
+		wal:                  wal,
+		memberAddrs:          initialAddrs,
+		seenConfOps:          cloneConfOpSet(compactedConfOps),
+		compactedSeenConfOps: compactedConfOps,
+		peerUpdater:          nodePeerUpdater,
+		snapMeta:             snapMeta,
+		appliedIndex:         snapIndex,
+		commitIndex:          snapIndex,
+		sealed:               snapMeta.Sealed,
+		sealBarrierIndex:     snapMeta.SealBarrierIndex,
+		lastCmdWM:            snapMeta.LastCmdWM,
+		compactedSeenProps:   compactedSeen,
+		seenProps:            clonePropOutcomeMap(compactedSeen),
+		seenPropFirstIdx:     make(map[uint64]uint64),
+		pendingReads:         make(map[readCtxKey]*pendingRead),
 	}
 	if g.sealed {
 		l.stateMu.Lock()
@@ -1826,18 +2020,31 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 	if st.HardState != nil && st.HardState.GetCommit() > g.commitIndex {
 		g.commitIndex = st.HardState.GetCommit()
 	}
-	if _, cs, err := storage.InitialState(); err == nil && cs != nil && len(cs.Voters) > 0 {
-		g.confState = cs
-	} else {
+	if _, cs, err := storage.InitialState(); err == nil && cs != nil && (len(cs.Voters) > 0 || len(cs.VotersOutgoing) > 0 || len(cs.Learners) > 0) {
+		csClone, _ := proto.Clone(cs).(*raftpb.ConfState)
+		g.confState = csClone
+		// Backfill member addresses from Config.PeerAddrs only if snapshot
+		// predated MemberAddrs persistence.
+		if len(g.memberAddrs) == 0 && len(l.initialPeerAddrs) > 0 {
+			for _, vid := range g.confState.GetVoters() {
+				if addr := l.initialPeerAddrs[vid]; addr != "" {
+					g.memberAddrs[vid] = addr
+				}
+			}
+		}
+	} else if needBootstrap {
 		voters := make([]uint64, len(l.peers))
 		for i, p := range l.peers {
 			voters[i] = p.ID
 		}
 		g.confState = &raftpb.ConfState{Voters: voters}
+	} else {
+		g.confState = &raftpb.ConfState{}
 	}
 
-	// Reconstruct local applied state for any already-committed entries in WAL
-	// on restart so ReadRange/Watermark reflect durable state immediately.
+	// Reconstruct local applied state (including committed ConfChange /
+	// ConfChangeV2 entries) on restart so ConfState, MemberAddrs, ReadRange,
+	// and Watermark reflect durable state immediately.
 	if g.commitIndex > g.appliedIndex {
 		firstIdx, err := storage.FirstIndex()
 		if err != nil {
@@ -1871,6 +2078,32 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 		}
 	}
 
+	if !g.evicted && !l.join && snapIndex > 0 && !isMemberInConfState(g.confState, nodeID) {
+		g.evicted = true
+	}
+
+	// Sync known remote peer addresses into PeerUpdater on startup / restart.
+	if nodePeerUpdater != nil && !g.evicted {
+		synced := make(map[uint64]struct{})
+		for id, addr := range g.memberAddrs {
+			if id != nodeID && addr != "" {
+				_ = nodePeerUpdater.AddPeer(id, addr)
+				synced[id] = struct{}{}
+			}
+		}
+		if l.join {
+			for id, addr := range l.initialPeerAddrs {
+				if id == nodeID || addr == "" {
+					continue
+				}
+				if _, ok := synced[id]; ok {
+					continue
+				}
+				_ = nodePeerUpdater.AddPeer(id, addr)
+			}
+		}
+	}
+
 	binding := &skNodeBinding{
 		engine:    eng,
 		shared:    eng != nil,
@@ -1881,11 +2114,18 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 	}
 	binding.commitIndex.Store(g.commitIndex)
 	binding.appliedIndex.Store(g.appliedIndex)
+	if g.evicted {
+		g.evictionHandled = true
+		binding.markEvicted()
+	}
 	g.binding = binding
 
 	// Non-blocking transport delivery prevents AB-BA deadlocks if two nodes'
 	// worker inboxes fill simultaneously; Raft retransmits dropped messages.
 	registerTransport := func() {
+		if g.evicted {
+			return
+		}
 		nodeTransport.Register(nodeID, func(ctx context.Context, msg *raftpb.Message) error {
 			binding.tryEnqueue(skCmd{
 				kind:     skCmdStep,
@@ -2003,6 +2243,9 @@ func failCmdClosed(cmd skCmd) {
 	}
 	if cmd.wmCh != nil {
 		cmd.wmCh <- wmReply{err: virtuallog.ErrClosed}
+	}
+	if cmd.membersCh != nil {
+		cmd.membersCh <- membersReply{err: virtuallog.ErrClosed}
 	}
 	if cmd.compactErrCh != nil {
 		cmd.compactErrCh <- virtuallog.ErrClosed
@@ -2132,9 +2375,7 @@ func (w *skWorker) run() {
 		case <-w.stopCh:
 			for _, g := range w.groups {
 				if g.binding != nil {
-					if g.binding.transport != nil {
-						g.binding.transport.Unregister(g.nodeID)
-					}
+					g.binding.unregisterTransport()
 					g.binding.markDetached()
 				}
 				for id, pr := range g.pendingReads {
@@ -2165,7 +2406,7 @@ func (w *skWorker) run() {
 			w.flushDirty(dirty)
 		case <-w.tickCh:
 			for k, g := range w.groups {
-				if g.walErr != nil {
+				if g.walErr != nil || g.evicted {
 					continue
 				}
 				w.retryPendingWALCompact(g)
@@ -2177,7 +2418,7 @@ func (w *skWorker) run() {
 			}
 			w.flushDirty(dirty)
 			for _, g := range w.groups {
-				if g.walErr != nil || g.quiescent {
+				if g.walErr != nil || g.evicted || g.quiescent {
 					continue
 				}
 				w.maybeQuiesce(g)
@@ -2255,7 +2496,7 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 	g, ok := w.groups[cmd.groupKey]
 	if !ok {
 		switch cmd.kind {
-		case skCmdPropose:
+		case skCmdPropose, skCmdProposeConfChange:
 			cmd.propErrCh <- virtuallog.ErrNoActiveLoglet
 		case skCmdReadIndex:
 			cmd.readIdxCh <- readIndexReply{err: virtuallog.ErrNoActiveLoglet}
@@ -2263,6 +2504,8 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 			cmd.rangeCh <- readRangeReply{err: virtuallog.ErrNoActiveLoglet}
 		case skCmdWatermark:
 			cmd.wmCh <- wmReply{err: virtuallog.ErrNoActiveLoglet}
+		case skCmdMembers:
+			cmd.membersCh <- membersReply{err: virtuallog.ErrNoActiveLoglet}
 		case skCmdCompact:
 			cmd.compactErrCh <- virtuallog.ErrNoActiveLoglet
 		}
@@ -2271,7 +2514,7 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 
 	switch cmd.kind {
 	case skCmdStep:
-		if cmd.msg != nil && g.walErr == nil {
+		if cmd.msg != nil && g.walErr == nil && !g.evicted {
 			mt := cmd.msg.GetType()
 			isHeartbeat := mt == raftpb.MsgHeartbeat || mt == raftpb.MsgHeartbeatResp
 			if !isHeartbeat {
@@ -2285,15 +2528,22 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 			dirty[g.key] = g
 		}
 	case skCmdWake:
+		if g.evicted {
+			return
+		}
 		w.wakeGroup(g)
 		dirty[g.key] = g
 	case skCmdCampaign:
-		if g.walErr == nil {
+		if g.walErr == nil && !g.evicted && isVoter(g.confState, g.nodeID) {
 			w.wakeGroup(g)
 			_ = g.rn.Campaign()
 			dirty[g.key] = g
 		}
 	case skCmdPropose:
+		if g.evicted {
+			cmd.propErrCh <- ErrNodeEvicted
+			return
+		}
 		if g.walErr != nil {
 			cmd.propErrCh <- g.walErr
 			return
@@ -2302,7 +2552,32 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		err := g.rn.Propose(cmd.data)
 		dirty[g.key] = g
 		cmd.propErrCh <- err
+	case skCmdProposeConfChange:
+		if g.evicted {
+			cmd.propErrCh <- ErrNodeEvicted
+			return
+		}
+		if g.walErr != nil {
+			cmd.propErrCh <- g.walErr
+			return
+		}
+		if g.sealed {
+			cmd.propErrCh <- virtuallog.ErrEpochSealed
+			return
+		}
+		if wouldRemoveAllVoters(g.confState, cmd.confChange) {
+			cmd.propErrCh <- fmt.Errorf("%w: %w", virtuallog.ErrInvalidConfig, ErrLastVoter)
+			return
+		}
+		w.wakeGroup(g)
+		err := g.rn.ProposeConfChange(cmd.confChange)
+		dirty[g.key] = g
+		cmd.propErrCh <- err
 	case skCmdReadIndex:
+		if g.evicted {
+			cmd.readIdxCh <- readIndexReply{err: ErrNodeEvicted}
+			return
+		}
 		if g.walErr != nil {
 			cmd.readIdxCh <- readIndexReply{err: g.walErr}
 			return
@@ -2330,7 +2605,19 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 			sealed:           g.sealed,
 			sealBarrierIndex: g.sealBarrierIndex,
 		}
+	case skCmdMembers:
+		if g.evicted {
+			cmd.membersCh <- membersReply{err: ErrNodeEvicted}
+			return
+		}
+		cmd.membersCh <- membersReply{
+			members: membersFromConfState(g.confState, g.memberAddrs),
+		}
 	case skCmdCompact:
+		if g.evicted {
+			cmd.compactErrCh <- ErrNodeEvicted
+			return
+		}
 		// Flush any pending Raft Ready state (including unstable entries from
 		// earlier skCmdStep/skCmdPropose commands in the same drain batch) into
 		// g.storage before collecting suffix compaction pins and snapshotting.
@@ -2377,7 +2664,7 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 		return nil
 	}
 
-	meta, err := g.loglet.snapshotMetaAtIndex(g, upToIndex)
+	meta, csAtIdx, err := g.loglet.snapshotMetaAtIndex(g, curSnap, upToIndex)
 	if err != nil {
 		return fmt.Errorf("safekeeper: compute snapshot metadata at %d on node %d: %w", upToIndex, g.nodeID, err)
 	}
@@ -2397,7 +2684,7 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 
 	// Build the candidate snapshot WITHOUT mutating g.storage so a recoverable
 	// WAL save error leaves the Raft worker healthy and CompactBefore retryable.
-	csCopy, _ := proto.Clone(g.confState).(*raftpb.ConfState)
+	csCopy, _ := proto.Clone(csAtIdx).(*raftpb.ConfState)
 	snap := &raftpb.Snapshot{
 		Data: metaBytes,
 		Metadata: &raftpb.SnapshotMetadata{
@@ -2442,7 +2729,7 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 		}
 	}
 
-	if _, err := g.storage.CreateSnapshot(upToIndex, g.confState, metaBytes); err != nil {
+	if _, err := g.storage.CreateSnapshot(upToIndex, csAtIdx, metaBytes); err != nil {
 		return fmt.Errorf("safekeeper: create snapshot at %d on node %d: %w", upToIndex, g.nodeID, err)
 	}
 	if err := g.storage.Compact(upToIndex); err != nil && !errors.Is(err, raft.ErrCompacted) {
@@ -2450,6 +2737,7 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 	}
 	g.snapMeta = meta
 	g.compactedSeenProps = propOutcomeMap(meta, g.loglet.partitionID, g.loglet.epoch)
+	g.compactedSeenConfOps = confOpSet(meta.SeenConfOps)
 	for id, firstIdx := range g.seenPropFirstIdx {
 		if firstIdx <= upToIndex {
 			delete(g.seenPropFirstIdx, id)
@@ -2542,13 +2830,14 @@ func (l *Loglet) collectPinnedPropIDs(g *skGroup, upToIndex uint64) (map[uint64]
 	return pinned, nil
 }
 
-func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSnapshotMeta, error) {
+func (l *Loglet) snapshotMetaAtIndex(g *skGroup, curSnap *raftpb.Snapshot, upToIndex uint64) (safekeeperSnapshotMeta, *raftpb.ConfState, error) {
 	pinned, err := l.collectPinnedPropIDs(g, upToIndex)
 	if err != nil {
-		return safekeeperSnapshotMeta{}, err
+		return safekeeperSnapshotMeta{}, nil, err
 	}
 	if upToIndex == g.appliedIndex {
 		seenProps, seenOutcomes := sortedPropOutcomes(g.seenProps, pinned)
+		csCopy, _ := proto.Clone(g.confState).(*raftpb.ConfState)
 		return safekeeperSnapshotMeta{
 			Version:          safekeeperSnapshotMetaVersion,
 			PartitionID:      l.partitionID,
@@ -2558,33 +2847,77 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 			SealBarrierIndex: g.sealBarrierIndex,
 			SeenProps:        seenProps,
 			SeenOutcomes:     seenOutcomes,
-		}, nil
+			MemberAddrs:      cloneMemberAddrs(g.memberAddrs),
+			SeenConfOps:      sortedConfOps(g.seenConfOps),
+		}, csCopy, nil
 	}
 	meta := g.snapMeta
 	meta.Version = safekeeperSnapshotMetaVersion
 	meta.PartitionID = l.partitionID
 	meta.Epoch = l.epoch
 	seenProps := clonePropOutcomeMap(g.compactedSeenProps)
+	seenConfOps := cloneConfOpSet(g.compactedSeenConfOps)
+
+	voters := make(map[uint64]struct{})
+	learners := make(map[uint64]struct{})
+	var memberAddrs map[uint64]string
+	existingSnapIdx := curSnap.GetMetadata().GetIndex()
+	if existingSnapIdx > 0 {
+		if baseCS := curSnap.GetMetadata().GetConfState(); baseCS != nil {
+			for _, id := range baseCS.GetVoters() {
+				voters[id] = struct{}{}
+			}
+			for _, id := range baseCS.GetLearners() {
+				learners[id] = struct{}{}
+			}
+		}
+		memberAddrs = cloneMemberAddrs(g.snapMeta.MemberAddrs)
+	} else {
+		memberAddrs = cloneMemberAddrs(l.initialPeerAddrs)
+	}
 
 	firstIdx, err := g.storage.FirstIndex()
 	if err != nil {
-		return safekeeperSnapshotMeta{}, err
+		return safekeeperSnapshotMeta{}, nil, err
 	}
 	if upToIndex < firstIdx {
 		meta.SeenProps, meta.SeenOutcomes = sortedPropOutcomes(seenProps, pinned)
-		return meta, nil
+		meta.MemberAddrs = cloneMemberAddrs(memberAddrs)
+		meta.SeenConfOps = sortedConfOps(seenConfOps)
+		cs := confStateFromSets(voters, learners)
+		if len(cs.Voters) == 0 && g.confState != nil {
+			cs, _ = proto.Clone(g.confState).(*raftpb.ConfState)
+		}
+		return meta, cs, nil
 	}
 	for cur := firstIdx; cur <= upToIndex; {
 		entries, err := g.storage.Entries(cur, upToIndex+1, storageScanBatchBytes)
 		if err != nil {
-			return safekeeperSnapshotMeta{}, err
+			return safekeeperSnapshotMeta{}, nil, err
 		}
 		if len(entries) == 0 {
-			return safekeeperSnapshotMeta{}, fmt.Errorf("safekeeper: missing storage entries at index %d (target %d)", cur, upToIndex)
+			return safekeeperSnapshotMeta{}, nil, fmt.Errorf("safekeeper: missing storage entries at index %d (target %d)", cur, upToIndex)
 		}
 		for _, e := range entries {
 			idx := e.GetIndex()
-			if e.GetType() != raftpb.EntryNormal || len(e.GetData()) == 0 {
+			switch e.GetType() {
+			case raftpb.EntryConfChange:
+				cc := &raftpb.ConfChange{}
+				if proto.Unmarshal(e.GetData(), cc) == nil {
+					applyConfChangeToSnapshotState(cc.AsV2(), l.partitionID, l.epoch, meta.Sealed, meta.SealBarrierIndex, idx, voters, learners, memberAddrs, seenConfOps)
+				}
+				continue
+			case raftpb.EntryConfChangeV2:
+				cc := &raftpb.ConfChangeV2{}
+				if proto.Unmarshal(e.GetData(), cc) == nil {
+					applyConfChangeToSnapshotState(cc, l.partitionID, l.epoch, meta.Sealed, meta.SealBarrierIndex, idx, voters, learners, memberAddrs, seenConfOps)
+				}
+				continue
+			case raftpb.EntryNormal:
+			default:
+				continue
+			}
+			if len(e.GetData()) == 0 {
 				continue
 			}
 			frame, err := decodeFrame(e.GetData())
@@ -2622,18 +2955,24 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 		}
 		lastSeen := entries[len(entries)-1].GetIndex()
 		if lastSeen < cur {
-			return safekeeperSnapshotMeta{}, fmt.Errorf("safekeeper: non-advancing storage scan at index %d", lastSeen)
+			return safekeeperSnapshotMeta{}, nil, fmt.Errorf("safekeeper: non-advancing storage scan at index %d", lastSeen)
 		}
 		cur = lastSeen + 1
 	}
 	meta.SeenProps, meta.SeenOutcomes = sortedPropOutcomes(seenProps, pinned)
-	return meta, nil
+	meta.MemberAddrs = cloneMemberAddrs(memberAddrs)
+	meta.SeenConfOps = sortedConfOps(seenConfOps)
+	cs := confStateFromSets(voters, learners)
+	if len(cs.Voters) == 0 && g.confState != nil {
+		cs, _ = proto.Clone(g.confState).(*raftpb.ConfState)
+	}
+	return meta, cs, nil
 }
 
 func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 	for k, g := range dirty {
 		delete(dirty, k)
-		if g.walErr != nil {
+		if g.walErr != nil || g.evictionHandled {
 			continue
 		}
 		if !g.rn.HasReady() {
@@ -2682,11 +3021,13 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 		var snapSealBarrier uint64
 		var snapSealedCmdIdx uint64
 		var snapOutcomes map[uint64]replication.Watermark
+		var snapPeerUpdates []peerUpdate
 		if !raft.IsEmptySnap(rd.Snapshot) {
 			_ = g.storage.ApplySnapshot(rd.Snapshot)
 			clear(g.seenPropFirstIdx)
 			if cs := rd.Snapshot.GetMetadata().GetConfState(); cs != nil {
-				g.confState = cs
+				csClone, _ := proto.Clone(cs).(*raftpb.ConfState)
+				g.confState = csClone
 			}
 			if hasSnapMeta {
 				g.snapMeta = snapMeta
@@ -2695,6 +3036,20 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 				for id, wm := range snapOutcomes {
 					if existing, ok := g.seenProps[id]; !ok || (existing.Index == 0 && wm.Index > 0) {
 						g.seenProps[id] = wm
+					}
+				}
+				g.memberAddrs = cloneMemberAddrs(snapMeta.MemberAddrs)
+				g.compactedSeenConfOps = confOpSet(snapMeta.SeenConfOps)
+				for opID := range g.compactedSeenConfOps {
+					g.seenConfOps[opID] = struct{}{}
+				}
+				for id, addr := range g.memberAddrs {
+					if id != g.nodeID && addr != "" {
+						snapPeerUpdates = append(snapPeerUpdates, peerUpdate{
+							nodeID: id,
+							addr:   addr,
+							remove: false,
+						})
 					}
 				}
 				if snapMeta.LastCmdWM.Index >= g.lastCmdWM.Index {
@@ -2772,6 +3127,35 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 		}
 		w.updateStatus(g)
 
+		// Apply transport PeerUpdater hooks BEFORE resolving conf-change waiters
+		// so callers returning from AddVoter/RemoveNode observe updated peer routes.
+		if g.peerUpdater != nil {
+			for _, pu := range snapPeerUpdates {
+				if pu.remove {
+					_ = g.peerUpdater.RemovePeer(pu.nodeID)
+				} else {
+					_ = g.peerUpdater.AddPeer(pu.nodeID, pu.addr)
+				}
+			}
+			for _, pu := range summary.peerUpdates {
+				if pu.remove {
+					_ = g.peerUpdater.RemovePeer(pu.nodeID)
+				} else {
+					_ = g.peerUpdater.AddPeer(pu.nodeID, pu.addr)
+				}
+			}
+		}
+
+		// Resolve conf-change waiters BEFORE local self-eviction fails unrelated
+		// waiters so a leader removing itself resolves its own RemoveNode call
+		// cleanly with nil.
+		for _, cn := range summary.confNotifications {
+			l.notifyConfWaiter(cn.opID, cn.err)
+		}
+		if hasSnapMeta && len(snapMeta.SeenConfOps) > 0 {
+			l.resolveSnapshotConfWaiters(snapMeta.SeenConfOps)
+		}
+
 		// Resolve committed command proposal waiters BEFORE publishing l.sealed
 		// so an Append retry loop can never observe l.sealed==true before its
 		// committed outcome is buffered in waiter.ch. Publish l.sealed and
@@ -2810,6 +3194,18 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			l.resolveSnapshotSealWaiters(g.lastCmdWM)
 		}
 
+		if g.evicted && !g.evictionHandled {
+			g.evictionHandled = true
+			g.binding.markEvicted()
+			g.binding.unregisterTransport()
+			for id, pr := range g.pendingReads {
+				pr.ch <- readIndexReply{err: ErrNodeEvicted}
+				delete(g.pendingReads, id)
+			}
+			l.onNodeEvicted(g.nodeID)
+			continue
+		}
+
 		if len(g.pendingReads) > 0 {
 			curLead := g.binding.leadID.Load()
 			for id, pr := range g.pendingReads {
@@ -2840,6 +3236,12 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 }
 
 func (w *skWorker) updateStatus(g *skGroup) {
+	if g.evicted {
+		g.binding.markEvicted()
+		g.binding.commitIndex.Store(g.commitIndex)
+		g.binding.appliedIndex.Store(g.appliedIndex)
+		return
+	}
 	st := g.rn.BasicStatus()
 	g.binding.isLeader.Store(st.RaftState == raft.StateLeader)
 	g.binding.leadID.Store(st.Lead)
@@ -2858,16 +3260,12 @@ func (l *Loglet) applyCommittedEntries(g *skGroup, entries []*raftpb.Entry, noti
 		case raftpb.EntryConfChange:
 			cc := &raftpb.ConfChange{}
 			if proto.Unmarshal(e.GetData(), cc) == nil {
-				if cs := g.rn.ApplyConfChange(cc); cs != nil {
-					g.confState = cs
-				}
+				l.applyConfChangeEntry(g, idx, cc.AsV2(), notify, &summary)
 			}
 		case raftpb.EntryConfChangeV2:
 			cc := &raftpb.ConfChangeV2{}
 			if proto.Unmarshal(e.GetData(), cc) == nil {
-				if cs := g.rn.ApplyConfChange(cc); cs != nil {
-					g.confState = cs
-				}
+				l.applyConfChangeEntry(g, idx, cc, notify, &summary)
 			}
 		case raftpb.EntryNormal:
 			data := e.GetData()

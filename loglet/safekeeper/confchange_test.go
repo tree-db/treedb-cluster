@@ -1,0 +1,987 @@
+package safekeeper_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.etcd.io/raft/v3/raftpb"
+	"treedb.dev/replication"
+
+	"github.com/tree-db/treedb-cluster/loglet/safekeeper"
+	"github.com/tree-db/treedb-cluster/virtuallog"
+)
+
+func mustAppendRecords(
+	t *testing.T,
+	ctx context.Context,
+	sk *safekeeper.Loglet,
+	partID string,
+	epoch uint64,
+	prefix string,
+	start, count int,
+) []replication.Watermark {
+	t.Helper()
+	wms := make([]replication.Watermark, 0, count)
+	for i := 0; i < count; i++ {
+		n := start + i
+		wm, err := sk.Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: partID, Epoch: epoch},
+			IdempotencyKey: fmt.Sprintf("%s-%d", prefix, n),
+			Payload:        []byte(fmt.Sprintf("%s-payload-%d", prefix, n)),
+		})
+		if err != nil {
+			t.Fatalf("Append(%s-%d): %v", prefix, n, err)
+		}
+		wms = append(wms, wm)
+	}
+	return wms
+}
+
+func assertMembersEqual(t *testing.T, got, want []safekeeper.Member) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Fatalf("Members() = %+v, want %+v", got, want)
+	}
+}
+
+func waitCompactBefore(t *testing.T, ctx context.Context, sk *safekeeper.Loglet, upToIndex uint64) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		err := sk.CompactBefore(ctx, upToIndex)
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("CompactBefore(%d) timed out: last err=%v", upToIndex, err)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+type recordingPeerTransport struct {
+	safekeeper.Transport
+	mu      sync.Mutex
+	peers   map[uint64]string
+	added   []safekeeper.Member
+	removed []uint64
+	addErr  error
+}
+
+func newRecordingPeerTransport(base safekeeper.Transport) *recordingPeerTransport {
+	return &recordingPeerTransport{
+		Transport: base,
+		peers:     make(map[uint64]string),
+	}
+}
+
+func (r *recordingPeerTransport) AddPeer(nodeID uint64, addr string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.addErr != nil {
+		return r.addErr
+	}
+	r.peers[nodeID] = addr
+	r.added = append(r.added, safekeeper.Member{ID: nodeID, Addr: addr})
+	return nil
+}
+
+func (r *recordingPeerTransport) RemovePeer(nodeID uint64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.peers, nodeID)
+	r.removed = append(r.removed, nodeID)
+	return nil
+}
+
+func (r *recordingPeerTransport) peerAddr(nodeID uint64) (string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	addr, ok := r.peers[nodeID]
+	return addr, ok
+}
+
+func (r *recordingPeerTransport) snapshotCounts() (added int, removed int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.added), len(r.removed)
+}
+
+var (
+	_ safekeeper.Transport   = (*recordingPeerTransport)(nil)
+	_ safekeeper.PeerUpdater = (*recordingPeerTransport)(nil)
+)
+
+func TestSafekeeper_ConfChange_AddAndRemoveRollingReplacement(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const (
+		partID = "cc-rolling"
+		epoch  = uint64(1)
+	)
+	tr := safekeeper.NewMemoryTransport(101)
+	initAddrs := map[uint64]string{
+		1: "127.0.0.1:17401",
+		2: "127.0.0.1:17402",
+		3: "127.0.0.1:17403",
+	}
+
+	nodes := make(map[uint64]*safekeeper.Loglet, 4)
+	for _, id := range []uint64{1, 2, 3} {
+		sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID:   partID,
+			Epoch:         epoch,
+			NodeIDs:       []uint64{1, 2, 3},
+			LocalNodeID:   id,
+			PeerAddrs:     initAddrs,
+			TickInterval:  10 * time.Millisecond,
+			ElectionTick:  8,
+			HeartbeatTick: 1,
+			Transport:     tr,
+		})
+		if err != nil {
+			t.Fatalf("NewClusterLoglet(node %d): %v", id, err)
+		}
+		nodes[id] = sk
+		defer func(l *safekeeper.Loglet) { _ = l.Close() }(sk)
+	}
+
+	leaderID, err := nodes[1].WaitLeader(ctx)
+	if err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+
+	// Ensure initial membership and addresses are visible.
+	gotMembers, err := nodes[leaderID].Members(ctx)
+	if err != nil {
+		t.Fatalf("initial Members: %v", err)
+	}
+	assertMembersEqual(t, gotMembers, []safekeeper.Member{
+		{ID: 1, Addr: "127.0.0.1:17401"},
+		{ID: 2, Addr: "127.0.0.1:17402"},
+		{ID: 3, Addr: "127.0.0.1:17403"},
+	})
+
+	// Phase 1: write initial records.
+	expectedCount := 0
+	mustAppendRecords(t, ctx, nodes[leaderID], partID, epoch, "pre", 1, 10)
+	expectedCount += 10
+
+	// Start concurrent live writes targeting surviving node 2 during the
+	// 3 -> 4 -> 3 rolling replacement to prove zero lost writes and race safety.
+	var bgStop atomic.Bool
+	var bgDone sync.WaitGroup
+	var bgCommitted atomic.Int64
+	bgErrCh := make(chan error, 1)
+	bgDone.Add(1)
+	go func() {
+		defer bgDone.Done()
+		seq := 0
+		for !bgStop.Load() {
+			seq++
+			wCtx, wCancel := context.WithTimeout(ctx, 5*time.Second)
+			_, err := nodes[2].Append(wCtx, replication.CommandEnvelope{
+				Watermark:      replication.Watermark{PartitionID: partID, Epoch: epoch},
+				IdempotencyKey: fmt.Sprintf("bg-%d", seq),
+				Payload:        []byte(fmt.Sprintf("bg-payload-%d", seq)),
+			})
+			wCancel()
+			if err != nil {
+				select {
+				case bgErrCh <- fmt.Errorf("background Append bg-%d: %w", seq, err):
+				default:
+				}
+				return
+			}
+			bgCommitted.Add(1)
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	// Phase 2: start brand-new joiner node 4 (Join: true) and admit via AddVoter.
+	sk4, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:   partID,
+		Epoch:         epoch,
+		LocalNodeID:   4,
+		Join:          true,
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     tr,
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet(joiner 4): %v", err)
+	}
+	nodes[4] = sk4
+	defer func() { _ = sk4.Close() }()
+
+	if err := nodes[leaderID].AddVoter(ctx, 4, "127.0.0.1:17404"); err != nil {
+		t.Fatalf("AddVoter(4): %v", err)
+	}
+
+	wantFour := []safekeeper.Member{
+		{ID: 1, Addr: "127.0.0.1:17401"},
+		{ID: 2, Addr: "127.0.0.1:17402"},
+		{ID: 3, Addr: "127.0.0.1:17403"},
+		{ID: 4, Addr: "127.0.0.1:17404"},
+	}
+	gotMembers, err = sk4.Members(ctx)
+	if err != nil {
+		t.Fatalf("sk4.Members after AddVoter(4): %v", err)
+	}
+	assertMembersEqual(t, gotMembers, wantFour)
+
+	// Write more records across the 4-node quorum.
+	mustAppendRecords(t, ctx, sk4, partID, epoch, "mid", 1, 10)
+	expectedCount += 10
+
+	// Phase 3: remove node 1 (even if node 1 IS the current Raft leader!).
+	// If node 1 happens to be leader, call RemoveNode directly on node 1 to
+	// exercise leader self-removal + clean eviction.
+	curLeader, err := nodes[2].WaitLeader(ctx)
+	if err != nil {
+		t.Fatalf("WaitLeader before RemoveNode(1): %v", err)
+	}
+	removeTarget := nodes[curLeader]
+	if err := removeTarget.RemoveNode(ctx, 1); err != nil {
+		t.Fatalf("RemoveNode(1) via leader %d: %v", curLeader, err)
+	}
+
+	// Verify evicted node 1 cleanly rejects further writes/reads without panicking.
+	evictDeadline := time.Now().Add(5 * time.Second)
+	for {
+		evictCtx, evictCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		_, evErr := nodes[1].Append(evictCtx, replication.CommandEnvelope{
+			Watermark: replication.Watermark{PartitionID: partID, Epoch: epoch},
+			Payload:   []byte("after-evict"),
+		})
+		evictCancel()
+		if errors.Is(evErr, safekeeper.ErrNodeEvicted) {
+			break
+		}
+		if time.Now().After(evictDeadline) {
+			t.Fatalf("expected ErrNodeEvicted on evicted node 1, got %v", evErr)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Wait for {2, 3, 4} to have a live leader (not node 1) and write more records.
+	newLeader, err := nodes[2].WaitLeader(ctx)
+	if err != nil {
+		t.Fatalf("WaitLeader after RemoveNode(1): %v", err)
+	}
+	if newLeader == 1 {
+		t.Fatalf("evicted node 1 should no longer be leader")
+	}
+
+	postWMs := mustAppendRecords(t, ctx, nodes[3], partID, epoch, "post", 1, 10)
+	expectedCount += 10
+
+	bgStop.Store(true)
+	bgDone.Wait()
+	select {
+	case bgErr := <-bgErrCh:
+		t.Fatalf("concurrent write failed during rolling replacement: %v", bgErr)
+	default:
+	}
+	expectedCount += int(bgCommitted.Load())
+
+	// Verify Members() == {2, 3, 4} on all surviving nodes.
+	wantThree := []safekeeper.Member{
+		{ID: 2, Addr: "127.0.0.1:17402"},
+		{ID: 3, Addr: "127.0.0.1:17403"},
+		{ID: 4, Addr: "127.0.0.1:17404"},
+	}
+	for _, id := range []uint64{2, 3, 4} {
+		m, err := nodes[id].Members(ctx)
+		if err != nil {
+			t.Fatalf("node %d Members(): %v", id, err)
+		}
+		assertMembersEqual(t, m, wantThree)
+	}
+
+	// Verify 100% of records are readable via ReadRange and linearizable Watermark matches.
+	linWM, err := sk4.LinearizableWatermark(ctx)
+	if err != nil {
+		t.Fatalf("sk4.LinearizableWatermark: %v", err)
+	}
+	if linWM.Index < postWMs[len(postWMs)-1].Index {
+		t.Fatalf("LinearizableWatermark=%+v < last post write %+v", linWM, postWMs[len(postWMs)-1])
+	}
+	recs, err := sk4.ReadRange(ctx, 1, 0)
+	if err != nil {
+		t.Fatalf("sk4.ReadRange: %v", err)
+	}
+	if len(recs) != expectedCount {
+		t.Fatalf("ReadRange returned %d records, want %d", len(recs), expectedCount)
+	}
+	if recs[len(recs)-1].Watermark != linWM {
+		t.Fatalf("last ReadRange watermark %+v != LinearizableWatermark %+v", recs[len(recs)-1].Watermark, linWM)
+	}
+}
+
+func TestSafekeeper_ConfChange_PersistsAcrossDiskWALAndGroupWALRestart(t *testing.T) {
+	t.Run("DiskWALStore", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		const (
+			partID = "cc-diskwal-restart"
+			epoch  = uint64(1)
+		)
+		baseDir := t.TempDir()
+		nodeDir := func(id uint64) string {
+			return filepath.Join(baseDir, fmt.Sprintf("node-%d", id))
+		}
+		initAddrs := map[uint64]string{
+			1: "127.0.0.1:27401",
+			2: "127.0.0.1:27402",
+			3: "127.0.0.1:27403",
+		}
+
+		openNode := func(tr *safekeeper.MemoryTransport, id uint64, nodeIDs []uint64, peerAddrs map[uint64]string, join bool) *safekeeper.Loglet {
+			t.Helper()
+			w, err := safekeeper.OpenDiskWALStore(nodeDir(id), safekeeper.DiskWALOptions{DisableSync: true})
+			if err != nil {
+				t.Fatalf("OpenDiskWALStore(%d): %v", id, err)
+			}
+			sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+				PartitionID:   partID,
+				Epoch:         epoch,
+				NodeIDs:       nodeIDs,
+				LocalNodeID:   id,
+				PeerAddrs:     peerAddrs,
+				Join:          join,
+				TickInterval:  10 * time.Millisecond,
+				ElectionTick:  8,
+				HeartbeatTick: 1,
+				Transport:     tr,
+				WALFactory:    func(uint64) safekeeper.WALStore { return w },
+			})
+			if err != nil {
+				_ = w.Close()
+				t.Fatalf("NewClusterLoglet(%d): %v", id, err)
+			}
+			return sk
+		}
+
+		// Generation 1: bootstrap {1,2,3}, add 4, remove 1.
+		tr1 := safekeeper.NewMemoryTransport(201)
+		n1 := openNode(tr1, 1, []uint64{1, 2, 3}, initAddrs, false)
+		n2 := openNode(tr1, 2, []uint64{1, 2, 3}, initAddrs, false)
+		n3 := openNode(tr1, 3, []uint64{1, 2, 3}, initAddrs, false)
+
+		if _, err := n1.WaitLeader(ctx); err != nil {
+			t.Fatalf("gen1 WaitLeader: %v", err)
+		}
+		mustAppendRecords(t, ctx, n2, partID, epoch, "g1-a", 1, 5)
+
+		n4 := openNode(tr1, 4, nil, nil, true)
+		if err := n2.AddVoter(ctx, 4, "127.0.0.1:27404"); err != nil {
+			t.Fatalf("AddVoter(4): %v", err)
+		}
+		mustAppendRecords(t, ctx, n4, partID, epoch, "g1-b", 1, 5)
+
+		if err := n2.RemoveNode(ctx, 1); err != nil {
+			t.Fatalf("RemoveNode(1): %v", err)
+		}
+		g1Last := mustAppendRecords(t, ctx, n3, partID, epoch, "g1-c", 1, 5)
+
+		// Ensure all surviving nodes have applied up through g1Last before closing.
+		for id, l := range map[uint64]*safekeeper.Loglet{2: n2, 3: n3, 4: n4} {
+			if _, err := l.Members(ctx); err != nil {
+				t.Fatalf("gen1 node %d Members: %v", id, err)
+			}
+		}
+		_ = n1.Close()
+		_ = n2.Close()
+		_ = n3.Close()
+		_ = n4.Close()
+
+		wantMembers := []safekeeper.Member{
+			{ID: 2, Addr: "127.0.0.1:27402"},
+			{ID: 3, Addr: "127.0.0.1:27403"},
+			{ID: 4, Addr: "127.0.0.1:27404"},
+		}
+
+		// Generation 2 (pre-compaction restart): reopen {2,3,4} WITHOUT PeerAddrs.
+		tr2 := safekeeper.NewMemoryTransport(202)
+		r2 := openNode(tr2, 2, []uint64{2, 3, 4}, nil, false)
+		r3 := openNode(tr2, 3, []uint64{2, 3, 4}, nil, false)
+		r4 := openNode(tr2, 4, nil, nil, true)
+
+		if _, err := r2.WaitLeader(ctx); err != nil {
+			t.Fatalf("gen2 WaitLeader: %v", err)
+		}
+		for id, l := range map[uint64]*safekeeper.Loglet{2: r2, 3: r3, 4: r4} {
+			m, err := l.Members(ctx)
+			if err != nil {
+				t.Fatalf("gen2 node %d Members: %v", id, err)
+			}
+			assertMembersEqual(t, m, wantMembers)
+		}
+		recs2, err := r4.ReadRange(ctx, 1, 0)
+		if err != nil {
+			t.Fatalf("gen2 ReadRange: %v", err)
+		}
+		if len(recs2) != 15 {
+			t.Fatalf("gen2 ReadRange got %d records, want 15", len(recs2))
+		}
+		g2WMs := mustAppendRecords(t, ctx, r4, partID, epoch, "g2", 1, 5)
+
+		// Compact past ALL conf changes and g1 records on every surviving node.
+		compactIdx := g1Last[len(g1Last)-1].Index
+		for _, l := range []*safekeeper.Loglet{r2, r3, r4} {
+			waitCompactBefore(t, ctx, l, compactIdx)
+		}
+		_ = r2.Close()
+		_ = r3.Close()
+		_ = r4.Close()
+
+		// Generation 3 (post-compaction restart): reopen {2,3,4} from compacted snapshots.
+		tr3 := safekeeper.NewMemoryTransport(203)
+		c2 := openNode(tr3, 2, []uint64{2, 3, 4}, nil, false)
+		c3 := openNode(tr3, 3, []uint64{2, 3, 4}, nil, false)
+		c4 := openNode(tr3, 4, nil, nil, true)
+		defer func() {
+			_ = c2.Close()
+			_ = c3.Close()
+			_ = c4.Close()
+		}()
+
+		if _, err := c4.WaitLeader(ctx); err != nil {
+			t.Fatalf("gen3 WaitLeader: %v", err)
+		}
+		for id, l := range map[uint64]*safekeeper.Loglet{2: c2, 3: c3, 4: c4} {
+			m, err := l.Members(ctx)
+			if err != nil {
+				t.Fatalf("gen3 node %d Members: %v", id, err)
+			}
+			assertMembersEqual(t, m, wantMembers)
+		}
+		wm3, err := c2.LinearizableWatermark(ctx)
+		if err != nil {
+			t.Fatalf("gen3 LinearizableWatermark: %v", err)
+		}
+		if wm3 != g2WMs[len(g2WMs)-1] {
+			t.Fatalf("gen3 Watermark=%+v, want %+v", wm3, g2WMs[len(g2WMs)-1])
+		}
+		tailRecs, err := c4.ReadRange(ctx, compactIdx+1, 0)
+		if err != nil {
+			t.Fatalf("gen3 tail ReadRange: %v", err)
+		}
+		if len(tailRecs) != 5 {
+			t.Fatalf("gen3 tail ReadRange got %d records, want 5", len(tailRecs))
+		}
+		mustAppendRecords(t, ctx, c3, partID, epoch, "g3", 1, 3)
+	})
+
+	t.Run("GroupWALStoreAndEngine", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		const (
+			partID = "cc-groupwal-restart"
+			epoch  = uint64(2)
+		)
+		baseDir := t.TempDir()
+		nodeDir := func(id uint64) string {
+			return filepath.Join(baseDir, fmt.Sprintf("gnode-%d", id))
+		}
+		initAddrs := map[uint64]string{
+			1: "127.0.0.1:28401",
+			2: "127.0.0.1:28402",
+			3: "127.0.0.1:28403",
+		}
+
+		type engineNode struct {
+			gwal   *safekeeper.GroupWALStore
+			engine *safekeeper.Engine
+			loglet *safekeeper.Loglet
+		}
+		openEngineNode := func(tr *safekeeper.MemoryTransport, id uint64, nodeIDs []uint64, peerAddrs map[uint64]string, join bool) *engineNode {
+			t.Helper()
+			gw, err := safekeeper.OpenGroupWALStore(nodeDir(id), safekeeper.DiskWALOptions{DisableSync: true})
+			if err != nil {
+				t.Fatalf("OpenGroupWALStore(%d): %v", id, err)
+			}
+			eng, err := safekeeper.NewEngine(safekeeper.EngineConfig{
+				LocalNodeID:  id,
+				Workers:      2,
+				TickInterval: 10 * time.Millisecond,
+				WALStore:     gw,
+				Transport:    tr,
+			})
+			if err != nil {
+				_ = gw.Close()
+				t.Fatalf("NewEngine(%d): %v", id, err)
+			}
+			l, err := eng.OpenLoglet(ctx, safekeeper.Config{
+				PartitionID:   partID,
+				Epoch:         epoch,
+				NodeIDs:       nodeIDs,
+				PeerAddrs:     peerAddrs,
+				Join:          join,
+				ElectionTick:  8,
+				HeartbeatTick: 1,
+			})
+			if err != nil {
+				_ = eng.Close()
+				_ = gw.Close()
+				t.Fatalf("Engine.OpenLoglet(%d): %v", id, err)
+			}
+			return &engineNode{gwal: gw, engine: eng, loglet: l}
+		}
+		closeEngineNode := func(en *engineNode) {
+			if en == nil {
+				return
+			}
+			_ = en.loglet.Close()
+			_ = en.engine.Close()
+			_ = en.gwal.Close()
+		}
+
+		// Generation 1: bootstrap {1,2,3}, add joiner 4 on Engine+GroupWALStore, remove 1.
+		tr1 := safekeeper.NewMemoryTransport(301)
+		e1 := openEngineNode(tr1, 1, []uint64{1, 2, 3}, initAddrs, false)
+		e2 := openEngineNode(tr1, 2, []uint64{1, 2, 3}, initAddrs, false)
+		e3 := openEngineNode(tr1, 3, []uint64{1, 2, 3}, initAddrs, false)
+
+		if _, err := e1.loglet.WaitLeader(ctx); err != nil {
+			t.Fatalf("gen1 WaitLeader: %v", err)
+		}
+		mustAppendRecords(t, ctx, e2.loglet, partID, epoch, "eg1-a", 1, 5)
+
+		e4 := openEngineNode(tr1, 4, nil, nil, true)
+		if err := e2.loglet.AddVoter(ctx, 4, "127.0.0.1:28404"); err != nil {
+			t.Fatalf("AddVoter(4): %v", err)
+		}
+		mustAppendRecords(t, ctx, e4.loglet, partID, epoch, "eg1-b", 1, 5)
+		if err := e3.loglet.RemoveNode(ctx, 1); err != nil {
+			t.Fatalf("RemoveNode(1): %v", err)
+		}
+		g1Last := mustAppendRecords(t, ctx, e4.loglet, partID, epoch, "eg1-c", 1, 5)
+		for _, en := range []*engineNode{e2, e3, e4} {
+			if _, err := en.loglet.Members(ctx); err != nil {
+				t.Fatalf("gen1 Members: %v", err)
+			}
+		}
+		closeEngineNode(e1)
+		closeEngineNode(e2)
+		closeEngineNode(e3)
+		closeEngineNode(e4)
+
+		wantMembers := []safekeeper.Member{
+			{ID: 2, Addr: "127.0.0.1:28402"},
+			{ID: 3, Addr: "127.0.0.1:28403"},
+			{ID: 4, Addr: "127.0.0.1:28404"},
+		}
+
+		// Generation 2 (pre-compaction restart on Engine + GroupWALStore).
+		tr2 := safekeeper.NewMemoryTransport(302)
+		r2 := openEngineNode(tr2, 2, []uint64{2, 3, 4}, nil, false)
+		r3 := openEngineNode(tr2, 3, []uint64{2, 3, 4}, nil, false)
+		r4 := openEngineNode(tr2, 4, nil, nil, true)
+
+		if _, err := r2.loglet.WaitLeader(ctx); err != nil {
+			t.Fatalf("gen2 WaitLeader: %v", err)
+		}
+		for id, en := range map[uint64]*engineNode{2: r2, 3: r3, 4: r4} {
+			m, err := en.loglet.Members(ctx)
+			if err != nil {
+				t.Fatalf("gen2 node %d Members: %v", id, err)
+			}
+			assertMembersEqual(t, m, wantMembers)
+		}
+		g2WMs := mustAppendRecords(t, ctx, r4.loglet, partID, epoch, "eg2", 1, 5)
+
+		// Compact past conf changes on every surviving node.
+		compactIdx := g1Last[len(g1Last)-1].Index
+		for _, en := range []*engineNode{r2, r3, r4} {
+			waitCompactBefore(t, ctx, en.loglet, compactIdx)
+		}
+		closeEngineNode(r2)
+		closeEngineNode(r3)
+		closeEngineNode(r4)
+
+		// Generation 3 (post-compaction restart on Engine + GroupWALStore).
+		tr3 := safekeeper.NewMemoryTransport(303)
+		c2 := openEngineNode(tr3, 2, []uint64{2, 3, 4}, nil, false)
+		c3 := openEngineNode(tr3, 3, []uint64{2, 3, 4}, nil, false)
+		c4 := openEngineNode(tr3, 4, nil, nil, true)
+		defer func() {
+			closeEngineNode(c2)
+			closeEngineNode(c3)
+			closeEngineNode(c4)
+		}()
+
+		if _, err := c4.loglet.WaitLeader(ctx); err != nil {
+			t.Fatalf("gen3 WaitLeader: %v", err)
+		}
+		for id, en := range map[uint64]*engineNode{2: c2, 3: c3, 4: c4} {
+			m, err := en.loglet.Members(ctx)
+			if err != nil {
+				t.Fatalf("gen3 node %d Members: %v", id, err)
+			}
+			assertMembersEqual(t, m, wantMembers)
+		}
+		wm3, err := c3.loglet.LinearizableWatermark(ctx)
+		if err != nil {
+			t.Fatalf("gen3 LinearizableWatermark: %v", err)
+		}
+		if wm3 != g2WMs[len(g2WMs)-1] {
+			t.Fatalf("gen3 Watermark=%+v, want %+v", wm3, g2WMs[len(g2WMs)-1])
+		}
+		tailRecs, err := c4.loglet.ReadRange(ctx, compactIdx+1, 0)
+		if err != nil {
+			t.Fatalf("gen3 tail ReadRange: %v", err)
+		}
+		if len(tailRecs) != 5 {
+			t.Fatalf("gen3 tail ReadRange got %d records, want 5", len(tailRecs))
+		}
+		mustAppendRecords(t, ctx, c2.loglet, partID, epoch, "eg3", 1, 3)
+	})
+}
+
+func TestSafekeeper_ConfChange_JoinerCatchesUpPastCompactedWAL(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const (
+		partID = "cc-joiner-snap"
+		epoch  = uint64(1)
+	)
+	tr := safekeeper.NewMemoryTransport(404)
+	initAddrs := map[uint64]string{
+		1: "127.0.0.1:37401",
+		2: "127.0.0.1:37402",
+		3: "127.0.0.1:37403",
+	}
+
+	nodes := make(map[uint64]*safekeeper.Loglet, 4)
+	for _, id := range []uint64{1, 2, 3} {
+		dir := filepath.Join(t.TempDir(), fmt.Sprintf("n%d", id))
+		w, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{DisableSync: true})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore(%d): %v", id, err)
+		}
+		sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID:   partID,
+			Epoch:         epoch,
+			NodeIDs:       []uint64{1, 2, 3},
+			LocalNodeID:   id,
+			PeerAddrs:     initAddrs,
+			TickInterval:  10 * time.Millisecond,
+			ElectionTick:  8,
+			HeartbeatTick: 1,
+			Transport:     tr,
+			WALFactory:    func(uint64) safekeeper.WALStore { return w },
+		})
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("NewClusterLoglet(%d): %v", id, err)
+		}
+		nodes[id] = sk
+		defer func(l *safekeeper.Loglet) { _ = l.Close() }(sk)
+	}
+
+	if _, err := nodes[1].WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+
+	// Write 20 records and compact through record 15 on ALL 3 nodes so any new
+	// joiner MUST receive a Raft snapshot + tail entries to catch up.
+	wms := mustAppendRecords(t, ctx, nodes[1], partID, epoch, "init", 1, 20)
+	compactIdx := wms[14].Index // 15th record
+	for _, id := range []uint64{1, 2, 3} {
+		waitCompactBefore(t, ctx, nodes[id], compactIdx)
+	}
+
+	// Start brand-new joiner node 4 with fresh DiskWALStore.
+	dir4 := filepath.Join(t.TempDir(), "n4")
+	w4, err := safekeeper.OpenDiskWALStore(dir4, safekeeper.DiskWALOptions{DisableSync: true})
+	if err != nil {
+		t.Fatalf("OpenDiskWALStore(4): %v", err)
+	}
+	sk4, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:   partID,
+		Epoch:         epoch,
+		LocalNodeID:   4,
+		Join:          true,
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     tr,
+		WALFactory:    func(uint64) safekeeper.WALStore { return w4 },
+	})
+	if err != nil {
+		_ = w4.Close()
+		t.Fatalf("NewClusterLoglet(joiner 4): %v", err)
+	}
+	nodes[4] = sk4
+	defer func() { _ = sk4.Close() }()
+
+	if err := nodes[1].AddVoter(ctx, 4, "127.0.0.1:37404"); err != nil {
+		t.Fatalf("AddVoter(4): %v", err)
+	}
+
+	// Write 5 more records and remove node 2 -> quorum is now {1, 3, 4}.
+	mustAppendRecords(t, ctx, sk4, partID, epoch, "tail", 21, 5)
+	if err := nodes[1].RemoveNode(ctx, 2); err != nil {
+		t.Fatalf("RemoveNode(2): %v", err)
+	}
+
+	// Shut down node 3 completely so ONLY {1, 4} remain alive out of {1, 3, 4}:
+	// subsequent writes MUST require node 4's quorum participation to commit!
+	if err := nodes[3].Close(); err != nil {
+		t.Fatalf("close node 3: %v", err)
+	}
+	finalWMs := mustAppendRecords(t, ctx, sk4, partID, epoch, "quorum4", 26, 5)
+	lastWM := finalWMs[len(finalWMs)-1]
+
+	// Verify node 4 membership, watermark, snapshot compaction boundary, and tail records.
+	gotMembers, err := sk4.Members(ctx)
+	if err != nil {
+		t.Fatalf("sk4.Members: %v", err)
+	}
+	assertMembersEqual(t, gotMembers, []safekeeper.Member{
+		{ID: 1, Addr: "127.0.0.1:37401"},
+		{ID: 3, Addr: "127.0.0.1:37403"},
+		{ID: 4, Addr: "127.0.0.1:37404"},
+	})
+
+	linWM, err := sk4.LinearizableWatermark(ctx)
+	if err != nil {
+		t.Fatalf("sk4.LinearizableWatermark: %v", err)
+	}
+	if linWM != lastWM {
+		t.Fatalf("sk4.LinearizableWatermark=%+v, want %+v", linWM, lastWM)
+	}
+
+	if _, err := sk4.ReadRange(ctx, 1, 0); !errors.Is(err, safekeeper.ErrCompacted) {
+		t.Fatalf("expected ErrCompacted for compacted prefix on joiner, got %v", err)
+	}
+	tailRecs, err := sk4.ReadRange(ctx, compactIdx+1, 0)
+	if err != nil {
+		t.Fatalf("sk4.ReadRange(tail): %v", err)
+	}
+	// 5 records from init (16..20) + 5 records from tail (21..25) + 5 records from quorum4 (26..30) = 15.
+	if len(tailRecs) != 15 {
+		t.Fatalf("sk4 tail ReadRange got %d records, want 15", len(tailRecs))
+	}
+	if tailRecs[len(tailRecs)-1].Watermark != lastWM {
+		t.Fatalf("last tail record watermark %+v != %+v", tailRecs[len(tailRecs)-1].Watermark, lastWM)
+	}
+}
+
+func TestSafekeeper_ConfChange_RejectsRemovingLastVoter(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:   "cc-single",
+		Epoch:         1,
+		NodeIDs:       []uint64{1},
+		PeerAddrs:     map[uint64]string{1: "127.0.0.1:47401"},
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     safekeeper.NewMemoryTransport(505),
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet(single): %v", err)
+	}
+	defer func() { _ = sk.Close() }()
+
+	if _, err := sk.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+
+	// Reject nodeID == 0.
+	if err := sk.AddVoter(ctx, 0, "127.0.0.1:47400"); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("AddVoter(0) err=%v, want ErrInvalidConfig", err)
+	}
+	if err := sk.RemoveNode(ctx, 0); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("RemoveNode(0) err=%v, want ErrInvalidConfig", err)
+	}
+
+	// Reject removing the sole voter.
+	err = sk.RemoveNode(ctx, 1)
+	if !errors.Is(err, safekeeper.ErrLastVoter) || !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("RemoveNode(last voter) err=%v, want both ErrLastVoter and ErrInvalidConfig", err)
+	}
+
+	// Cluster remains completely healthy after rejection.
+	m, err := sk.Members(ctx)
+	if err != nil {
+		t.Fatalf("Members: %v", err)
+	}
+	assertMembersEqual(t, m, []safekeeper.Member{{ID: 1, Addr: "127.0.0.1:47401"}})
+	mustAppendRecords(t, ctx, sk, "cc-single", 1, "ok", 1, 2)
+}
+
+func TestSafekeeper_ConfChange_IdempotencyPeerUpdaterAndRollback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	const (
+		partID = "cc-hooks"
+		epoch  = uint64(1)
+	)
+	baseTr := safekeeper.NewMemoryTransport(606)
+	recTr := newRecordingPeerTransport(baseTr)
+
+	sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:   partID,
+		Epoch:         epoch,
+		NodeIDs:       []uint64{1, 2, 3},
+		PeerAddrs:     map[uint64]string{1: "127.0.0.1:57401", 2: "127.0.0.1:57402", 3: "127.0.0.1:57403"},
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     recTr, // Auto-detected as PeerUpdater!
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet: %v", err)
+	}
+	defer func() { _ = sk.Close() }()
+
+	if _, err := sk.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+
+	// Joiner 4 uses baseTr so messages route cleanly.
+	sk4, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:   partID,
+		Epoch:         epoch,
+		LocalNodeID:   4,
+		Join:          true,
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     baseTr,
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet(joiner 4): %v", err)
+	}
+	defer func() { _ = sk4.Close() }()
+
+	// AddVoter(4) invokes auto-detected PeerUpdater.AddPeer.
+	if err := sk.AddVoter(ctx, 4, "127.0.0.1:57404"); err != nil {
+		t.Fatalf("AddVoter(4): %v", err)
+	}
+	if addr, ok := recTr.peerAddr(4); !ok || addr != "127.0.0.1:57404" {
+		t.Fatalf("PeerUpdater peer 4 = (%q, %v), want (127.0.0.1:57404, true)", addr, ok)
+	}
+
+	// Idempotent AddVoter with same addr succeeds cleanly.
+	if err := sk.AddVoter(ctx, 4, "127.0.0.1:57404"); err != nil {
+		t.Fatalf("idempotent AddVoter(4, same addr): %v", err)
+	}
+
+	// Updating addr for existing voter commits and updates Members() + PeerUpdater.
+	if err := sk.AddVoter(ctx, 4, "127.0.0.1:57499"); err != nil {
+		t.Fatalf("AddVoter(4, updated addr): %v", err)
+	}
+	if addr, ok := recTr.peerAddr(4); !ok || addr != "127.0.0.1:57499" {
+		t.Fatalf("PeerUpdater updated peer 4 = (%q, %v), want (127.0.0.1:57499, true)", addr, ok)
+	}
+	m, err := sk4.Members(ctx)
+	if err != nil {
+		t.Fatalf("sk4.Members after addr update: %v", err)
+	}
+	assertMembersEqual(t, m, []safekeeper.Member{
+		{ID: 1, Addr: "127.0.0.1:57401"},
+		{ID: 2, Addr: "127.0.0.1:57402"},
+		{ID: 3, Addr: "127.0.0.1:57403"},
+		{ID: 4, Addr: "127.0.0.1:57499"},
+	})
+
+	// Removing a non-existent node is idempotent.
+	if err := sk.RemoveNode(ctx, 99); err != nil {
+		t.Fatalf("RemoveNode(99): %v", err)
+	}
+
+	// Removing node 4 invokes PeerUpdater.RemovePeer(4).
+	if err := sk.RemoveNode(ctx, 4); err != nil {
+		t.Fatalf("RemoveNode(4): %v", err)
+	}
+	if _, ok := recTr.peerAddr(4); ok {
+		t.Fatalf("expected PeerUpdater.RemovePeer(4) to clear peer 4")
+	}
+
+	// Verify pre-propose AddPeer rollback when quorum cannot commit (partitioned / ctx cancelled).
+	baseTr.SetDropPredicate(func(msg *raftpb.Message) bool {
+		return msg.GetType() == raftpb.MsgApp || msg.GetType() == raftpb.MsgAppResp
+	})
+	shortCtx, shortCancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	addErr := sk.AddVoter(shortCtx, 5, "127.0.0.1:57405")
+	shortCancel()
+	if !errors.Is(addErr, context.DeadlineExceeded) {
+		baseTr.Heal()
+		t.Fatalf("expected DeadlineExceeded when replication blocked, got %v", addErr)
+	}
+	if _, ok := recTr.peerAddr(5); ok {
+		baseTr.Heal()
+		t.Fatalf("expected pre-propose AddPeer(5) to roll back when uncommitted")
+	}
+	baseTr.Heal()
+
+	// Verify Join without LocalNodeID is rejected.
+	if _, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID: partID,
+		Epoch:       epoch,
+		Join:        true,
+	}); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("Join without LocalNodeID err=%v, want ErrInvalidConfig", err)
+	}
+
+	// Verify concurrent AddVoter/RemoveNode serialize cleanly without race or error.
+	sk6, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:   partID,
+		Epoch:         epoch,
+		LocalNodeID:   6,
+		Join:          true,
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		Transport:     baseTr,
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet(joiner 6): %v", err)
+	}
+	defer func() { _ = sk6.Close() }()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if err := sk.AddVoter(ctx, 6, "127.0.0.1:57406"); err != nil {
+			errCh <- fmt.Errorf("concurrent AddVoter(6): %w", err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if err := sk.RemoveNode(ctx, 5); err != nil {
+			errCh <- fmt.Errorf("concurrent RemoveNode(5): %w", err)
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	added, removed := recTr.snapshotCounts()
+	if added == 0 || removed == 0 {
+		t.Fatalf("expected non-zero PeerUpdater add/remove counts, got added=%d removed=%d", added, removed)
+	}
+}
