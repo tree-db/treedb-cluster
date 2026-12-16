@@ -166,6 +166,7 @@ type applySummary struct {
 	notifications     []deferredNotification
 	confNotifications []confNotification
 	peerUpdates       []peerUpdate
+	addedMember       bool
 	sealed            bool
 	sealBarrierIndex  uint64
 	sealedCmdIndex    uint64
@@ -2114,7 +2115,8 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 	}
 	binding.commitIndex.Store(g.commitIndex)
 	binding.appliedIndex.Store(g.appliedIndex)
-	if g.evicted {
+	initiallyEvicted := g.evicted
+	if initiallyEvicted {
 		g.evictionHandled = true
 		binding.markEvicted()
 	}
@@ -2123,7 +2125,7 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 	// Non-blocking transport delivery prevents AB-BA deadlocks if two nodes'
 	// worker inboxes fill simultaneously; Raft retransmits dropped messages.
 	registerTransport := func() {
-		if g.evicted {
+		if initiallyEvicted {
 			return
 		}
 		nodeTransport.Register(nodeID, func(ctx context.Context, msg *raftpb.Message) error {
@@ -3126,6 +3128,16 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			g.rn.ReportSnapshot(sr.to, sr.status)
 		}
 		w.updateStatus(g)
+
+		// If the log prefix was previously compacted (existing snapshot > 0) and
+		// a new member was just added, refresh the local snapshot to g.appliedIndex
+		// so Metadata.ConfState includes the newly added member. go.etcd.io/raft/v3
+		// rejects MsgSnap on a joiner whose ID is absent from Snapshot.Metadata.ConfState.
+		if summary.addedMember && !g.evicted && g.walErr == nil {
+			if curSnap, err := g.storage.Snapshot(); err == nil && curSnap.GetMetadata().GetIndex() > 0 && g.appliedIndex > curSnap.GetMetadata().GetIndex() {
+				_ = w.handleCompact(g, g.appliedIndex)
+			}
+		}
 
 		// Apply transport PeerUpdater hooks BEFORE resolving conf-change waiters
 		// so callers returning from AddVoter/RemoveNode observe updated peer routes.

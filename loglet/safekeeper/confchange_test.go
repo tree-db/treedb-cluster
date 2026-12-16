@@ -733,8 +733,18 @@ func TestSafekeeper_ConfChange_JoinerCatchesUpPastCompactedWAL(t *testing.T) {
 		t.Fatalf("AddVoter(4): %v", err)
 	}
 
-	// Write 5 more records and remove node 2 -> quorum is now {1, 3, 4}.
-	mustAppendRecords(t, ctx, sk4, partID, epoch, "tail", 21, 5)
+	// Verify joiner 4 immediately catches up past the compacted WAL via snapshot
+	// to reflect all 20 pre-join committed writes.
+	preJoinWM, err := sk4.LinearizableWatermark(ctx)
+	if err != nil {
+		t.Fatalf("sk4.LinearizableWatermark after snapshot catch-up: %v", err)
+	}
+	if preJoinWM != wms[len(wms)-1] {
+		t.Fatalf("sk4 pre-join Watermark=%+v, want %+v", preJoinWM, wms[len(wms)-1])
+	}
+
+	// Write 5 more records as WAL tail after join, then remove node 2 -> quorum is {1, 3, 4}.
+	tailWMs := mustAppendRecords(t, ctx, sk4, partID, epoch, "tail", 21, 5)
 	if err := nodes[1].RemoveNode(ctx, 2); err != nil {
 		t.Fatalf("RemoveNode(2): %v", err)
 	}
@@ -769,13 +779,13 @@ func TestSafekeeper_ConfChange_JoinerCatchesUpPastCompactedWAL(t *testing.T) {
 	if _, err := sk4.ReadRange(ctx, 1, 0); !errors.Is(err, safekeeper.ErrCompacted) {
 		t.Fatalf("expected ErrCompacted for compacted prefix on joiner, got %v", err)
 	}
-	tailRecs, err := sk4.ReadRange(ctx, compactIdx+1, 0)
+	tailRecs, err := sk4.ReadRange(ctx, tailWMs[0].Index, 0)
 	if err != nil {
 		t.Fatalf("sk4.ReadRange(tail): %v", err)
 	}
-	// 5 records from init (16..20) + 5 records from tail (21..25) + 5 records from quorum4 (26..30) = 15.
-	if len(tailRecs) != 15 {
-		t.Fatalf("sk4 tail ReadRange got %d records, want 15", len(tailRecs))
+	// 5 records from tail (21..25) + 5 records from quorum4 (26..30) = 10.
+	if len(tailRecs) != 10 {
+		t.Fatalf("sk4 tail ReadRange got %d records, want 10", len(tailRecs))
 	}
 	if tailRecs[len(tailRecs)-1].Watermark != lastWM {
 		t.Fatalf("last tail record watermark %+v != %+v", tailRecs[len(tailRecs)-1].Watermark, lastWM)

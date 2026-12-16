@@ -967,6 +967,11 @@ func (l *Loglet) applyConfChangeEntry(g *skGroup, idx uint64, cc *raftpb.ConfCha
 		}
 		switch ch.GetType() {
 		case raftpb.ConfChangeAddNode, raftpb.ConfChangeAddLearnerNode, raftpb.ConfChangeUpdateNode:
+			if ch.GetType() == raftpb.ConfChangeAddNode || ch.GetType() == raftpb.ConfChangeAddLearnerNode {
+				if nid != g.nodeID {
+					summary.addedMember = true
+				}
+			}
 			addr := ""
 			if hasMeta && (meta.NodeID == 0 || meta.NodeID == nid) {
 				addr = meta.Addr
