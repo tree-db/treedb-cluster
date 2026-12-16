@@ -40,6 +40,15 @@ type WALDepthStats struct {
 	NeedsSnapshotCut bool
 }
 
+// CompactStats summarizes one S3 CAS WAL segment compaction pass.
+type CompactStats struct {
+	SegmentsMerged int
+	RecordsMerged  int
+	BytesBefore    int64
+	BytesAfter     int64
+	CompactedKey   string
+}
+
 // Config configures a serverless S3 CAS Loglet backed by objstore.ConditionalBackend.
 type Config struct {
 	PartitionID string
@@ -61,6 +70,13 @@ type Config struct {
 	MaxWALRecords  int
 	MaxWALSegments int
 	MaxWALBytes    int64
+
+	// AutoCompactSegments, when >= 2, automatically coalesces accumulated WAL
+	// segments in the active epoch into a single immutable segment once the
+	// manifest segment list reaches this count (keeping epoch_manifest.json
+	// bounded in size without waiting for an epoch rollover). Zero disables
+	// automatic compaction (callers may still invoke CompactSegments explicitly).
+	AutoCompactSegments int
 
 	// SnapshotCutTrigger receives the watermark non-blockingly whenever
 	// uncompacted WAL depth reaches MaxWALRecords, MaxWALSegments, or MaxWALBytes.
@@ -99,29 +115,36 @@ type Loglet struct {
 	cond    objstore.ConditionalBackend
 	gwe     objstore.GetWithETagBackend
 
-	batchWindow     time.Duration
-	maxBatchRecords int
-	maxBatchBytes   int
-	maxWALRecords   int
-	maxWALSegments  int
-	maxWALBytes     int64
-	cutCh           chan<- replication.Watermark
-	onCutNeeded     func(replication.Watermark)
-	maxRetries      int
-	retryBackoff    time.Duration
+	batchWindow         time.Duration
+	maxBatchRecords     int
+	maxBatchBytes       int
+	maxWALRecords       int
+	maxWALSegments      int
+	maxWALBytes         int64
+	autoCompactSegments int
+	cutCh               chan<- replication.Watermark
+	onCutNeeded         func(replication.Watermark)
+	maxRetries          int
+	retryBackoff        time.Duration
 
 	// Micro-batch queue + flush serialization (zero background goroutines).
 	queueMu  sync.Mutex
 	pending  []*pendingAppend
 	flushing bool
 
-	// Protected by flushMu for single-writer CAS mutations and stateMu for reads.
-	flushMu  sync.Mutex
-	nonceSeq atomic.Uint64
+	// Protected by flushMu for single-writer CAS mutations and incremental
+	// O(1) manifest JSON assembly.
+	flushMu         sync.Mutex
+	cachedSegsJSON  []byte
+	cachedSegsCount int
+	cachedSegsGen   uint64
+	cachedSegsValid bool
+	nonceSeq        atomic.Uint64
 
 	stateMu         sync.RWMutex
 	manifest        EpochManifest
 	manifestETag    string
+	manifestGen     uint64
 	compactedUpTo   uint64
 	sealed          bool
 	sealedPersisted bool
@@ -209,25 +232,26 @@ func Open(ctx context.Context, cfg Config) (*Loglet, error) {
 	}
 
 	l := &Loglet{
-		partitionID:     cfg.PartitionID,
-		epoch:           cfg.Epoch,
-		ownerID:         cfg.OwnerID,
-		prefix:          cfg.Prefix,
-		manifestKey:     EpochManifestKey(cfg.Prefix),
-		readOnly:        cfg.ReadOnly,
-		backend:         cfg.Backend,
-		cond:            cond,
-		gwe:             gwe,
-		batchWindow:     cfg.BatchWindow,
-		maxBatchRecords: maxBatchRecs,
-		maxBatchBytes:   maxBatchBytes,
-		maxWALRecords:   maxWALRecs,
-		maxWALSegments:  maxWALSegs,
-		maxWALBytes:     maxWALBytes,
-		cutCh:           cfg.SnapshotCutTrigger,
-		onCutNeeded:     cfg.OnSnapshotCutNeeded,
-		maxRetries:      maxRetries,
-		retryBackoff:    retryBackoff,
+		partitionID:         cfg.PartitionID,
+		epoch:               cfg.Epoch,
+		ownerID:             cfg.OwnerID,
+		prefix:              cfg.Prefix,
+		manifestKey:         EpochManifestKey(cfg.Prefix),
+		readOnly:            cfg.ReadOnly,
+		backend:             cfg.Backend,
+		cond:                cond,
+		gwe:                 gwe,
+		batchWindow:         cfg.BatchWindow,
+		maxBatchRecords:     maxBatchRecs,
+		maxBatchBytes:       maxBatchBytes,
+		maxWALRecords:       maxWALRecs,
+		maxWALSegments:      maxWALSegs,
+		maxWALBytes:         maxWALBytes,
+		autoCompactSegments: cfg.AutoCompactSegments,
+		cutCh:               cfg.SnapshotCutTrigger,
+		onCutNeeded:         cfg.OnSnapshotCutNeeded,
+		maxRetries:          maxRetries,
+		retryBackoff:        retryBackoff,
 	}
 	l.nonceSeq.Store(initRandomNonce())
 
@@ -256,10 +280,7 @@ func (l *Loglet) claimOrLoadManifest(ctx context.Context) error {
 			OwnerID:     l.ownerID,
 			LastIndex:   0,
 		}
-		enc, merr := json.Marshal(initial)
-		if merr != nil {
-			return merr
-		}
+		enc := encodeManifestJSON(&initial)
 		newETag, perr := l.putIfAbsentWithRetry(ctx, l.manifestKey, enc, "application/json")
 		if perr != nil {
 			if errors.Is(perr, objstore.ErrPreconditionFailed) {
@@ -310,10 +331,9 @@ func (l *Loglet) claimOrLoadManifest(ctx context.Context) error {
 		return fmt.Errorf("%w: manifest epoch %d > requested epoch %d", virtuallog.ErrStaleEpoch, existing.Epoch, l.epoch)
 	case existing.Epoch == l.epoch:
 		if existing.PrevSealed != nil && existing.PrevSealed.Sealed && existing.PrevSealed.Epoch > 0 {
-			if prevBytes, merr := json.Marshal(existing.PrevSealed); merr == nil {
-				if err := l.persistSealedEpochManifest(ctx, SealedEpochManifestKey(l.prefix, existing.PrevSealed.Epoch), prevBytes); err != nil {
-					return fmt.Errorf("s3cas: heal sealed epoch %d manifest on reopen: %w", existing.PrevSealed.Epoch, err)
-				}
+			prevBytes := encodeManifestJSON(existing.PrevSealed)
+			if err := l.persistSealedEpochManifest(ctx, SealedEpochManifestKey(l.prefix, existing.PrevSealed.Epoch), prevBytes); err != nil {
+				return fmt.Errorf("s3cas: heal sealed epoch %d manifest on reopen: %w", existing.PrevSealed.Epoch, err)
 			}
 		}
 		if existing.Sealed {
@@ -334,10 +354,7 @@ func (l *Loglet) claimOrLoadManifest(ctx context.Context) error {
 		// existing (e.g., epoch E-1 embedded inside epoch E) before overwriting
 		// epoch_manifest.json with l.epoch so no prior epoch archive is ever lost.
 		if existing.PrevSealed != nil && existing.PrevSealed.Sealed && existing.PrevSealed.Epoch > 0 {
-			prevBytes, merr := json.Marshal(existing.PrevSealed)
-			if merr != nil {
-				return merr
-			}
+			prevBytes := encodeManifestJSON(existing.PrevSealed)
 			if err := l.persistSealedEpochManifest(ctx, SealedEpochManifestKey(l.prefix, existing.PrevSealed.Epoch), prevBytes); err != nil {
 				return fmt.Errorf("s3cas: flush embedded sealed epoch %d manifest before advancing to epoch %d: %w", existing.PrevSealed.Epoch, l.epoch, err)
 			}
@@ -369,17 +386,10 @@ func (l *Loglet) claimOrLoadManifest(ctx context.Context) error {
 			archived.PrevSealed = nil
 			archived.Sealed = true
 			archived.SealedIndex = archived.LastIndex
-			var aerr error
-			archBytes, aerr = json.Marshal(archived)
-			if aerr != nil {
-				return aerr
-			}
+			archBytes = encodeManifestJSON(&archived)
 			next.PrevSealed = &archived
 		}
-		enc, merr := json.Marshal(next)
-		if merr != nil {
-			return merr
-		}
+		enc := encodeManifestJSON(&next)
 		newETag, perr := l.putIfMatchManifestWithRetry(ctx, enc, etag)
 		if perr != nil {
 			return perr
@@ -691,11 +701,20 @@ func (l *Loglet) commitBatch(ctx context.Context, batch []*pendingAppend) {
 		failAll(virtuallog.ErrClosed)
 		return
 	}
-	curManifest := cloneManifest(l.manifest)
+	manifestVersion := l.manifest.Version
+	curLastIdx := l.manifest.LastIndex
 	curETag := l.manifestETag
+	curSegCount := len(l.manifest.Segments)
+	curGen := l.manifestGen
+	if !l.cachedSegsValid || l.cachedSegsGen != curGen || l.cachedSegsCount != curSegCount {
+		l.cachedSegsJSON = encodeSegmentsListBodyJSON(l.manifest.Segments)
+		l.cachedSegsCount = curSegCount
+		l.cachedSegsGen = curGen
+		l.cachedSegsValid = true
+	}
 	l.stateMu.RUnlock()
 
-	firstIdx := curManifest.LastIndex + 1
+	firstIdx := curLastIdx + 1
 	lastIdx := firstIdx + uint64(len(batch)) - 1
 	envelopes := make([]replication.CommandEnvelope, len(batch))
 	for i, it := range batch {
@@ -738,15 +757,16 @@ func (l *Loglet) commitBatch(ctx context.Context, batch []*pendingAppend) {
 		SizeBytes:   int64(len(segBytes)),
 		RecordCount: len(envelopes),
 	}
-	nextManifest := curManifest
-	nextManifest.LastIndex = lastIdx
-	nextManifest.Segments = append(nextManifest.Segments, desc)
-
-	encManifest, err := json.Marshal(nextManifest)
-	if err != nil {
-		failAll(err)
-		return
-	}
+	descJSON := appendSegmentDescriptorJSON(make([]byte, 0, 224), desc)
+	encManifest := encodeIncrementalManifestJSON(
+		manifestVersion,
+		l.partitionID,
+		l.epoch,
+		l.ownerID,
+		lastIdx,
+		l.cachedSegsJSON,
+		descJSON,
+	)
 
 	newETag, err := l.putIfMatchManifestWithRetry(ctx, encManifest, curETag)
 	if err != nil {
@@ -800,10 +820,18 @@ func (l *Loglet) commitBatch(ctx context.Context, batch []*pendingAppend) {
 		}
 	}
 
+	if curSegCount > 0 {
+		l.cachedSegsJSON = append(l.cachedSegsJSON, ',')
+	}
+	l.cachedSegsJSON = append(l.cachedSegsJSON, descJSON...)
+	l.cachedSegsCount = curSegCount + 1
+
 	l.stateMu.Lock()
-	l.manifest = nextManifest
+	l.manifest.LastIndex = lastIdx
+	l.manifest.Segments = append(l.manifest.Segments, desc)
 	l.manifestETag = newETag
 	depth := l.walDepthLocked()
+	segCountAfter := len(l.manifest.Segments)
 	l.stateMu.Unlock()
 
 	if depth.NeedsSnapshotCut {
@@ -822,6 +850,179 @@ func (l *Loglet) commitBatch(ctx context.Context, batch []*pendingAppend) {
 	for i, it := range batch {
 		it.result <- appendOutcome{wm: envelopes[i].Watermark}
 	}
+
+	if l.autoCompactSegments >= 2 && segCountAfter >= l.autoCompactSegments {
+		compactCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		_, _ = l.compactSegmentsLocked(compactCtx)
+		cancel()
+	}
+}
+
+// CompactSegments coalesces all WAL segments currently listed for this epoch
+// in epoch_manifest.json into a single immutable CRC32C-verified WAL segment
+// via PutIfAbsent + CAS PutIfMatch. Existing segment objects are left intact
+// for in-flight readers and lagging followers until reclaimed by PruneWALBefore.
+func (l *Loglet) CompactSegments(ctx context.Context) (CompactStats, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return CompactStats{}, err
+	}
+	if l.readOnly {
+		return CompactStats{}, fmt.Errorf("%w: cannot compact read-only loglet", virtuallog.ErrFenced)
+	}
+
+	l.flushMu.Lock()
+	defer l.flushMu.Unlock()
+	return l.compactSegmentsLocked(ctx)
+}
+
+func (l *Loglet) compactSegmentsLocked(ctx context.Context) (CompactStats, error) {
+	l.stateMu.RLock()
+	if l.sealed {
+		l.stateMu.RUnlock()
+		return CompactStats{}, virtuallog.ErrEpochSealed
+	}
+	if l.fenced {
+		l.stateMu.RUnlock()
+		return CompactStats{}, fmt.Errorf("%w: %w", virtuallog.ErrFenced, objstore.ErrPreconditionFailed)
+	}
+	if l.closed {
+		l.stateMu.RUnlock()
+		return CompactStats{}, virtuallog.ErrClosed
+	}
+	curManifest := cloneManifest(l.manifest)
+	curETag := l.manifestETag
+	l.stateMu.RUnlock()
+
+	segs := make([]SegmentDescriptor, 0, len(curManifest.Segments))
+	otherSegs := make([]SegmentDescriptor, 0)
+	for _, s := range curManifest.Segments {
+		if s.Epoch == l.epoch {
+			segs = append(segs, s)
+		} else {
+			otherSegs = append(otherSegs, s)
+		}
+	}
+	if len(segs) <= 1 {
+		return CompactStats{}, nil
+	}
+	sort.Slice(segs, func(i, j int) bool {
+		return segs[i].FirstIndex < segs[j].FirstIndex
+	})
+
+	rawSegs := make([][]byte, len(segs))
+	var bytesBefore int64
+	for i, seg := range segs {
+		if err := ctx.Err(); err != nil {
+			return CompactStats{}, err
+		}
+		raw, err := l.getObjectWithRetry(ctx, seg.Key)
+		if err != nil {
+			if errors.Is(err, objstore.ErrNotFound) {
+				return CompactStats{}, fmt.Errorf("%w: s3cas segment %q: %w", virtuallog.ErrWALPruned, seg.Key, err)
+			}
+			return CompactStats{}, fmt.Errorf("s3cas: read segment %q for compaction: %w", seg.Key, err)
+		}
+		rawSegs[i] = raw
+		bytesBefore += int64(len(raw))
+	}
+
+	mergedBytes, totalRecords, err := mergeEncodedSegments(rawSegs)
+	if err != nil {
+		return CompactStats{}, fmt.Errorf("s3cas: merge %d segments: %w", len(segs), err)
+	}
+
+	firstIdx := segs[0].FirstIndex
+	lastIdx := segs[len(segs)-1].LastIndex
+	mergedKey := SegmentKey(l.prefix, l.epoch, firstIdx, lastIdx, l.nextNonce())
+	if _, err := l.putIfAbsentWithRetry(ctx, mergedKey, mergedBytes, "application/octet-stream"); err != nil {
+		if errors.Is(err, objstore.ErrPreconditionFailed) {
+			l.stateMu.Lock()
+			l.fenced = true
+			l.stateMu.Unlock()
+			return CompactStats{}, fmt.Errorf("%w: %w", virtuallog.ErrFenced, err)
+		}
+		return CompactStats{}, err
+	}
+
+	mergedDesc := SegmentDescriptor{
+		Epoch:       l.epoch,
+		FirstIndex:  firstIdx,
+		LastIndex:   lastIdx,
+		Key:         mergedKey,
+		SizeBytes:   int64(len(mergedBytes)),
+		RecordCount: totalRecords,
+	}
+
+	nextManifest := curManifest
+	nextManifest.Segments = make([]SegmentDescriptor, 0, len(otherSegs)+1)
+	nextManifest.Segments = append(nextManifest.Segments, otherSegs...)
+	nextManifest.Segments = append(nextManifest.Segments, mergedDesc)
+
+	encManifest := encodeManifestJSON(&nextManifest)
+	newETag, err := l.putIfMatchManifestWithRetry(ctx, encManifest, curETag)
+	if err != nil {
+		switch {
+		case errors.Is(err, virtuallog.ErrEpochSealed):
+			l.stateMu.Lock()
+			l.sealed = true
+			l.stateMu.Unlock()
+			return CompactStats{}, err
+		case errors.Is(err, virtuallog.ErrFenced) || errors.Is(err, objstore.ErrPreconditionFailed):
+			l.stateMu.Lock()
+			l.fenced = true
+			l.stateMu.Unlock()
+			return CompactStats{}, err
+		default:
+			if raw, curRemoteETag, gerr := l.gwe.GetWithETag(ctx, l.manifestKey); gerr == nil {
+				if bytes.Equal(raw, encManifest) {
+					newETag = curRemoteETag
+					err = nil
+					break
+				}
+				var remote EpochManifest
+				if json.Unmarshal(raw, &remote) == nil {
+					if remote.Epoch != l.epoch || remote.OwnerID != l.ownerID {
+						l.stateMu.Lock()
+						l.fenced = true
+						l.stateMu.Unlock()
+						return CompactStats{}, fmt.Errorf("%w: %w", virtuallog.ErrFenced, err)
+					}
+					if remote.Sealed {
+						l.stateMu.Lock()
+						l.sealed = true
+						l.stateMu.Unlock()
+						return CompactStats{}, fmt.Errorf("%w: %w", virtuallog.ErrEpochSealed, err)
+					}
+				}
+			}
+			if err != nil {
+				return CompactStats{}, err
+			}
+		}
+	}
+
+	l.stateMu.Lock()
+	l.manifest = nextManifest
+	l.manifestETag = newETag
+	l.manifestGen++
+	gen := l.manifestGen
+	l.stateMu.Unlock()
+
+	l.cachedSegsJSON = encodeSegmentsListBodyJSON(nextManifest.Segments)
+	l.cachedSegsCount = len(nextManifest.Segments)
+	l.cachedSegsGen = gen
+	l.cachedSegsValid = true
+
+	return CompactStats{
+		SegmentsMerged: len(segs),
+		RecordsMerged:  totalRecords,
+		BytesBefore:    bytesBefore,
+		BytesAfter:     int64(len(mergedBytes)),
+		CompactedKey:   mergedKey,
+	}, nil
 }
 
 // Seal marks epoch_manifest.json as sealed via CAS PutIfMatch, persists the
@@ -891,15 +1092,13 @@ func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
 		if !found || authManifest.Epoch != l.epoch || !authManifest.Sealed {
 			return 0, fmt.Errorf("%w: authoritative sealed manifest for epoch %d not found", virtuallog.ErrFenced, l.epoch)
 		}
-		enc, err := json.Marshal(authManifest)
-		if err != nil {
-			return 0, err
-		}
+		enc := encodeManifestJSON(&authManifest)
 		if err := l.persistSealedEpochManifest(ctx, SealedEpochManifestKey(l.prefix, l.epoch), enc); err != nil {
 			return 0, fmt.Errorf("s3cas: persist sealed epoch %d manifest: %w", l.epoch, err)
 		}
 		l.stateMu.Lock()
 		l.manifest = cloneManifest(authManifest)
+		l.manifestGen++
 		l.sealed = true
 		l.sealedPersisted = true
 		l.stateMu.Unlock()
@@ -918,10 +1117,7 @@ func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
 		nextManifest.SealedIndex = nextManifest.LastIndex
 
 		var err error
-		enc, err = json.Marshal(nextManifest)
-		if err != nil {
-			return 0, err
-		}
+		enc = encodeManifestJSON(&nextManifest)
 
 		newETag, err = l.putIfMatchManifestWithRetry(ctx, enc, curETag)
 		if err == nil {
@@ -932,13 +1128,13 @@ func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
 			l.sealed = true
 			l.stateMu.Unlock()
 			if authManifest, found, rerr := l.resolveEpochManifest(ctx); rerr == nil && found && authManifest.Epoch == l.epoch && authManifest.Sealed {
-				if authEnc, merr := json.Marshal(authManifest); merr == nil {
-					if perr := l.persistSealedEpochManifest(ctx, SealedEpochManifestKey(l.prefix, l.epoch), authEnc); perr == nil {
-						l.stateMu.Lock()
-						l.manifest = cloneManifest(authManifest)
-						l.sealedPersisted = true
-						l.stateMu.Unlock()
-					}
+				authEnc := encodeManifestJSON(&authManifest)
+				if perr := l.persistSealedEpochManifest(ctx, SealedEpochManifestKey(l.prefix, l.epoch), authEnc); perr == nil {
+					l.stateMu.Lock()
+					l.manifest = cloneManifest(authManifest)
+					l.manifestGen++
+					l.sealedPersisted = true
+					l.stateMu.Unlock()
 				}
 			}
 			return 0, err
@@ -955,14 +1151,14 @@ func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
 				if uerr := json.Unmarshal(raw, &remote); uerr == nil &&
 					remote.PartitionID == l.partitionID && remote.Epoch == l.epoch {
 					if remote.Sealed {
-						if authEnc, merr := json.Marshal(remote); merr == nil {
-							if perr := l.persistSealedEpochManifest(ctx, SealedEpochManifestKey(l.prefix, l.epoch), authEnc); perr != nil {
-								return 0, fmt.Errorf("s3cas: persist sealed epoch %d manifest: %w", l.epoch, perr)
-							}
+						authEnc := encodeManifestJSON(&remote)
+						if perr := l.persistSealedEpochManifest(ctx, SealedEpochManifestKey(l.prefix, l.epoch), authEnc); perr != nil {
+							return 0, fmt.Errorf("s3cas: persist sealed epoch %d manifest: %w", l.epoch, perr)
 						}
 						l.stateMu.Lock()
 						l.manifest = cloneManifest(remote)
 						l.manifestETag = remoteETag
+						l.manifestGen++
 						l.sealed = true
 						l.sealedPersisted = true
 						l.stateMu.Unlock()
@@ -974,6 +1170,7 @@ func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
 						l.stateMu.Lock()
 						l.manifest = cloneManifest(remote)
 						l.manifestETag = remoteETag
+						l.manifestGen++
 						l.stateMu.Unlock()
 						if attempt+1 < maxSealCASRetries {
 							continue
@@ -991,6 +1188,7 @@ func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
 	l.stateMu.Lock()
 	l.manifest = nextManifest
 	l.manifestETag = newETag
+	l.manifestGen++
 	l.sealed = true
 	l.stateMu.Unlock()
 
@@ -1046,6 +1244,7 @@ func (l *Loglet) resolveEpochManifest(ctx context.Context) (EpochManifest, bool,
 		if cur.Sealed {
 			l.stateMu.Lock()
 			l.manifest = cloneManifest(cur)
+			l.manifestGen++
 			l.sealed = true
 			l.stateMu.Unlock()
 		}
@@ -1075,6 +1274,7 @@ func (l *Loglet) resolveEpochManifest(ctx context.Context) (EpochManifest, bool,
 			recovered := cloneManifest(*cur.PrevSealed)
 			l.stateMu.Lock()
 			l.manifest = cloneManifest(recovered)
+			l.manifestGen++
 			l.sealed = true
 			l.stateMu.Unlock()
 			return recovered, true, nil
@@ -1101,6 +1301,7 @@ func (l *Loglet) resolveEpochManifest(ctx context.Context) (EpochManifest, bool,
 
 	l.stateMu.Lock()
 	l.manifest = cloneManifest(sealed)
+	l.manifestGen++
 	l.sealed = true
 	l.stateMu.Unlock()
 	return sealed, true, nil
@@ -1261,6 +1462,7 @@ func (l *Loglet) LinearizableWatermark(ctx context.Context) (replication.Waterma
 	if cur.Sealed {
 		l.stateMu.Lock()
 		l.manifest = cloneManifest(cur)
+		l.manifestGen++
 		l.sealed = true
 		l.stateMu.Unlock()
 		return replication.Watermark{}, fmt.Errorf("%w: epoch %d is sealed at index %d", virtuallog.ErrEpochSealed, cur.Epoch, cur.SealedIndex)

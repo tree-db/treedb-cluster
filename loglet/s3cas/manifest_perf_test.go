@@ -1,0 +1,392 @@
+package s3cas
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"testing"
+
+	"treedb.dev/objstore"
+	"treedb.dev/replication"
+)
+
+func TestEncodeManifestJSON_MatchesStdlibMarshal(t *testing.T) {
+	prev := &EpochManifest{
+		Version:     1,
+		PartitionID: "p/special\"<>&\n\t",
+		Epoch:       1,
+		OwnerID:     "owner\\1-\u2028-ok",
+		Sealed:      true,
+		SealedIndex: 42,
+		LastIndex:   42,
+		Segments: []SegmentDescriptor{
+			{
+				Epoch:       1,
+				FirstIndex:  1,
+				LastIndex:   42,
+				Key:         SegmentKey("tenant/p1", 1, 1, 42, 0xdeadbeef),
+				SizeBytes:   12345,
+				RecordCount: 42,
+			},
+		},
+	}
+
+	cases := []struct {
+		name string
+		m    EpochManifest
+	}{
+		{
+			name: "empty-nil-segments",
+			m: EpochManifest{
+				Version:     1,
+				PartitionID: "p1",
+				Epoch:       1,
+				OwnerID:     "owner-a",
+				LastIndex:   0,
+			},
+		},
+		{
+			name: "empty-non-nil-segments",
+			m: EpochManifest{
+				Version:     1,
+				PartitionID: "p1",
+				Epoch:       1,
+				OwnerID:     "owner-a",
+				Segments:    []SegmentDescriptor{},
+			},
+		},
+		{
+			name: "sealed-with-prev-sealed-and-special-chars",
+			m: EpochManifest{
+				Version:     1,
+				PartitionID: "p/special\"<>&\n\t",
+				Epoch:       2,
+				OwnerID:     "owner-b-\u00e9",
+				Sealed:      true,
+				SealedIndex: 100,
+				LastIndex:   100,
+				Segments: []SegmentDescriptor{
+					{
+						Epoch:       2,
+						FirstIndex:  1,
+						LastIndex:   50,
+						Key:         "a/b/\"quoted\"&<>.wal",
+						SizeBytes:   4096,
+						RecordCount: 50,
+					},
+					{
+						Epoch:       2,
+						FirstIndex:  51,
+						LastIndex:   100,
+						Key:         SegmentKey("tenant/p2", 2, 51, 100, 0x1234),
+						SizeBytes:   8192,
+						RecordCount: 50,
+					},
+				},
+				PrevSealed: prev,
+			},
+		},
+	}
+
+	// Add a 500-segment manifest.
+	largeSegs := make([]SegmentDescriptor, 500)
+	for i := range largeSegs {
+		idx := uint64(i + 1)
+		largeSegs[i] = SegmentDescriptor{
+			Epoch:       3,
+			FirstIndex:  idx,
+			LastIndex:   idx,
+			Key:         SegmentKey("bench/p00", 3, idx, idx, idx*0x9e3779b97f4a7c15),
+			SizeBytes:   4160,
+			RecordCount: 1,
+		}
+	}
+	cases = append(cases, struct {
+		name string
+		m    EpochManifest
+	}{
+		name: "500-segments",
+		m: EpochManifest{
+			Version:     1,
+			PartitionID: "p00",
+			Epoch:       3,
+			OwnerID:     "node-0",
+			LastIndex:   500,
+			Segments:    largeSegs,
+		},
+	})
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := json.Marshal(tc.m)
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			got := encodeManifestJSON(&tc.m)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("encodeManifestJSON mismatch:\ngot:  %s\nwant: %s", string(got), string(want))
+			}
+		})
+	}
+
+	// Verify incremental manifest encoding matches json.Marshal byte-for-byte on every step.
+	var cached []byte
+	full := EpochManifest{
+		Version:     1,
+		PartitionID: "p-inc",
+		Epoch:       1,
+		OwnerID:     "owner-inc",
+	}
+	for i := uint64(1); i <= 100; i++ {
+		desc := SegmentDescriptor{
+			Epoch:       1,
+			FirstIndex:  i,
+			LastIndex:   i,
+			Key:         SegmentKey("bench/p-inc", 1, i, i, i),
+			SizeBytes:   4128,
+			RecordCount: 1,
+		}
+		descJSON := appendSegmentDescriptorJSON(nil, desc)
+		got := encodeIncrementalManifestJSON(1, full.PartitionID, full.Epoch, full.OwnerID, i, cached, descJSON)
+		if len(cached) > 0 {
+			cached = append(cached, ',')
+		}
+		cached = append(cached, descJSON...)
+
+		full.LastIndex = i
+		full.Segments = append(full.Segments, desc)
+		want, err := json.Marshal(full)
+		if err != nil {
+			t.Fatalf("json.Marshal step %d: %v", i, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("step %d incremental mismatch:\ngot:  %s\nwant: %s", i, string(got), string(want))
+		}
+	}
+}
+
+func TestS3CAS_CompactSegmentsAutoCompactAndCrashRecovery(t *testing.T) {
+	ctx := context.Background()
+	backend := objstore.NewMemoryBackend()
+	const prefix = "tenant/p-compact"
+
+	l, err := Open(ctx, Config{
+		PartitionID: "p-compact",
+		Epoch:       1,
+		OwnerID:     "owner-1",
+		Prefix:      prefix,
+		Backend:     backend,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Commit 50 single-record segments.
+	const initialN = 50
+	for i := 1; i <= initialN; i++ {
+		wm, aerr := l.Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: "p-compact", Epoch: 1},
+			IdempotencyKey: fmt.Sprintf("k-%03d", i),
+			Payload:        []byte(fmt.Sprintf("payload-%03d", i)),
+		})
+		if aerr != nil {
+			t.Fatalf("Append(%d): %v", i, aerr)
+		}
+		if wm.Index != uint64(i) {
+			t.Fatalf("Append(%d) idx=%d", i, wm.Index)
+		}
+	}
+	if d := l.WALDepth(); d.Segments != initialN || d.Records != initialN {
+		t.Fatalf("WALDepth before compact = %+v, want %d segs / %d recs", d, initialN, initialN)
+	}
+
+	rawBefore, err := backend.Get(ctx, EpochManifestKey(prefix))
+	if err != nil {
+		t.Fatalf("Get manifest before compact: %v", err)
+	}
+
+	// Compact all 50 segments into 1 immutable segment.
+	stats, err := l.CompactSegments(ctx)
+	if err != nil {
+		t.Fatalf("CompactSegments: %v", err)
+	}
+	if stats.SegmentsMerged != initialN || stats.RecordsMerged != initialN || stats.CompactedKey == "" {
+		t.Fatalf("unexpected CompactStats: %+v", stats)
+	}
+	if d := l.WALDepth(); d.Segments != 1 || d.Records != initialN || d.LastIndex != initialN {
+		t.Fatalf("WALDepth after compact = %+v", d)
+	}
+
+	rawAfter, err := backend.Get(ctx, EpochManifestKey(prefix))
+	if err != nil {
+		t.Fatalf("Get manifest after compact: %v", err)
+	}
+	if len(rawAfter) >= len(rawBefore)/5 {
+		t.Fatalf("expected compacted manifest (%d bytes) to be < 20%% of uncompacted (%d bytes)", len(rawAfter), len(rawBefore))
+	}
+	var decoded EpochManifest
+	if err := json.Unmarshal(rawAfter, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal compacted manifest: %v", err)
+	}
+	if len(decoded.Segments) != 1 || decoded.Segments[0].FirstIndex != 1 || decoded.Segments[0].LastIndex != initialN {
+		t.Fatalf("unexpected compacted manifest segments: %+v", decoded.Segments)
+	}
+
+	// Append 10 more records after compaction to verify incremental cache rebuild.
+	const extraN = 10
+	for i := initialN + 1; i <= initialN+extraN; i++ {
+		wm, aerr := l.Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: "p-compact", Epoch: 1},
+			IdempotencyKey: fmt.Sprintf("k-%03d", i),
+			Payload:        []byte(fmt.Sprintf("payload-%03d", i)),
+		})
+		if aerr != nil {
+			t.Fatalf("Append post-compact(%d): %v", i, aerr)
+		}
+		if wm.Index != uint64(i) {
+			t.Fatalf("post-compact idx=%d want %d", wm.Index, i)
+		}
+	}
+	if err := l.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Crash-recovery reopen: verify ReadOnly cold reader sees all 60 records cleanly.
+	ro, err := Open(ctx, Config{
+		PartitionID: "p-compact",
+		Epoch:       1,
+		Prefix:      prefix,
+		Backend:     backend,
+		ReadOnly:    true,
+	})
+	if err != nil {
+		t.Fatalf("Open ReadOnly: %v", err)
+	}
+	defer func() { _ = ro.Close() }()
+
+	recs, err := ro.ReadRange(ctx, 1, 0)
+	if err != nil {
+		t.Fatalf("ReadRange(1, 0): %v", err)
+	}
+	if len(recs) != initialN+extraN {
+		t.Fatalf("got %d records, want %d", len(recs), initialN+extraN)
+	}
+	for i, rec := range recs {
+		wantIdx := uint64(i + 1)
+		wantPayload := fmt.Sprintf("payload-%03d", wantIdx)
+		if rec.Watermark.Index != wantIdx || string(rec.Payload) != wantPayload {
+			t.Fatalf("rec[%d] = (idx=%d payload=%q), want (idx=%d payload=%q)", i, rec.Watermark.Index, string(rec.Payload), wantIdx, wantPayload)
+		}
+	}
+
+	// Verify PruneWALBefore cleans up BOTH old small segments AND compacted i1-50 while keeping i51..60.
+	gcStats, err := PruneWALBefore(ctx, backend, prefix, replication.Watermark{
+		PartitionID: "p-compact",
+		Epoch:       1,
+		Index:       initialN,
+	})
+	if err != nil {
+		t.Fatalf("PruneWALBefore: %v", err)
+	}
+	if gcStats.Deleted != initialN+1 {
+		t.Fatalf("expected %d deleted segments (50 old + 1 compacted), got %+v", initialN+1, gcStats)
+	}
+	tailRecs, err := ro.ReadRange(ctx, initialN+1, 0)
+	if err != nil || len(tailRecs) != extraN {
+		t.Fatalf("ReadRange after prune = %d recs (err=%v), want %d", len(tailRecs), err, extraN)
+	}
+
+	// Verify AutoCompactSegments bounds manifest segment count automatically.
+	const autoPrefix = "tenant/p-autocompact"
+	autoL, err := Open(ctx, Config{
+		PartitionID:         "p-autocompact",
+		Epoch:               1,
+		OwnerID:             "owner-auto",
+		Prefix:              autoPrefix,
+		Backend:             backend,
+		AutoCompactSegments: 8,
+	})
+	if err != nil {
+		t.Fatalf("Open autoCompact: %v", err)
+	}
+	defer func() { _ = autoL.Close() }()
+
+	for i := 1; i <= 12; i++ {
+		if _, err := autoL.Append(ctx, replication.CommandEnvelope{
+			Watermark: replication.Watermark{PartitionID: "p-autocompact", Epoch: 1},
+			Payload:   []byte(fmt.Sprintf("auto-%02d", i)),
+		}); err != nil {
+			t.Fatalf("auto Append(%d): %v", i, err)
+		}
+	}
+	if d := autoL.WALDepth(); d.Segments >= 8 || d.Records != 12 {
+		t.Fatalf("expected AutoCompactSegments to keep segments < 8 with 12 records, got %+v", d)
+	}
+	autoRecs, err := autoL.ReadRange(ctx, 1, 0)
+	if err != nil || len(autoRecs) != 12 {
+		t.Fatalf("auto ReadRange = %d (err=%v), want 12", len(autoRecs), err)
+	}
+}
+
+func makeBenchManifest(n int) EpochManifest {
+	segs := make([]SegmentDescriptor, n)
+	for i := range segs {
+		idx := uint64(i + 1)
+		segs[i] = SegmentDescriptor{
+			Epoch:       1,
+			FirstIndex:  idx,
+			LastIndex:   idx,
+			Key:         SegmentKey("bench/p00", 1, idx, idx, idx),
+			SizeBytes:   4160,
+			RecordCount: 1,
+		}
+	}
+	return EpochManifest{
+		Version:     1,
+		PartitionID: "p00",
+		Epoch:       1,
+		OwnerID:     "node-0",
+		LastIndex:   uint64(n),
+		Segments:    segs,
+	}
+}
+
+func BenchmarkEpochManifest_StdlibJSONMarshal_500Segments(b *testing.B) {
+	m := makeBenchManifest(500)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, err := json.Marshal(m)
+		if err != nil || len(out) == 0 {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkEpochManifest_FastEncodeJSON_500Segments(b *testing.B) {
+	m := makeBenchManifest(500)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out := encodeManifestJSON(&m)
+		if len(out) == 0 {
+			b.Fatal("empty")
+		}
+	}
+}
+
+func BenchmarkEpochManifest_IncrementalEncodeJSON_500Segments(b *testing.B) {
+	m := makeBenchManifest(500)
+	cached := encodeSegmentsListBodyJSON(m.Segments[:499])
+	desc := m.Segments[499]
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		descJSON := appendSegmentDescriptorJSON(make([]byte, 0, 224), desc)
+		out := encodeIncrementalManifestJSON(1, m.PartitionID, m.Epoch, m.OwnerID, m.LastIndex, cached, descJSON)
+		if len(out) == 0 {
+			b.Fatal("empty")
+		}
+	}
+}

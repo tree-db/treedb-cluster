@@ -646,22 +646,27 @@ func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet)
 		return fmt.Errorf("virtuallog: catch up epoch %d: %w", nextEpochLoglet.Epoch(), err)
 	}
 
+	h.appendMu.Lock()
 	h.opMu.Lock()
-	if h.closed {
+	unlockPhase3 := func() {
 		h.opMu.Unlock()
+		h.appendMu.Unlock()
+	}
+	if h.closed {
+		unlockPhase3()
 		return ErrClosed
 	}
 	if h.role != RoleFollower {
-		h.opMu.Unlock()
+		unlockPhase3()
 		return fmt.Errorf("%w: FollowEpoch requires RoleFollower", ErrInvalidConfig)
 	}
 	if h.vlog == nil {
-		h.opMu.Unlock()
+		unlockPhase3()
 		return ErrNoActiveLoglet
 	}
 	if h.vlog.ActiveLoglet() != oldLoglet {
 		curEpoch := h.vlog.Epoch()
-		h.opMu.Unlock()
+		unlockPhase3()
 		return fmt.Errorf("%w: active loglet changed during FollowEpoch from epoch %d to %d", ErrFenced, oldEpoch, curEpoch)
 	}
 	var nextVlog *VirtualLog
@@ -670,16 +675,16 @@ func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet)
 	} else {
 		curEpoch := h.vlog.Epoch()
 		if nextEpochLoglet.Epoch() <= curEpoch {
-			h.opMu.Unlock()
+			unlockPhase3()
 			return fmt.Errorf("%w: next epoch %d <= current epoch %d", ErrStaleEpoch, nextEpochLoglet.Epoch(), curEpoch)
 		}
 		if nextEpochLoglet.Epoch() != curEpoch+1 {
-			h.opMu.Unlock()
+			unlockPhase3()
 			return fmt.Errorf("%w: next epoch %d != expected consecutive epoch %d", ErrInvalidConfig, nextEpochLoglet.Epoch(), curEpoch+1)
 		}
 		nextVlog, err = NewVirtualLog(h.partitionID, h.ownerID, nextEpochLoglet, h.expectedETag)
 		if err != nil {
-			h.opMu.Unlock()
+			unlockPhase3()
 			return err
 		}
 	}
@@ -695,13 +700,13 @@ func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet)
 			h.vlogPtr.Store(nextVlog)
 			h.partialTransition = partialTransitionFollow
 		}
-		h.opMu.Unlock()
+		unlockPhase3()
 		return fmt.Errorf("virtuallog: apply epoch %d catch-up records: %w", nextEpochLoglet.Epoch(), applyErr)
 	}
 	h.vlog = nextVlog
 	h.vlogPtr.Store(nextVlog)
 	h.partialTransition = partialTransitionNone
-	h.opMu.Unlock()
+	unlockPhase3()
 
 	return nil
 }
@@ -867,44 +872,49 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 		return fmt.Errorf("virtuallog: catch up epoch %d before promotion: %w", nextEpochLoglet.Epoch(), err)
 	}
 
+	h.appendMu.Lock()
 	h.opMu.Lock()
-	if h.closed {
+	unlockPhase3 := func() {
 		h.opMu.Unlock()
+		h.appendMu.Unlock()
+	}
+	if h.closed {
+		unlockPhase3()
 		return ErrClosed
 	}
 	if h.role != RoleFollower {
-		h.opMu.Unlock()
+		unlockPhase3()
 		return fmt.Errorf("%w: PromoteToPrimary requires RoleFollower", ErrInvalidConfig)
 	}
 	if h.vlog == nil {
-		h.opMu.Unlock()
+		unlockPhase3()
 		return ErrNoActiveLoglet
 	}
 	if h.vlog.ActiveLoglet() != oldLoglet {
 		curEpoch := h.vlog.Epoch()
-		h.opMu.Unlock()
+		unlockPhase3()
 		return fmt.Errorf("%w: active loglet changed during promotion from epoch %d to %d", ErrFenced, oldEpoch, curEpoch)
 	}
 	var nextVlog *VirtualLog
 	if resumingSameSuccessor {
 		nextVlog = h.vlog
 		if nextVlog.Descriptor().Sealed {
-			h.opMu.Unlock()
+			unlockPhase3()
 			return fmt.Errorf("%w: successor epoch %d descriptor is sealed", ErrEpochSealed, nextEpochLoglet.Epoch())
 		}
 	} else {
 		curEpoch := h.vlog.Epoch()
 		if nextEpochLoglet.Epoch() <= curEpoch {
-			h.opMu.Unlock()
+			unlockPhase3()
 			return fmt.Errorf("%w: next epoch %d <= current epoch %d", ErrStaleEpoch, nextEpochLoglet.Epoch(), curEpoch)
 		}
 		if nextEpochLoglet.Epoch() != curEpoch+1 {
-			h.opMu.Unlock()
+			unlockPhase3()
 			return fmt.Errorf("%w: next epoch %d != expected consecutive epoch %d", ErrInvalidConfig, nextEpochLoglet.Epoch(), curEpoch+1)
 		}
 		nextVlog, err = NewVirtualLog(h.partitionID, h.ownerID, nextEpochLoglet, refreshedETag)
 		if err != nil {
-			h.opMu.Unlock()
+			unlockPhase3()
 			return err
 		}
 	}
@@ -923,7 +933,7 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 			h.vlogPtr.Store(nextVlog)
 			h.partialTransition = partialTransitionPromote
 		}
-		h.opMu.Unlock()
+		unlockPhase3()
 		return fmt.Errorf("virtuallog: apply epoch %d catch-up records: %w", nextEpochLoglet.Epoch(), applyErr)
 	}
 	if !resumingSameSuccessor {
@@ -936,7 +946,7 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 	h.partialTransition = partialTransitionNone
 	h.role = RolePrimary
 	h.roleCode.Store(roleToCode(RolePrimary))
-	h.opMu.Unlock()
+	unlockPhase3()
 
 	promoted = true
 	return nil
@@ -1092,44 +1102,49 @@ func (h *PartitionHost) PromoteToPrimaryWithFactory(ctx context.Context, openNex
 	}
 
 	// Phase 3: Atomically apply initial successor catch-up and publish RolePrimary.
+	h.appendMu.Lock()
 	h.opMu.Lock()
-	if h.closed {
+	unlockPhase3 := func() {
 		h.opMu.Unlock()
+		h.appendMu.Unlock()
+	}
+	if h.closed {
+		unlockPhase3()
 		return ErrClosed
 	}
 	if h.role != RoleFollower {
-		h.opMu.Unlock()
+		unlockPhase3()
 		return fmt.Errorf("%w: PromoteToPrimaryWithFactory requires RoleFollower", ErrInvalidConfig)
 	}
 	if h.vlog == nil {
-		h.opMu.Unlock()
+		unlockPhase3()
 		return ErrNoActiveLoglet
 	}
 	if h.vlog.ActiveLoglet() != oldLoglet {
 		curEpoch := h.vlog.Epoch()
-		h.opMu.Unlock()
+		unlockPhase3()
 		return fmt.Errorf("%w: active loglet changed during promotion from epoch %d to %d", ErrFenced, oldEpoch, curEpoch)
 	}
 	var nextVlog *VirtualLog
 	if resumingSameSuccessor {
 		nextVlog = h.vlog
 		if nextVlog.Descriptor().Sealed {
-			h.opMu.Unlock()
+			unlockPhase3()
 			return fmt.Errorf("%w: successor epoch %d descriptor is sealed", ErrEpochSealed, nextEpochLoglet.Epoch())
 		}
 	} else {
 		curEpoch := h.vlog.Epoch()
 		if nextEpochLoglet.Epoch() <= curEpoch {
-			h.opMu.Unlock()
+			unlockPhase3()
 			return fmt.Errorf("%w: next epoch %d <= current epoch %d", ErrStaleEpoch, nextEpochLoglet.Epoch(), curEpoch)
 		}
 		if nextEpochLoglet.Epoch() != curEpoch+1 {
-			h.opMu.Unlock()
+			unlockPhase3()
 			return fmt.Errorf("%w: next epoch %d != expected consecutive epoch %d", ErrInvalidConfig, nextEpochLoglet.Epoch(), curEpoch+1)
 		}
 		nextVlog, err = NewVirtualLog(h.partitionID, h.ownerID, nextEpochLoglet, refreshedETag)
 		if err != nil {
-			h.opMu.Unlock()
+			unlockPhase3()
 			return err
 		}
 	}
@@ -1145,7 +1160,7 @@ func (h *PartitionHost) PromoteToPrimaryWithFactory(ctx context.Context, openNex
 			h.partialTransition = partialTransitionPromote
 			bound = true
 		}
-		h.opMu.Unlock()
+		unlockPhase3()
 		return fmt.Errorf("virtuallog: apply epoch %d catch-up records: %w", nextEpochLoglet.Epoch(), applyErr)
 	}
 	if !resumingSameSuccessor {
@@ -1159,7 +1174,7 @@ func (h *PartitionHost) PromoteToPrimaryWithFactory(ctx context.Context, openNex
 	bound = true
 	h.role = RolePrimary
 	h.roleCode.Store(roleToCode(RolePrimary))
-	h.opMu.Unlock()
+	unlockPhase3()
 
 	promoted = true
 	return nil
@@ -1514,14 +1529,23 @@ func (h *PartitionHost) drainLogletUnlocked(
 				h.opMu.Unlock()
 				return curWM, valErr
 			}
-			if _, applyErr := h.applyEnvelopeLocked(ctx, env, h.applyFn); applyErr != nil {
+			res, applyErr := h.applyEnvelopeLocked(ctx, env, h.applyFn)
+			if applyErr != nil {
 				h.opMu.Unlock()
 				return curWM, fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, applyErr)
 			}
+			h.recordRecentResultLocked(env.Watermark.Epoch, env.Watermark.Index, AppendResult{
+				Watermark: res.Watermark,
+				Response:  res.Response,
+				Duplicate: res.Duplicate,
+			})
 			fromIndex = rec.Watermark.Index + 1
 			progressed = true
 		}
 
+		if progressed {
+			h.pokeLowestReadyApplyLocked()
+		}
 		appliedWM, err = h.applier.AppliedWatermark(h.partitionID)
 		h.opMu.Unlock()
 		if err != nil {
