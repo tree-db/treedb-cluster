@@ -115,6 +115,7 @@ type epochTransitionRequest struct {
 // ModeCloudHot (disaggregated Safekeeper pool + S3), and ModeCloudCold (S3 CAS).
 type Node struct {
 	cfg           NodeConfig
+	dbDir         string
 	bootNonce     string
 	reqSeq        atomic.Uint64
 	raftTransport *tcp.TCPTransport
@@ -130,6 +131,7 @@ type Node struct {
 
 	adminMu        sync.Mutex
 	closed         bool
+	localSnapETag  string
 	retiredLoglets []virtuallog.Loglet
 
 	closeOnce sync.Once
@@ -186,6 +188,7 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	}()
 
 	dbDir := filepath.Join(normCfg.DataDir, "db")
+	n.dbDir = dbDir
 
 	switch normCfg.Mode {
 	case ModeSelfHosted:
@@ -246,15 +249,27 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		return nil, fmt.Errorf("node: open initial epoch %d loglet: %w", normCfg.Epoch, err)
 	}
 
+	// In ModeSelfHosted, PartitionHost opens the local dbDir directly
+	// (AllowNoSnapshotBackend: true) so restarts with existing local state and
+	// P2P-bootstrapped directories work seamlessly without InstallSnapshotCut
+	// rejecting a non-empty dbDir; Checkpoint exports directly to n.objBackend
+	// served by the local P2PSnapshotServer.
+	hostBackend := n.objBackend
+	allowNoSnap := n.objBackend == nil
+	if normCfg.Mode == ModeSelfHosted {
+		hostBackend = nil
+		allowNoSnap = true
+	}
+
 	hostCfg := virtuallog.PartitionHostConfig{
 		PartitionID:            normCfg.PartitionID,
 		OwnerID:                normCfg.OwnerID,
 		DBDir:                  dbDir,
-		Backend:                n.objBackend,
+		Backend:                hostBackend,
 		Prefix:                 normCfg.S3.Prefix,
 		Loglet:                 initialLoglet,
 		ApplyFunc:              kvApplyFunc,
-		AllowNoSnapshotBackend: n.objBackend == nil,
+		AllowNoSnapshotBackend: allowNoSnap,
 	}
 
 	var host *virtuallog.PartitionHost
@@ -871,18 +886,85 @@ func (n *Node) handleAdminFollowEpoch(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, status)
 }
 
+// Checkpoint exports a consensus-watermarked snapshot cut. In ModeSelfHosted
+// this publishes directly to the local FSBackend served by P2PSnapshotServer;
+// in ModeCloudHot and ModeCloudCold this delegates to PartitionHost.CheckpointCut.
+func (n *Node) Checkpoint(ctx context.Context) (*objstore.SnapshotManifest, string, replication.Watermark, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", replication.Watermark{}, err
+	}
+
+	if n.cfg.Mode != ModeSelfHosted {
+		manifest, etag, err := n.host.CheckpointCut(ctx)
+		if err != nil {
+			return nil, "", replication.Watermark{}, err
+		}
+		wm, err := n.host.Watermark()
+		if err != nil {
+			return nil, "", replication.Watermark{}, err
+		}
+		return manifest, etag, wm, nil
+	}
+
+	n.adminMu.Lock()
+	defer n.adminMu.Unlock()
+	if n.closed {
+		return nil, "", replication.Watermark{}, virtuallog.ErrClosed
+	}
+	if n.host.Role() != virtuallog.RolePrimary {
+		return nil, "", replication.Watermark{}, virtuallog.ErrReadOnlyReplica
+	}
+	if n.objBackend == nil {
+		return nil, "", replication.Watermark{}, fmt.Errorf("%w: local p2p snapshot server is disabled", virtuallog.ErrInvalidConfig)
+	}
+
+	wm, err := n.host.Watermark()
+	if err != nil {
+		return nil, "", replication.Watermark{}, err
+	}
+	if wm.Index == 0 {
+		return nil, "", replication.Watermark{}, fmt.Errorf("%w: cannot checkpoint empty partition with index 0", replication.ErrInvalidWatermark)
+	}
+
+	expectedETag := n.localSnapETag
+	if expectedETag == "" {
+		manifestKey := path.Join(n.cfg.S3.Prefix, objstore.DefaultManifestFileName)
+		if meta, statErr := n.objBackend.Stat(ctx, manifestKey); statErr == nil {
+			expectedETag = strings.TrimSpace(meta.ETag)
+		} else if !errors.Is(statErr, objstore.ErrNotFound) {
+			return nil, "", replication.Watermark{}, fmt.Errorf("node: stat local snapshot manifest %q: %w", manifestKey, statErr)
+		}
+	}
+
+	manifest, newETag, err := replication.ExportSnapshotCut(
+		ctx,
+		n.host.DB(),
+		n.dbDir,
+		n.objBackend,
+		n.cfg.S3.Prefix,
+		wm,
+		replication.SnapshotCutOptions{
+			ExpectedETag: expectedETag,
+			Applier:      n.host.Applier(),
+		},
+	)
+	if err != nil {
+		return nil, "", replication.Watermark{}, err
+	}
+	n.localSnapETag = newETag
+	return manifest, newETag, wm, nil
+}
+
 func (n *Node) handleAdminCheckpoint(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
 		return
 	}
-	manifest, etag, err := n.host.CheckpointCut(r.Context())
-	if err != nil {
-		writeMappedError(w, err)
-		return
-	}
-	wm, err := n.host.Watermark()
+	manifest, etag, wm, err := n.Checkpoint(r.Context())
 	if err != nil {
 		writeMappedError(w, err)
 		return
