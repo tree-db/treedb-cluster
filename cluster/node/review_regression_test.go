@@ -3122,3 +3122,118 @@ func TestSafekeeper_AdminBearerToken_EnforcesAuth(t *testing.T) {
 		t.Fatalf("members with valid token: status=%d, want 200", st)
 	}
 }
+
+// Regression test for Round-8 Codex P2 (PRRT_kwDOWU5c2M7FAlla):
+// RemoteClusterExecutor must send Authorization: Bearer <SafekeeperAdminToken>
+// on Safekeeper admin HTTP calls (/v1/safekeeper/open-group, /add-voter,
+// /remove-node, /members), fail with 401 when mismatched, and avoid leaking
+// the Safekeeper token to compute-node /v1/admin/* endpoints.
+func TestRemoteClusterExecutor_SafekeeperAdminToken_AuthenticatesSafekeeperAdminEndpoints(t *testing.T) {
+	ctx := context.Background()
+	const secret = "cp-safekeeper-admin-secret"
+
+	// Real token-protected SafekeeperServer.
+	skSrv, err := NewSafekeeperServer(SafekeeperServerConfig{
+		NodeID:           1,
+		HTTPAddr:         "127.0.0.1:0",
+		RaftAddr:         "127.0.0.1:0",
+		DataDir:          filepath.Join(t.TempDir(), "sk-exec-auth"),
+		AdminBearerToken: secret,
+		DisableWALSync:   true,
+	})
+	if err != nil {
+		t.Fatalf("NewSafekeeperServer: %v", err)
+	}
+	defer func() { _ = skSrv.Close(context.Background()) }()
+
+	// Mock compute node verifying the Safekeeper token is NOT leaked to /v1/admin/*.
+	var (
+		mu              sync.Mutex
+		computeGotAuth  string
+		computeGotMount bool
+	)
+	computeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/admin/mount" {
+			mu.Lock()
+			computeGotAuth = r.Header.Get("Authorization")
+			computeGotMount = true
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, AdminPartitionStatus{PartitionID: "p-sk-tok", Epoch: 1})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer computeSrv.Close()
+
+	store := controlplane.NewMemoryStore()
+	st := controlplane.NewClusterState()
+	st.Nodes["sk-1"] = &controlplane.NodeInfo{
+		NodeID:         "sk-1",
+		AZ:             "az-1",
+		Addr:           skSrv.HTTPURL(),
+		SafekeeperAddr: skSrv.RaftAddr(),
+		Role:           controlplane.NodeRoleSafekeeper,
+		Health:         controlplane.NodeHealthy,
+	}
+	st.Nodes["n-1"] = &controlplane.NodeInfo{
+		NodeID: "n-1",
+		AZ:     "az-1",
+		Addr:   computeSrv.URL,
+		Role:   controlplane.NodeRoleCompute,
+		Health: controlplane.NodeHealthy,
+	}
+	if _, err := store.CompareAndSwap(ctx, "", st); err != nil {
+		t.Fatalf("seed store: %v", err)
+	}
+
+	part := &controlplane.PartitionDescriptor{
+		PartitionID:       "p-sk-tok",
+		Tier:              controlplane.TierHot,
+		Epoch:             1,
+		PrimaryNodeID:     "n-1",
+		SafekeeperNodeIDs: []string{"sk-1"},
+	}
+
+	// Mismatched token must fail with 401 Unauthorized.
+	badExec, err := NewRemoteClusterExecutor(RemoteClusterExecutorConfig{
+		Store:                store,
+		SafekeeperAdminToken: "wrong-secret",
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteClusterExecutor bad: %v", err)
+	}
+	err = badExec.MountPartition(ctx, part)
+	var httpErr *remoteHTTPError
+	if err == nil || !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected HTTP 401 with wrong SafekeeperAdminToken, got: %v", err)
+	}
+
+	// Valid token must open the group on Safekeeper, mount compute without leaking
+	// Authorization header, and authenticate GET /v1/safekeeper/members.
+	goodExec, err := NewRemoteClusterExecutor(RemoteClusterExecutorConfig{
+		Store:                store,
+		SafekeeperAdminToken: secret,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteClusterExecutor good: %v", err)
+	}
+	if err := goodExec.MountPartition(ctx, part); err != nil {
+		t.Fatalf("MountPartition with valid SafekeeperAdminToken failed: %v", err)
+	}
+	var membersResp SafekeeperMembersResponse
+	if _, err := goodExec.getJSON(ctx, skSrv.HTTPURL()+"/v1/safekeeper/members?partition=p-sk-tok&epoch=1", &membersResp); err != nil {
+		t.Fatalf("GET /v1/safekeeper/members with valid SafekeeperAdminToken failed: %v", err)
+	}
+	if len(membersResp.Members) != 1 || membersResp.Members[0].ID != 1 {
+		t.Fatalf("unexpected members response: %+v", membersResp)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !computeGotMount {
+		t.Fatalf("expected compute node /v1/admin/mount to be called")
+	}
+	if computeGotAuth != "" {
+		t.Fatalf("SafekeeperAdminToken leaked to compute /v1/admin/mount: Authorization=%q", computeGotAuth)
+	}
+}

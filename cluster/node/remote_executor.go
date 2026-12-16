@@ -35,24 +35,26 @@ const (
 // dispatching Control Plane lifecycle operations to live cmd/treedb-node and
 // cmd/treedb-safekeeper daemons.
 type RemoteClusterExecutorConfig struct {
-	Store          controlplane.MetadataStore
-	Prefix         string
-	HTTPClient     *http.Client
-	RequestTimeout time.Duration
-	FollowRetries  int
-	FollowBackoff  time.Duration
+	Store                controlplane.MetadataStore
+	Prefix               string
+	SafekeeperAdminToken string
+	HTTPClient           *http.Client
+	RequestTimeout       time.Duration
+	FollowRetries        int
+	FollowBackoff        time.Duration
 }
 
 // RemoteClusterExecutor implements controlplane.ClusterExecutor and
 // controlplane.ReplicaAwarePromoter over HTTP/JSON against live cluster
 // daemons.
 type RemoteClusterExecutor struct {
-	store          controlplane.MetadataStore
-	prefix         string
-	client         *http.Client
-	requestTimeout time.Duration
-	followRetries  int
-	followBackoff  time.Duration
+	store                controlplane.MetadataStore
+	prefix               string
+	safekeeperAdminToken string
+	client               *http.Client
+	requestTimeout       time.Duration
+	followRetries        int
+	followBackoff        time.Duration
 
 	raftIDMu sync.RWMutex
 	raftIDs  map[string]uint64
@@ -85,13 +87,14 @@ func NewRemoteClusterExecutor(cfg RemoteClusterExecutorConfig) (*RemoteClusterEx
 		backoff = defaultExecutorFollowBackoff
 	}
 	return &RemoteClusterExecutor{
-		store:          cfg.Store,
-		prefix:         strings.Trim(strings.TrimSpace(cfg.Prefix), "/"),
-		client:         client,
-		requestTimeout: reqTimeout,
-		followRetries:  retries,
-		followBackoff:  backoff,
-		raftIDs:        make(map[string]uint64),
+		store:                cfg.Store,
+		prefix:               strings.Trim(strings.TrimSpace(cfg.Prefix), "/"),
+		safekeeperAdminToken: strings.TrimSpace(cfg.SafekeeperAdminToken),
+		client:               client,
+		requestTimeout:       reqTimeout,
+		followRetries:        retries,
+		followBackoff:        backoff,
+		raftIDs:              make(map[string]uint64),
 	}, nil
 }
 
@@ -166,6 +169,22 @@ func isAmbiguousTransitionError(sent bool, err error) bool {
 	return httpErr.StatusCode == http.StatusGatewayTimeout
 }
 
+func isSafekeeperAdminURL(fullURL string) bool {
+	u, err := url.Parse(fullURL)
+	if err != nil {
+		return false
+	}
+	switch u.Path {
+	case "/v1/safekeeper/open-group",
+		"/v1/safekeeper/add-voter",
+		"/v1/safekeeper/remove-node",
+		"/v1/safekeeper/members":
+		return true
+	default:
+		return false
+	}
+}
+
 func (e *RemoteClusterExecutor) postJSON(ctx context.Context, baseURL, endpoint string, reqBody any, respOut any) (bool, error) {
 	return e.doJSON(ctx, http.MethodPost, baseURL+endpoint, reqBody, respOut)
 }
@@ -204,6 +223,9 @@ func (e *RemoteClusterExecutor) doJSON(ctx context.Context, method, fullURL stri
 	req.Header.Set("Accept", "application/json")
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if e.safekeeperAdminToken != "" && isSafekeeperAdminURL(fullURL) {
+		req.Header.Set("Authorization", "Bearer "+e.safekeeperAdminToken)
 	}
 
 	resp, err := e.client.Do(req)

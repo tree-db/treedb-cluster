@@ -39,21 +39,22 @@ func main() {
 func run(args []string) error {
 	fs := flag.NewFlagSet("treedb-controlplane", flag.ContinueOnError)
 	var (
-		storeType         = fs.String("store", "memory", "metadata store backend: memory or fs")
-		dataDir           = fs.String("data-dir", "", "data directory for -store=fs")
-		s3Prefix          = fs.String("s3-prefix", "", "metadata store object prefix (for -store=fs)")
-		objPrefix         = fs.String("objstore-prefix", "", "partition object-store key prefix passed to compute nodes")
-		listenAddr        = fs.String("listen", "127.0.0.1:7300", "HTTP/JSON listen address")
-		reconcileInterval = fs.Duration("reconcile-interval", time.Second, "background health & reconcile interval (0 disables background loop)")
-		suspectAfter      = fs.Duration("suspect-after", 15*time.Second, "heartbeat silence duration before marking a node suspect")
-		deadAfter         = fs.Duration("dead-after", 45*time.Second, "heartbeat silence duration before marking a node dead")
-		coldIdle          = fs.Duration("cold-idle", 15*time.Minute, "write-inactivity duration before demoting Hot -> Cold")
-		hotPromoteQPS     = fs.Float64("hot-promote-qps", 10.0, "sustained write QPS threshold to promote Cold -> Hot")
-		moveCooldown      = fs.Duration("move-cooldown", 5*time.Minute, "per-partition inertia cooldown for efficiency & tiering moves")
-		replicationFactor = fs.Int("replication-factor", 3, "Safekeeper Raft quorum replication factor for Hot partitions")
-		warmStandbys      = fs.Int("warm-standbys", 2, "target warm standby count for Hot partitions (<0 for 0)")
-		executorMode      = fs.String("executor", "remote", "cluster executor mode: remote or noop")
-		controllerID      = fs.String("controller-id", "", "optional control-plane controller identifier")
+		storeType            = fs.String("store", "memory", "metadata store backend: memory or fs")
+		dataDir              = fs.String("data-dir", "", "data directory for -store=fs")
+		s3Prefix             = fs.String("s3-prefix", "", "metadata store object prefix (for -store=fs)")
+		objPrefix            = fs.String("objstore-prefix", "", "partition object-store key prefix passed to compute nodes")
+		listenAddr           = fs.String("listen", "127.0.0.1:7300", "HTTP/JSON listen address")
+		reconcileInterval    = fs.Duration("reconcile-interval", time.Second, "background health & reconcile interval (0 disables background loop)")
+		suspectAfter         = fs.Duration("suspect-after", 15*time.Second, "heartbeat silence duration before marking a node suspect")
+		deadAfter            = fs.Duration("dead-after", 45*time.Second, "heartbeat silence duration before marking a node dead")
+		coldIdle             = fs.Duration("cold-idle", 15*time.Minute, "write-inactivity duration before demoting Hot -> Cold")
+		hotPromoteQPS        = fs.Float64("hot-promote-qps", 10.0, "sustained write QPS threshold to promote Cold -> Hot")
+		moveCooldown         = fs.Duration("move-cooldown", 5*time.Minute, "per-partition inertia cooldown for efficiency & tiering moves")
+		replicationFactor    = fs.Int("replication-factor", 3, "Safekeeper Raft quorum replication factor for Hot partitions")
+		warmStandbys         = fs.Int("warm-standbys", 2, "target warm standby count for Hot partitions (<0 for 0)")
+		executorMode         = fs.String("executor", "remote", "cluster executor mode: remote or noop")
+		safekeeperAdminToken = fs.String("safekeeper-admin-token", "", "optional bearer token sent on Safekeeper admin HTTP requests")
+		controllerID         = fs.String("controller-id", "", "optional control-plane controller identifier")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -93,8 +94,9 @@ func run(args []string) error {
 	switch strings.ToLower(strings.TrimSpace(*executorMode)) {
 	case "remote":
 		remoteExec, err = node.NewRemoteClusterExecutor(node.RemoteClusterExecutorConfig{
-			Store:  store,
-			Prefix: *objPrefix,
+			Store:                store,
+			Prefix:               *objPrefix,
+			SafekeeperAdminToken: *safekeeperAdminToken,
 		})
 		if err != nil {
 			return fmt.Errorf("init remote cluster executor: %w", err)
