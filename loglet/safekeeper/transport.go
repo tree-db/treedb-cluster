@@ -21,6 +21,13 @@ type Transport interface {
 	Send(ctx context.Context, msg *raftpb.Message) error
 }
 
+// ScopedTransportProvider is optionally implemented by Transport backends
+// (such as MemoryTransport and transport/tcp.TCPTransport) that multiplex
+// multiple Raft groups over one shared Transport instance.
+type ScopedTransportProvider interface {
+	ScopedTransport(groupKey string) Transport
+}
+
 // TransportStats tracks message routing and fault-injection counts.
 type TransportStats struct {
 	Sent      uint64
@@ -29,12 +36,23 @@ type TransportStats struct {
 	Reordered uint64
 }
 
+type memHandlerKey struct {
+	groupKey string
+	nodeID   uint64
+}
+
+type memReorderItem struct {
+	groupKey string
+	msg      *raftpb.Message
+}
+
 // MemoryTransport is a deterministic, thread-safe in-memory Transport with
 // fault-injection hooks for network partitions, node isolation, seeded message
-// drops, and seeded message reordering.
+// drops, and seeded message reordering. It also implements
+// ScopedTransportProvider so multiple Raft groups can share one transport.
 type MemoryTransport struct {
 	mu       sync.Mutex
-	handlers map[uint64]MessageHandler
+	handlers map[memHandlerKey]MessageHandler
 
 	isolated map[uint64]bool
 	groupA   map[uint64]bool
@@ -44,17 +62,20 @@ type MemoryTransport struct {
 	dropPred func(*raftpb.Message) bool
 	reorder  bool
 	maxBuf   int
-	reorderQ []*raftpb.Message
+	reorderQ []memReorderItem
 	rng      *rand.Rand
 	stats    TransportStats
 }
 
-var _ Transport = (*MemoryTransport)(nil)
+var (
+	_ Transport               = (*MemoryTransport)(nil)
+	_ ScopedTransportProvider = (*MemoryTransport)(nil)
+)
 
 // NewMemoryTransport constructs a MemoryTransport with a deterministic PRNG seed.
 func NewMemoryTransport(seed int64) *MemoryTransport {
 	return &MemoryTransport{
-		handlers: make(map[uint64]MessageHandler),
+		handlers: make(map[memHandlerKey]MessageHandler),
 		isolated: make(map[uint64]bool),
 		groupA:   make(map[uint64]bool),
 		groupB:   make(map[uint64]bool),
@@ -62,17 +83,52 @@ func NewMemoryTransport(seed int64) *MemoryTransport {
 	}
 }
 
-// Register binds nodeID to handler.
+// ScopedTransport returns a Transport view multiplexed onto t for groupKey.
+func (t *MemoryTransport) ScopedTransport(groupKey string) Transport {
+	return &scopedMemoryTransport{
+		parent:   t,
+		groupKey: groupKey,
+	}
+}
+
+type scopedMemoryTransport struct {
+	parent   *MemoryTransport
+	groupKey string
+}
+
+var _ Transport = (*scopedMemoryTransport)(nil)
+
+func (s *scopedMemoryTransport) Register(nodeID uint64, handler MessageHandler) {
+	s.parent.registerScoped(s.groupKey, nodeID, handler)
+}
+
+func (s *scopedMemoryTransport) Unregister(nodeID uint64) {
+	s.parent.unregisterScoped(s.groupKey, nodeID)
+}
+
+func (s *scopedMemoryTransport) Send(ctx context.Context, msg *raftpb.Message) error {
+	return s.parent.sendScoped(ctx, s.groupKey, msg)
+}
+
+// Register binds nodeID to handler on the default (unscoped) group.
 func (t *MemoryTransport) Register(nodeID uint64, handler MessageHandler) {
+	t.registerScoped("", nodeID, handler)
+}
+
+// Unregister removes nodeID from routing on the default (unscoped) group.
+func (t *MemoryTransport) Unregister(nodeID uint64) {
+	t.unregisterScoped("", nodeID)
+}
+
+func (t *MemoryTransport) registerScoped(groupKey string, nodeID uint64, handler MessageHandler) {
 	t.mu.Lock()
-	t.handlers[nodeID] = handler
+	t.handlers[memHandlerKey{groupKey: groupKey, nodeID: nodeID}] = handler
 	t.mu.Unlock()
 }
 
-// Unregister removes nodeID from routing.
-func (t *MemoryTransport) Unregister(nodeID uint64) {
+func (t *MemoryTransport) unregisterScoped(groupKey string, nodeID uint64) {
 	t.mu.Lock()
-	delete(t.handlers, nodeID)
+	delete(t.handlers, memHandlerKey{groupKey: groupKey, nodeID: nodeID})
 	t.mu.Unlock()
 }
 
@@ -125,15 +181,15 @@ func (t *MemoryTransport) SetReorder(enabled bool, maxBuffer int) {
 		maxBuffer = 8
 	}
 	t.maxBuf = maxBuffer
-	var flush []*raftpb.Message
+	var flush []memReorderItem
 	if !enabled && len(t.reorderQ) > 0 {
 		flush = t.reorderQ
 		t.reorderQ = nil
 	}
 	t.mu.Unlock()
 
-	for _, m := range flush {
-		t.deliverNow(context.Background(), m)
+	for _, item := range flush {
+		t.deliverNow(context.Background(), item.groupKey, item.msg)
 	}
 }
 
@@ -150,8 +206,8 @@ func (t *MemoryTransport) FlushReordered(ctx context.Context) {
 	t.shuffleLocked(batch)
 	t.mu.Unlock()
 
-	for _, m := range batch {
-		t.deliverNow(ctx, m)
+	for _, item := range batch {
+		t.deliverNow(ctx, item.groupKey, item.msg)
 	}
 }
 
@@ -169,8 +225,8 @@ func (t *MemoryTransport) Heal() {
 	t.reorderQ = nil
 	t.mu.Unlock()
 
-	for _, m := range flush {
-		t.deliverNow(context.Background(), m)
+	for _, item := range flush {
+		t.deliverNow(context.Background(), item.groupKey, item.msg)
 	}
 }
 
@@ -181,8 +237,13 @@ func (t *MemoryTransport) Stats() TransportStats {
 	return t.stats
 }
 
-// Send routes msg to its destination node after applying configured faults.
+// Send routes msg to its destination node on the default (unscoped) group
+// after applying configured faults.
 func (t *MemoryTransport) Send(ctx context.Context, msg *raftpb.Message) error {
+	return t.sendScoped(ctx, "", msg)
+}
+
+func (t *MemoryTransport) sendScoped(ctx context.Context, groupKey string, msg *raftpb.Message) error {
 	if msg == nil {
 		return nil
 	}
@@ -213,7 +274,7 @@ func (t *MemoryTransport) Send(ctx context.Context, msg *raftpb.Message) error {
 	}
 
 	if t.reorder {
-		t.reorderQ = append(t.reorderQ, cloned)
+		t.reorderQ = append(t.reorderQ, memReorderItem{groupKey: groupKey, msg: cloned})
 		t.stats.Reordered++
 		if len(t.reorderQ) < t.maxBuf {
 			t.mu.Unlock()
@@ -223,12 +284,12 @@ func (t *MemoryTransport) Send(ctx context.Context, msg *raftpb.Message) error {
 		t.reorderQ = nil
 		t.shuffleLocked(batch)
 		t.mu.Unlock()
-		for _, m := range batch {
-			t.deliverNow(ctx, m)
+		for _, item := range batch {
+			t.deliverNow(ctx, item.groupKey, item.msg)
 		}
 		return nil
 	}
-	handler := t.handlers[to]
+	handler := t.handlers[memHandlerKey{groupKey: groupKey, nodeID: to}]
 	if handler == nil {
 		t.stats.Dropped++
 		t.mu.Unlock()
@@ -240,7 +301,7 @@ func (t *MemoryTransport) Send(ctx context.Context, msg *raftpb.Message) error {
 	return handler(ctx, cloned)
 }
 
-func (t *MemoryTransport) deliverNow(ctx context.Context, msg *raftpb.Message) {
+func (t *MemoryTransport) deliverNow(ctx context.Context, groupKey string, msg *raftpb.Message) {
 	if msg == nil {
 		return
 	}
@@ -252,7 +313,7 @@ func (t *MemoryTransport) deliverNow(ctx context.Context, msg *raftpb.Message) {
 		t.mu.Unlock()
 		return
 	}
-	handler := t.handlers[to]
+	handler := t.handlers[memHandlerKey{groupKey: groupKey, nodeID: to}]
 	if handler == nil {
 		t.stats.Dropped++
 		t.mu.Unlock()
@@ -277,9 +338,9 @@ func (t *MemoryTransport) isBlockedLocked(from, to uint64) bool {
 	return false
 }
 
-func (t *MemoryTransport) shuffleLocked(msgs []*raftpb.Message) {
-	for i := len(msgs) - 1; i > 0; i-- {
+func (t *MemoryTransport) shuffleLocked(items []memReorderItem) {
+	for i := len(items) - 1; i > 0; i-- {
 		j := t.rng.Intn(i + 1)
-		msgs[i], msgs[j] = msgs[j], msgs[i]
+		items[i], items[j] = items[j], items[i]
 	}
 }

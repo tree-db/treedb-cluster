@@ -61,8 +61,30 @@ type Config struct {
 	Transport Transport
 
 	// WALFactory optionally provides a custom durable WALStore per nodeID.
-	// Defaults to NewMemoryWALStore().
+	// When nil and an Engine with a GroupWALStore is configured, each group
+	// automatically attaches via Engine.WALStore.ForGroup(groupKey). Otherwise
+	// defaults to NewMemoryWALStore().
 	WALFactory func(nodeID uint64) WALStore
+
+	// Engine optionally binds this Loglet to a shared per-node Safekeeper Engine
+	// (single-node mode: LocalNodeID defaults to Engine.LocalNodeID()).
+	Engine *Engine
+
+	// Engines optionally maps local nodeIDs to shared Safekeeper Engines,
+	// allowing an in-process multi-node Loglet quorum to share bounded worker
+	// pools and GroupWALStores across many partitions.
+	Engines map[uint64]*Engine
+
+	// MaxRetainedEntries, when > 0, is a strictly opt-in retention bound that
+	// triggers automatic post-commit local Raft snapshot compaction once
+	// uncompacted applied entries exceed MaxRetainedEntries (plus a batch
+	// hysteresis margin), bounding in-memory raft.MemoryStorage payload RSS
+	// during sustained write bursts. Because local compaction discards older
+	// log entries (ReadRange for compacted indices returns ErrCompacted), enable
+	// this ONLY when callers/deployments support snapshot catch-up for lagging
+	// readers and followers. Defaults to 0 (disabled; entries are retained
+	// until CompactBefore is called explicitly).
+	MaxRetainedEntries uint64
 }
 
 type discardRaftLogger struct{}
@@ -141,6 +163,8 @@ const (
 	skCmdCampaign
 	skCmdCompact
 	skCmdCancelRead
+	skCmdAddGroup
+	skCmdRemoveGroup
 )
 
 type readCtxKey [16]byte
@@ -148,6 +172,8 @@ type readCtxKey [16]byte
 type skCmd struct {
 	kind         skCmdKind
 	groupKey     string
+	ctx          context.Context
+	group        *skGroup
 	msg          *raftpb.Message
 	data         []byte
 	fromIndex    uint64
@@ -159,6 +185,8 @@ type skCmd struct {
 	rangeCh      chan readRangeReply
 	wmCh         chan wmReply
 	compactErrCh chan error
+	addErrCh     chan error
+	removeDoneCh chan struct{}
 }
 
 type pendingRead struct {
@@ -364,46 +392,63 @@ func (l *Loglet) validateSnapshotMeta(meta safekeeperSnapshotMeta) error {
 }
 
 type skGroup struct {
-	key                string
-	nodeID             uint64
-	partitionID        string
-	epoch              uint64
-	rn                 *raft.RawNode
-	storage            *raft.MemoryStorage
-	wal                WALStore
-	confState          *raftpb.ConfState
-	snapMeta           safekeeperSnapshotMeta
-	appliedIndex       uint64
-	commitIndex        uint64
-	sealed             bool
-	sealBarrierIndex   uint64
-	lastCmdWM          replication.Watermark
-	compactedSeenProps map[uint64]replication.Watermark
-	seenProps          map[uint64]replication.Watermark
-	idleTicks          int
-	quiescent          bool
-	walErr             error
-	pendingReads       map[readCtxKey]*pendingRead
+	key                  string
+	nodeID               uint64
+	partitionID          string
+	epoch                uint64
+	loglet               *Loglet
+	binding              *skNodeBinding
+	rn                   *raft.RawNode
+	storage              *raft.MemoryStorage
+	wal                  WALStore
+	confState            *raftpb.ConfState
+	snapMeta             safekeeperSnapshotMeta
+	appliedIndex         uint64
+	commitIndex          uint64
+	sealed               bool
+	sealBarrierIndex     uint64
+	lastCmdWM            replication.Watermark
+	compactedSeenProps   map[uint64]replication.Watermark
+	seenProps            map[uint64]replication.Watermark
+	seenPropFirstIdx     map[uint64]uint64
+	idleTicks            int
+	quiescent            bool
+	walErr               error
+	pendingWALCompactIdx uint64
+	pendingReads         map[readCtxKey]*pendingRead
 }
 
 type skWorker struct {
 	node     *skNode
 	shardIdx int
 	inbox    chan skCmd
+	tickCh   chan struct{}
 	groups   map[string]*skGroup
 	stopCh   chan struct{}
 	doneCh   chan struct{}
 }
 
 type skNode struct {
-	loglet *Loglet
-	id     uint64
-	wal    WALStore
+	id           uint64
+	tickInterval time.Duration
 
-	mu      sync.Mutex
-	stopped bool
-	workers []*skWorker
-	doneCh  chan struct{}
+	mu         sync.Mutex
+	stopped    bool
+	workers    []*skWorker
+	stopTickCh chan struct{}
+	tickDoneCh chan struct{}
+	doneCh     chan struct{}
+}
+
+type skNodeBinding struct {
+	node       *skNode
+	engine     *Engine
+	shared     bool
+	id         uint64
+	groupKey   string
+	transport  Transport
+	doneCh     chan struct{}
+	detachOnce sync.Once
 
 	isLeader     atomic.Bool
 	leadID       atomic.Uint64
@@ -412,24 +457,48 @@ type skNode struct {
 	appliedIndex atomic.Uint64
 }
 
+func (b *skNodeBinding) markDetached() {
+	b.isLeader.Store(false)
+	b.leadID.Store(0)
+	b.quiescent.Store(false)
+	b.detachOnce.Do(func() {
+		close(b.doneCh)
+	})
+}
+
+func (b *skNodeBinding) tryEnqueue(cmd skCmd) bool {
+	return b.node.tryEnqueue(cmd)
+}
+
+func (b *skNodeBinding) enqueueContext(ctx context.Context, cmd skCmd) error {
+	return b.node.enqueueContext(ctx, cmd)
+}
+
+func (b *skNodeBinding) enqueue(cmd skCmd) bool {
+	return b.node.enqueue(cmd)
+}
+
 // Loglet implements virtuallog.Loglet over a disaggregated WAL-only
 // go.etcd.io/raft/v3 Safekeeper quorum.
 type Loglet struct {
-	partitionID      string
-	epoch            uint64
-	groupKey         string
-	nodeIDs          []uint64
-	localNodeID      uint64
-	peers            []raft.Peer
-	workerCount      int
-	tickInterval     time.Duration
-	electionTick     int
-	heartbeatTick    int
-	quiesceIdleTicks int
-	transport        Transport
+	partitionID        string
+	epoch              uint64
+	groupKey           string
+	nodeIDs            []uint64
+	localNodeID        uint64
+	peers              []raft.Peer
+	workerCount        int
+	tickInterval       time.Duration
+	electionTick       int
+	heartbeatTick      int
+	quiesceIdleTicks   int
+	maxRetainedEntries uint64
+	transport          Transport
+	cfgTransport       Transport
+	engines            map[uint64]*Engine
 
 	nodesMu sync.RWMutex
-	nodes   map[uint64]*skNode
+	nodes   map[uint64]*skNodeBinding
 	wals    map[uint64]WALStore
 
 	stateMu          sync.RWMutex
@@ -476,6 +545,16 @@ func (l *Loglet) allocPropID() uint64 {
 // NewClusterLoglet creates and starts a disaggregated WAL-only Safekeeper
 // quorum Loglet for (cfg.PartitionID, cfg.Epoch).
 func NewClusterLoglet(cfg Config) (*Loglet, error) {
+	return newClusterLoglet(context.Background(), cfg)
+}
+
+func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(cfg.PartitionID) == "" {
 		return nil, fmt.Errorf("%w: partition_id is empty", virtuallog.ErrInvalidConfig)
 	}
@@ -500,12 +579,45 @@ func NewClusterLoglet(cfg Config) (*Loglet, error) {
 		cleanIDs = append(cleanIDs, id)
 		peers = append(peers, raft.Peer{ID: id})
 	}
-	startIDs := cleanIDs
-	if cfg.LocalNodeID != 0 {
-		if _, ok := seen[cfg.LocalNodeID]; !ok {
-			return nil, fmt.Errorf("%w: local_node_id %d not in node_ids", virtuallog.ErrInvalidConfig, cfg.LocalNodeID)
+	if cfg.Engine != nil && len(cfg.Engines) > 0 {
+		return nil, fmt.Errorf("%w: cannot specify both Engine and Engines", virtuallog.ErrInvalidConfig)
+	}
+	localNodeID := cfg.LocalNodeID
+	var engines map[uint64]*Engine
+	if cfg.Engine != nil {
+		if cfg.Engine.closed.Load() {
+			return nil, virtuallog.ErrClosed
 		}
-		startIDs = []uint64{cfg.LocalNodeID}
+		if localNodeID == 0 {
+			localNodeID = cfg.Engine.localNodeID
+		} else if localNodeID != cfg.Engine.localNodeID {
+			return nil, fmt.Errorf("%w: local_node_id %d does not match engine LocalNodeID %d",
+				virtuallog.ErrInvalidConfig, localNodeID, cfg.Engine.localNodeID)
+		}
+		engines = map[uint64]*Engine{localNodeID: cfg.Engine}
+	} else if len(cfg.Engines) > 0 {
+		engines = make(map[uint64]*Engine, len(cfg.Engines))
+		for id, eng := range cfg.Engines {
+			if eng == nil {
+				continue
+			}
+			if eng.closed.Load() {
+				return nil, virtuallog.ErrClosed
+			}
+			if eng.localNodeID != id {
+				return nil, fmt.Errorf("%w: Engines[%d] has LocalNodeID %d",
+					virtuallog.ErrInvalidConfig, id, eng.localNodeID)
+			}
+			engines[id] = eng
+		}
+	}
+
+	startIDs := cleanIDs
+	if localNodeID != 0 {
+		if _, ok := seen[localNodeID]; !ok {
+			return nil, fmt.Errorf("%w: local_node_id %d not in node_ids", virtuallog.ErrInvalidConfig, localNodeID)
+		}
+		startIDs = []uint64{localNodeID}
 	}
 
 	workerCount := cfg.WorkerCount
@@ -514,7 +626,19 @@ func NewClusterLoglet(cfg Config) (*Loglet, error) {
 	}
 	tickInterval := cfg.TickInterval
 	if tickInterval <= 0 {
-		tickInterval = 10 * time.Millisecond
+		if cfg.Engine != nil {
+			tickInterval = cfg.Engine.tickInterval
+		} else {
+			for _, id := range startIDs {
+				if eng := engines[id]; eng != nil {
+					tickInterval = eng.tickInterval
+					break
+				}
+			}
+		}
+		if tickInterval <= 0 {
+			tickInterval = 10 * time.Millisecond
+		}
 	}
 	electionTick := cfg.ElectionTick
 	if electionTick <= 0 {
@@ -531,52 +655,99 @@ func NewClusterLoglet(cfg Config) (*Loglet, error) {
 	if quiesceIdleTicks == 0 {
 		quiesceIdleTicks = electionTick * 3
 	}
-	transport := cfg.Transport
-	if transport == nil {
-		transport = NewMemoryTransport(1)
+
+	groupKey := fmt.Sprintf("%s#%d", cfg.PartitionID, cfg.Epoch)
+	usingEngines := len(engines) > 0
+
+	defaultTransport := cfg.Transport
+	if defaultTransport == nil && usingEngines {
+		for _, id := range startIDs {
+			if eng := engines[id]; eng != nil && eng.transport != nil {
+				defaultTransport = eng.transport
+				break
+			}
+		}
 	}
-	walFactory := cfg.WALFactory
-	if walFactory == nil {
-		walFactory = func(uint64) WALStore { return NewMemoryWALStore() }
+	if defaultTransport == nil {
+		defaultTransport = NewMemoryTransport(1)
 	}
+	logletTransport := defaultTransport
+	if usingEngines {
+		if stp, ok := defaultTransport.(ScopedTransportProvider); ok {
+			logletTransport = stp.ScopedTransport(groupKey)
+		}
+	}
+
 	propIDMask, err := newBootPropIDMask()
 	if err != nil {
 		return nil, err
 	}
 
 	l := &Loglet{
-		partitionID:      cfg.PartitionID,
-		epoch:            cfg.Epoch,
-		groupKey:         fmt.Sprintf("%s#%d", cfg.PartitionID, cfg.Epoch),
-		nodeIDs:          cleanIDs,
-		localNodeID:      cfg.LocalNodeID,
-		peers:            peers,
-		workerCount:      workerCount,
-		tickInterval:     tickInterval,
-		electionTick:     electionTick,
-		heartbeatTick:    heartbeatTick,
-		quiesceIdleTicks: quiesceIdleTicks,
-		transport:        transport,
-		nodes:            make(map[uint64]*skNode, len(startIDs)),
-		wals:             make(map[uint64]WALStore, len(startIDs)),
-		waiters:          make(map[uint64]*propWaiter),
-		propIDMask:       propIDMask,
-		closedCh:         make(chan struct{}),
+		partitionID:        cfg.PartitionID,
+		epoch:              cfg.Epoch,
+		groupKey:           groupKey,
+		nodeIDs:            cleanIDs,
+		localNodeID:        localNodeID,
+		peers:              peers,
+		workerCount:        workerCount,
+		tickInterval:       tickInterval,
+		electionTick:       electionTick,
+		heartbeatTick:      heartbeatTick,
+		quiesceIdleTicks:   quiesceIdleTicks,
+		maxRetainedEntries: cfg.MaxRetainedEntries,
+		transport:          logletTransport,
+		cfgTransport:       cfg.Transport,
+		engines:            engines,
+		nodes:              make(map[uint64]*skNodeBinding, len(startIDs)),
+		wals:               make(map[uint64]WALStore, len(startIDs)),
+		waiters:            make(map[uint64]*propWaiter),
+		propIDMask:         propIDMask,
+		closedCh:           make(chan struct{}),
 	}
 
 	for _, id := range startIDs {
-		wal := walFactory(id)
-		l.wals[id] = wal
-		node, err := l.startNodeLocked(id, wal)
-		if err != nil {
+		if err := ctx.Err(); err != nil {
 			_ = l.Close()
 			return nil, err
 		}
-		l.nodes[id] = node
+		var wal WALStore
+		if cfg.WALFactory != nil {
+			wal = cfg.WALFactory(id)
+		} else if eng := engines[id]; eng != nil && eng.walStore != nil {
+			wal = eng.walStore.ForGroup(groupKey)
+		} else {
+			wal = NewMemoryWALStore()
+		}
+		l.nodesMu.Lock()
+		l.wals[id] = wal
+		if err := ctx.Err(); err != nil {
+			l.nodesMu.Unlock()
+			_ = l.Close()
+			return nil, err
+		}
+		binding, err := l.startNodeLocked(ctx, id, wal)
+		if err != nil {
+			l.nodesMu.Unlock()
+			_ = l.Close()
+			return nil, err
+		}
+		l.nodes[id] = binding
+		l.nodesMu.Unlock()
+	}
+
+	l.stateMu.RLock()
+	closed := l.closed
+	l.stateMu.RUnlock()
+	if closed {
+		return nil, virtuallog.ErrClosed
 	}
 
 	// Nudge node 1 to campaign promptly so fresh clusters elect rapidly.
-	if first := l.nodes[cleanIDs[0]]; first != nil {
+	l.nodesMu.RLock()
+	first := l.nodes[cleanIDs[0]]
+	l.nodesMu.RUnlock()
+	if first != nil {
 		first.enqueue(skCmd{kind: skCmdCampaign, groupKey: l.groupKey})
 	}
 	return l, nil
@@ -698,20 +869,26 @@ func (l *Loglet) WakeAll() {
 	}
 }
 
-// KillNode abruptly stops nodeID's worker pool and unregisters it from the
-// Transport while preserving its durable WALStore for later RestartNode.
+// KillNode abruptly stops nodeID's worker pool (or detaches this group from a
+// shared Engine) and unregisters it from the Transport while preserving its
+// durable WALStore for later RestartNode.
 func (l *Loglet) KillNode(nodeID uint64) error {
 	l.nodesMu.Lock()
-	node, ok := l.nodes[nodeID]
-	if !ok || node == nil {
+	binding, ok := l.nodes[nodeID]
+	if !ok || binding == nil {
 		l.nodesMu.Unlock()
 		return fmt.Errorf("safekeeper: node %d is not running", nodeID)
 	}
 	delete(l.nodes, nodeID)
 	l.nodesMu.Unlock()
 
-	l.transport.Unregister(nodeID)
-	node.stop()
+	binding.transport.Unregister(nodeID)
+	if binding.shared {
+		binding.engine.detachGroup(binding.groupKey)
+	} else {
+		binding.node.stop()
+	}
+	binding.markDetached()
 	return nil
 }
 
@@ -733,7 +910,7 @@ func (l *Loglet) RestartNode(nodeID uint64) error {
 	if !ok || wal == nil {
 		return fmt.Errorf("safekeeper: unknown node %d", nodeID)
 	}
-	node, err := l.startNodeLocked(nodeID, wal)
+	node, err := l.startNodeLocked(context.Background(), nodeID, wal)
 	if err != nil {
 		return err
 	}
@@ -978,6 +1155,7 @@ func (l *Loglet) ReadRange(ctx context.Context, fromIndex uint64, limit int) ([]
 	if err := node.enqueueContext(ctx, skCmd{
 		kind:      skCmdReadRange,
 		groupKey:  l.groupKey,
+		ctx:       ctx,
 		fromIndex: fromIndex,
 		limit:     limit,
 		rangeCh:   replyCh,
@@ -1131,7 +1309,7 @@ func (l *Loglet) CompactBefore(ctx context.Context, upToIndex uint64) error {
 	}
 
 	l.nodesMu.RLock()
-	liveNodes := make([]*skNode, 0, len(l.nodes))
+	liveNodes := make([]*skNodeBinding, 0, len(l.nodes))
 	for _, id := range l.nodeIDs {
 		if n := l.nodes[id]; n != nil {
 			liveNodes = append(liveNodes, n)
@@ -1180,7 +1358,7 @@ func (l *Loglet) Close() error {
 	l.stateMu.Unlock()
 
 	l.nodesMu.Lock()
-	nodes := make([]*skNode, 0, len(l.nodes))
+	nodes := make([]*skNodeBinding, 0, len(l.nodes))
 	for id, n := range l.nodes {
 		if n != nil {
 			nodes = append(nodes, n)
@@ -1189,14 +1367,23 @@ func (l *Loglet) Close() error {
 	}
 	l.nodesMu.Unlock()
 
-	// Signal stop on ALL nodes first (preventing sequential shutdown blocking),
-	// then wait for all worker pools to drain and exit.
+	// Signal stop on ALL standalone nodes first (preventing sequential shutdown
+	// blocking) and detach shared-Engine groups cleanly, then wait for all
+	// standalone worker pools to drain and exit.
 	for _, n := range nodes {
-		l.transport.Unregister(n.id)
-		n.signalStop()
+		n.transport.Unregister(n.id)
+		if n.shared {
+			n.engine.detachGroup(n.groupKey)
+			n.markDetached()
+		} else {
+			n.node.signalStop()
+		}
 	}
 	for _, n := range nodes {
-		n.waitStop()
+		if !n.shared {
+			n.node.waitStop()
+			n.markDetached()
+		}
 	}
 
 	l.waitersMu.Lock()
@@ -1216,7 +1403,30 @@ func (l *Loglet) Close() error {
 	return nil
 }
 
-func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode, error) {
+// detachClosedEngine removes a node binding whose backing shared Engine has
+// closed. When no live local nodes remain attached to this Loglet, the Loglet
+// itself is closed so any in-flight Append, Seal, WaitLeader, ReadRange, or
+// Watermark callers unblock immediately with virtuallog.ErrClosed.
+func (l *Loglet) detachClosedEngine(nodeID uint64, binding *skNodeBinding) {
+	l.nodesMu.Lock()
+	if cur, ok := l.nodes[nodeID]; ok && cur == binding {
+		delete(l.nodes, nodeID)
+	}
+	remaining := len(l.nodes)
+	l.nodesMu.Unlock()
+
+	if binding != nil {
+		if binding.transport != nil {
+			binding.transport.Unregister(nodeID)
+		}
+		binding.markDetached()
+	}
+	if remaining == 0 {
+		_ = l.Close()
+	}
+}
+
+func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNodeBinding, error) {
 	if sealed {
 		// Once sealed, NEVER return a lagging node whose commit/applied index
 		// is below sealBarrierIndex; wait until a caught-up live node exists or
@@ -1234,7 +1444,7 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 
 			l.nodesMu.RLock()
 			liveCount := 0
-			var best *skNode
+			var best *skNodeBinding
 			var bestCommit uint64
 			for _, id := range l.nodeIDs {
 				n := l.nodes[id]
@@ -1355,13 +1565,13 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 	}
 }
 
-func (l *Loglet) getNode(id uint64) *skNode {
+func (l *Loglet) getNode(id uint64) *skNodeBinding {
 	l.nodesMu.RLock()
 	defer l.nodesMu.RUnlock()
 	return l.nodes[id]
 }
 
-func (l *Loglet) pickProposalNode() *skNode {
+func (l *Loglet) pickProposalNode() *skNodeBinding {
 	if leaderID := l.LeaderID(); leaderID != 0 {
 		if n := l.getNode(leaderID); n != nil {
 			return n
@@ -1377,7 +1587,7 @@ func (l *Loglet) pickProposalNode() *skNode {
 	return nil
 }
 
-func (l *Loglet) submitProposalToNode(ctx context.Context, node *skNode, rawFrame []byte) error {
+func (l *Loglet) submitProposalToNode(ctx context.Context, node *skNodeBinding, rawFrame []byte) error {
 	errCh := make(chan error, 1)
 	if !node.enqueue(skCmd{
 		kind:      skCmdPropose,
@@ -1481,11 +1691,38 @@ func (l *Loglet) resolveSnapshotSealWaiters(sealedWM replication.Watermark) {
 	}
 }
 
-func (l *Loglet) startNodeLocked(nodeID uint64, wal WALStore) (*skNode, error) {
+func (l *Loglet) transportForNode(nodeID uint64) Transport {
+	if l.cfgTransport != nil {
+		if len(l.engines) > 0 {
+			if stp, ok := l.cfgTransport.(ScopedTransportProvider); ok {
+				return stp.ScopedTransport(l.groupKey)
+			}
+		}
+		return l.cfgTransport
+	}
+	if eng := l.engines[nodeID]; eng != nil && eng.transport != nil {
+		if stp, ok := eng.transport.(ScopedTransportProvider); ok {
+			return stp.ScopedTransport(l.groupKey)
+		}
+		return eng.transport
+	}
+	return l.transport
+}
+
+func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStore) (*skNodeBinding, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	storage := raft.NewMemoryStorage()
 	st, err := wal.Load()
 	if err != nil {
 		return nil, fmt.Errorf("safekeeper: load wal for node %d: %w", nodeID, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	var snapIndex uint64
 	var snapMeta safekeeperSnapshotMeta
@@ -1552,12 +1789,16 @@ func (l *Loglet) startNodeLocked(nodeID uint64, wal WALStore) (*skNode, error) {
 		}
 	}
 
+	nodeTransport := l.transportForNode(nodeID)
+	eng := l.engines[nodeID]
+
 	compactedSeen := propOutcomeMap(snapMeta, l.partitionID, l.epoch)
 	g := &skGroup{
 		key:                l.groupKey,
 		nodeID:             nodeID,
 		partitionID:        l.partitionID,
 		epoch:              l.epoch,
+		loglet:             l,
 		rn:                 rn,
 		storage:            storage,
 		wal:                wal,
@@ -1569,6 +1810,7 @@ func (l *Loglet) startNodeLocked(nodeID uint64, wal WALStore) (*skNode, error) {
 		lastCmdWM:          snapMeta.LastCmdWM,
 		compactedSeenProps: compactedSeen,
 		seenProps:          clonePropOutcomeMap(compactedSeen),
+		seenPropFirstIdx:   make(map[uint64]uint64),
 		pendingReads:       make(map[readCtxKey]*pendingRead),
 	}
 	if g.sealed {
@@ -1629,44 +1871,115 @@ func (l *Loglet) startNodeLocked(nodeID uint64, wal WALStore) (*skNode, error) {
 		}
 	}
 
-	node := &skNode{
-		loglet:  l,
-		id:      nodeID,
-		wal:     wal,
-		workers: make([]*skWorker, l.workerCount),
-		doneCh:  make(chan struct{}),
+	binding := &skNodeBinding{
+		engine:    eng,
+		shared:    eng != nil,
+		id:        nodeID,
+		groupKey:  l.groupKey,
+		transport: nodeTransport,
+		doneCh:    make(chan struct{}),
 	}
-	node.commitIndex.Store(g.commitIndex)
-	node.appliedIndex.Store(g.appliedIndex)
+	binding.commitIndex.Store(g.commitIndex)
+	binding.appliedIndex.Store(g.appliedIndex)
+	g.binding = binding
 
-	targetShard := shardForKey(l.groupKey, l.workerCount)
-	for i := 0; i < l.workerCount; i++ {
+	// Non-blocking transport delivery prevents AB-BA deadlocks if two nodes'
+	// worker inboxes fill simultaneously; Raft retransmits dropped messages.
+	registerTransport := func() {
+		nodeTransport.Register(nodeID, func(ctx context.Context, msg *raftpb.Message) error {
+			binding.tryEnqueue(skCmd{
+				kind:     skCmdStep,
+				groupKey: l.groupKey,
+				msg:      msg,
+			})
+			return nil
+		})
+	}
+
+	if eng != nil {
+		binding.node = eng.node
+		l.nodes[nodeID] = binding
+		if err := eng.attachGroup(ctx, g, registerTransport); err != nil {
+			if l.nodes[nodeID] == binding {
+				delete(l.nodes, nodeID)
+			}
+			return nil, err
+		}
+	} else {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		node := newSKNodeWithInitialGroup(nodeID, l.workerCount, 1024, l.tickInterval, g)
+		binding.node = node
+		registerTransport()
+	}
+
+	return binding, nil
+}
+
+func newSKNode(id uint64, workerCount int, inboxSize int, tickInterval time.Duration) *skNode {
+	return newSKNodeWithInitialGroup(id, workerCount, inboxSize, tickInterval, nil)
+}
+
+func newSKNodeWithInitialGroup(id uint64, workerCount int, inboxSize int, tickInterval time.Duration, initial *skGroup) *skNode {
+	if workerCount <= 0 {
+		workerCount = 1
+	}
+	if inboxSize <= 0 {
+		inboxSize = 1024
+	}
+	if tickInterval <= 0 {
+		tickInterval = 10 * time.Millisecond
+	}
+	node := &skNode{
+		id:           id,
+		tickInterval: tickInterval,
+		workers:      make([]*skWorker, workerCount),
+		stopTickCh:   make(chan struct{}),
+		tickDoneCh:   make(chan struct{}),
+		doneCh:       make(chan struct{}),
+	}
+	targetShard := -1
+	if initial != nil {
+		targetShard = shardForKey(initial.key, workerCount)
+	}
+	for i := 0; i < workerCount; i++ {
 		w := &skWorker{
 			node:     node,
 			shardIdx: i,
-			inbox:    make(chan skCmd, 1024),
+			inbox:    make(chan skCmd, inboxSize),
+			tickCh:   make(chan struct{}, 1),
 			groups:   make(map[string]*skGroup),
 			stopCh:   make(chan struct{}),
 			doneCh:   make(chan struct{}),
 		}
-		if i == targetShard {
-			w.groups[l.groupKey] = g
+		if i == targetShard && initial != nil {
+			w.groups[initial.key] = initial
 		}
 		node.workers[i] = w
 		go w.run()
 	}
+	go node.runTicker()
+	return node
+}
 
-	// Non-blocking transport delivery prevents AB-BA deadlocks if two nodes'
-	// worker inboxes fill simultaneously; Raft retransmits dropped messages.
-	l.transport.Register(nodeID, func(ctx context.Context, msg *raftpb.Message) error {
-		node.tryEnqueue(skCmd{
-			kind:     skCmdStep,
-			groupKey: l.groupKey,
-			msg:      msg,
-		})
-		return nil
-	})
-	return node, nil
+func (n *skNode) runTicker() {
+	defer close(n.tickDoneCh)
+	ticker := time.NewTicker(n.tickInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-n.stopTickCh:
+			return
+		case <-ticker.C:
+			for _, w := range n.workers {
+				select {
+				case w.tickCh <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}
 }
 
 func shardForKey(key string, shards int) int {
@@ -1693,6 +2006,12 @@ func failCmdClosed(cmd skCmd) {
 	}
 	if cmd.compactErrCh != nil {
 		cmd.compactErrCh <- virtuallog.ErrClosed
+	}
+	if cmd.addErrCh != nil {
+		cmd.addErrCh <- virtuallog.ErrClosed
+	}
+	if cmd.removeDoneCh != nil {
+		close(cmd.removeDoneCh)
 	}
 }
 
@@ -1761,6 +2080,7 @@ func (n *skNode) signalStop() []*skWorker {
 	workers := n.workers
 	n.mu.Unlock()
 
+	close(n.stopTickCh)
 	for _, w := range workers {
 		close(w.stopCh)
 	}
@@ -1772,6 +2092,7 @@ func (n *skNode) waitStop() {
 	workers := n.workers
 	n.mu.Unlock()
 
+	<-n.tickDoneCh
 	for _, w := range workers {
 		<-w.doneCh
 		for {
@@ -1784,9 +2105,6 @@ func (n *skNode) waitStop() {
 		}
 	nextWorker:
 	}
-	n.isLeader.Store(false)
-	n.leadID.Store(0)
-	n.quiescent.Store(false)
 	select {
 	case <-n.doneCh:
 	default:
@@ -1801,8 +2119,6 @@ func (n *skNode) stop() {
 
 func (w *skWorker) run() {
 	defer close(w.doneCh)
-	ticker := time.NewTicker(w.node.loglet.tickInterval)
-	defer ticker.Stop()
 
 	dirty := make(map[string]*skGroup, len(w.groups))
 	// Flush initial bootstrap Ready state immediately.
@@ -1815,6 +2131,12 @@ func (w *skWorker) run() {
 		select {
 		case <-w.stopCh:
 			for _, g := range w.groups {
+				if g.binding != nil {
+					if g.binding.transport != nil {
+						g.binding.transport.Unregister(g.nodeID)
+					}
+					g.binding.markDetached()
+				}
 				for id, pr := range g.pendingReads {
 					pr.ch <- readIndexReply{err: virtuallog.ErrClosed}
 					delete(g.pendingReads, id)
@@ -1841,9 +2163,13 @@ func (w *skWorker) run() {
 				}
 			}
 			w.flushDirty(dirty)
-		case <-ticker.C:
+		case <-w.tickCh:
 			for k, g := range w.groups {
-				if g.walErr != nil || g.quiescent {
+				if g.walErr != nil {
+					continue
+				}
+				w.retryPendingWALCompact(g)
+				if g.quiescent {
 					continue
 				}
 				g.rn.Tick()
@@ -1864,12 +2190,12 @@ func (w *skWorker) wakeGroup(g *skGroup) {
 	g.idleTicks = 0
 	if g.quiescent {
 		g.quiescent = false
-		w.node.quiescent.Store(false)
+		g.binding.quiescent.Store(false)
 	}
 }
 
 func (w *skWorker) maybeQuiesce(g *skGroup) {
-	threshold := w.node.loglet.quiesceIdleTicks
+	threshold := g.loglet.quiesceIdleTicks
 	if threshold < 0 {
 		return
 	}
@@ -1889,11 +2215,43 @@ func (w *skWorker) maybeQuiesce(g *skGroup) {
 	g.idleTicks++
 	if g.idleTicks >= threshold {
 		g.quiescent = true
-		w.node.quiescent.Store(true)
+		g.binding.quiescent.Store(true)
 	}
 }
 
 func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
+	switch cmd.kind {
+	case skCmdAddGroup:
+		if cmd.group == nil {
+			cmd.addErrCh <- fmt.Errorf("%w: nil group", virtuallog.ErrInvalidConfig)
+			return
+		}
+		if _, dup := w.groups[cmd.groupKey]; dup {
+			cmd.addErrCh <- fmt.Errorf("%w: group %q already registered on node %d", virtuallog.ErrInvalidConfig, cmd.groupKey, w.node.id)
+			return
+		}
+		w.groups[cmd.groupKey] = cmd.group
+		dirty[cmd.groupKey] = cmd.group
+		cmd.addErrCh <- nil
+		return
+	case skCmdRemoveGroup:
+		if g, ok := w.groups[cmd.groupKey]; ok {
+			delete(w.groups, cmd.groupKey)
+			delete(dirty, cmd.groupKey)
+			for id, pr := range g.pendingReads {
+				pr.ch <- readIndexReply{err: virtuallog.ErrClosed}
+				delete(g.pendingReads, id)
+			}
+			if g.binding != nil {
+				g.binding.markDetached()
+			}
+		}
+		if cmd.removeDoneCh != nil {
+			close(cmd.removeDoneCh)
+		}
+		return
+	}
+
 	g, ok := w.groups[cmd.groupKey]
 	if !ok {
 		switch cmd.kind {
@@ -1921,7 +2279,7 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 			} else if g.quiescent {
 				// Wake on heartbeat only if another peer is still active.
 				g.quiescent = false
-				w.node.quiescent.Store(false)
+				g.binding.quiescent.Store(false)
 			}
 			_ = g.rn.Step(cmd.msg)
 			dirty[g.key] = g
@@ -1963,7 +2321,7 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		g.rn.ReadIndex(reqCtx[:])
 		dirty[g.key] = g
 	case skCmdReadRange:
-		recs, err := w.node.loglet.readCommittedRecords(g, cmd.fromIndex, cmd.limit)
+		recs, err := g.loglet.readCommittedRecords(cmd.ctx, g, cmd.fromIndex, cmd.limit)
 		cmd.rangeCh <- readRangeReply{records: recs, err: err}
 	case skCmdWatermark:
 		cmd.wmCh <- wmReply{
@@ -2006,12 +2364,20 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 	existingSnapIdx := curSnap.GetMetadata().GetIndex()
 	if upToIndex <= existingSnapIdx {
 		if cw, ok := g.wal.(CompactableWALStore); ok {
-			return cw.Compact(existingSnapIdx)
+			if err := cw.Compact(existingSnapIdx); err != nil {
+				if existingSnapIdx > g.pendingWALCompactIdx {
+					g.pendingWALCompactIdx = existingSnapIdx
+				}
+				return err
+			}
+			if existingSnapIdx >= g.pendingWALCompactIdx {
+				g.pendingWALCompactIdx = 0
+			}
 		}
 		return nil
 	}
 
-	meta, err := w.node.loglet.snapshotMetaAtIndex(g, upToIndex)
+	meta, err := g.loglet.snapshotMetaAtIndex(g, upToIndex)
 	if err != nil {
 		return fmt.Errorf("safekeeper: compute snapshot metadata at %d on node %d: %w", upToIndex, g.nodeID, err)
 	}
@@ -2083,7 +2449,12 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 		return fmt.Errorf("safekeeper: compact memory storage at %d on node %d: %w", upToIndex, g.nodeID, err)
 	}
 	g.snapMeta = meta
-	g.compactedSeenProps = propOutcomeMap(meta, w.node.loglet.partitionID, w.node.loglet.epoch)
+	g.compactedSeenProps = propOutcomeMap(meta, g.loglet.partitionID, g.loglet.epoch)
+	for id, firstIdx := range g.seenPropFirstIdx {
+		if firstIdx <= upToIndex {
+			delete(g.seenPropFirstIdx, id)
+		}
+	}
 	if len(g.seenProps) > maxCompactedSeenProps {
 		for id, wm := range g.seenProps {
 			if wm.Index <= upToIndex {
@@ -2096,10 +2467,31 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 
 	if cw, ok := g.wal.(CompactableWALStore); ok {
 		if err := cw.Compact(upToIndex); err != nil {
+			if upToIndex > g.pendingWALCompactIdx {
+				g.pendingWALCompactIdx = upToIndex
+			}
 			return fmt.Errorf("safekeeper: compact wal at %d on node %d: %w", upToIndex, g.nodeID, err)
+		}
+		if upToIndex >= g.pendingWALCompactIdx {
+			g.pendingWALCompactIdx = 0
 		}
 	}
 	return nil
+}
+
+func (w *skWorker) retryPendingWALCompact(g *skGroup) {
+	if g.pendingWALCompactIdx == 0 || g.walErr != nil {
+		return
+	}
+	cw, ok := g.wal.(CompactableWALStore)
+	if !ok {
+		g.pendingWALCompactIdx = 0
+		return
+	}
+	target := g.pendingWALCompactIdx
+	if err := cw.Compact(target); err == nil && target >= g.pendingWALCompactIdx {
+		g.pendingWALCompactIdx = 0
+	}
 }
 
 func (l *Loglet) collectPinnedPropIDs(g *skGroup, upToIndex uint64) (map[uint64]struct{}, error) {
@@ -2135,11 +2527,11 @@ func (l *Loglet) collectPinnedPropIDs(g *skGroup, upToIndex uint64) (map[uint64]
 			if e.GetType() != raftpb.EntryNormal || len(e.GetData()) == 0 {
 				continue
 			}
-			frame, err := decodeFrame(e.GetData())
-			if err != nil || frame.kind != frameKindCommand {
+			propID, ok := peekCommandPropID(e.GetData())
+			if !ok {
 				continue
 			}
-			addPinned(frame.propID)
+			addPinned(propID)
 		}
 		lastSeen := entries[len(entries)-1].GetIndex()
 		if lastSeen < cur {
@@ -2249,6 +2641,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			continue
 		}
 		rd := g.rn.Ready()
+		l := g.loglet
 
 		var snapMeta safekeeperSnapshotMeta
 		var hasSnapMeta bool
@@ -2262,7 +2655,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 				}
 				continue
 			}
-			if err := w.node.loglet.validateSnapshotMeta(meta); err != nil {
+			if err := l.validateSnapshotMeta(meta); err != nil {
 				g.walErr = err
 				for id, pr := range g.pendingReads {
 					pr.ch <- readIndexReply{err: err}
@@ -2274,13 +2667,15 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			hasSnapMeta = meta.Version != 0
 		}
 
-		if err := g.wal.Save(rd.HardState, rd.Snapshot, rd.Entries); err != nil {
-			g.walErr = err
-			for id, pr := range g.pendingReads {
-				pr.ch <- readIndexReply{err: err}
-				delete(g.pendingReads, id)
+		if !raft.IsEmptyHardState(rd.HardState) || !raft.IsEmptySnap(rd.Snapshot) || len(rd.Entries) > 0 {
+			if err := g.wal.Save(rd.HardState, rd.Snapshot, rd.Entries); err != nil {
+				g.walErr = err
+				for id, pr := range g.pendingReads {
+					pr.ch <- readIndexReply{err: err}
+					delete(g.pendingReads, id)
+				}
+				continue
 			}
-			continue
 		}
 
 		var snapSealed bool
@@ -2289,12 +2684,13 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 		var snapOutcomes map[uint64]replication.Watermark
 		if !raft.IsEmptySnap(rd.Snapshot) {
 			_ = g.storage.ApplySnapshot(rd.Snapshot)
+			clear(g.seenPropFirstIdx)
 			if cs := rd.Snapshot.GetMetadata().GetConfState(); cs != nil {
 				g.confState = cs
 			}
 			if hasSnapMeta {
 				g.snapMeta = snapMeta
-				snapOutcomes = propOutcomeMap(snapMeta, w.node.loglet.partitionID, w.node.loglet.epoch)
+				snapOutcomes = propOutcomeMap(snapMeta, l.partitionID, l.epoch)
 				g.compactedSeenProps = snapOutcomes
 				for id, wm := range snapOutcomes {
 					if existing, ok := g.seenProps[id]; !ok || (existing.Index == 0 && wm.Index > 0) {
@@ -2338,7 +2734,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			if m.GetTo() == 0 || m.GetTo() == g.nodeID {
 				continue
 			}
-			sendErr := w.node.loglet.transport.Send(context.Background(), m)
+			sendErr := g.binding.transport.Send(context.Background(), m)
 			if m.GetType() == raftpb.MsgSnap {
 				status := raft.SnapshotFinish
 				if sendErr != nil {
@@ -2350,7 +2746,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 
 		var summary applySummary
 		if len(rd.CommittedEntries) > 0 {
-			summary = w.node.loglet.applyCommittedEntries(g, rd.CommittedEntries, true)
+			summary = l.applyCommittedEntries(g, rd.CommittedEntries, true)
 		}
 
 		for _, rs := range rd.ReadStates {
@@ -2383,11 +2779,11 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 		// ReadRange/Watermark calls never observe a zero sealBarrierIndex.
 		for _, n := range summary.notifications {
 			if !n.isSeal {
-				w.node.loglet.notifyWaiter(n.propID, n.out)
+				l.notifyWaiter(n.propID, n.out)
 			}
 		}
 		if hasSnapMeta && len(snapOutcomes) > 0 {
-			w.node.loglet.resolveSnapshotCommandWaiters(snapOutcomes)
+			l.resolveSnapshotCommandWaiters(snapOutcomes)
 		}
 
 		if snapSealed && !summary.sealed {
@@ -2396,30 +2792,47 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			summary.sealedCmdIndex = snapSealedCmdIdx
 		}
 		if summary.sealed {
-			w.node.loglet.stateMu.Lock()
-			if !w.node.loglet.sealed {
-				w.node.loglet.sealed = true
-				w.node.loglet.sealing = false
-				w.node.loglet.sealBarrierIndex = summary.sealBarrierIndex
-				w.node.loglet.sealedCmdIndex = summary.sealedCmdIndex
+			l.stateMu.Lock()
+			if !l.sealed {
+				l.sealed = true
+				l.sealing = false
+				l.sealBarrierIndex = summary.sealBarrierIndex
+				l.sealedCmdIndex = summary.sealedCmdIndex
 			}
-			w.node.loglet.stateMu.Unlock()
+			l.stateMu.Unlock()
 		}
 		for _, n := range summary.notifications {
 			if n.isSeal {
-				w.node.loglet.notifyWaiter(n.propID, n.out)
+				l.notifyWaiter(n.propID, n.out)
 			}
 		}
 		if hasSnapMeta && snapMeta.Sealed {
-			w.node.loglet.resolveSnapshotSealWaiters(g.lastCmdWM)
+			l.resolveSnapshotSealWaiters(g.lastCmdWM)
 		}
 
 		if len(g.pendingReads) > 0 {
-			curLead := w.node.leadID.Load()
+			curLead := g.binding.leadID.Load()
 			for id, pr := range g.pendingReads {
 				if curLead == raft.None || (pr.leadID != 0 && curLead != pr.leadID) {
 					pr.ch <- readIndexReply{err: errors.New("safekeeper: leader lost or changed during read index")}
 					delete(g.pendingReads, id)
+				}
+			}
+		}
+
+		w.retryPendingWALCompact(g)
+		if maxRetained := l.maxRetainedEntries; maxRetained > 0 && g.walErr == nil && g.appliedIndex > maxRetained {
+			if firstIdx, err := g.storage.FirstIndex(); err == nil && g.appliedIndex >= firstIdx {
+				retained := g.appliedIndex - firstIdx + 1
+				margin := maxRetained / 4
+				if margin < 64 {
+					margin = 64
+				}
+				if retained >= maxRetained+margin {
+					target := g.appliedIndex - maxRetained
+					if target >= firstIdx {
+						_ = w.handleCompact(g, target)
+					}
 				}
 			}
 		}
@@ -2428,10 +2841,10 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 
 func (w *skWorker) updateStatus(g *skGroup) {
 	st := g.rn.BasicStatus()
-	w.node.isLeader.Store(st.RaftState == raft.StateLeader)
-	w.node.leadID.Store(st.Lead)
-	w.node.commitIndex.Store(g.commitIndex)
-	w.node.appliedIndex.Store(g.appliedIndex)
+	g.binding.isLeader.Store(st.RaftState == raft.StateLeader)
+	g.binding.leadID.Store(st.Lead)
+	g.binding.commitIndex.Store(g.commitIndex)
+	g.binding.appliedIndex.Store(g.appliedIndex)
 }
 
 func (l *Loglet) applyCommittedEntries(g *skGroup, entries []*raftpb.Entry, notify bool) applySummary {
@@ -2507,7 +2920,12 @@ func (l *Loglet) applyCommittedEntries(g *skGroup, entries []*raftpb.Entry, noti
 					}
 					break
 				}
-				if _, dup := g.seenProps[frame.propID]; dup {
+				if existing, dup := g.seenProps[frame.propID]; dup {
+					if _, inCompact := g.compactedSeenProps[frame.propID]; !inCompact {
+						if _, hasFirst := g.seenPropFirstIdx[frame.propID]; !hasFirst && existing.Index > 0 {
+							g.seenPropFirstIdx[frame.propID] = existing.Index
+						}
+					}
 					break
 				}
 				wm := replication.Watermark{
@@ -2517,6 +2935,7 @@ func (l *Loglet) applyCommittedEntries(g *skGroup, entries []*raftpb.Entry, noti
 					Index:       idx,
 				}
 				g.seenProps[frame.propID] = wm
+				g.seenPropFirstIdx[frame.propID] = idx
 				g.lastCmdWM = wm
 				if notify {
 					summary.notifications = append(summary.notifications, deferredNotification{
@@ -2534,7 +2953,12 @@ func (l *Loglet) applyCommittedEntries(g *skGroup, entries []*raftpb.Entry, noti
 	return summary
 }
 
-func (l *Loglet) readCommittedRecords(g *skGroup, fromIndex uint64, limit int) ([]virtuallog.Record, error) {
+func (l *Loglet) readCommittedRecords(ctx context.Context, g *skGroup, fromIndex uint64, limit int) ([]virtuallog.Record, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	maxIndex := g.commitIndex
 	if g.sealed && g.sealBarrierIndex > 0 && g.sealBarrierIndex < maxIndex {
 		maxIndex = g.sealBarrierIndex
@@ -2554,15 +2978,68 @@ func (l *Loglet) readCommittedRecords(g *skGroup, fromIndex uint64, limit int) (
 	if fromIndex > 0 && fromIndex < firstIdx && snapIdx > 0 {
 		return nil, fmt.Errorf("%w: requested index %d < first available index %d (compacted through %d)", ErrCompacted, fromIndex, firstIdx, snapIdx)
 	}
-	if firstIdx > maxIndex {
+	start := firstIdx
+	if fromIndex > start {
+		start = fromIndex
+	}
+	if start > maxIndex {
 		return nil, nil
 	}
 
-	suffixSeen := make(map[uint64]struct{})
+	// Normal path: g.appliedIndex >= maxIndex, so g.seenPropFirstIdx covers all
+	// committed entries in [firstIdx .. maxIndex] and we jump directly to
+	// max(firstIdx, fromIndex) in O(limit). If a tiny unapplied committed window
+	// exists (maxIndex > g.appliedIndex), start at min(start, g.appliedIndex+1)
+	// and deduplicate only that unapplied tail locally.
+	scanStart := start
+	var unappliedSeen map[uint64]struct{}
+	if maxIndex > g.appliedIndex {
+		if g.appliedIndex+1 < scanStart {
+			scanStart = g.appliedIndex + 1
+		}
+		unappliedSeen = make(map[uint64]struct{})
+	}
+
 	var out []virtuallog.Record
+	if limit > 0 {
+		capHint := limit
+		if avail := maxIndex - start + 1; avail < uint64(capHint) {
+			capHint = int(avail)
+		}
+		if capHint > 1024 {
+			capHint = 1024
+		}
+		if capHint > 0 {
+			out = make([]virtuallog.Record, 0, capHint)
+		}
+	}
+
 	done := false
-	for cur := firstIdx; cur <= maxIndex && !done; {
-		entries, err := g.storage.Entries(cur, maxIndex+1, storageScanBatchBytes)
+	for cur := scanStart; cur <= maxIndex && !done; {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		avail := maxIndex - cur + 1
+		batchHi := maxIndex + 1
+		if limit > 0 {
+			want := uint64(limit - len(out))
+			var span uint64
+			if want >= avail || want > avail/2 {
+				span = avail
+			} else {
+				span = want * 2
+				if span < 16 {
+					span = 16
+				}
+				if span > avail {
+					span = avail
+				}
+			}
+			batchHi = cur + span
+		}
+		entries, err := g.storage.Entries(cur, batchHi, storageScanBatchBytes)
 		if err != nil {
 			if errors.Is(err, raft.ErrCompacted) {
 				return nil, fmt.Errorf("%w: %v", ErrCompacted, err)
@@ -2578,27 +3055,40 @@ func (l *Loglet) readCommittedRecords(g *skGroup, fromIndex uint64, limit int) (
 				done = true
 				break
 			}
-			if e.GetType() != raftpb.EntryNormal || len(e.GetData()) == 0 {
+			if e.GetType() != raftpb.EntryNormal {
 				continue
 			}
-			frame, err := decodeFrame(e.GetData())
+			data := e.GetData()
+			if len(data) == 0 {
+				continue
+			}
+			propID, ok := peekCommandPropID(data)
+			if !ok {
+				continue
+			}
+			if _, inCompact := g.compactedSeenProps[propID]; inCompact {
+				continue
+			}
+			if firstSeen, seen := g.seenPropFirstIdx[propID]; seen && firstSeen < idx {
+				continue
+			}
+			if unappliedSeen != nil && idx > g.appliedIndex {
+				if _, dup := unappliedSeen[propID]; dup {
+					continue
+				}
+				unappliedSeen[propID] = struct{}{}
+			}
+			if idx < start {
+				continue
+			}
+
+			frame, err := decodeFrame(data)
 			if err != nil || frame.kind != frameKindCommand {
 				continue
 			}
 			if frame.env.Watermark.PartitionID != l.partitionID || frame.env.Watermark.Epoch != l.epoch {
 				return nil, fmt.Errorf("%w: committed entry at index %d has (%q, epoch %d), want (%q, epoch %d)",
 					virtuallog.ErrFenced, idx, frame.env.Watermark.PartitionID, frame.env.Watermark.Epoch, l.partitionID, l.epoch)
-			}
-			if _, inCompact := g.compactedSeenProps[frame.propID]; inCompact {
-				continue
-			}
-			if _, dup := suffixSeen[frame.propID]; dup {
-				continue
-			}
-			suffixSeen[frame.propID] = struct{}{}
-
-			if idx < fromIndex {
-				continue
 			}
 			env := frame.env
 			env.Version = replication.EnvelopeVersionV1
