@@ -21,11 +21,11 @@ import (
 	"github.com/tree-db/treedb-cluster/virtuallog"
 )
 
-// countingBackend wraps *objstore.MemoryBackend and records full-object Get
+// hybridCountingBackend wraps *objstore.MemoryBackend and records full-object Get
 // calls and range reads per key so tests can prove lazy hybrid cold-mounts
 // issue 0 upfront Get calls on remote objects/... segments and stream cold
 // values lazily via GetRange/GetRangeVerified.
-type countingBackend struct {
+type hybridCountingBackend struct {
 	*objstore.MemoryBackend
 
 	mu            sync.Mutex
@@ -35,11 +35,11 @@ type countingBackend struct {
 	onGetWithETag func(ctx context.Context, key string) ([]byte, string, error, bool)
 }
 
-func newCountingBackend(mem *objstore.MemoryBackend) *countingBackend {
-	return &countingBackend{MemoryBackend: mem}
+func newHybridCountingBackend(mem *objstore.MemoryBackend) *hybridCountingBackend {
+	return &hybridCountingBackend{MemoryBackend: mem}
 }
 
-func (b *countingBackend) Get(ctx context.Context, key string) ([]byte, error) {
+func (b *hybridCountingBackend) Get(ctx context.Context, key string) ([]byte, error) {
 	b.mu.Lock()
 	b.getKeys = append(b.getKeys, key)
 	hook := b.onGet
@@ -52,7 +52,7 @@ func (b *countingBackend) Get(ctx context.Context, key string) ([]byte, error) {
 	return b.MemoryBackend.Get(ctx, key)
 }
 
-func (b *countingBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
+func (b *hybridCountingBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
 	b.mu.Lock()
 	hook := b.onGetWithETag
 	b.mu.Unlock()
@@ -64,28 +64,28 @@ func (b *countingBackend) GetWithETag(ctx context.Context, key string) ([]byte, 
 	return b.MemoryBackend.GetWithETag(ctx, key)
 }
 
-func (b *countingBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+func (b *hybridCountingBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
 	b.mu.Lock()
 	b.rangeKeys = append(b.rangeKeys, key)
 	b.mu.Unlock()
 	return b.MemoryBackend.GetRange(ctx, key, offset, length)
 }
 
-func (b *countingBackend) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+func (b *hybridCountingBackend) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
 	b.mu.Lock()
 	b.rangeKeys = append(b.rangeKeys, key)
 	b.mu.Unlock()
 	return b.MemoryBackend.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
 }
 
-func (b *countingBackend) resetCounts() {
+func (b *hybridCountingBackend) resetCounts() {
 	b.mu.Lock()
 	b.getKeys = nil
 	b.rangeKeys = nil
 	b.mu.Unlock()
 }
 
-func (b *countingBackend) countGetsContaining(substr string) int {
+func (b *hybridCountingBackend) countGetsContaining(substr string) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	n := 0
@@ -97,7 +97,7 @@ func (b *countingBackend) countGetsContaining(substr string) int {
 	return n
 }
 
-func (b *countingBackend) countRangesContaining(substr string) int {
+func (b *hybridCountingBackend) countRangesContaining(substr string) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	n := 0
@@ -109,7 +109,7 @@ func (b *countingBackend) countRangesContaining(substr string) int {
 	return n
 }
 
-func kvApplyFunc(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
+func hybridKVApplyFunc(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
 	parts := bytes.SplitN(env.Payload, []byte("="), 2)
 	if len(parts) != 2 {
 		return nil, fmt.Errorf("invalid kv payload %q", string(env.Payload))
@@ -120,7 +120,7 @@ func kvApplyFunc(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, e
 	return []byte("ok"), nil
 }
 
-func kvPayload(k string, v []byte) []byte {
+func hybridKVPayload(k string, v []byte) []byte {
 	out := make([]byte, 0, len(k)+1+len(v))
 	out = append(out, k...)
 	out = append(out, '=')
@@ -162,7 +162,7 @@ func TestPartitionHost_HybridColdMountZeroSegmentDownloadsAndConsecutiveCuts(t *
 		Backend:     mem,
 		Prefix:      prefix,
 		Loglet:      l1,
-		ApplyFunc:   kvApplyFunc,
+		ApplyFunc:   hybridKVApplyFunc,
 		DBOptions:   pointerThresholdDBOpts(64),
 	})
 	if err != nil {
@@ -174,7 +174,7 @@ func TestPartitionHost_HybridColdMountZeroSegmentDownloadsAndConsecutiveCuts(t *
 		k := fmt.Sprintf("cold-%03d", i)
 		v := []byte(fmt.Sprintf("cold-val-%03d-%s", i, strings.Repeat("immutable-remote-segment-", 24)))
 		want[k] = v
-		if _, err := host1.Propose(ctx, "seed-"+k, kvPayload(k, v), nil); err != nil {
+		if _, err := host1.Propose(ctx, "seed-"+k, hybridKVPayload(k, v), nil); err != nil {
 			t.Fatalf("Propose(%s): %v", k, err)
 		}
 	}
@@ -193,7 +193,7 @@ func TestPartitionHost_HybridColdMountZeroSegmentDownloadsAndConsecutiveCuts(t *
 		k := fmt.Sprintf("tail-%03d", i)
 		v := []byte(fmt.Sprintf("tail-val-%03d-%s", i, strings.Repeat("wal-tail-payload-", 16)))
 		want[k] = v
-		if _, err := host1.Propose(ctx, "tail-"+k, kvPayload(k, v), nil); err != nil {
+		if _, err := host1.Propose(ctx, "tail-"+k, hybridKVPayload(k, v), nil); err != nil {
 			t.Fatalf("Propose tail(%s): %v", k, err)
 		}
 	}
@@ -202,8 +202,8 @@ func TestPartitionHost_HybridColdMountZeroSegmentDownloadsAndConsecutiveCuts(t *
 	}
 
 	// 2. Cold-mount a fresh PartitionHost with HybridMount: true wrapped in
-	//    countingBackend and assert 0 full-object Get calls on objects/... during mount.
-	cb := newCountingBackend(mem)
+	//    hybridCountingBackend and assert 0 full-object Get calls on objects/... during mount.
+	cb := newHybridCountingBackend(mem)
 	l1Reopen, err := s3cas.Open(ctx, s3cas.Config{
 		PartitionID: partID,
 		Epoch:       1,
@@ -223,7 +223,7 @@ func TestPartitionHost_HybridColdMountZeroSegmentDownloadsAndConsecutiveCuts(t *
 		Backend:     cb,
 		Prefix:      prefix,
 		Loglet:      l1Reopen,
-		ApplyFunc:   kvApplyFunc,
+		ApplyFunc:   hybridKVApplyFunc,
 		DBOptions:   pointerThresholdDBOpts(64),
 		HybridMount: true,
 		HybridOpenOpts: objstore.OpenOptions{
@@ -269,7 +269,7 @@ func TestPartitionHost_HybridColdMountZeroSegmentDownloadsAndConsecutiveCuts(t *
 		k := fmt.Sprintf("hot-b1-%03d", i)
 		v := []byte(fmt.Sprintf("hot-b1-val-%03d-%s", i, strings.Repeat("hot-batch-one-", 20)))
 		want[k] = v
-		if _, err := host2.Propose(ctx, "b1-"+k, kvPayload(k, v), nil); err != nil {
+		if _, err := host2.Propose(ctx, "b1-"+k, hybridKVPayload(k, v), nil); err != nil {
 			_ = host2.Close()
 			t.Fatalf("Propose hot batch 1 (%s): %v", k, err)
 		}
@@ -292,7 +292,7 @@ func TestPartitionHost_HybridColdMountZeroSegmentDownloadsAndConsecutiveCuts(t *
 		k := fmt.Sprintf("hot-b2-%03d", i)
 		v := []byte(fmt.Sprintf("hot-b2-val-%03d-%s", i, strings.Repeat("hot-batch-two-", 20)))
 		want[k] = v
-		if _, err := host2.Propose(ctx, "b2-"+k, kvPayload(k, v), nil); err != nil {
+		if _, err := host2.Propose(ctx, "b2-"+k, hybridKVPayload(k, v), nil); err != nil {
 			_ = host2.Close()
 			t.Fatalf("Propose hot batch 2 (%s): %v", k, err)
 		}
@@ -334,7 +334,7 @@ func TestPartitionHost_HybridColdMountZeroSegmentDownloadsAndConsecutiveCuts(t *
 		Backend:     mem,
 		Prefix:      prefix,
 		Loglet:      l2Fresh,
-		ApplyFunc:   kvApplyFunc,
+		ApplyFunc:   hybridKVApplyFunc,
 		DBOptions:   pointerThresholdDBOpts(64),
 		HybridMount: true,
 	})
@@ -400,7 +400,7 @@ func TestPartitionHost_HybridColdMountEmptyFallbackTOCTOUAndReplica(t *testing.T
 		Backend:     mem,
 		Prefix:      prefix,
 		Loglet:      l1,
-		ApplyFunc:   kvApplyFunc,
+		ApplyFunc:   hybridKVApplyFunc,
 		DBOptions:   pointerThresholdDBOpts(64),
 		HybridMount: true,
 	})
@@ -412,7 +412,7 @@ func TestPartitionHost_HybridColdMountEmptyFallbackTOCTOUAndReplica(t *testing.T
 		t.Fatalf("expected empty ETag on empty fallback, got %q", hostEmpty.CurrentETag())
 	}
 	val1 := bytes.Repeat([]byte("hybrid-edge-"), 32)
-	if _, err := hostEmpty.Propose(ctx, "k1", kvPayload("k1", val1), nil); err != nil {
+	if _, err := hostEmpty.Propose(ctx, "k1", hybridKVPayload("k1", val1), nil); err != nil {
 		_ = hostEmpty.Close()
 		t.Fatalf("Propose on empty-mounted host: %v", err)
 	}
@@ -434,7 +434,7 @@ func TestPartitionHost_HybridColdMountEmptyFallbackTOCTOUAndReplica(t *testing.T
 		Backend:     mem,
 		Prefix:      prefix,
 		Loglet:      staleLoglet,
-		ApplyFunc:   kvApplyFunc,
+		ApplyFunc:   hybridKVApplyFunc,
 		HybridMount: true,
 	}); !errors.Is(err, virtuallog.ErrFenced) || !errors.Is(err, virtuallog.ErrStaleEpoch) {
 		t.Fatalf("expected ErrFenced/ErrStaleEpoch for stale loglet epoch, got %v", err)
@@ -442,7 +442,7 @@ func TestPartitionHost_HybridColdMountEmptyFallbackTOCTOUAndReplica(t *testing.T
 
 	// TOCTOU guard: mutate manifest returned to OpenHybridSnapshot's Get so
 	// SnapshotID differs from GetWithETag's fetched manifest -> must fail closed with ErrFenced.
-	toctouBackend := newCountingBackend(mem)
+	toctouBackend := newHybridCountingBackend(mem)
 	toctouBackend.onGet = func(gctx context.Context, key string) ([]byte, error, bool) {
 		if strings.HasSuffix(key, "/"+objstore.DefaultManifestFileName) {
 			raw, err := mem.Get(gctx, key)
@@ -467,14 +467,14 @@ func TestPartitionHost_HybridColdMountEmptyFallbackTOCTOUAndReplica(t *testing.T
 		Backend:     toctouBackend,
 		Prefix:      prefix,
 		Loglet:      l2,
-		ApplyFunc:   kvApplyFunc,
+		ApplyFunc:   hybridKVApplyFunc,
 		HybridMount: true,
 	}); !errors.Is(err, virtuallog.ErrFenced) {
 		t.Fatalf("expected ErrFenced on TOCTOU manifest mismatch, got %v", err)
 	}
 
 	// OpenReplicaHost with HybridMount: true mounts lazily and rejects RunRemoteGC with ErrReadOnlyReplica.
-	cbReplica := newCountingBackend(mem)
+	cbReplica := newHybridCountingBackend(mem)
 	replica, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
 		PartitionID: partID,
 		OwnerID:     "replica-1",
@@ -482,7 +482,7 @@ func TestPartitionHost_HybridColdMountEmptyFallbackTOCTOUAndReplica(t *testing.T
 		Backend:     cbReplica,
 		Prefix:      prefix,
 		Loglet:      newStubLoglet(virtuallog.TierColdS3CAS, partID, 2),
-		ApplyFunc:   kvApplyFunc,
+		ApplyFunc:   hybridKVApplyFunc,
 		HybridMount: true,
 	}, virtuallog.ReplicaOptions{})
 	if err != nil {
@@ -523,7 +523,7 @@ func TestPartitionHost_RunRemoteGC_ETagContinuityAndFencing(t *testing.T) {
 		Backend:     mem,
 		Prefix:      prefix,
 		Loglet:      l1,
-		ApplyFunc:   kvApplyFunc,
+		ApplyFunc:   hybridKVApplyFunc,
 		DBOptions:   pointerThresholdDBOpts(64),
 	})
 	if err != nil {
@@ -544,7 +544,7 @@ func TestPartitionHost_RunRemoteGC_ETagContinuityAndFencing(t *testing.T) {
 	for cut := 1; cut <= 3; cut++ {
 		k := fmt.Sprintf("k-%d", cut)
 		v := bytes.Repeat([]byte(fmt.Sprintf("cut-%d-", cut)), 32)
-		if _, err := host.Propose(ctx, fmt.Sprintf("cmd-%d", cut), kvPayload(k, v), nil); err != nil {
+		if _, err := host.Propose(ctx, fmt.Sprintf("cmd-%d", cut), hybridKVPayload(k, v), nil); err != nil {
 			t.Fatalf("Propose cut %d: %v", cut, err)
 		}
 		if _, _, err := host.CheckpointCut(ctx); err != nil {
@@ -573,7 +573,7 @@ func TestPartitionHost_RunRemoteGC_ETagContinuityAndFencing(t *testing.T) {
 	}
 
 	// Subsequent write + CheckpointCut MUST succeed with zero HTTP 412 self-fencing!
-	if _, err := host.Propose(ctx, "post-gc-cmd", kvPayload("k-after-gc", bytes.Repeat([]byte("after-gc-"), 32)), nil); err != nil {
+	if _, err := host.Propose(ctx, "post-gc-cmd", hybridKVPayload("k-after-gc", bytes.Repeat([]byte("after-gc-"), 32)), nil); err != nil {
 		t.Fatalf("Propose after GC: %v", err)
 	}
 	if _, postCutETag, err := host.CheckpointCut(ctx); err != nil {
@@ -642,7 +642,7 @@ func TestMaintenanceWorker_EndToEndWithS3CAS(t *testing.T) {
 		Backend:     mem,
 		Prefix:      prefix,
 		Loglet:      l1,
-		ApplyFunc:   kvApplyFunc,
+		ApplyFunc:   hybridKVApplyFunc,
 		DBOptions:   pointerThresholdDBOpts(64),
 	})
 	if err != nil {
@@ -722,7 +722,7 @@ func TestMaintenanceWorker_EndToEndWithS3CAS(t *testing.T) {
 		k := fmt.Sprintf("k-%03d", idx)
 		v := []byte(fmt.Sprintf("val-%03d-%s", idx, strings.Repeat("maintenance-e2e-", 20)))
 		want[k] = v
-		if _, err := host.Propose(ctx, "id-"+k, kvPayload(k, v), nil); err != nil {
+		if _, err := host.Propose(ctx, "id-"+k, hybridKVPayload(k, v), nil); err != nil {
 			t.Fatalf("Propose(%s): %v", k, err)
 		}
 	}
@@ -802,7 +802,7 @@ func TestMaintenanceWorker_EndToEndWithS3CAS(t *testing.T) {
 		Backend:     mem,
 		Prefix:      prefix,
 		Loglet:      lReadOnly,
-		ApplyFunc:   kvApplyFunc,
+		ApplyFunc:   hybridKVApplyFunc,
 		DBOptions:   pointerThresholdDBOpts(64),
 		HybridMount: true,
 	}, virtuallog.ReplicaOptions{})
@@ -843,7 +843,7 @@ func TestMaintenanceWorker_FollowerSkipClosedChannelAndValidation(t *testing.T) 
 		Backend:     mem,
 		Prefix:      "cluster/p-fol",
 		Loglet:      l1,
-		ApplyFunc:   kvApplyFunc,
+		ApplyFunc:   hybridKVApplyFunc,
 	}, virtuallog.ReplicaOptions{})
 	if err != nil {
 		t.Fatalf("OpenReplicaHost: %v", err)
