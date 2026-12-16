@@ -895,17 +895,27 @@ func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
 		return authManifest.LastIndex, nil
 	}
 
-	nextManifest := curManifest
-	nextManifest.Sealed = true
-	nextManifest.SealedIndex = nextManifest.LastIndex
+	const maxSealCASRetries = 8
+	var (
+		nextManifest EpochManifest
+		enc          []byte
+		newETag      string
+	)
+	for attempt := 0; attempt < maxSealCASRetries; attempt++ {
+		nextManifest = cloneManifest(curManifest)
+		nextManifest.Sealed = true
+		nextManifest.SealedIndex = nextManifest.LastIndex
 
-	enc, err := json.Marshal(nextManifest)
-	if err != nil {
-		return 0, err
-	}
+		var err error
+		enc, err = json.Marshal(nextManifest)
+		if err != nil {
+			return 0, err
+		}
 
-	newETag, err := l.putIfMatchManifestWithRetry(ctx, enc, curETag)
-	if err != nil {
+		newETag, err = l.putIfMatchManifestWithRetry(ctx, enc, curETag)
+		if err == nil {
+			break
+		}
 		if errors.Is(err, virtuallog.ErrEpochSealed) {
 			l.stateMu.Lock()
 			l.sealed = true
@@ -920,7 +930,47 @@ func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
 					}
 				}
 			}
-		} else if errors.Is(err, virtuallog.ErrFenced) || errors.Is(err, objstore.ErrPreconditionFailed) {
+			return 0, err
+		}
+		if errors.Is(err, virtuallog.ErrFenced) || errors.Is(err, objstore.ErrPreconditionFailed) {
+			// Refresh the authoritative remote manifest+ETag atomically: if the
+			// same epoch and owner merely appended newer entries since this
+			// handle opened (e.g., an independently opened warm-standby handle
+			// promoting via PromoteToPrimaryWithFactory), retry Seal against the
+			// fresh ETag rather than falsely fencing the handle.
+			raw, remoteETag, gerr := l.getManifestWithRetry(ctx)
+			if gerr == nil {
+				var remote EpochManifest
+				if uerr := json.Unmarshal(raw, &remote); uerr == nil &&
+					remote.PartitionID == l.partitionID && remote.Epoch == l.epoch {
+					if remote.Sealed {
+						if authEnc, merr := json.Marshal(remote); merr == nil {
+							if perr := l.persistSealedEpochManifest(ctx, SealedEpochManifestKey(l.prefix, l.epoch), authEnc); perr != nil {
+								return 0, fmt.Errorf("s3cas: persist sealed epoch %d manifest: %w", l.epoch, perr)
+							}
+						}
+						l.stateMu.Lock()
+						l.manifest = cloneManifest(remote)
+						l.manifestETag = remoteETag
+						l.sealed = true
+						l.sealedPersisted = true
+						l.stateMu.Unlock()
+						return remote.LastIndex, nil
+					}
+					if remote.OwnerID == l.ownerID {
+						curManifest = cloneManifest(remote)
+						curETag = remoteETag
+						l.stateMu.Lock()
+						l.manifest = cloneManifest(remote)
+						l.manifestETag = remoteETag
+						l.stateMu.Unlock()
+						if attempt+1 < maxSealCASRetries {
+							continue
+						}
+						return 0, err
+					}
+				}
+			}
 			l.stateMu.Lock()
 			l.fenced = true
 			l.stateMu.Unlock()
