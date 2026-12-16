@@ -18,6 +18,7 @@ import (
 
 	"treedb.dev/replication"
 
+	"github.com/tree-db/treedb-cluster/loglet/safekeeper"
 	"github.com/tree-db/treedb-cluster/virtuallog"
 )
 
@@ -455,6 +456,10 @@ func (r *RemoteSafekeeperLoglet) doOnce(
 	}
 
 	switch {
+	case resp.StatusCode == http.StatusConflict && apiErr.Code == errCodeNodeEvicted:
+		// This Safekeeper peer was evicted via ConfChangeV2; fail over to a
+		// surviving voter and rotate preferredIdx away from the evicted peer.
+		return true, fmt.Errorf("%w (%s): %s", safekeeper.ErrNodeEvicted, baseURL, msg)
 	case resp.StatusCode == http.StatusConflict && apiErr.Code == errCodeEpochSealed:
 		return false, fmt.Errorf("%w: %s", virtuallog.ErrEpochSealed, msg)
 	case resp.StatusCode == http.StatusConflict && apiErr.Code == errCodeStaleEpoch:

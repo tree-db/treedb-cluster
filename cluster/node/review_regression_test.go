@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"treedb.dev/replication"
+
 	"github.com/tree-db/treedb-cluster/controlplane"
 	"github.com/tree-db/treedb-cluster/loglet/safekeeper"
 	"github.com/tree-db/treedb-cluster/virtuallog"
@@ -1197,5 +1199,340 @@ func TestJepsenForwarding_OversizedResponseReturns502InsteadOfTruncated200(t *te
 	errResp = JepsenErrorResponse{}
 	if st != http.StatusBadGateway || json.Unmarshal(raw, &errResp) != nil || errResp.Code != "response_too_large" || !errResp.Ambiguous {
 		t.Fatalf("oversized forwarded write: got HTTP %d body=%s, want 502 response_too_large ambiguous=true", st, string(raw))
+	}
+}
+
+// Regression test for Round-3 Item #1 (Codex P1):
+// Persisting objstore_prefix in <dataDir>/partitions/<id>/mount_meta.json
+// ensures restarting a dynamic compute node under a custom control-plane
+// -objstore-prefix always restores under the exact original prefix.
+func TestMultiProcess_CustomObjstorePrefix_RestartRestoresOriginalPrefix(t *testing.T) {
+	cpBin, nodeBin, _ := ensureTrack2CBinaries(t)
+	baseDir := t.TempDir()
+	objDir := filepath.Join(baseDir, "objstore")
+	cpDir := filepath.Join(baseDir, "controlplane")
+
+	cpListen := reserveLoopbackAddr(t)
+	cpURL := "http://" + cpListen
+	cpProc := startProcess(t, "cp-custom-pfx", cpBin,
+		"-store=fs",
+		"-data-dir="+cpDir,
+		"-listen="+cpListen,
+		"-objstore-prefix=custom-tenant/cluster1",
+		"-reconcile-interval=250ms",
+		"-suspect-after=15s",
+		"-dead-after=45s",
+	)
+	waitV1Healthy(t, cpURL, cpProc, 20*time.Second)
+
+	cpClient, err := controlplane.NewClient(cpURL, controlplane.ClientConfig{Timeout: 15 * time.Second})
+	if err != nil {
+		t.Fatalf("controlplane.NewClient: %v", err)
+	}
+
+	nodeHTTP := reserveLoopbackAddr(t)
+	nodeURL := "http://" + nodeHTTP
+	nodeDir := filepath.Join(baseDir, "node-1")
+	// Note: compute node is NOT passed -s3-prefix; it receives the custom prefix
+	// solely from Control Plane's RemoteClusterExecutor on mount and must persist
+	// it in mount_meta.json across restarts!
+	nodeProc := startProcess(t, "node-1", nodeBin,
+		"-node-id=node-1",
+		"-az=az-1",
+		"-controlplane-url="+cpURL,
+		"-data-dir="+nodeDir,
+		"-http-listen="+nodeHTTP,
+		"-advertise-http-addr="+nodeURL,
+		"-s3-fs-dir="+objDir,
+		"-heartbeat-interval=150ms",
+	)
+	waitV1Healthy(t, nodeURL, nodeProc, 20*time.Second)
+	waitControlPlaneNodesHealthy(t, cpClient, []string{"node-1"}, 20*time.Second)
+
+	const partID = "p-custom-pfx"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := cpClient.CreatePartition(ctx, partID, controlplane.TierCold); err != nil {
+		t.Fatalf("CreatePartition: %v", err)
+	}
+
+	for i := 0; i < 10; i++ {
+		jepsenWriteMust(t, nodeURL, 0, partID, fmt.Sprintf("cpfx-%02d", i), fmt.Sprintf("val-%02d", i))
+	}
+	if cas := jepsenCASMust(t, nodeURL, JepsenCASRequest{
+		PartitionID:    partID,
+		Key:            "pfx-cas",
+		ExpectedExists: false,
+		NewValue:       "v1",
+	}); !cas.Swapped {
+		t.Fatalf("CAS failed: %+v", cas)
+	}
+	if txn := jepsenTxnAppendMust(t, nodeURL, JepsenTxnAppendRequest{
+		PartitionID: partID,
+		Ops: []JepsenTxnAppendOpRequest{
+			{Type: "append", Key: "pfx-list", Value: int64Ptr(42)},
+			{Type: "r", Key: "pfx-list"},
+		},
+	}); len(txn.Ops) != 2 || txn.Ops[1].Result == nil || !reflect.DeepEqual(*txn.Ops[1].Result, []int64{42}) {
+		t.Fatalf("TxnAppend failed: %+v", txn)
+	}
+
+	// Verify mount_meta.json persisted the custom prefix on disk.
+	metaPath := filepath.Join(nodeDir, "partitions", partID, mountMetaFileName)
+	rawMeta, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", metaPath, err)
+	}
+	var savedMeta persistedMountMeta
+	if err := json.Unmarshal(rawMeta, &savedMeta); err != nil || savedMeta.ObjstorePrefix != "custom-tenant/cluster1/"+partID {
+		t.Fatalf("unexpected mount_meta.json (%s): %+v (err=%v)", string(rawMeta), savedMeta, err)
+	}
+
+	// SIGKILL node-1 and restart it immediately (still without -s3-prefix).
+	nodeProc.Kill()
+
+	nodeRestarted := startProcess(t, "node-1-restarted", nodeBin,
+		"-node-id=node-1",
+		"-az=az-1",
+		"-controlplane-url="+cpURL,
+		"-data-dir="+nodeDir,
+		"-http-listen="+nodeHTTP,
+		"-advertise-http-addr="+nodeURL,
+		"-s3-fs-dir="+objDir,
+		"-heartbeat-interval=150ms",
+	)
+	waitV1Healthy(t, nodeURL, nodeRestarted, 20*time.Second)
+
+	// Restarted Cold primary must read all prior data stored under custom-tenant/cluster1!
+	for i := 0; i < 10; i++ {
+		k := fmt.Sprintf("cpfx-%02d", i)
+		want := fmt.Sprintf("val-%02d", i)
+		got := jepsenReadMust(t, nodeURL, 0, partID, k, "linearizable")
+		if !got.Found || got.Value != want {
+			t.Fatalf("post-restart read %s under custom prefix: got %+v, want %q", k, got, want)
+		}
+	}
+	if got := jepsenReadMust(t, nodeURL, 0, partID, "pfx-cas", "linearizable"); !got.Found || got.Value != "v1" {
+		t.Fatalf("post-restart CAS key read: got %+v, want v1", got)
+	}
+	jepsenWriteMust(t, nodeURL, 0, partID, "cpfx-after", "ok")
+	if txn := jepsenTxnAppendMust(t, nodeURL, JepsenTxnAppendRequest{
+		PartitionID: partID,
+		Ops: []JepsenTxnAppendOpRequest{
+			{Type: "append", Key: "pfx-list", Value: int64Ptr(99)},
+			{Type: "r", Key: "pfx-list"},
+		},
+	}); len(txn.Ops) != 2 || txn.Ops[1].Result == nil || !reflect.DeepEqual(*txn.Ops[1].Result, []int64{42, 99}) {
+		t.Fatalf("post-restart TxnAppend failed: %+v", txn)
+	}
+}
+
+// Regression test for Round-3 Item #2a (Codex P2):
+// ReplaceSafekeeper must not discard /v1/admin/update-safekeepers failures for
+// the active primary; it must return WrapIrreversible so ReconcileOnce retries
+// idempotently until the primary's endpoint list is refreshed.
+func TestReplaceSafekeeper_PrimaryUpdateFailureIsIrreversibleAndRetryable(t *testing.T) {
+	ctx := context.Background()
+	store := controlplane.NewMemoryStore()
+
+	var (
+		mu             sync.Mutex
+		members        = []safekeeper.Member{{ID: 1, Addr: "127.0.0.1:21401"}, {ID: 2, Addr: "127.0.0.1:21402"}, {ID: 3, Addr: "127.0.0.1:21403"}}
+		addCalls       int
+		removeCalls    int
+		updateAttempts int
+		failFirstUpd   = true
+		gotAddrs       []string
+	)
+
+	newSKMock := func(id uint64) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/health":
+				writeJSON(w, http.StatusOK, SafekeeperHealthResponse{OK: true, Status: "ok", RaftNodeID: id})
+			case "/v1/safekeeper/open-group":
+				writeJSON(w, http.StatusOK, SafekeeperStatus{NodeID: id, PartitionID: "p-upd", Epoch: 1})
+			case "/v1/safekeeper/members":
+				mu.Lock()
+				cp := append([]safekeeper.Member(nil), members...)
+				mu.Unlock()
+				writeJSON(w, http.StatusOK, SafekeeperMembersResponse{PartitionID: "p-upd", Epoch: 1, LeaderID: 2, Members: cp})
+			case "/v1/safekeeper/add-voter":
+				var req SafekeeperAddVoterRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				mu.Lock()
+				addCalls++
+				members = append(members, safekeeper.Member{ID: req.NodeID, Addr: req.Addr})
+				mu.Unlock()
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			case "/v1/safekeeper/remove-node":
+				var req SafekeeperRemoveNodeRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				mu.Lock()
+				removeCalls++
+				filtered := members[:0]
+				for _, m := range members {
+					if m.ID != req.NodeID {
+						filtered = append(filtered, m)
+					}
+				}
+				members = filtered
+				mu.Unlock()
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+	}
+
+	sk2 := newSKMock(2)
+	defer sk2.Close()
+	sk3 := newSKMock(3)
+	defer sk3.Close()
+	sk4 := newSKMock(4)
+	defer sk4.Close()
+
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/admin/update-safekeepers" {
+			http.NotFound(w, r)
+			return
+		}
+		var req AdminUpdateSafekeepersRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		updateAttempts++
+		shouldFail := failFirstUpd && updateAttempts == 1
+		if !shouldFail {
+			gotAddrs = append([]string(nil), req.SafekeeperAddrs...)
+		}
+		mu.Unlock()
+		if shouldFail {
+			writeAPIError(w, http.StatusServiceUnavailable, errCodeClosed, "primary restarting")
+			return
+		}
+		writeJSON(w, http.StatusOK, AdminPartitionStatus{PartitionID: "p-upd", Epoch: 1})
+	}))
+	defer primarySrv.Close()
+
+	st := controlplane.NewClusterState()
+	st.Nodes["n1"] = &controlplane.NodeInfo{NodeID: "n1", AZ: "az-1", Addr: primarySrv.URL, Role: controlplane.NodeRoleCompute, Health: controlplane.NodeHealthy}
+	st.Nodes["1"] = &controlplane.NodeInfo{NodeID: "1", AZ: "az-1", Addr: "http://127.0.0.1:1", SafekeeperAddr: "127.0.0.1:21401", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeDead}
+	st.Nodes["2"] = &controlplane.NodeInfo{NodeID: "2", AZ: "az-2", Addr: sk2.URL, SafekeeperAddr: "127.0.0.1:21402", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy}
+	st.Nodes["3"] = &controlplane.NodeInfo{NodeID: "3", AZ: "az-3", Addr: sk3.URL, SafekeeperAddr: "127.0.0.1:21403", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy}
+	st.Nodes["4"] = &controlplane.NodeInfo{NodeID: "4", AZ: "az-1", Addr: sk4.URL, SafekeeperAddr: "127.0.0.1:21404", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy}
+	if _, err := store.CompareAndSwap(ctx, "", st); err != nil {
+		t.Fatalf("seed store: %v", err)
+	}
+
+	exec, err := NewRemoteClusterExecutor(RemoteClusterExecutorConfig{Store: store})
+	if err != nil {
+		t.Fatalf("NewRemoteClusterExecutor: %v", err)
+	}
+	part := &controlplane.PartitionDescriptor{
+		PartitionID:       "p-upd",
+		Tier:              controlplane.TierHot,
+		Epoch:             1,
+		PrimaryNodeID:     "n1",
+		SafekeeperNodeIDs: []string{"1", "2", "3"},
+	}
+
+	// Attempt 1: ConfChange commits, primary update fails -> MUST return WrapIrreversible!
+	err = exec.ReplaceSafekeeper(ctx, part, "1", "4")
+	if err == nil || !controlplane.IsIrreversibleTransition(err) {
+		t.Fatalf("expected irreversible error when primary update-safekeepers fails, got: %v", err)
+	}
+
+	// Attempt 2: Retry skips AddVoter & RemoveNode (already converged) and completes primary update!
+	if err := exec.ReplaceSafekeeper(ctx, part, "1", "4"); err != nil {
+		t.Fatalf("retry ReplaceSafekeeper failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if addCalls != 1 || removeCalls != 1 || updateAttempts != 2 {
+		t.Fatalf("unexpected call counts: add=%d remove=%d update=%d (want 1, 1, 2)", addCalls, removeCalls, updateAttempts)
+	}
+	wantAddrs := []string{sk4.URL, sk2.URL, sk3.URL}
+	if !reflect.DeepEqual(gotAddrs, wantAddrs) {
+		t.Fatalf("primary updated safekeeper addrs = %v, want %v", gotAddrs, wantAddrs)
+	}
+}
+
+// Regression test for Round-3 Item #2b (Codex P2):
+// RemoteSafekeeperLoglet must treat HTTP 409 node_evicted as retryable against
+// surviving voters and rotate preferredIdx away from the evicted peer.
+func TestRemoteSafekeeperLoglet_RotatesAwayFromEvictedPeer(t *testing.T) {
+	ctx := context.Background()
+
+	var (
+		mu          sync.Mutex
+		evictedHits int
+		voterHits   int
+	)
+	evictedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/status") {
+			writeJSON(w, http.StatusOK, SafekeeperStatus{NodeID: 1, PartitionID: "p-evict", Epoch: 1})
+			return
+		}
+		mu.Lock()
+		evictedHits++
+		mu.Unlock()
+		writeAPIError(w, http.StatusConflict, errCodeNodeEvicted, safekeeper.ErrNodeEvicted.Error())
+	}))
+	defer evictedSrv.Close()
+
+	voterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/status") {
+			writeJSON(w, http.StatusOK, SafekeeperStatus{NodeID: 2, PartitionID: "p-evict", Epoch: 1})
+			return
+		}
+		mu.Lock()
+		voterHits++
+		mu.Unlock()
+		writeJSON(w, http.StatusOK, safekeeperWatermarkResponse{
+			Watermark: replication.Watermark{PartitionID: "p-evict", Epoch: 1, Index: 7},
+		})
+	}))
+	defer voterSrv.Close()
+
+	rl, err := NewRemoteSafekeeperLoglet(ctx, RemoteSafekeeperConfig{
+		PartitionID: "p-evict",
+		Epoch:       1,
+		Addrs:       []string{evictedSrv.URL, voterSrv.URL},
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteSafekeeperLoglet: %v", err)
+	}
+	defer func() { _ = rl.Close() }()
+
+	// First call hits evicted peer 0, fails over to surviving voter peer 1, and rotates preferredIdx!
+	wm1, err := rl.Watermark(ctx)
+	if err != nil {
+		t.Fatalf("Watermark #1 failed despite surviving voter: %v", err)
+	}
+	if wm1.Index != 7 {
+		t.Fatalf("Watermark #1 = %+v, want index 7", wm1)
+	}
+
+	mu.Lock()
+	evAfter1 := evictedHits
+	voAfter1 := voterHits
+	mu.Unlock()
+	if evAfter1 != 1 || voAfter1 != 1 {
+		t.Fatalf("after Watermark #1: evictedHits=%d voterHits=%d, want 1, 1", evAfter1, voAfter1)
+	}
+
+	// Second call must go straight to preferred surviving voter peer 1 (0 additional evicted hits!).
+	wm2, err := rl.Watermark(ctx)
+	if err != nil || wm2.Index != 7 {
+		t.Fatalf("Watermark #2 = (%+v, %v), want index 7 nil", wm2, err)
+	}
+
+	mu.Lock()
+	evAfter2 := evictedHits
+	voAfter2 := voterHits
+	mu.Unlock()
+	if evAfter2 != 1 || voAfter2 != 2 {
+		t.Fatalf("after Watermark #2: evictedHits=%d voterHits=%d, want 1, 2 (must stay rotated away from evicted peer)", evAfter2, voAfter2)
 	}
 }

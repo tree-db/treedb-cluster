@@ -510,6 +510,11 @@ func (n *Node) restoreAssignedPartitions(ctx context.Context) (reachable bool, e
 			}
 		}
 
+		meta, _, metaErr := n.loadMountMeta(p.PartitionID)
+		if metaErr != nil {
+			return true, fmt.Errorf("load mount meta for partition %q during restore: %w", p.PartitionID, metaErr)
+		}
+
 		if _, merr := n.AdminMount(ctx, AdminMountRequest{
 			PartitionID:       p.PartitionID,
 			Epoch:             p.Epoch,
@@ -517,6 +522,7 @@ func (n *Node) restoreAssignedPartitions(ctx context.Context) (reachable bool, e
 			Role:              role,
 			SafekeeperAddrs:   skAddrs,
 			SafekeeperNodeIDs: append([]string(nil), p.SafekeeperNodeIDs...),
+			Prefix:            meta.ObjstorePrefix,
 		}); merr != nil {
 			return true, fmt.Errorf("mount assigned partition %q (epoch=%d role=%s tier=%s): %w", p.PartitionID, p.Epoch, role, p.Tier, merr)
 		}

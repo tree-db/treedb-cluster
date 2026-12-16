@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -95,10 +96,79 @@ type AdminPartitionStatus struct {
 	Watermark   replication.Watermark `json:"watermark"`
 }
 
+const mountMetaFileName = "mount_meta.json"
+
+type persistedMountMeta struct {
+	ObjstorePrefix string `json:"objstore_prefix,omitempty"`
+}
+
+func (n *Node) mountMetaPath(partID string) (string, error) {
+	if err := ValidatePartitionID(partID); err != nil {
+		return "", err
+	}
+	root := filepath.Join(n.cfg.DataDir, "partitions")
+	metaPath := filepath.Clean(filepath.Join(root, partID, mountMetaFileName))
+	rel, err := filepath.Rel(root, metaPath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("%w: mount meta path %q escapes root", virtuallog.ErrInvalidConfig, metaPath)
+	}
+	return metaPath, nil
+}
+
+func (n *Node) saveMountMeta(partID, prefix string) error {
+	trimmed := strings.Trim(strings.ReplaceAll(strings.TrimSpace(prefix), "\\", "/"), "/")
+	if trimmed == "" {
+		return nil
+	}
+	metaPath, err := n.mountMetaPath(partID)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(metaPath), 0o755); err != nil {
+		return fmt.Errorf("create mount meta dir: %w", err)
+	}
+	raw, err := json.Marshal(persistedMountMeta{ObjstorePrefix: trimmed})
+	if err != nil {
+		return fmt.Errorf("marshal mount meta: %w", err)
+	}
+	tmpPath := metaPath + ".tmp"
+	if err := os.WriteFile(tmpPath, raw, 0o644); err != nil {
+		return fmt.Errorf("write mount meta temp file: %w", err)
+	}
+	if err := os.Rename(tmpPath, metaPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("rename mount meta: %w", err)
+	}
+	return nil
+}
+
+func (n *Node) loadMountMeta(partID string) (persistedMountMeta, bool, error) {
+	metaPath, err := n.mountMetaPath(partID)
+	if err != nil {
+		return persistedMountMeta{}, false, err
+	}
+	raw, err := os.ReadFile(metaPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return persistedMountMeta{}, false, nil
+		}
+		return persistedMountMeta{}, false, fmt.Errorf("read mount meta %q: %w", metaPath, err)
+	}
+	var meta persistedMountMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return persistedMountMeta{}, false, fmt.Errorf("decode mount meta %q: %w", metaPath, err)
+	}
+	meta.ObjstorePrefix = strings.Trim(strings.ReplaceAll(strings.TrimSpace(meta.ObjstorePrefix), "\\", "/"), "/")
+	return meta, true, nil
+}
+
 func (n *Node) partitionPrefix(partID, explicitPrefix string) string {
 	trimmed := strings.Trim(strings.ReplaceAll(strings.TrimSpace(explicitPrefix), "\\", "/"), "/")
 	if trimmed != "" {
 		return trimmed
+	}
+	if meta, ok, err := n.loadMountMeta(partID); err == nil && ok && meta.ObjstorePrefix != "" {
+		return meta.ObjstorePrefix
 	}
 	if n.cfg.S3.Prefix != "" && n.cfg.isDynamicControlPlane() {
 		return path.Join(n.cfg.S3.Prefix, partID)
@@ -311,6 +381,9 @@ func (n *Node) AdminMount(ctx context.Context, req AdminMountRequest) (AdminPart
 	}()
 
 	prefix := n.partitionPrefix(req.PartitionID, req.Prefix)
+	if err := n.saveMountMeta(req.PartitionID, prefix); err != nil {
+		return AdminPartitionStatus{}, err
+	}
 	dbDir, err := n.nextPartitionDir(req.PartitionID)
 	if err != nil {
 		return AdminPartitionStatus{}, err
@@ -442,6 +515,9 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 		if req.Prefix != "" {
 			prefix = n.partitionPrefix(req.PartitionID, req.Prefix)
 		}
+		if err := n.saveMountMeta(req.PartitionID, prefix); err != nil {
+			return AdminPartitionStatus{}, err
+		}
 
 		var (
 			nextLoglet virtuallog.Loglet
@@ -535,6 +611,9 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 	}()
 
 	prefix := n.partitionPrefix(req.PartitionID, req.Prefix)
+	if err := n.saveMountMeta(req.PartitionID, prefix); err != nil {
+		return AdminPartitionStatus{}, err
+	}
 	var nextLoglet virtuallog.Loglet
 
 	if req.Tier == controlplane.TierCold {
@@ -909,6 +988,9 @@ func (n *Node) AdminDemoteToCold(ctx context.Context, req AdminDemoteToColdReque
 	if req.Prefix != "" {
 		prefix = n.partitionPrefix(req.PartitionID, req.Prefix)
 	}
+	if err := n.saveMountMeta(req.PartitionID, prefix); err != nil {
+		return AdminPartitionStatus{}, err
+	}
 	var oldLoglet virtuallog.Loglet
 	if vl := mp.host.VirtualLog(); vl != nil {
 		oldLoglet = vl.ActiveLoglet()
@@ -1052,6 +1134,7 @@ func (n *Node) AdminPromoteToHot(ctx context.Context, req AdminPromoteToHotReque
 	mp.safekeeperAddrs = append([]string(nil), req.SafekeeperAddrs...)
 	mp.safekeeperNodeIDs = append([]string(nil), req.SafekeeperNodeIDs...)
 	mp.pendingReplay = false
+	_ = n.saveMountMeta(req.PartitionID, mp.prefix)
 	if oldLoglet != nil {
 		mp.retiredLoglets = append(mp.retiredLoglets, oldLoglet)
 	}

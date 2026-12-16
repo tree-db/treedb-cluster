@@ -914,7 +914,12 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 		}
 	}
 
-	// Step 5: Best-effort update mounted compute nodes' RemoteSafekeeperLoglet URLs.
+	// Step 5: Refresh mounted compute nodes' RemoteSafekeeperLoglet URLs.
+	// The primary MUST observe the updated Safekeeper URLs before committing
+	// metadata; if updating the primary fails after ConfChangeV2 already
+	// committed, fail closed as irreversible so ReconcileOnce retries
+	// idempotently until the primary refreshes. Warm standby updates remain
+	// best-effort.
 	nextSKIDs := make([]string, 0, len(part.SafekeeperNodeIDs))
 	replaced := false
 	for _, id := range part.SafekeeperNodeIDs {
@@ -928,21 +933,36 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 	if !replaced {
 		nextSKIDs = append(nextSKIDs, newNodeID)
 	}
-	if nextURLs, uerr := e.resolveSafekeeperURLs(st, nextSKIDs); uerr == nil && len(nextURLs) > 0 {
-		computeNodes := make([]string, 0, 1+len(part.ReplicaNodeIDs))
+	nextURLs, uerr := e.resolveSafekeeperURLs(st, nextSKIDs)
+	if uerr != nil || len(nextURLs) == 0 {
 		if part.PrimaryNodeID != "" {
-			computeNodes = append(computeNodes, part.PrimaryNodeID)
+			return controlplane.WrapIrreversible(fmt.Errorf("resolve updated safekeeper URLs %v for partition %q: %w", nextSKIDs, part.PartitionID, uerr))
 		}
-		computeNodes = append(computeNodes, part.ReplicaNodeIDs...)
+		return nil
+	}
+	updReq := AdminUpdateSafekeepersRequest{
+		PartitionID:       part.PartitionID,
+		Epoch:             part.Epoch,
+		SafekeeperAddrs:   nextURLs,
+		SafekeeperNodeIDs: nextSKIDs,
+	}
+	if part.PrimaryNodeID != "" {
+		primURL, _, cerr := e.nodeHTTPURL(st, part.PrimaryNodeID)
+		if cerr != nil {
+			return controlplane.WrapIrreversible(fmt.Errorf("resolve primary %q to update safekeeper endpoints for partition %q: %w", part.PrimaryNodeID, part.PartitionID, cerr))
+		}
+		if _, perr := e.postJSON(ctx, primURL, "/v1/admin/update-safekeepers", updReq, nil); perr != nil {
+			return controlplane.WrapIrreversible(fmt.Errorf("update primary %q safekeeper endpoints for partition %q: %w", part.PrimaryNodeID, part.PartitionID, perr))
+		}
+	}
+	if len(part.ReplicaNodeIDs) > 0 {
 		updCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultExecutorBestEffortTimeout)
-		for _, cid := range computeNodes {
-			if cURL, _, cerr := e.nodeHTTPURL(st, cid); cerr == nil {
-				_, _ = e.postJSON(updCtx, cURL, "/v1/admin/update-safekeepers", AdminUpdateSafekeepersRequest{
-					PartitionID:       part.PartitionID,
-					Epoch:             part.Epoch,
-					SafekeeperAddrs:   nextURLs,
-					SafekeeperNodeIDs: nextSKIDs,
-				}, nil)
+		for _, rid := range part.ReplicaNodeIDs {
+			if rid == "" || rid == part.PrimaryNodeID {
+				continue
+			}
+			if rURL, _, cerr := e.nodeHTTPURL(st, rid); cerr == nil {
+				_, _ = e.postJSON(updCtx, rURL, "/v1/admin/update-safekeepers", updReq, nil)
 			}
 		}
 		cancel()
