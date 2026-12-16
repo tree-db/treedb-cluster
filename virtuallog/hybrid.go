@@ -444,10 +444,14 @@ func isStaleRemoteReadError(err error) bool {
 	return errors.Is(err, objstore.ErrRemoteSnapshotStale) || errors.Is(err, objstore.ErrNotFound)
 }
 
+const maxStaleRemountReplayAttempts = 8
+
 // recoverStaleHybridRead remounts a hybrid RoleFollower onto the latest live
 // remote snapshot when a lazy cold read encounters a GC-reclaimed segment
-// (ErrRemoteSnapshotStale / ErrNotFound), and then drains the active Loglet
-// back to at least max(previous local watermark, requested read watermark).
+// (ErrRemoteSnapshotStale / ErrNotFound), replaying the staged DB through the
+// live applied watermark BEFORE swapping so concurrent readers never observe
+// a regressed watermark, and then ensuring the local watermark satisfies
+// (reqEpoch, reqIndex).
 func (h *PartitionHost) recoverStaleHybridRead(ctx context.Context, reqEpoch, reqIndex uint64) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -473,14 +477,15 @@ func (h *PartitionHost) recoverStaleHybridRead(ctx context.Context, reqEpoch, re
 		h.opMu.Unlock()
 		return ErrNoActiveLoglet
 	}
-	activeEpoch := h.vlog.ActiveLoglet().Epoch()
+	activeLoglet := h.vlog.ActiveLoglet()
+	activeEpoch := activeLoglet.Epoch()
 	prevWM, err := h.applier.AppliedWatermark(h.partitionID)
 	h.opMu.Unlock()
 	if err != nil {
 		return err
 	}
 
-	if _, err := h.catchUpFromSnapshot(ctx, activeEpoch, prevWM, true); err != nil {
+	if _, err := h.catchUpFromSnapshot(ctx, activeLoglet, activeEpoch, prevWM, true); err != nil {
 		return err
 	}
 
@@ -503,14 +508,104 @@ func maxWatermarkFloor(e1, i1, e2, i2 uint64) (uint64, uint64) {
 	return e1, i1
 }
 
+// replayStagedLoglet advances a staged catch-up DB from stagedWM through wantWM
+// by replaying committed records from loglet strictly outside opMu/dbMu.
+// It fails closed on cross-epoch regression (wantWM.Epoch > stagedWM.Epoch) or
+// incomplete replay so a remounted DB never exposes a watermark below wantWM.
+func (h *PartitionHost) replayStagedLoglet(
+	ctx context.Context,
+	stageDB *treedb.DB,
+	stageApplier *replication.StateApplier,
+	loglet Loglet,
+	stagedWM replication.Watermark,
+	wantWM replication.Watermark,
+) (replication.Watermark, error) {
+	if !watermarkStrictlyAfter(wantWM, stagedWM) {
+		return stagedWM, nil
+	}
+	if wantWM.Epoch > stagedWM.Epoch {
+		return stagedWM, fmt.Errorf("%w: cannot replay stale hybrid remount across epoch boundary (staged epoch %d < local applied epoch %d)", ErrStaleEpoch, stagedWM.Epoch, wantWM.Epoch)
+	}
+	if loglet == nil {
+		return stagedWM, fmt.Errorf("%w: active loglet is nil for staged tail replay", ErrNoActiveLoglet)
+	}
+	if loglet.Epoch() != wantWM.Epoch {
+		return stagedWM, fmt.Errorf("%w: loglet epoch %d != required replay epoch %d", ErrStaleEpoch, loglet.Epoch(), wantWM.Epoch)
+	}
+
+	var stageApplyFn replication.ApplyFunc
+	if h.applyFuncFactory != nil {
+		stageApplyFn = h.applyFuncFactory(stageDB)
+	} else {
+		stageApplyFn = h.applyFn
+	}
+	if stageApplyFn == nil {
+		return stagedWM, fmt.Errorf("%w: cannot replay staged tail without ApplyFunc", ErrInvalidConfig)
+	}
+
+	fromIndex := stagedWM.Index + 1
+	for fromIndex <= wantWM.Index {
+		if err := ctx.Err(); err != nil {
+			return stagedWM, err
+		}
+		limit := defaultReplayBatchSize
+		if remaining := wantWM.Index - fromIndex + 1; remaining < uint64(limit) {
+			limit = int(remaining)
+		}
+		recs, err := loglet.ReadRange(ctx, fromIndex, limit)
+		if err != nil {
+			return stagedWM, err
+		}
+		if len(recs) == 0 {
+			break
+		}
+		progressed := false
+		for _, rec := range recs {
+			if rec.Watermark.Index < fromIndex {
+				continue
+			}
+			if rec.Watermark.Index > wantWM.Index {
+				break
+			}
+			env, decErr := envelopeFromRecord(rec)
+			if decErr != nil {
+				return stagedWM, decErr
+			}
+			if valErr := validateRecordEnvelope(env, h.partitionID, loglet.Epoch()); valErr != nil {
+				return stagedWM, valErr
+			}
+			if _, applyErr := stageApplier.Apply(ctx, env, stageApplyFn); applyErr != nil {
+				return stagedWM, fmt.Errorf("virtuallog: staged replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, applyErr)
+			}
+			fromIndex = rec.Watermark.Index + 1
+			progressed = true
+		}
+		if !progressed {
+			break
+		}
+	}
+
+	finalWM, err := stageApplier.AppliedWatermark(h.partitionID)
+	if err != nil {
+		return stagedWM, fmt.Errorf("virtuallog: read staged watermark after tail replay: %w", err)
+	}
+	if !watermarkAtLeast(finalWM, wantWM.Epoch, wantWM.Index) {
+		return finalWM, fmt.Errorf("virtuallog: incomplete staged tail replay for stale hybrid remount: staged watermark %+v < required %+v", finalWM, wantWM)
+	}
+	return finalWM, nil
+}
+
 // catchUpFromSnapshot recovers a lagging RoleFollower PartitionHost when a
 // required WAL segment has been pruned (ErrWALPruned) or when an active hybrid
 // mount's remote segment has been reclaimed by GC (allowStaleRemount=true). It
 // stages the latest durable remote snapshot into a sibling temporary directory
-// outside opMu/dbMu, verifies partition/epoch/watermark safety, and atomically
-// swaps the local DB directory under opMu -> dbMu.
+// outside opMu/dbMu (and when allowStaleRemount is true, replays committed WAL
+// through the live applied watermark before swapping so concurrent readers
+// never observe a watermark regression), verifies partition/epoch/watermark
+// safety, and atomically swaps the local DB directory under opMu -> dbMu.
 func (h *PartitionHost) catchUpFromSnapshot(
 	ctx context.Context,
+	activeLoglet Loglet,
 	maxEpoch uint64,
 	minCurrentWM replication.Watermark,
 	allowStaleRemount bool,
@@ -546,6 +641,7 @@ func (h *PartitionHost) catchUpFromSnapshot(
 	var (
 		targetManifest     *objstore.SnapshotManifest
 		targetWM           replication.Watermark
+		expectedSwappedWM  replication.Watermark
 		targetETag         string
 		hybridOpts         objstore.OpenOptions
 		versionedRawBytes  []byte
@@ -648,6 +744,14 @@ func (h *PartitionHost) catchUpFromSnapshot(
 			_ = stageHandle.Close()
 			return replication.Watermark{}, err
 		}
+		if allowStaleRemount && watermarkStrictlyAfter(minCurrentWM, stagedWM) {
+			replayedWM, rerr := h.replayStagedLoglet(ctx, stageHandle.DB, stageApplier, activeLoglet, stagedWM, minCurrentWM)
+			if rerr != nil {
+				_ = stageHandle.Close()
+				return replication.Watermark{}, rerr
+			}
+			stagedWM = replayedWM
+		}
 		if err := stageHandle.Close(); err != nil {
 			return replication.Watermark{}, fmt.Errorf("virtuallog: close staged hybrid catch-up handle: %w", err)
 		}
@@ -655,6 +759,7 @@ func (h *PartitionHost) catchUpFromSnapshot(
 			versionedRawBytes = vraw
 		}
 		targetManifest = cloneSnapshotManifest(&fetched)
+		expectedSwappedWM = stagedWM
 	} else {
 		restoredManifest, restoredWM, etag, err := replication.InstallSnapshotCutWithPrefix(
 			ctx,
@@ -677,6 +782,7 @@ func (h *PartitionHost) catchUpFromSnapshot(
 		}
 		targetManifest = cloneSnapshotManifest(restoredManifest)
 		targetWM = restoredWM
+		expectedSwappedWM = restoredWM
 		if supportsCondTarget {
 			targetETag = strings.TrimSpace(etag)
 		} else {
@@ -684,34 +790,97 @@ func (h *PartitionHost) catchUpFromSnapshot(
 		}
 	}
 
-	h.opMu.Lock()
-	defer h.opMu.Unlock()
-	if h.closed {
-		return replication.Watermark{}, ErrClosed
-	}
-	if h.role != RoleFollower {
-		return replication.Watermark{}, ErrReadOnlyReplica
-	}
-	if err := ctx.Err(); err != nil {
-		return replication.Watermark{}, err
-	}
-	curWM, err := h.applier.AppliedWatermark(h.partitionID)
-	if err != nil {
-		return replication.Watermark{}, err
-	}
-	if allowStaleRemount {
-		if h.lastManifest != nil {
-			if h.lastManifest.SnapshotID == targetManifest.SnapshotID {
-				return curWM, nil
-			}
-			if !watermarkAtLeast(targetWM, h.lastManifest.ConsensusEpoch, h.lastManifest.ConsensusIndex) {
-				return replication.Watermark{}, fmt.Errorf("%w: remote snapshot %q watermark %+v is older than mounted snapshot %q (epoch=%d index=%d)",
-					objstore.ErrRemoteSnapshotStale, targetManifest.SnapshotID, targetWM, h.lastManifest.SnapshotID, h.lastManifest.ConsensusEpoch, h.lastManifest.ConsensusIndex)
-			}
+	// Acquire opMu for the swap. For stale hybrid remounts, ensure the staged
+	// DB has caught up to at least the live applied watermark under opMu before
+	// exposing the replacement DB so concurrent readers never observe a
+	// watermark regression.
+	for attempt := 0; ; attempt++ {
+		h.opMu.Lock()
+		if h.closed {
+			h.opMu.Unlock()
+			return replication.Watermark{}, ErrClosed
 		}
-	} else if !watermarkStrictlyAfter(targetWM, curWM) {
-		return curWM, nil
+		if h.role != RoleFollower {
+			h.opMu.Unlock()
+			return replication.Watermark{}, ErrReadOnlyReplica
+		}
+		if err := ctx.Err(); err != nil {
+			h.opMu.Unlock()
+			return replication.Watermark{}, err
+		}
+		curWM, err := h.applier.AppliedWatermark(h.partitionID)
+		if err != nil {
+			h.opMu.Unlock()
+			return replication.Watermark{}, err
+		}
+		if allowStaleRemount {
+			if h.lastManifest != nil {
+				if h.lastManifest.SnapshotID == targetManifest.SnapshotID {
+					h.opMu.Unlock()
+					return curWM, nil
+				}
+				if !watermarkAtLeast(targetWM, h.lastManifest.ConsensusEpoch, h.lastManifest.ConsensusIndex) {
+					h.opMu.Unlock()
+					return replication.Watermark{}, fmt.Errorf("%w: remote snapshot %q watermark %+v is older than mounted snapshot %q (epoch=%d index=%d)",
+						objstore.ErrRemoteSnapshotStale, targetManifest.SnapshotID, targetWM, h.lastManifest.SnapshotID, h.lastManifest.ConsensusEpoch, h.lastManifest.ConsensusIndex)
+				}
+			}
+			if watermarkStrictlyAfter(curWM, expectedSwappedWM) {
+				nextLoglet := activeLoglet
+				if h.vlog != nil {
+					if active := h.vlog.ActiveLoglet(); active != nil {
+						nextLoglet = active
+					}
+				}
+				h.opMu.Unlock()
+				if !h.hybridMount {
+					return replication.Watermark{}, fmt.Errorf("%w: live watermark %+v advanced past staged snapshot %+v", ErrStaleEpoch, curWM, expectedSwappedWM)
+				}
+				if curWM.Epoch > expectedSwappedWM.Epoch {
+					return replication.Watermark{}, fmt.Errorf("%w: cannot replay stale hybrid remount across epoch boundary (staged epoch %d < live epoch %d)", ErrStaleEpoch, expectedSwappedWM.Epoch, curWM.Epoch)
+				}
+				if attempt+1 >= maxStaleRemountReplayAttempts {
+					return replication.Watermark{}, fmt.Errorf("virtuallog: stale hybrid remount could not catch up to live watermark %+v (staged %+v) after %d attempts", curWM, expectedSwappedWM, maxStaleRemountReplayAttempts)
+				}
+				reopenBackend := newPinnedManifestBackend(
+					h.backend,
+					joinObjstoreKey(h.prefix, hybridOpts.ManifestKey),
+					versionedRawBytes,
+				)
+				retryHandle, rerr := objstore.OpenHybridSnapshot(ctx, stagedDBDir, reopenBackend, h.prefix, hybridOpts)
+				if rerr != nil {
+					return replication.Watermark{}, fmt.Errorf("virtuallog: reopen staged hybrid dir for tail catch-up: %w", rerr)
+				}
+				if retryHandle == nil || retryHandle.DB == nil {
+					if retryHandle != nil {
+						_ = retryHandle.Close()
+					}
+					return replication.Watermark{}, fmt.Errorf("%w: reopened staged hybrid handle is nil", ErrInvalidConfig)
+				}
+				retryApplier, aerr := replication.NewStateApplier(retryHandle.DB, h.applierOpts)
+				if aerr != nil {
+					_ = retryHandle.Close()
+					return replication.Watermark{}, fmt.Errorf("virtuallog: create retry staged state applier: %w", aerr)
+				}
+				replayedWM, replayErr := h.replayStagedLoglet(ctx, retryHandle.DB, retryApplier, nextLoglet, expectedSwappedWM, curWM)
+				closeErr := retryHandle.Close()
+				if replayErr != nil {
+					return replication.Watermark{}, replayErr
+				}
+				if closeErr != nil {
+					return replication.Watermark{}, fmt.Errorf("virtuallog: close retry staged hybrid handle: %w", closeErr)
+				}
+				expectedSwappedWM = replayedWM
+				continue
+			}
+		} else if !watermarkStrictlyAfter(targetWM, curWM) {
+			h.opMu.Unlock()
+			return curWM, nil
+		}
+		// Keep h.opMu held through the swap below.
+		break
 	}
+	defer h.opMu.Unlock()
 
 	h.dbMu.Lock()
 	defer h.dbMu.Unlock()
@@ -875,7 +1044,7 @@ func (h *PartitionHost) catchUpFromSnapshot(
 	}
 
 	reopenedWM, err := newApplier.AppliedWatermark(h.partitionID)
-	if err != nil || reopenedWM != targetWM {
+	if err != nil || reopenedWM != expectedSwappedWM {
 		if newHandle != nil {
 			_ = newHandle.Close()
 		} else {
@@ -884,7 +1053,7 @@ func (h *PartitionHost) catchUpFromSnapshot(
 		if err != nil {
 			return rollbackAndReopen(true, fmt.Errorf("virtuallog: read caught-up watermark: %w", err))
 		}
-		return rollbackAndReopen(true, fmt.Errorf("%w: caught-up DB watermark %+v != expected %+v", replication.ErrWatermarkMismatch, reopenedWM, targetWM))
+		return rollbackAndReopen(true, fmt.Errorf("%w: caught-up DB watermark %+v != expected %+v", replication.ErrWatermarkMismatch, reopenedWM, expectedSwappedWM))
 	}
 
 	h.remoteHandle = newHandle

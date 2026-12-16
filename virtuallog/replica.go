@@ -17,7 +17,10 @@ const (
 	defaultReplicaPollInterval = 10 * time.Millisecond
 	maxReadWaitPollInterval    = 5 * time.Millisecond
 	maxQueuedTailErrors        = 16
+	maxReadWatermarkRetries    = 8
 )
+
+var errReadWatermarkStale = errors.New("virtuallog: local DB watermark below required read floor")
 
 type partialTransitionKind uint8
 
@@ -338,24 +341,54 @@ func (h *PartitionHost) execReadWithStaleHybridRecovery(
 	reqEpoch, reqIndex uint64,
 	fn func(db *treedb.DB) error,
 ) error {
-	err := h.execReadCallback(fn)
-	if err == nil || !isStaleRemoteReadError(err) {
+	remounted := false
+	for attempt := 0; attempt < maxReadWatermarkRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := h.execReadCallbackAtWatermark(reqEpoch, reqIndex, fn)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, errReadWatermarkStale) {
+			if werr := h.waitForWatermark(ctx, reqEpoch, reqIndex); werr != nil {
+				return werr
+			}
+			continue
+		}
+		if !remounted && isStaleRemoteReadError(err) &&
+			h.Role() == RoleFollower && h.hybridMount && h.backend != nil && strings.TrimSpace(h.prefix) != "" {
+			remounted = true
+			if recErr := h.recoverStaleHybridRead(ctx, reqEpoch, reqIndex); recErr != nil {
+				return fmt.Errorf("%w (hybrid remount recovery failed: %v)", err, recErr)
+			}
+			continue
+		}
 		return err
 	}
-	if h.Role() != RoleFollower || !h.hybridMount || h.backend == nil || strings.TrimSpace(h.prefix) == "" {
-		return err
-	}
-	if recErr := h.recoverStaleHybridRead(ctx, reqEpoch, reqIndex); recErr != nil {
-		return fmt.Errorf("%w (hybrid remount recovery failed: %v)", err, recErr)
-	}
-	return h.execReadCallback(fn)
+	return fmt.Errorf("virtuallog: read watermark (epoch=%d index=%d) remained below required floor after %d retries", reqEpoch, reqIndex, maxReadWatermarkRetries)
 }
 
-func (h *PartitionHost) execReadCallback(fn func(db *treedb.DB) error) error {
+func (h *PartitionHost) execReadCallbackAtWatermark(
+	reqEpoch, reqIndex uint64,
+	fn func(db *treedb.DB) error,
+) error {
 	h.dbMu.RLock()
 	defer h.dbMu.RUnlock()
 	if h.dbClosed || h.db == nil {
 		return ErrClosed
+	}
+	if reqEpoch > 0 || reqIndex > 0 {
+		if h.applier == nil {
+			return ErrClosed
+		}
+		appliedWM, err := h.applier.AppliedWatermark(h.partitionID)
+		if err != nil {
+			return err
+		}
+		if !watermarkAtLeast(appliedWM, reqEpoch, reqIndex) {
+			return errReadWatermarkStale
+		}
 	}
 	return fn(h.db)
 }
@@ -1400,7 +1433,7 @@ func (h *PartitionHost) drainLogletUnlocked(
 		recs, err := loglet.ReadRange(ctx, fromIndex, limit)
 		if err != nil {
 			if errors.Is(err, ErrWALPruned) {
-				caughtUpWM, catchErr := h.catchUpFromSnapshot(ctx, logletEpoch, appliedWM, false)
+				caughtUpWM, catchErr := h.catchUpFromSnapshot(ctx, loglet, logletEpoch, appliedWM, false)
 				if catchErr == nil {
 					appliedWM = caughtUpWM
 					continue

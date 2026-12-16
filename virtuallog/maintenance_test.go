@@ -2044,3 +2044,219 @@ func TestReplica_PinnedSnapshotRetentionAndStaleRemountRecovery(t *testing.T) {
 		}
 	})
 }
+
+func TestReplica_StaleHybridRemountPreservesMonotonicWatermarkUnderConcurrentReadSession(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+	setMonotonicClock(mem)
+	const (
+		partID = "p-mono-remount"
+		prefix = "cluster/p-mono-remount"
+	)
+
+	lPrimary, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID:     partID,
+		Epoch:           1,
+		OwnerID:         "primary-1",
+		Prefix:          prefix,
+		Backend:         mem,
+		MaxBatchRecords: 1,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open primary: %v", err)
+	}
+	primary, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "primary-1",
+		DBDir:       filepath.Join(t.TempDir(), "primary"),
+		Backend:     mem,
+		Prefix:      prefix,
+		Loglet:      lPrimary,
+		ApplyFunc:   hybridKVApplyFunc,
+		DBOptions:   pointerThresholdDBOpts(64),
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost primary: %v", err)
+	}
+	defer func() { _ = primary.Close() }()
+
+	want := make(map[string][]byte, 20)
+	writeKey := func(i int) {
+		k := fmt.Sprintf("k-%02d", i)
+		v := bytes.Repeat([]byte(fmt.Sprintf("mono-v-%02d-", i)), 24)
+		want[k] = v
+		if _, err := primary.Propose(ctx, "c-"+k, hybridKVPayload(k, v), nil); err != nil {
+			t.Fatalf("Propose(%s): %v", k, err)
+		}
+	}
+
+	// 1. Primary writes 1..5 and cuts snapshot S1 (index 5).
+	for i := 1; i <= 5; i++ {
+		writeKey(i)
+	}
+	m1, _, err := primary.CheckpointCut(ctx)
+	if err != nil {
+		t.Fatalf("CheckpointCut S1: %v", err)
+	}
+	if len(m1.RemoteSegments) == 0 {
+		t.Fatal("expected S1 to have >= 1 remote segment")
+	}
+
+	// 2. Hybrid follower mounts S1 with DisableDataCache: true.
+	lReplica, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID: partID,
+		Epoch:       1,
+		Prefix:      prefix,
+		Backend:     mem,
+		ReadOnly:    true,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open replica: %v", err)
+	}
+	replica, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:    partID,
+		OwnerID:        "replica-1",
+		DBDir:          filepath.Join(t.TempDir(), "replica"),
+		Backend:        mem,
+		Prefix:         prefix,
+		Loglet:         lReplica,
+		ApplyFunc:      hybridKVApplyFunc,
+		DBOptions:      pointerThresholdDBOpts(64),
+		HybridMount:    true,
+		HybridOpenOpts: objstore.OpenOptions{DisableDataCache: true},
+	}, virtuallog.ReplicaOptions{})
+	if err != nil {
+		t.Fatalf("OpenReplicaHost hybrid: %v", err)
+	}
+	defer func() { _ = replica.Close() }()
+
+	// 3. Primary writes 6..10 and cuts S2 (index 10), then writes WAL tail 11..14.
+	for i := 6; i <= 10; i++ {
+		writeKey(i)
+	}
+	m2, _, err := primary.CheckpointCut(ctx)
+	if err != nil {
+		t.Fatalf("CheckpointCut S2: %v", err)
+	}
+	for i := 11; i <= 14; i++ {
+		writeKey(i)
+	}
+
+	// 4. Follower tails through index 14 (strictly ahead of S2=10) while still mounted on S1.
+	if wm, err := replica.SyncOnce(ctx); err != nil || wm.Index != 14 {
+		t.Fatalf("replica SyncOnce to 14: wm=%+v err=%v", wm, err)
+	}
+
+	// 5. Primary runs unpinned GC reclaiming S1 and its superseded remote segment.
+	gcStats, err := primary.RunRemoteGC(ctx, objstore.GCOptions{KeepRecentSnapshots: 1})
+	if err != nil {
+		t.Fatalf("RunRemoteGC unpinned: %v", err)
+	}
+	if gcStats.ExpiredManifestsDeleted < 1 {
+		t.Fatalf("expected S1 reclaimed by unpinned GC, got %+v", gcStats)
+	}
+	seg1Key := prefix + "/" + m1.RemoteSegments[0].ObjectKey
+	if _, statErr := mem.Stat(ctx, seg1Key); !errors.Is(statErr, objstore.ErrNotFound) {
+		t.Fatalf("expected S1 segment %q deleted by GC, statErr=%v", seg1Key, statErr)
+	}
+
+	// 6. Launch concurrent ReadSession(Epoch=1, Index=14) readers + a concurrent
+	//    writer/tailer advancing 15..18 while the stale-hybrid remount onto S2 runs.
+	//    NO reader may EVER observe watermark < 14 or missing k-14!
+	const readerCount = 8
+	const readsPerReader = 12
+	var wg sync.WaitGroup
+	errCh := make(chan error, readerCount+1)
+
+	// Concurrent writer advancing 15..18 and syncing follower to exercise the
+	// bounded staged-replay retry loop when live watermark moves during staging.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 15; i <= 18; i++ {
+			k := fmt.Sprintf("k-%02d", i)
+			v := bytes.Repeat([]byte(fmt.Sprintf("mono-v-%02d-", i)), 24)
+			if _, perr := primary.Propose(ctx, "c-"+k, hybridKVPayload(k, v), nil); perr != nil {
+				errCh <- fmt.Errorf("concurrent Propose(%s): %w", k, perr)
+				return
+			}
+			if _, serr := replica.SyncOnce(ctx); serr != nil {
+				errCh <- fmt.Errorf("concurrent SyncOnce(%s): %w", k, serr)
+				return
+			}
+		}
+	}()
+
+	for r := 0; r < readerCount; r++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := 0; iter < readsPerReader; iter++ {
+				err := replica.Read(ctx, virtuallog.ReadOptions{
+					Consistency: virtuallog.ReadSession,
+					MinEpoch:    1,
+					MinIndex:    14,
+				}, func(db *treedb.DB) error {
+					// Must never observe a regressed watermark (< 14) even mid-remount!
+					wm, werr := replica.Applier().AppliedWatermark(partID)
+					if werr != nil {
+						return fmt.Errorf("reader %d iter %d AppliedWatermark: %w", id, iter, werr)
+					}
+					if wm.Epoch < 1 || (wm.Epoch == 1 && wm.Index < 14) {
+						return fmt.Errorf("reader %d iter %d observed regressed watermark %+v < (1,14)", id, iter, wm)
+					}
+					// Read both cold S1 key (k-01, triggering stale remount) and WAL-tail key (k-14).
+					v1, gerr := db.Get([]byte("k-01"))
+					if gerr != nil {
+						return gerr
+					}
+					if !bytes.Equal(v1, want["k-01"]) {
+						return fmt.Errorf("reader %d iter %d k-01 mismatch", id, iter)
+					}
+					v14, gerr := db.Get([]byte("k-14"))
+					if gerr != nil {
+						return gerr
+					}
+					if !bytes.Equal(v14, want["k-14"]) {
+						return fmt.Errorf("reader %d iter %d k-14 missing or mismatch (got %d bytes)", id, iter, len(v14))
+					}
+					return nil
+				})
+				if err != nil {
+					errCh <- fmt.Errorf("reader %d iter %d ReadSession: %w", id, iter, err)
+					return
+				}
+			}
+		}(r)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for rerr := range errCh {
+		t.Fatalf("concurrent monotonic remount failure: %v", rerr)
+	}
+
+	if replica.MountedSnapshotID() != m2.SnapshotID {
+		t.Fatalf("expected replica mounted on S2 %q, got %q", m2.SnapshotID, replica.MountedSnapshotID())
+	}
+	finalWM, err := replica.SyncOnce(ctx)
+	if err != nil || finalWM.Index != 18 {
+		t.Fatalf("final SyncOnce: wm=%+v err=%v (want index 18)", finalWM, err)
+	}
+	if err := replica.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadSession, MinEpoch: 1, MinIndex: 18}, func(db *treedb.DB) error {
+		for i := 1; i <= 18; i++ {
+			k := fmt.Sprintf("k-%02d", i)
+			wantVal := bytes.Repeat([]byte(fmt.Sprintf("mono-v-%02d-", i)), 24)
+			got, gerr := db.Get([]byte(k))
+			if gerr != nil {
+				return fmt.Errorf("final Get(%s): %w", k, gerr)
+			}
+			if !bytes.Equal(got, wantVal) {
+				return fmt.Errorf("final Get(%s) mismatch", k)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("final ReadSession(18) verification failed: %v", err)
+	}
+}
