@@ -80,16 +80,17 @@ type PartitionHost struct {
 	keyPrefix   string
 	applyFn     replication.ApplyFunc
 
-	db           *treedb.DB
-	applier      *replication.StateApplier
-	vlog         *VirtualLog
-	vlogPtr      atomic.Pointer[VirtualLog]
-	expectedETag string
-	etagPtr      atomic.Pointer[string]
-	role         Role
-	roleCode     atomic.Int32
-	closed       bool
-	closeDone    chan struct{}
+	db                *treedb.DB
+	applier           *replication.StateApplier
+	vlog              *VirtualLog
+	vlogPtr           atomic.Pointer[VirtualLog]
+	expectedETag      string
+	etagPtr           atomic.Pointer[string]
+	role              Role
+	roleCode          atomic.Int32
+	partialTransition bool
+	closed            bool
+	closeDone         chan struct{}
 
 	// dbMu provides consistent point-in-time read views for Read callbacks
 	// (RLock) against StateApplier mutations (Lock) and Close/CloseLocalOnly

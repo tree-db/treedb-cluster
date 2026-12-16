@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -172,29 +173,40 @@ func (l *instrumentedLoglet) ReadRange(ctx context.Context, fromIndex uint64, li
 	return recs, nil
 }
 
-// countingBackend wraps objstore.MemoryBackend and counts Get/GetWithETag/Stat
-// calls to verify PromoteToPrimary performs zero snapshot downloads.
+// countingBackend wraps objstore.MemoryBackend and separately counts
+// manifest.json pointer reads vs snapshot archive/object downloads so tests
+// can verify PromoteToPrimary performs zero snapshot downloads (at most 1
+// lightweight manifest pointer ETag refresh).
 type countingBackend struct {
 	*objstore.MemoryBackend
-	readCalls atomic.Int64
+	manifestReads       atomic.Int64
+	snapshotObjectReads atomic.Int64
 }
 
 func newCountingBackend() *countingBackend {
 	return &countingBackend{MemoryBackend: objstore.NewMemoryBackend()}
 }
 
+func (c *countingBackend) countRead(key string) {
+	if strings.HasSuffix(key, "/"+objstore.DefaultManifestFileName) || key == objstore.DefaultManifestFileName {
+		c.manifestReads.Add(1)
+	} else {
+		c.snapshotObjectReads.Add(1)
+	}
+}
+
 func (c *countingBackend) Get(ctx context.Context, key string) ([]byte, error) {
-	c.readCalls.Add(1)
+	c.countRead(key)
 	return c.MemoryBackend.Get(ctx, key)
 }
 
 func (c *countingBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
-	c.readCalls.Add(1)
+	c.countRead(key)
 	return c.MemoryBackend.GetWithETag(ctx, key)
 }
 
 func (c *countingBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
-	c.readCalls.Add(1)
+	c.countRead(key)
 	return c.MemoryBackend.Stat(ctx, key)
 }
 
@@ -637,19 +649,22 @@ func TestReplica_PromoteToPrimarySealsBeforeDrainZeroSnapshotAndFollowEpoch(t *t
 	if _, err := primary.Propose(ctx, "k4", []byte("v4"), nil); err != nil {
 		t.Fatalf("Propose k4: %v", err)
 	}
-	// Reset backend read counter and loglet event log right before PromoteToPrimary.
+	// Reset backend read counters and loglet event log right before PromoteToPrimary.
 	l1.hookMu.Lock()
 	l1.events = nil
 	l1.hookMu.Unlock()
-	readsBeforePromote := backend.readCalls.Load()
+	objReadsBeforePromote := backend.snapshotObjectReads.Load()
+	manifestReadsBeforePromote := backend.manifestReads.Load()
 
 	l2 := newStubLoglet(virtuallog.TierHotSafekeeper, partID, 2)
 	if err := standby1.PromoteToPrimary(ctx, l2); err != nil {
 		t.Fatalf("PromoteToPrimary epoch 2: %v", err)
 	}
-	readsAfterPromote := backend.readCalls.Load()
-	if readsAfterPromote != readsBeforePromote {
-		t.Fatalf("PromoteToPrimary performed %d object-store reads, want 0 (zero snapshot download)", readsAfterPromote-readsBeforePromote)
+	if delta := backend.snapshotObjectReads.Load() - objReadsBeforePromote; delta != 0 {
+		t.Fatalf("PromoteToPrimary downloaded %d snapshot archive/data objects, want 0", delta)
+	}
+	if delta := backend.manifestReads.Load() - manifestReadsBeforePromote; delta > 1 {
+		t.Fatalf("PromoteToPrimary performed %d manifest.json reads, want <= 1", delta)
 	}
 
 	// Verify Seal happened BEFORE Watermark/ReadRange during promotion.
@@ -1048,11 +1063,19 @@ func TestReplica_ConcurrentFollowEpochAndPromoteToPrimaryNeverSkipsEpoch(t *test
 		}
 		defer func() { _ = replica.CloseLocalOnly() }()
 
+		// Seal l1 first (FollowEpoch requires the old epoch to be sealed).
+		if _, err := l1.Seal(ctx); err != nil {
+			t.Fatalf("l1.Seal: %v", err)
+		}
+
 		followEntered := make(chan struct{})
 		followRelease := make(chan struct{})
+		var enteredOnce sync.Once
 		l1.hookMu.Lock()
 		l1.onWatermark = func(rctx context.Context) error {
-			close(followEntered)
+			enteredOnce.Do(func() {
+				close(followEntered)
+			})
 			select {
 			case <-followRelease:
 				return nil
@@ -1513,6 +1536,9 @@ func TestReplica_IncompleteOldEpochDrainFailsClosed(t *testing.T) {
 			if isPromote {
 				err = replica.PromoteToPrimary(ctx, l2)
 			} else {
+				if _, sealErr := l1.Seal(ctx); sealErr != nil {
+					t.Fatalf("l1.Seal: %v", sealErr)
+				}
 				err = replica.FollowEpoch(ctx, l2)
 			}
 			if err == nil {
@@ -1563,6 +1589,9 @@ func TestReplica_WrongPartitionSuccessorRejectedBeforeSealAndBadRecordFailsClose
 
 	// Even when PartitionIDProvider is NOT implemented (plainLoglet), a record
 	// belonging to another partition MUST fail closed during catch-up!
+	if _, err := l1.Seal(ctx); err != nil {
+		t.Fatalf("l1.Seal: %v", err)
+	}
 	if _, err := wrongPartL2.Append(ctx, replication.CommandEnvelope{
 		Watermark:      replication.Watermark{PartitionID: "p-other", Epoch: 2},
 		IdempotencyKey: "foreign",
@@ -1631,6 +1660,12 @@ func TestReplica_RetryUnambiguousAfterSuccessorReadRangeFailure(t *testing.T) {
 			}
 			defer func() { _ = replica.CloseLocalOnly() }()
 
+			if !isPromote {
+				if _, sealErr := l1.Seal(ctx); sealErr != nil {
+					t.Fatalf("l1.Seal: %v", sealErr)
+				}
+			}
+
 			// Attempt 1 fails on transient successor ReadRange error while keeping
 			// role=RoleFollower and epoch=1 intact.
 			if isPromote {
@@ -1676,4 +1711,339 @@ func TestReplica_RetryUnambiguousAfterSuccessorReadRangeFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReplica_ResumableAfterPartialSuccessorApplyFailure(t *testing.T) {
+	ctx := context.Background()
+	injectedApplyErr := errors.New("injected transient apply error on record 2")
+
+	for _, isPromote := range []bool{false, true} {
+		name := "FollowEpoch"
+		if isPromote {
+			name = "PromoteToPrimary"
+		}
+		t.Run(name, func(t *testing.T) {
+			partID := "p-partial-" + name
+			l1 := newStubLoglet(virtuallog.TierHotSafekeeper, partID, 1)
+			if _, err := l1.Append(ctx, replication.CommandEnvelope{
+				Watermark:      replication.Watermark{PartitionID: partID, Epoch: 1},
+				IdempotencyKey: "k-e1",
+				Payload:        []byte("v-e1"),
+			}); err != nil {
+				t.Fatalf("Append l1: %v", err)
+			}
+
+			l2 := newStubLoglet(virtuallog.TierHotSafekeeper, partID, 2)
+			for i := 1; i <= 3; i++ {
+				if _, err := l2.Append(ctx, replication.CommandEnvelope{
+					Watermark:      replication.Watermark{PartitionID: partID, Epoch: 2},
+					IdempotencyKey: fmt.Sprintf("k-e2-%d", i),
+					Payload:        []byte(fmt.Sprintf("v-e2-%d", i)),
+				}); err != nil {
+					t.Fatalf("Append l2 %d: %v", i, err)
+				}
+			}
+
+			var failRecord2Once atomic.Bool
+			failRecord2Once.Store(true)
+			flakyApply := func(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
+				if env.IdempotencyKey == "k-e2-2" && failRecord2Once.Swap(false) {
+					return nil, injectedApplyErr
+				}
+				return kvApplyFunc(batch, env)
+			}
+
+			replica, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+				PartitionID:            partID,
+				OwnerID:                "replica",
+				DBDir:                  filepath.Join(t.TempDir(), "replica"),
+				AllowNoSnapshotBackend: true,
+				Loglet:                 l1,
+				ApplyFunc:              flakyApply,
+			}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+			if err != nil {
+				t.Fatalf("OpenReplicaHost: %v", err)
+			}
+			defer func() { _ = replica.CloseLocalOnly() }()
+
+			// Verify calling PromoteToPrimary/FollowEpoch with the SAME current l1
+			// before any partial transition still fails closed with ErrStaleEpoch!
+			if isPromote {
+				if err := replica.PromoteToPrimary(ctx, l1); !errors.Is(err, virtuallog.ErrStaleEpoch) {
+					t.Fatalf("PromoteToPrimary(same l1): got %v, want ErrStaleEpoch", err)
+				}
+			} else {
+				if _, sealErr := l1.Seal(ctx); sealErr != nil {
+					t.Fatalf("l1.Seal: %v", sealErr)
+				}
+				if err := replica.FollowEpoch(ctx, l1); !errors.Is(err, virtuallog.ErrStaleEpoch) {
+					t.Fatalf("FollowEpoch(same l1): got %v, want ErrStaleEpoch", err)
+				}
+			}
+
+			// Attempt 1 applies k-e2-1 durably, then fails on k-e2-2.
+			if isPromote {
+				err = replica.PromoteToPrimary(ctx, l2)
+			} else {
+				err = replica.FollowEpoch(ctx, l2)
+			}
+			if !errors.Is(err, injectedApplyErr) {
+				t.Fatalf("attempt 1 %s: got %v, want %v", name, err, injectedApplyErr)
+			}
+			// Host MUST bind h.vlog to l2 (matching DB epoch 2) while remaining RoleFollower.
+			if replica.Role() != virtuallog.RoleFollower {
+				t.Fatalf("attempt 1 %s role = %q, want RoleFollower", name, replica.Role())
+			}
+			if replica.VirtualLog().Epoch() != 2 {
+				t.Fatalf("attempt 1 %s VirtualLog().Epoch() = %d, want 2 (no stranding)", name, replica.VirtualLog().Epoch())
+			}
+
+			// Attempt 2 resumes cleanly and applies k-e2-2 and k-e2-3!
+			if isPromote {
+				err = replica.PromoteToPrimary(ctx, l2)
+			} else {
+				err = replica.FollowEpoch(ctx, l2)
+			}
+			if err != nil {
+				t.Fatalf("attempt 2 %s resume failed: %v", name, err)
+			}
+
+			wantRole := virtuallog.RoleFollower
+			if isPromote {
+				wantRole = virtuallog.RolePrimary
+			}
+			if replica.Role() != wantRole || replica.VirtualLog().Epoch() != 2 {
+				t.Fatalf("post-resume state: role=%q epoch=%d, want role=%q epoch=2", replica.Role(), replica.VirtualLog().Epoch(), wantRole)
+			}
+			if err := replica.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(db *treedb.DB) error {
+				for _, tc := range []struct{ k, v string }{
+					{"k/k-e1", "v-e1"},
+					{"k/k-e2-1", "v-e2-1"},
+					{"k/k-e2-2", "v-e2-2"},
+					{"k/k-e2-3", "v-e2-3"},
+				} {
+					got, err := db.Get([]byte(tc.k))
+					if err != nil {
+						return err
+					}
+					if string(got) != tc.v {
+						return fmt.Errorf("%s = %q, want %q", tc.k, string(got), tc.v)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("verify all 3 successor records after resume: %v", err)
+			}
+		})
+	}
+}
+
+func TestReplica_PromoteToPrimaryRefreshesManifestETagAfterNewerCut(t *testing.T) {
+	ctx := context.Background()
+	backend := newCountingBackend()
+	const (
+		partID = "p-etag-refresh"
+		prefix = "cluster/p-etag-refresh"
+	)
+
+	l1 := newStubLoglet(virtuallog.TierHotSafekeeper, partID, 1)
+	primary, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "primary-1",
+		DBDir:       filepath.Join(t.TempDir(), "primary"),
+		Backend:     backend,
+		Prefix:      prefix,
+		Loglet:      l1,
+		ApplyFunc:   kvApplyFunc,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost primary: %v", err)
+	}
+	defer func() { _ = primary.CloseLocalOnly() }()
+
+	// Publish Cut A at index 1.
+	if _, err := primary.Propose(ctx, "k1", []byte("v1"), nil); err != nil {
+		t.Fatalf("Propose k1: %v", err)
+	}
+	_, etagA, err := primary.CheckpointCut(ctx)
+	if err != nil || etagA == "" {
+		t.Fatalf("CheckpointCut A: etag=%q err=%v", etagA, err)
+	}
+
+	// Warm standby mounts Cut A (holds stale etagA).
+	standby, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "standby-1",
+		DBDir:       filepath.Join(t.TempDir(), "standby"),
+		Backend:     backend,
+		Prefix:      prefix,
+		Loglet:      l1,
+		ApplyFunc:   kvApplyFunc,
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	if err != nil {
+		t.Fatalf("OpenReplicaHost standby: %v", err)
+	}
+	defer func() { _ = standby.CloseLocalOnly() }()
+	if standby.CurrentETag() != etagA {
+		t.Fatalf("standby initial CurrentETag = %q, want %q", standby.CurrentETag(), etagA)
+	}
+
+	// Old primary writes k2, k3 and publishes Cut B (advancing remote manifest ETag to etagB!).
+	if _, err := primary.Propose(ctx, "k2", []byte("v2"), nil); err != nil {
+		t.Fatalf("Propose k2: %v", err)
+	}
+	if _, err := primary.Propose(ctx, "k3", []byte("v3"), nil); err != nil {
+		t.Fatalf("Propose k3: %v", err)
+	}
+	_, etagB, err := primary.CheckpointCut(ctx)
+	if err != nil || etagB == "" || etagB == etagA {
+		t.Fatalf("CheckpointCut B: etag=%q (prev=%q) err=%v", etagB, etagA, err)
+	}
+	if err := primary.CloseLocalOnly(); err != nil {
+		t.Fatalf("primary.CloseLocalOnly: %v", err)
+	}
+
+	// Standby promotes to Primary on Epoch 2: MUST refresh ETag to etagB with
+	// zero snapshot object downloads (only 1 lightweight manifest.json pointer read).
+	objReadsBefore := backend.snapshotObjectReads.Load()
+	manifestReadsBefore := backend.manifestReads.Load()
+	l2 := newStubLoglet(virtuallog.TierHotSafekeeper, partID, 2)
+	if err := standby.PromoteToPrimary(ctx, l2); err != nil {
+		t.Fatalf("standby.PromoteToPrimary(l2): %v", err)
+	}
+	if delta := backend.snapshotObjectReads.Load() - objReadsBefore; delta != 0 {
+		t.Fatalf("PromoteToPrimary downloaded %d snapshot objects, want 0", delta)
+	}
+	if delta := backend.manifestReads.Load() - manifestReadsBefore; delta != 1 {
+		t.Fatalf("PromoteToPrimary performed %d manifest.json reads, want 1", delta)
+	}
+	if standby.CurrentETag() != etagB {
+		t.Fatalf("standby refreshed CurrentETag = %q, want %q", standby.CurrentETag(), etagB)
+	}
+
+	// Promoted primary writes k4 in Epoch 2 and calls CheckpointCut -> MUST succeed!
+	if _, err := standby.Propose(ctx, "k4", []byte("v4"), nil); err != nil {
+		t.Fatalf("promoted standby Propose k4: %v", err)
+	}
+	_, etagC, err := standby.CheckpointCut(ctx)
+	if err != nil || etagC == "" || etagC == etagB {
+		t.Fatalf("promoted standby CheckpointCut C: etag=%q (prev=%q) err=%v", etagC, etagB, err)
+	}
+
+	// Also verify fail-closed ErrFenced: mount a second standby on Cut C (Epoch 2),
+	// advance the primary to Epoch 3 + publish Cut D, and verify the stale Epoch 2
+	// standby fails PromoteToPrimary with ErrFenced!
+	standbyFenced, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "standby-fenced",
+		DBDir:       filepath.Join(t.TempDir(), "standby-fenced"),
+		Backend:     backend,
+		Prefix:      prefix,
+		Loglet:      l2,
+		ApplyFunc:   kvApplyFunc,
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	if err != nil {
+		t.Fatalf("OpenReplicaHost standbyFenced: %v", err)
+	}
+	defer func() { _ = standbyFenced.CloseLocalOnly() }()
+
+	// Promote standby on Epoch 2 -> Epoch 3 after Cut C, then publish Cut D on Epoch 3,
+	// and verify standbyFenced (still on Epoch 2!) fails PromoteToPrimary with ErrFenced!
+	l3 := newStubLoglet(virtuallog.TierHotSafekeeper, partID, 3)
+	if _, err := standby.SwitchLoglet(ctx, func(_ context.Context, nextEpoch uint64) (virtuallog.Loglet, error) {
+		if nextEpoch != 3 {
+			return nil, fmt.Errorf("unexpected nextEpoch %d", nextEpoch)
+		}
+		return l3, nil
+	}); err != nil {
+		t.Fatalf("standby SwitchLoglet -> 3: %v", err)
+	}
+	if _, err := standby.Propose(ctx, "k5", []byte("v5"), nil); err != nil {
+		t.Fatalf("standby Propose k5 in epoch 3: %v", err)
+	}
+	if _, _, err := standby.CheckpointCut(ctx); err != nil {
+		t.Fatalf("standby CheckpointCut epoch 3: %v", err)
+	}
+
+	// standbyFenced is still on Epoch 2 while remote manifest is already at Epoch 3 -> ErrFenced!
+	l3Competing := newStubLoglet(virtuallog.TierHotSafekeeper, partID, 3)
+	if err := standbyFenced.PromoteToPrimary(ctx, l3Competing); !errors.Is(err, virtuallog.ErrFenced) {
+		t.Fatalf("expected PromoteToPrimary to fail closed with ErrFenced when remote manifest is already at Epoch 3, got %v", err)
+	}
+	if standbyFenced.Role() != virtuallog.RoleFollower {
+		t.Fatalf("standbyFenced Role() = %q, want RoleFollower", standbyFenced.Role())
+	}
+}
+
+func TestReplica_FollowEpochRejectsUnsealedOldEpoch(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("LinearizableWatermarkReaderUnsealed", func(t *testing.T) {
+		l1 := newStubLoglet(virtuallog.TierHotSafekeeper, "p-unsealed-1", 1)
+		l2 := newStubLoglet(virtuallog.TierHotSafekeeper, "p-unsealed-1", 2)
+
+		replica, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID:            "p-unsealed-1",
+			OwnerID:                "replica",
+			DBDir:                  filepath.Join(t.TempDir(), "replica"),
+			AllowNoSnapshotBackend: true,
+			Loglet:                 l1,
+			ApplyFunc:              kvApplyFunc,
+		}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+		if err != nil {
+			t.Fatalf("OpenReplicaHost: %v", err)
+		}
+		defer func() { _ = replica.CloseLocalOnly() }()
+
+		// l1 is NOT sealed -> FollowEpoch MUST fail closed with ErrInvalidConfig!
+		if err := replica.FollowEpoch(ctx, l2); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+			t.Fatalf("FollowEpoch on unsealed l1: got %v, want ErrInvalidConfig", err)
+		}
+		if replica.Role() != virtuallog.RoleFollower || replica.VirtualLog().Epoch() != 1 {
+			t.Fatalf("state mutated after rejected FollowEpoch: role=%q epoch=%d", replica.Role(), replica.VirtualLog().Epoch())
+		}
+
+		// Once l1 is sealed, FollowEpoch succeeds cleanly.
+		if _, err := l1.Seal(ctx); err != nil {
+			t.Fatalf("l1.Seal: %v", err)
+		}
+		if err := replica.FollowEpoch(ctx, l2); err != nil {
+			t.Fatalf("FollowEpoch after l1.Seal: %v", err)
+		}
+		if replica.VirtualLog().Epoch() != 2 || replica.Role() != virtuallog.RoleFollower {
+			t.Fatalf("unexpected state after FollowEpoch: role=%q epoch=%d", replica.Role(), replica.VirtualLog().Epoch())
+		}
+	})
+
+	t.Run("PlainLogletUnsealedDescriptor", func(t *testing.T) {
+		rawL1 := newStubLoglet(virtuallog.TierHotSafekeeper, "p-unsealed-2", 1)
+		l1 := &plainLoglet{inner: rawL1}
+		l2 := newStubLoglet(virtuallog.TierHotSafekeeper, "p-unsealed-2", 2)
+
+		replica, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID:            "p-unsealed-2",
+			OwnerID:                "replica",
+			DBDir:                  filepath.Join(t.TempDir(), "replica"),
+			AllowNoSnapshotBackend: true,
+			Loglet:                 l1,
+			ApplyFunc:              kvApplyFunc,
+		}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+		if err != nil {
+			t.Fatalf("OpenReplicaHost: %v", err)
+		}
+		defer func() { _ = replica.CloseLocalOnly() }()
+
+		if err := replica.FollowEpoch(ctx, l2); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+			t.Fatalf("FollowEpoch on unsealed plainLoglet: got %v, want ErrInvalidConfig", err)
+		}
+		if _, err := replica.VirtualLog().Seal(ctx); err != nil {
+			t.Fatalf("VirtualLog.Seal: %v", err)
+		}
+		if err := replica.FollowEpoch(ctx, l2); err != nil {
+			t.Fatalf("FollowEpoch after VirtualLog.Seal: %v", err)
+		}
+		if replica.VirtualLog().Epoch() != 2 {
+			t.Fatalf("Epoch() = %d, want 2", replica.VirtualLog().Epoch())
+		}
+	})
 }

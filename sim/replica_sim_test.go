@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,21 +24,30 @@ import (
 
 type readCountingBackend struct {
 	*sim.FaultyBackend
-	reads atomic.Int64
+	manifestReads       atomic.Int64
+	snapshotObjectReads atomic.Int64
+}
+
+func (b *readCountingBackend) countRead(key string) {
+	if strings.HasSuffix(key, "/"+objstore.DefaultManifestFileName) || key == objstore.DefaultManifestFileName {
+		b.manifestReads.Add(1)
+	} else {
+		b.snapshotObjectReads.Add(1)
+	}
 }
 
 func (b *readCountingBackend) Get(ctx context.Context, key string) ([]byte, error) {
-	b.reads.Add(1)
+	b.countRead(key)
 	return b.FaultyBackend.Get(ctx, key)
 }
 
 func (b *readCountingBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
-	b.reads.Add(1)
+	b.countRead(key)
 	return b.FaultyBackend.GetWithETag(ctx, key)
 }
 
 func (b *readCountingBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
-	b.reads.Add(1)
+	b.countRead(key)
 	return b.FaultyBackend.Stat(ctx, key)
 }
 
@@ -340,13 +350,18 @@ func TestSim_WarmStandbyReplicasConcurrentLinearizableReadsAndInstantFailover(t 
 	sk2 := newSimSafekeeper(t, ctx, partID, 2, seed+2)
 	defer func() { _ = sk2.Close() }()
 
-	// Promote Warm Standby #1 to Primary on Epoch 2 with ZERO snapshot download!
-	readsBeforePromote := backend.reads.Load()
+	// Promote Warm Standby #1 to Primary on Epoch 2 with ZERO snapshot archive/object
+	// downloads (at most 1 lightweight manifest.json pointer ETag refresh)!
+	objReadsBeforePromote := backend.snapshotObjectReads.Load()
+	manifestReadsBeforePromote := backend.manifestReads.Load()
 	if err := standby1.PromoteToPrimary(ctx, sk2); err != nil {
 		t.Fatalf("standby1.PromoteToPrimary(sk2): %v", err)
 	}
-	if delta := backend.reads.Load() - readsBeforePromote; delta != 0 {
-		t.Fatalf("PromoteToPrimary read %d objects from snapshot backend, want 0", delta)
+	if delta := backend.snapshotObjectReads.Load() - objReadsBeforePromote; delta != 0 {
+		t.Fatalf("PromoteToPrimary downloaded %d snapshot archive/data objects, want 0", delta)
+	}
+	if delta := backend.manifestReads.Load() - manifestReadsBeforePromote; delta > 1 {
+		t.Fatalf("PromoteToPrimary read manifest.json %d times, want <= 1", delta)
 	}
 	if standby1.Role() != virtuallog.RolePrimary {
 		t.Fatalf("standby1 Role() = %q, want RolePrimary", standby1.Role())
