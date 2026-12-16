@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -81,7 +82,9 @@ type localPartitionRuntime struct {
 	partID                        string
 	primaryNodeID                 string
 	primary                       *virtuallog.PartitionHost
+	primaryDir                    string
 	replicas                      map[string]*virtuallog.PartitionHost
+	replicaDirs                   map[string]string
 	activeLoglet                  virtuallog.Loglet
 	safekeeperIDs                 []string
 	epoch                         uint64
@@ -91,6 +94,7 @@ type localPartitionRuntime struct {
 	completedSafekeeperMigrations map[string]bool
 	lastMigrationID               string
 	lastMigrationAttempt          uint64
+	lastMigrationVersion          uint64
 	pendingCutEpoch               uint64
 	pendingRetireLoglet           virtuallog.Loglet
 	pendingNextLoglet             virtuallog.Loglet
@@ -102,14 +106,22 @@ type localPartitionRuntime struct {
 }
 
 func checkAndRecordMigrationAttemptLocked(rt *localPartitionRuntime, part *PartitionDescriptor) error {
-	if rt == nil || part == nil || part.MigrationID == "" || part.MigrationAttempt == 0 {
+	if rt == nil || part == nil {
 		return nil
 	}
-	if rt.lastMigrationID == part.MigrationID && part.MigrationAttempt < rt.lastMigrationAttempt {
-		return fmt.Errorf("%w: stale migration attempt %d < %d for migration %q", ErrConflict, part.MigrationAttempt, rt.lastMigrationAttempt, part.MigrationID)
+	if part.Version > 0 && part.Version < rt.lastMigrationVersion {
+		return fmt.Errorf("%w: stale migration version %d < %d for partition %q", ErrConflict, part.Version, rt.lastMigrationVersion, rt.partID)
 	}
-	rt.lastMigrationID = part.MigrationID
-	rt.lastMigrationAttempt = part.MigrationAttempt
+	if part.MigrationID != "" && part.MigrationAttempt > 0 {
+		if rt.lastMigrationID == part.MigrationID && part.MigrationAttempt < rt.lastMigrationAttempt {
+			return fmt.Errorf("%w: stale migration attempt %d < %d for migration %q", ErrConflict, part.MigrationAttempt, rt.lastMigrationAttempt, part.MigrationID)
+		}
+		rt.lastMigrationID = part.MigrationID
+		rt.lastMigrationAttempt = part.MigrationAttempt
+	}
+	if part.Version > rt.lastMigrationVersion {
+		rt.lastMigrationVersion = part.Version
+	}
 	return nil
 }
 
@@ -170,6 +182,20 @@ func (e *LocalVirtualLogExecutor) nextMountDir(partID, nodeID string) (string, e
 		return "", fmt.Errorf("%w: mount directory %q escapes base_dir %q", ErrInvalidArgument, candidate, e.baseDir)
 	}
 	return candidate, nil
+}
+
+func (e *LocalVirtualLogExecutor) reclaimMountDir(dir string) {
+	if dir == "" || e.baseDir == "" {
+		return
+	}
+	cleanDir := filepath.Clean(dir)
+	rel, err := filepath.Rel(e.baseDir, cleanDir)
+	if err != nil || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) ||
+		filepath.IsAbs(rel) {
+		return
+	}
+	_ = os.RemoveAll(cleanDir)
 }
 
 func (e *LocalVirtualLogExecutor) openLogletForTier(
@@ -262,18 +288,24 @@ func (e *LocalVirtualLogExecutor) MountPartition(ctx context.Context, part *Part
 	})
 	if err != nil {
 		_ = loglet.Close()
+		e.reclaimMountDir(primaryDir)
 		return nil, err
 	}
 
 	replicas := make(map[string]*virtuallog.PartitionHost, len(part.ReplicaNodeIDs))
+	replicaDirs := make(map[string]string, len(part.ReplicaNodeIDs))
 	for _, repID := range part.ReplicaNodeIDs {
 		repDir, derr := e.nextMountDir(part.PartitionID, repID)
 		if derr != nil {
-			for _, h := range replicas {
+			for id, h := range replicas {
 				h.StopTailing()
-				_ = h.CloseLocalOnly()
+				if cerr := h.CloseLocalOnly(); cerr == nil || errors.Is(cerr, virtuallog.ErrClosed) {
+					e.reclaimMountDir(replicaDirs[id])
+				}
 			}
-			_ = primary.Close()
+			if cerr := primary.Close(); cerr == nil || errors.Is(cerr, virtuallog.ErrClosed) {
+				e.reclaimMountDir(primaryDir)
+			}
 			return nil, derr
 		}
 		repHost, rerr := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
@@ -292,14 +324,20 @@ func (e *LocalVirtualLogExecutor) MountPartition(ctx context.Context, part *Part
 			AutoStartTailing: true,
 		})
 		if rerr != nil {
-			for _, h := range replicas {
+			e.reclaimMountDir(repDir)
+			for id, h := range replicas {
 				h.StopTailing()
-				_ = h.CloseLocalOnly()
+				if cerr := h.CloseLocalOnly(); cerr == nil || errors.Is(cerr, virtuallog.ErrClosed) {
+					e.reclaimMountDir(replicaDirs[id])
+				}
 			}
-			_ = primary.Close()
+			if cerr := primary.Close(); cerr == nil || errors.Is(cerr, virtuallog.ErrClosed) {
+				e.reclaimMountDir(primaryDir)
+			}
 			return nil, rerr
 		}
 		replicas[repID] = repHost
+		replicaDirs[repID] = repDir
 	}
 
 	e.mu.Lock()
@@ -308,7 +346,9 @@ func (e *LocalVirtualLogExecutor) MountPartition(ctx context.Context, part *Part
 		partID:        part.PartitionID,
 		primaryNodeID: part.PrimaryNodeID,
 		primary:       primary,
+		primaryDir:    primaryDir,
 		replicas:      replicas,
+		replicaDirs:   replicaDirs,
 		activeLoglet:  loglet,
 		safekeeperIDs: append([]string(nil), part.SafekeeperNodeIDs...),
 		epoch:         part.Epoch,
@@ -371,6 +411,7 @@ func (e *LocalVirtualLogExecutor) DemoteToCold(ctx context.Context, part *Partit
 		return err
 	}
 	primary := rt.primary
+	oldLoglet := rt.activeLoglet
 	pendingReplay := rt.pendingReplay
 	var reps []*virtuallog.PartitionHost
 	for _, r := range rt.replicas {
@@ -442,7 +483,7 @@ func (e *LocalVirtualLogExecutor) DemoteToCold(ctx context.Context, part *Partit
 			e.mu.Unlock()
 			return WrapIrreversible(err)
 		}
-		if vl != nil && (vl.Descriptor().Sealed || vl.Epoch() >= nextEpoch) {
+		if (vl != nil && (vl.Descriptor().Sealed || vl.Epoch() >= nextEpoch)) || isLogletSealedOrFenced(ctx, oldLoglet) {
 			return WrapIrreversible(err)
 		}
 		// Pre-fence failure: old epoch is still active, restore standby tailing.
@@ -494,6 +535,7 @@ func (e *LocalVirtualLogExecutor) PromoteToHot(ctx context.Context, part *Partit
 		return err
 	}
 	primary := rt.primary
+	oldLoglet := rt.activeLoglet
 	pendingReplay := rt.pendingReplay
 	e.mu.Unlock()
 
@@ -556,7 +598,7 @@ func (e *LocalVirtualLogExecutor) PromoteToHot(ctx context.Context, part *Partit
 			e.mu.Unlock()
 			return WrapIrreversible(err)
 		}
-		if vl != nil && (vl.Descriptor().Sealed || vl.Epoch() >= nextEpoch) {
+		if (vl != nil && (vl.Descriptor().Sealed || vl.Epoch() >= nextEpoch)) || isLogletSealedOrFenced(ctx, oldLoglet) {
 			return WrapIrreversible(err)
 		}
 		return err
@@ -670,6 +712,7 @@ func (e *LocalVirtualLogExecutor) PromoteReplicaWithReport(
 		}
 	}
 	oldPrimary := rt.primary
+	oldPrimaryDir := rt.primaryDir
 	oldLoglet := rt.activeLoglet
 	targetRep := rt.replicas[newPrimaryNodeID]
 	var reusedNextLoglet virtuallog.Loglet
@@ -733,7 +776,9 @@ func (e *LocalVirtualLogExecutor) PromoteReplicaWithReport(
 			return PromoteReplicaResult{}, err
 		}
 		if oldPrimary != nil {
-			_ = oldPrimary.CloseLocalOnly()
+			if cerr := oldPrimary.CloseLocalOnly(); cerr == nil || errors.Is(cerr, virtuallog.ErrClosed) {
+				e.reclaimMountDir(oldPrimaryDir)
+			}
 		}
 
 		// Record the promoted primary immediately while marking the post-promote
@@ -743,7 +788,9 @@ func (e *LocalVirtualLogExecutor) PromoteReplicaWithReport(
 		if cur, exists := e.parts[part.PartitionID]; exists {
 			cur.primary = targetRep
 			cur.primaryNodeID = newPrimaryNodeID
+			cur.primaryDir = cur.replicaDirs[newPrimaryNodeID]
 			delete(cur.replicas, newPrimaryNodeID)
+			delete(cur.replicaDirs, newPrimaryNodeID)
 			cur.activeLoglet = nextLoglet
 			cur.pendingNextLoglet = nil
 			cur.pendingNextEpoch = 0
@@ -832,6 +879,7 @@ func (e *LocalVirtualLogExecutor) PromoteReplicaWithReport(
 
 	nextLoglet, err := e.openLogletForTier(ctx, part.PartitionID, part.Tier, nextEpoch, newPrimaryNodeID, skIDs)
 	if err != nil {
+		e.reclaimMountDir(newPrimaryDir)
 		return PromoteReplicaResult{}, WrapIrreversible(err)
 	}
 
@@ -849,6 +897,7 @@ func (e *LocalVirtualLogExecutor) PromoteReplicaWithReport(
 	})
 	if err != nil {
 		_ = nextLoglet.Close()
+		e.reclaimMountDir(newPrimaryDir)
 		return PromoteReplicaResult{}, WrapIrreversible(err)
 	}
 
@@ -861,6 +910,7 @@ func (e *LocalVirtualLogExecutor) PromoteReplicaWithReport(
 	if cur, exists := e.parts[part.PartitionID]; exists {
 		cur.primary = newPrimary
 		cur.primaryNodeID = newPrimaryNodeID
+		cur.primaryDir = newPrimaryDir
 		cur.activeLoglet = nextLoglet
 		cur.lastPromoteEpoch = nextEpoch
 		cur.lastPromotePrimary = newPrimaryNodeID
@@ -928,14 +978,23 @@ func (e *LocalVirtualLogExecutor) captureSealedPredecessorSnapshot(
 	sealedWM replication.Watermark,
 ) error {
 	clearOldPrimary := func() {
+		var closedOK bool
 		if oldPrimary != nil {
-			_ = oldPrimary.CloseLocalOnly()
+			if cerr := oldPrimary.CloseLocalOnly(); cerr == nil || errors.Is(cerr, virtuallog.ErrClosed) {
+				closedOK = true
+			}
 		}
+		var oldPrimaryDir string
 		e.mu.Lock()
 		if cur, exists := e.parts[partID]; exists && cur.primary == oldPrimary {
+			oldPrimaryDir = cur.primaryDir
 			cur.primary = nil
+			cur.primaryDir = ""
 		}
 		e.mu.Unlock()
+		if closedOK {
+			e.reclaimMountDir(oldPrimaryDir)
+		}
 	}
 
 	// Empty predecessor epoch with zero committed writes: nothing to export.
@@ -984,9 +1043,14 @@ func (e *LocalVirtualLogExecutor) captureSealedPredecessorSnapshot(
 		DBOptions:        e.cfg.DBOptions,
 	})
 	if err != nil {
+		e.reclaimMountDir(recoveryDir)
 		return fmt.Errorf("controlplane: mount recovery host for sealed epoch %d: %w", sealedWM.Epoch, err)
 	}
-	defer func() { _ = recHost.CloseLocalOnly() }()
+	defer func() {
+		if cerr := recHost.CloseLocalOnly(); cerr == nil || errors.Is(cerr, virtuallog.ErrClosed) {
+			e.reclaimMountDir(recoveryDir)
+		}
+	}()
 
 	recWM, err := recHost.Watermark()
 	if err != nil {
@@ -1046,14 +1110,20 @@ func (e *LocalVirtualLogExecutor) transitionFollowers(
 		}
 		if followErr != nil {
 			repHost.StopTailing()
-			_ = repHost.CloseLocalOnly()
+			cerr := repHost.CloseLocalOnly()
+			var repDir string
 			e.mu.Lock()
 			if cur, exists := e.parts[partID]; exists {
 				if cur.replicas[repID] == repHost {
+					repDir = cur.replicaDirs[repID]
 					delete(cur.replicas, repID)
+					delete(cur.replicaDirs, repID)
 				}
 			}
 			e.mu.Unlock()
+			if cerr == nil || errors.Is(cerr, virtuallog.ErrClosed) {
+				e.reclaimMountDir(repDir)
+			}
 			dropped = append(dropped, repID)
 		}
 	}
@@ -1140,16 +1210,31 @@ func (e *LocalVirtualLogExecutor) AddReplica(ctx context.Context, part *Partitio
 		AutoStartTailing: true,
 	})
 	if err != nil {
+		e.reclaimMountDir(repDir)
 		return err
 	}
 
 	e.mu.Lock()
 	if cur, exists := e.parts[part.PartitionID]; exists {
+		if _, dup := cur.replicas[nodeID]; dup {
+			e.mu.Unlock()
+			repHost.StopTailing()
+			if cerr := repHost.CloseLocalOnly(); cerr == nil || errors.Is(cerr, virtuallog.ErrClosed) {
+				e.reclaimMountDir(repDir)
+			}
+			return nil
+		}
+		if cur.replicaDirs == nil {
+			cur.replicaDirs = make(map[string]string)
+		}
 		cur.replicas[nodeID] = repHost
+		cur.replicaDirs[nodeID] = repDir
 	} else {
 		e.mu.Unlock()
 		repHost.StopTailing()
-		_ = repHost.CloseLocalOnly()
+		if cerr := repHost.CloseLocalOnly(); cerr == nil || errors.Is(cerr, virtuallog.ErrClosed) {
+			e.reclaimMountDir(repDir)
+		}
 		return nil
 	}
 	e.mu.Unlock()
@@ -1180,6 +1265,7 @@ func (e *LocalVirtualLogExecutor) RemoveReplica(_ context.Context, part *Partiti
 		return err
 	}
 	rep, exists := rt.replicas[nodeID]
+	repDir := rt.replicaDirs[nodeID]
 	e.mu.Unlock()
 
 	if exists && rep != nil {
@@ -1189,9 +1275,14 @@ func (e *LocalVirtualLogExecutor) RemoveReplica(_ context.Context, part *Partiti
 		}
 		e.mu.Lock()
 		if cur, still := e.parts[part.PartitionID]; still && cur.replicas[nodeID] == rep {
+			if repDir == "" {
+				repDir = cur.replicaDirs[nodeID]
+			}
 			delete(cur.replicas, nodeID)
+			delete(cur.replicaDirs, nodeID)
 		}
 		e.mu.Unlock()
+		e.reclaimMountDir(repDir)
 	}
 	return nil
 }
@@ -1316,17 +1407,21 @@ func (e *LocalVirtualLogExecutor) Close() error {
 
 	var errs []error
 	for _, rt := range parts {
-		for _, rep := range rt.replicas {
+		for nid, rep := range rt.replicas {
 			if rep != nil {
 				rep.StopTailing()
-				if err := rep.CloseLocalOnly(); err != nil {
+				if err := rep.CloseLocalOnly(); err != nil && !errors.Is(err, virtuallog.ErrClosed) {
 					errs = append(errs, err)
+				} else {
+					e.reclaimMountDir(rt.replicaDirs[nid])
 				}
 			}
 		}
 		if rt.primary != nil {
-			if err := rt.primary.Close(); err != nil {
+			if err := rt.primary.Close(); err != nil && !errors.Is(err, virtuallog.ErrClosed) {
 				errs = append(errs, err)
+			} else {
+				e.reclaimMountDir(rt.primaryDir)
 			}
 		} else if rt.activeLoglet != nil {
 			if err := rt.activeLoglet.Close(); err != nil {

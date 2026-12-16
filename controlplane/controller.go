@@ -777,11 +777,62 @@ func (c *Controller) validatePlannedActionLocked(st *ClusterState, part *Partiti
 		}
 
 	case ActionReplaceSafekeeper:
-		if act.OldNodeID != "" && !containsString(part.SafekeeperNodeIDs, act.OldNodeID) {
+		if act.OldNodeID == "" || !containsString(part.SafekeeperNodeIDs, act.OldNodeID) {
 			return errStaleAction
 		}
 		if act.NewNodeID == "" || !isHealthySafekeeper(act.NewNodeID) || containsString(part.SafekeeperNodeIDs, act.NewNodeID) {
 			return errStaleAction
+		}
+		oldUnhealthy := !isHealthySafekeeper(act.OldNodeID)
+		healthySKAZs := distinctHealthyAZs(st, false, cfg.MaxDiskUtilization)
+		currentAZCounts := make(map[string]int, len(part.SafekeeperNodeIDs))
+		currentHealthyAZs := make(map[string]bool, len(part.SafekeeperNodeIDs))
+		remainingHealthyAZs := make(map[string]bool, len(part.SafekeeperNodeIDs))
+		for _, id := range part.SafekeeperNodeIDs {
+			n := st.Nodes[id]
+			if n == nil || n.AZ == "" {
+				continue
+			}
+			currentAZCounts[n.AZ]++
+			if isHealthySafekeeper(id) {
+				currentHealthyAZs[n.AZ] = true
+				if id != act.OldNodeID {
+					remainingHealthyAZs[n.AZ] = true
+				}
+			}
+		}
+		oldNode := st.Nodes[act.OldNodeID]
+		oldDuplicatesAZ := oldNode != nil && oldNode.AZ != "" && currentAZCounts[oldNode.AZ] > 1
+		if !oldUnhealthy && !oldDuplicatesAZ {
+			return errStaleAction
+		}
+		resultingHealthyAZs := make(map[string]bool, len(remainingHealthyAZs)+1)
+		for az := range remainingHealthyAZs {
+			resultingHealthyAZs[az] = true
+		}
+		if newNode := st.Nodes[act.NewNodeID]; newNode != nil && newNode.AZ != "" {
+			resultingHealthyAZs[newNode.AZ] = true
+		}
+		if !oldUnhealthy {
+			// Healthy safekeeper replacement is only valid when repairing an AZ
+			// anti-affinity violation by strictly improving healthy AZ spread.
+			if len(resultingHealthyAZs) <= len(currentHealthyAZs) {
+				return errStaleAction
+			}
+		} else {
+			// Unhealthy safekeeper replacement must preserve/achieve the best
+			// attainable AZ spread in this step (covering an uncovered healthy AZ
+			// whenever one is available).
+			maxStepAZs := len(remainingHealthyAZs)
+			for az := range healthySKAZs {
+				if !remainingHealthyAZs[az] {
+					maxStepAZs++
+					break
+				}
+			}
+			if len(resultingHealthyAZs) < maxStepAZs {
+				return errStaleAction
+			}
 		}
 
 	case ActionMigrateTier:
