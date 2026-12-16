@@ -1198,11 +1198,9 @@ func (h *PartitionHost) refreshManifestETag(ctx context.Context, oldEpoch uint64
 	if manifest.ConsensusEpoch > oldEpoch {
 		return "", fmt.Errorf("%w: remote manifest epoch %d > sealed epoch %d", ErrFenced, manifest.ConsensusEpoch, oldEpoch)
 	}
-	if manifest.ConsensusEpoch == oldEpoch {
-		if finalWM.Epoch < oldEpoch || manifest.ConsensusIndex > finalWM.Index {
-			return "", fmt.Errorf("%w: remote manifest watermark (epoch=%d index=%d) ahead of drained watermark (epoch=%d index=%d)",
-				ErrFenced, manifest.ConsensusEpoch, manifest.ConsensusIndex, finalWM.Epoch, finalWM.Index)
-		}
+	if !watermarkAtLeast(finalWM, manifest.ConsensusEpoch, manifest.ConsensusIndex) {
+		return "", fmt.Errorf("%w: remote manifest watermark (epoch=%d index=%d) ahead of drained watermark (epoch=%d index=%d)",
+			ErrFenced, manifest.ConsensusEpoch, manifest.ConsensusIndex, finalWM.Epoch, finalWM.Index)
 	}
 	return strings.TrimSpace(etag), nil
 }
