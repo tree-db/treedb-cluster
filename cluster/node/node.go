@@ -475,7 +475,100 @@ func (n *Node) restoreAssignedPartitions(ctx context.Context) (reachable bool, e
 	}
 	selfID := n.cfg.ControlPlaneNodeID
 	for _, p := range parts {
-		if p == nil || p.State != controlplane.PartitionActive {
+		if p == nil {
+			continue
+		}
+
+		// Handle restarted primary during an in-flight tier migration so
+		// ReconcileOnce can resume cleanly instead of looping on ErrNotFound.
+		if p.State == controlplane.PartitionMigrating &&
+			(p.PendingAction == controlplane.ActionMigrateTier || (p.PendingAction == "" && p.TargetTier != "")) &&
+			p.PrimaryNodeID == selfID {
+			meta, _, metaErr := n.loadMountMeta(p.PartitionID)
+			if metaErr != nil {
+				return true, fmt.Errorf("load mount meta for migrating partition %q: %w", p.PartitionID, metaErr)
+			}
+			prefix := n.partitionPrefix(p.PartitionID, meta.ObjstorePrefix)
+			targetEpoch := p.PendingEpoch
+			if targetEpoch <= p.Epoch {
+				targetEpoch = p.Epoch + 1
+			}
+
+			switch p.TargetTier {
+			case controlplane.TierCold:
+				coldReady, cerr := n.isColdEpochActiveInObjStore(ctx, prefix, targetEpoch)
+				if cerr != nil {
+					return true, fmt.Errorf("check cold target epoch %d for migrating partition %q: %w", targetEpoch, p.PartitionID, cerr)
+				}
+				if coldReady {
+					if _, merr := n.AdminMount(ctx, AdminMountRequest{
+						PartitionID: p.PartitionID,
+						Epoch:       targetEpoch,
+						Tier:        controlplane.TierCold,
+						Role:        virtuallog.RolePrimary,
+						Prefix:      prefix,
+					}); merr != nil {
+						return true, fmt.Errorf("restore migrated cold partition %q at epoch %d: %w", p.PartitionID, targetEpoch, merr)
+					}
+					continue
+				}
+				// Target cold epoch not created yet: mount source Hot epoch so
+				// ReconcileOnce can complete DemoteToCold cleanly.
+				skAddrs, rerr := n.resolvePartitionSafekeeperURLs(ctx, p.PartitionID)
+				if rerr != nil {
+					return true, fmt.Errorf("resolve safekeepers for migrating hot partition %q: %w", p.PartitionID, rerr)
+				}
+				if _, merr := n.AdminMount(ctx, AdminMountRequest{
+					PartitionID:       p.PartitionID,
+					Epoch:             p.Epoch,
+					Tier:              p.Tier,
+					Role:              virtuallog.RolePrimary,
+					SafekeeperAddrs:   skAddrs,
+					SafekeeperNodeIDs: append([]string(nil), p.SafekeeperNodeIDs...),
+					Prefix:            prefix,
+				}); merr != nil {
+					return true, fmt.Errorf("restore migrating hot partition %q at epoch %d: %w", p.PartitionID, p.Epoch, merr)
+				}
+				continue
+
+			case controlplane.TierHot:
+				handoffDone, herr := n.isColdToHotHandoffCutComplete(ctx, prefix, p.Epoch)
+				if herr != nil {
+					return true, fmt.Errorf("check cold->hot handoff for migrating partition %q: %w", p.PartitionID, herr)
+				}
+				if handoffDone && len(p.TargetSafekeeperIDs) > 0 {
+					targetSKAddrs, terr := n.resolveNodeIDsToHTTPURLs(ctx, p.TargetSafekeeperIDs)
+					if terr == nil && len(targetSKAddrs) > 0 {
+						if _, merr := n.AdminMount(ctx, AdminMountRequest{
+							PartitionID:       p.PartitionID,
+							Epoch:             targetEpoch,
+							Tier:              controlplane.TierHot,
+							Role:              virtuallog.RolePrimary,
+							SafekeeperAddrs:   targetSKAddrs,
+							SafekeeperNodeIDs: append([]string(nil), p.TargetSafekeeperIDs...),
+							Prefix:            prefix,
+						}); merr != nil {
+							return true, fmt.Errorf("restore migrated hot partition %q at epoch %d: %w", p.PartitionID, targetEpoch, merr)
+						}
+						continue
+					}
+				}
+				// Handoff not yet completed: mount source Cold epoch so
+				// ReconcileOnce can finish PromoteToHot cleanly.
+				if _, merr := n.AdminMount(ctx, AdminMountRequest{
+					PartitionID: p.PartitionID,
+					Epoch:       p.Epoch,
+					Tier:        controlplane.TierCold,
+					Role:        virtuallog.RolePrimary,
+					Prefix:      prefix,
+				}); merr != nil {
+					return true, fmt.Errorf("restore migrating cold partition %q at epoch %d: %w", p.PartitionID, p.Epoch, merr)
+				}
+				continue
+			}
+		}
+
+		if p.State != controlplane.PartitionActive {
 			continue
 		}
 		var role virtuallog.Role
@@ -496,17 +589,10 @@ func (n *Node) restoreAssignedPartitions(ctx context.Context) (reachable bool, e
 
 		var skAddrs []string
 		if p.Tier == controlplane.TierHot || p.Tier == controlplane.TierSelfHosted {
-			route, rerr := n.cpClient.RoutePartition(ctx, p.PartitionID)
+			var rerr error
+			skAddrs, rerr = n.resolvePartitionSafekeeperURLs(ctx, p.PartitionID)
 			if rerr != nil {
-				return true, fmt.Errorf("route partition %q during restore: %w", p.PartitionID, rerr)
-			}
-			for _, sk := range route.Safekeepers {
-				if u, uerr := NormalizeHTTPURL(sk.Addr); uerr == nil && u != "" {
-					skAddrs = append(skAddrs, u)
-				}
-			}
-			if len(skAddrs) == 0 {
-				return true, fmt.Errorf("partition %q has no resolved safekeeper endpoints during restore", p.PartitionID)
+				return true, rerr
 			}
 		}
 
@@ -528,6 +614,49 @@ func (n *Node) restoreAssignedPartitions(ctx context.Context) (reachable bool, e
 		}
 	}
 	return true, nil
+}
+
+func (n *Node) resolvePartitionSafekeeperURLs(ctx context.Context, partID string) ([]string, error) {
+	route, rerr := n.cpClient.RoutePartition(ctx, partID)
+	if rerr != nil {
+		return nil, fmt.Errorf("route partition %q during restore: %w", partID, rerr)
+	}
+	var skAddrs []string
+	for _, sk := range route.Safekeepers {
+		if u, uerr := NormalizeHTTPURL(sk.Addr); uerr == nil && u != "" {
+			skAddrs = append(skAddrs, u)
+		}
+	}
+	if len(skAddrs) == 0 {
+		return nil, fmt.Errorf("partition %q has no resolved safekeeper endpoints during restore", partID)
+	}
+	return skAddrs, nil
+}
+
+func (n *Node) resolveNodeIDsToHTTPURLs(ctx context.Context, nodeIDs []string) ([]string, error) {
+	nodes, err := n.cpClient.ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]*controlplane.NodeInfo, len(nodes))
+	for _, nd := range nodes {
+		if nd != nil {
+			byID[nd.NodeID] = nd
+		}
+	}
+	out := make([]string, 0, len(nodeIDs))
+	for _, id := range nodeIDs {
+		nd := byID[id]
+		if nd == nil {
+			return nil, fmt.Errorf("node %q not found in controlplane", id)
+		}
+		u, uerr := NormalizeHTTPURL(nd.Addr)
+		if uerr != nil || u == "" {
+			return nil, fmt.Errorf("node %q has invalid addr %q", id, nd.Addr)
+		}
+		out = append(out, u)
+	}
+	return out, nil
 }
 
 // AdvertiseHTTPURL returns the advertised HTTP base URL registered with the

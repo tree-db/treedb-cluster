@@ -55,9 +55,11 @@ type AdminFollowEpochRequest struct {
 
 // AdminDemoteToColdRequest is the JSON body for POST /v1/admin/demote-to-cold.
 type AdminDemoteToColdRequest struct {
-	PartitionID string `json:"partition_id"`
-	NextEpoch   uint64 `json:"next_epoch"`
-	Prefix      string `json:"prefix,omitempty"`
+	PartitionID         string   `json:"partition_id"`
+	NextEpoch           uint64   `json:"next_epoch"`
+	Prefix              string   `json:"prefix,omitempty"`
+	PrevEpoch           uint64   `json:"prev_epoch,omitempty"`
+	PrevSafekeeperAddrs []string `json:"prev_safekeeper_addrs,omitempty"`
 }
 
 // AdminPromoteToHotRequest is the JSON body for POST /v1/admin/promote-to-hot.
@@ -66,6 +68,8 @@ type AdminPromoteToHotRequest struct {
 	NextEpoch         uint64   `json:"next_epoch"`
 	SafekeeperAddrs   []string `json:"safekeeper_addrs"`
 	SafekeeperNodeIDs []string `json:"safekeeper_node_ids,omitempty"`
+	PrevEpoch         uint64   `json:"prev_epoch,omitempty"`
+	Prefix            string   `json:"prefix,omitempty"`
 }
 
 // AdminRemoveReplicaRequest is the JSON body for POST /v1/admin/remove-replica.
@@ -947,8 +951,64 @@ func (n *Node) handleV1AdminDemoteToCold(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, status)
 }
 
+func (n *Node) isColdEpochActiveInObjStore(ctx context.Context, prefix string, targetEpoch uint64) (bool, error) {
+	if n.objBackend == nil || targetEpoch == 0 {
+		return false, nil
+	}
+	raw, err := n.objBackend.Get(ctx, s3cas.EpochManifestKey(prefix))
+	if err != nil {
+		if errors.Is(err, objstore.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	var m s3cas.EpochManifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return false, fmt.Errorf("decode cold epoch manifest: %w", err)
+	}
+	return m.Epoch >= targetEpoch, nil
+}
+
+func (n *Node) isColdToHotHandoffCutComplete(ctx context.Context, prefix string, prevEpoch uint64) (bool, error) {
+	if n.objBackend == nil || prevEpoch == 0 {
+		return false, nil
+	}
+	raw, err := n.objBackend.Get(ctx, s3cas.EpochManifestKey(prefix))
+	if err != nil {
+		if errors.Is(err, objstore.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	var m s3cas.EpochManifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return false, fmt.Errorf("decode cold epoch manifest: %w", err)
+	}
+	if m.Epoch != prevEpoch || !m.Sealed {
+		return false, nil
+	}
+	if m.LastIndex == 0 {
+		return true, nil
+	}
+	snapRaw, err := n.objBackend.Get(ctx, path.Join(prefix, objstore.DefaultManifestFileName))
+	if err != nil {
+		if errors.Is(err, objstore.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	var snap objstore.SnapshotManifest
+	if err := json.Unmarshal(snapRaw, &snap); err != nil {
+		return false, fmt.Errorf("decode snapshot manifest: %w", err)
+	}
+	return snap.ConsensusEpoch > prevEpoch || (snap.ConsensusEpoch == prevEpoch && snap.ConsensusIndex >= m.LastIndex), nil
+}
+
 // AdminDemoteToCold transitions a mounted Hot primary PartitionHost to Cold
 // (s3cas) at req.NextEpoch, wrapping post-seal failures with WrapIrreversible.
+// If the primary restarted mid-migration and the partition is not yet mounted,
+// AdminDemoteToCold auto-mounts it idempotently (at Cold NextEpoch if already
+// switched, or at Hot PrevEpoch before executing Demote).
 func (n *Node) AdminDemoteToCold(ctx context.Context, req AdminDemoteToColdRequest) (AdminPartitionStatus, error) {
 	if err := ValidatePartitionID(req.PartitionID); err != nil {
 		return AdminPartitionStatus{}, err
@@ -959,9 +1019,47 @@ func (n *Node) AdminDemoteToCold(ctx context.Context, req AdminDemoteToColdReque
 	if n.objBackend == nil {
 		return AdminPartitionStatus{}, fmt.Errorf("%w: demote-to-cold requires object-store backend", virtuallog.ErrInvalidConfig)
 	}
+	prefix := n.partitionPrefix(req.PartitionID, req.Prefix)
 	mp := n.getPartition(req.PartitionID)
 	if mp == nil {
-		return AdminPartitionStatus{}, fmt.Errorf("%w: partition %q not mounted", controlplane.ErrNotFound, req.PartitionID)
+		coldReady, cerr := n.isColdEpochActiveInObjStore(ctx, prefix, req.NextEpoch)
+		if cerr != nil {
+			return AdminPartitionStatus{}, cerr
+		}
+		if coldReady {
+			status, merr := n.AdminMount(ctx, AdminMountRequest{
+				PartitionID: req.PartitionID,
+				Epoch:       req.NextEpoch,
+				Tier:        controlplane.TierCold,
+				Role:        virtuallog.RolePrimary,
+				Prefix:      prefix,
+			})
+			if merr != nil {
+				return AdminPartitionStatus{}, controlplane.WrapIrreversible(merr)
+			}
+			return status, nil
+		}
+		prevEpoch := req.PrevEpoch
+		if prevEpoch == 0 && req.NextEpoch > 1 {
+			prevEpoch = req.NextEpoch - 1
+		}
+		if prevEpoch == 0 || len(req.PrevSafekeeperAddrs) == 0 {
+			return AdminPartitionStatus{}, fmt.Errorf("%w: partition %q not mounted", controlplane.ErrNotFound, req.PartitionID)
+		}
+		if _, merr := n.AdminMount(ctx, AdminMountRequest{
+			PartitionID:     req.PartitionID,
+			Epoch:           prevEpoch,
+			Tier:            controlplane.TierHot,
+			Role:            virtuallog.RolePrimary,
+			SafekeeperAddrs: req.PrevSafekeeperAddrs,
+			Prefix:          prefix,
+		}); merr != nil {
+			return AdminPartitionStatus{}, fmt.Errorf("auto-mount hot epoch %d before demote-to-cold: %w", prevEpoch, merr)
+		}
+		mp = n.getPartition(req.PartitionID)
+		if mp == nil {
+			return AdminPartitionStatus{}, fmt.Errorf("%w: partition %q not mounted", controlplane.ErrNotFound, req.PartitionID)
+		}
 	}
 
 	mp.mu.Lock()
@@ -984,9 +1082,8 @@ func (n *Node) AdminDemoteToCold(ctx context.Context, req AdminDemoteToColdReque
 		return n.statusForManaged(mp), nil
 	}
 
-	prefix := mp.prefix
-	if req.Prefix != "" {
-		prefix = n.partitionPrefix(req.PartitionID, req.Prefix)
+	if req.Prefix == "" && mp.prefix != "" {
+		prefix = mp.prefix
 	}
 	if err := n.saveMountMeta(req.PartitionID, prefix); err != nil {
 		return AdminPartitionStatus{}, err
@@ -1059,7 +1156,10 @@ func (n *Node) handleV1AdminPromoteToHot(w http.ResponseWriter, r *http.Request)
 
 // AdminPromoteToHot transitions a mounted Cold primary PartitionHost to Hot
 // (RemoteSafekeeperLoglet) at req.NextEpoch, wrapping post-seal failures with
-// WrapIrreversible.
+// WrapIrreversible. If the primary restarted mid-migration and the partition is
+// not yet mounted, AdminPromoteToHot auto-mounts it idempotently (at Hot
+// NextEpoch if the Cold seal+snapshot cut already completed, or at Cold
+// PrevEpoch before executing Promote).
 func (n *Node) AdminPromoteToHot(ctx context.Context, req AdminPromoteToHotRequest) (AdminPartitionStatus, error) {
 	if err := ValidatePartitionID(req.PartitionID); err != nil {
 		return AdminPartitionStatus{}, err
@@ -1070,15 +1170,64 @@ func (n *Node) AdminPromoteToHot(ctx context.Context, req AdminPromoteToHotReque
 	if len(req.SafekeeperAddrs) == 0 {
 		return AdminPartitionStatus{}, fmt.Errorf("%w: safekeeper_addrs is empty", virtuallog.ErrInvalidConfig)
 	}
+	prefix := n.partitionPrefix(req.PartitionID, req.Prefix)
 	mp := n.getPartition(req.PartitionID)
 	if mp == nil {
-		return AdminPartitionStatus{}, fmt.Errorf("%w: partition %q not mounted", controlplane.ErrNotFound, req.PartitionID)
+		if n.objBackend == nil {
+			return AdminPartitionStatus{}, fmt.Errorf("%w: partition %q not mounted", controlplane.ErrNotFound, req.PartitionID)
+		}
+		prevEpoch := req.PrevEpoch
+		if prevEpoch == 0 && req.NextEpoch > 1 {
+			prevEpoch = req.NextEpoch - 1
+		}
+		if prevEpoch == 0 {
+			return AdminPartitionStatus{}, fmt.Errorf("%w: partition %q not mounted", controlplane.ErrNotFound, req.PartitionID)
+		}
+		handoffDone, herr := n.isColdToHotHandoffCutComplete(ctx, prefix, prevEpoch)
+		if herr != nil {
+			return AdminPartitionStatus{}, herr
+		}
+		if handoffDone {
+			status, merr := n.AdminMount(ctx, AdminMountRequest{
+				PartitionID:       req.PartitionID,
+				Epoch:             req.NextEpoch,
+				Tier:              controlplane.TierHot,
+				Role:              virtuallog.RolePrimary,
+				SafekeeperAddrs:   req.SafekeeperAddrs,
+				SafekeeperNodeIDs: req.SafekeeperNodeIDs,
+				Prefix:            prefix,
+			})
+			if merr != nil {
+				return AdminPartitionStatus{}, controlplane.WrapIrreversible(merr)
+			}
+			return status, nil
+		}
+		if _, merr := n.AdminMount(ctx, AdminMountRequest{
+			PartitionID: req.PartitionID,
+			Epoch:       prevEpoch,
+			Tier:        controlplane.TierCold,
+			Role:        virtuallog.RolePrimary,
+			Prefix:      prefix,
+		}); merr != nil {
+			return AdminPartitionStatus{}, fmt.Errorf("auto-mount cold epoch %d before promote-to-hot: %w", prevEpoch, merr)
+		}
+		mp = n.getPartition(req.PartitionID)
+		if mp == nil {
+			return AdminPartitionStatus{}, fmt.Errorf("%w: partition %q not mounted", controlplane.ErrNotFound, req.PartitionID)
+		}
 	}
 
 	mp.mu.Lock()
 	defer mp.mu.Unlock()
 	if n.isClosed() {
 		return AdminPartitionStatus{}, virtuallog.ErrClosed
+	}
+
+	if req.Prefix == "" && mp.prefix != "" {
+		prefix = mp.prefix
+	}
+	if err := n.saveMountMeta(req.PartitionID, prefix); err != nil {
+		return AdminPartitionStatus{}, err
 	}
 
 	if vl := mp.host.VirtualLog(); vl != nil && vl.Epoch() >= req.NextEpoch && vl.Tier() == virtuallog.TierHotSafekeeper {

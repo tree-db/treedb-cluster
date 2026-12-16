@@ -1536,3 +1536,298 @@ func TestRemoteSafekeeperLoglet_RotatesAwayFromEvictedPeer(t *testing.T) {
 		t.Fatalf("after Watermark #2: evictedHits=%d voterHits=%d, want 1, 2 (must stay rotated away from evicted peer)", evAfter2, voAfter2)
 	}
 }
+
+// Regression test for Round-4 Codex P1:
+// When a dynamic compute primary restarts while a partition is in
+// PartitionMigrating (ActionMigrateTier), BOTH startup restoreAssignedPartitions
+// and AdminDemoteToCold / AdminPromoteToHot recover idempotently (whether the
+// restart occurred before or after the data-plane tier switch) so ReconcileOnce
+// completes the migration cleanly with 0 lost writes.
+func TestTierMigration_PrimaryRestartWhileMigrating_ReconcileCompletesLosslessly(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	baseDir := t.TempDir()
+	objDir := filepath.Join(baseDir, "objstore")
+	nodeDir := filepath.Join(baseDir, "node-1")
+
+	store := controlplane.NewMemoryStore()
+	exec, err := NewRemoteClusterExecutor(RemoteClusterExecutorConfig{
+		Store:  store,
+		Prefix: "mig-rec",
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteClusterExecutor: %v", err)
+	}
+	plannerCfg := controlplane.DefaultPlannerConfig()
+	plannerCfg.WarmStandbyCount = -1 // focus on single primary + 3 safekeepers
+	plannerCfg.MoveCooldown = 0
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store:          store,
+		Executor:       exec,
+		PlannerConfig:  plannerCfg,
+		SuspectTimeout: 30 * time.Second,
+		DeadTimeout:    60 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	cpSrv, err := controlplane.NewServer(ctrl, controlplane.ServerConfig{})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	cpHTTP := httptest.NewServer(cpSrv.Handler())
+	defer cpHTTP.Close()
+
+	// Start 3 Safekeepers registered with the in-process Control Plane.
+	skIDs := []string{"sk-1", "sk-2", "sk-3"}
+	azs := []string{"az-1", "az-2", "az-3"}
+	skURLs := make([]string, 3)
+	for i := 0; i < 3; i++ {
+		srv, err := NewSafekeeperServer(SafekeeperServerConfig{
+			ControlPlaneURL:    cpHTTP.URL,
+			ControlPlaneNodeID: skIDs[i],
+			AZ:                 azs[i],
+			HTTPAddr:           "127.0.0.1:0",
+			RaftAddr:           "127.0.0.1:0",
+			DataDir:            filepath.Join(baseDir, skIDs[i]),
+			HeartbeatInterval:  time.Hour,
+			DisableWALSync:     true,
+		})
+		if err != nil {
+			t.Fatalf("NewSafekeeperServer %s: %v", skIDs[i], err)
+		}
+		skURLs[i] = srv.HTTPURL()
+		t.Cleanup(func() { _ = srv.Close(context.Background()) })
+	}
+
+	nodeHTTPAddr := reserveLoopbackAddr(t)
+	startPrimary := func() *Node {
+		n, err := NewNode(ctx, NodeConfig{
+			ControlPlaneURL:    cpHTTP.URL,
+			ControlPlaneNodeID: "node-1",
+			AZ:                 "az-1",
+			DataDir:            nodeDir,
+			HTTPAddr:           nodeHTTPAddr,
+			AdvertiseHTTPAddr:  "http://" + nodeHTTPAddr,
+			S3:                 S3Config{FSDir: objDir},
+			HeartbeatInterval:  time.Hour,
+			DisableWALSync:     true,
+		})
+		if err != nil {
+			t.Fatalf("NewNode(node-1): %v", err)
+		}
+		return n
+	}
+
+	n1 := startPrimary()
+	const partID = "p-mig-rec"
+
+	part, err := ctrl.CreatePartition(ctx, partID, controlplane.TierHot)
+	if err != nil {
+		_ = n1.Close(context.Background())
+		t.Fatalf("CreatePartition: %v", err)
+	}
+	if err := exec.MountPartition(ctx, part); err != nil {
+		_ = n1.Close(context.Background())
+		t.Fatalf("MountPartition: %v", err)
+	}
+
+	// Write 15 KV keys + CAS + TxnAppend in Hot Epoch 1.
+	for i := 0; i < 15; i++ {
+		jepsenWriteMust(t, n1.HTTPURL(), 0, partID, fmt.Sprintf("mr-%02d", i), fmt.Sprintf("hot-e1-%02d", i))
+	}
+	if cas := jepsenCASMust(t, n1.HTTPURL(), JepsenCASRequest{
+		PartitionID:    partID,
+		Key:            "mr-cas",
+		ExpectedExists: false,
+		NewValue:       "v1",
+	}); !cas.Swapped {
+		_ = n1.Close(context.Background())
+		t.Fatalf("Epoch 1 CAS failed: %+v", cas)
+	}
+	if txn := jepsenTxnAppendMust(t, n1.HTTPURL(), JepsenTxnAppendRequest{
+		PartitionID: partID,
+		Ops: []JepsenTxnAppendOpRequest{
+			{Type: "append", Key: "mr-list", Value: int64Ptr(1)},
+			{Type: "r", Key: "mr-list"},
+		},
+	}); len(txn.Ops) != 2 || txn.Ops[1].Result == nil || !reflect.DeepEqual(*txn.Ops[1].Result, []int64{1}) {
+		_ = n1.Close(context.Background())
+		t.Fatalf("Epoch 1 TxnAppend failed: %+v", txn)
+	}
+
+	// Phase A: Simulate crash mid Hot -> Cold migration (PartitionMigrating in
+	// store before Cold Epoch 2 was created) and restart primary n1!
+	st, tok, err := store.Load(ctx)
+	if err != nil {
+		_ = n1.Close(context.Background())
+		t.Fatalf("store.Load: %v", err)
+	}
+	pMut := st.Partitions[partID]
+	pMut.State = controlplane.PartitionMigrating
+	pMut.PendingAction = controlplane.ActionMigrateTier
+	pMut.TargetTier = controlplane.TierCold
+	pMut.PendingEpoch = 2
+	pMut.MigrationID = "mig-hot-to-cold-e2"
+	pMut.MigrationAttempt = 1
+	pMut.MigrationIrreversible = true
+	pMut.MigrationOwner = ""
+	pMut.MigrationLeaseUntil = time.Time{}
+	pMut.Version++
+	if _, err := store.CompareAndSwap(ctx, tok, st); err != nil {
+		_ = n1.Close(context.Background())
+		t.Fatalf("store.CAS PartitionMigrating Hot->Cold: %v", err)
+	}
+
+	if err := n1.Close(ctx); err != nil {
+		t.Fatalf("close n1 before Phase A restart: %v", err)
+	}
+	n1 = startPrimary()
+
+	// ReconcileOnce must resume and complete Hot -> Cold (Epoch 2) cleanly!
+	if _, err := ctrl.ReconcileOnce(ctx); err != nil {
+		_ = n1.Close(context.Background())
+		t.Fatalf("ReconcileOnce Hot->Cold recovery failed: %v", err)
+	}
+	pAfterCold, err := ctrl.GetPartition(ctx, partID)
+	if err != nil {
+		_ = n1.Close(context.Background())
+		t.Fatalf("GetPartition after Cold recovery: %v", err)
+	}
+	if pAfterCold.State != controlplane.PartitionActive || pAfterCold.Tier != controlplane.TierCold || pAfterCold.Epoch != 2 {
+		_ = n1.Close(context.Background())
+		t.Fatalf("unexpected partition state after Cold recovery: %+v", pAfterCold)
+	}
+
+	// Verify all 15 Epoch 1 keys survived and write 10 more keys in Cold Epoch 2.
+	for i := 0; i < 15; i++ {
+		got := jepsenReadMust(t, n1.HTTPURL(), 0, partID, fmt.Sprintf("mr-%02d", i), "linearizable")
+		if !got.Found || got.Value != fmt.Sprintf("hot-e1-%02d", i) {
+			_ = n1.Close(context.Background())
+			t.Fatalf("Cold Epoch 2 read mr-%02d: got %+v", i, got)
+		}
+	}
+	for i := 15; i < 25; i++ {
+		jepsenWriteMust(t, n1.HTTPURL(), 0, partID, fmt.Sprintf("mr-%02d", i), fmt.Sprintf("cold-e2-%02d", i))
+	}
+	if txn := jepsenTxnAppendMust(t, n1.HTTPURL(), JepsenTxnAppendRequest{
+		PartitionID: partID,
+		Ops: []JepsenTxnAppendOpRequest{
+			{Type: "append", Key: "mr-list", Value: int64Ptr(2)},
+			{Type: "r", Key: "mr-list"},
+		},
+	}); len(txn.Ops) != 2 || txn.Ops[1].Result == nil || !reflect.DeepEqual(*txn.Ops[1].Result, []int64{1, 2}) {
+		_ = n1.Close(context.Background())
+		t.Fatalf("Cold Epoch 2 TxnAppend failed: %+v", txn)
+	}
+
+	// Phase B: Simulate crash AFTER Cold -> Hot data-plane handoff completed
+	// (Epoch 2 sealed + snapshot cut + Epoch 3 Hot live) but BEFORE Control Plane
+	// committed PartitionActive, then restart primary n1!
+	st2, tok2, err := store.Load(ctx)
+	if err != nil {
+		_ = n1.Close(context.Background())
+		t.Fatalf("store.Load phase B: %v", err)
+	}
+	pMut2 := st2.Partitions[partID]
+	pMut2.State = controlplane.PartitionMigrating
+	pMut2.PendingAction = controlplane.ActionMigrateTier
+	pMut2.TargetTier = controlplane.TierHot
+	pMut2.PendingEpoch = 3
+	pMut2.TargetSafekeeperIDs = append([]string(nil), skIDs...)
+	pMut2.MigrationID = "mig-cold-to-hot-e3"
+	pMut2.MigrationAttempt = 1
+	pMut2.MigrationIrreversible = true
+	pMut2.MigrationOwner = ""
+	pMut2.MigrationLeaseUntil = time.Time{}
+	pMut2.Version++
+	if _, err := store.CompareAndSwap(ctx, tok2, st2); err != nil {
+		_ = n1.Close(context.Background())
+		t.Fatalf("store.CAS PartitionMigrating Cold->Hot: %v", err)
+	}
+
+	// Execute the data-plane PromoteToHot directly so Epoch 2 is sealed, snapshot
+	// cut exported, and Epoch 3 Hot is active on Safekeepers — while Control Plane
+	// still has State == PartitionMigrating!
+	if err := exec.PromoteToHot(ctx, pMut2.Clone(), skIDs, 3); err != nil {
+		_ = n1.Close(context.Background())
+		t.Fatalf("exec.PromoteToHot pre-crash: %v", err)
+	}
+
+	// Restart primary n1 while Control Plane is still in PartitionMigrating!
+	if err := n1.Close(ctx); err != nil {
+		t.Fatalf("close n1 before Phase B restart: %v", err)
+	}
+	n1 = startPrimary()
+	t.Cleanup(func() { _ = n1.Close(context.Background()) })
+
+	// ReconcileOnce must recover cleanly and commit TierHot Epoch 3!
+	if _, err := ctrl.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("ReconcileOnce Cold->Hot post-handoff recovery failed: %v", err)
+	}
+	pAfterHot, err := ctrl.GetPartition(ctx, partID)
+	if err != nil {
+		t.Fatalf("GetPartition after Hot recovery: %v", err)
+	}
+	if pAfterHot.State != controlplane.PartitionActive || pAfterHot.Tier != controlplane.TierHot || pAfterHot.Epoch != 3 {
+		t.Fatalf("unexpected partition state after Hot recovery: %+v", pAfterHot)
+	}
+
+	// Verify 100% of Epoch 1 + Epoch 2 data survived and Epoch 3 writes succeed!
+	for i := 0; i < 25; i++ {
+		want := fmt.Sprintf("hot-e1-%02d", i)
+		if i >= 15 {
+			want = fmt.Sprintf("cold-e2-%02d", i)
+		}
+		got := jepsenReadMust(t, n1.HTTPURL(), 0, partID, fmt.Sprintf("mr-%02d", i), "linearizable")
+		if !got.Found || got.Value != want {
+			t.Fatalf("Hot Epoch 3 read mr-%02d: got %+v, want %q", i, got, want)
+		}
+	}
+	jepsenWriteMust(t, n1.HTTPURL(), 0, partID, "mr-e3", "hot-e3-ok")
+	if txn := jepsenTxnAppendMust(t, n1.HTTPURL(), JepsenTxnAppendRequest{
+		PartitionID: partID,
+		Ops: []JepsenTxnAppendOpRequest{
+			{Type: "append", Key: "mr-list", Value: int64Ptr(3)},
+			{Type: "r", Key: "mr-list"},
+		},
+	}); len(txn.Ops) != 2 || txn.Ops[1].Result == nil || !reflect.DeepEqual(*txn.Ops[1].Result, []int64{1, 2, 3}) {
+		t.Fatalf("Hot Epoch 3 TxnAppend failed: %+v", txn)
+	}
+
+	// Phase C: Also verify direct unmounted AdminDemoteToCold auto-mounts and
+	// succeeds on a fresh node instance without prior restoreAssignedPartitions.
+	freshDir := filepath.Join(baseDir, "node-unmounted")
+	unmountedNode, err := NewNode(ctx, NodeConfig{
+		ControlPlaneURL:    cpHTTP.URL,
+		ControlPlaneNodeID: "node-unmounted",
+		AZ:                 "az-2",
+		DataDir:            freshDir,
+		HTTPAddr:           "127.0.0.1:0",
+		S3:                 S3Config{FSDir: objDir},
+		HeartbeatInterval:  time.Hour,
+		DisableWALSync:     true,
+	})
+	if err != nil {
+		t.Fatalf("NewNode unmountedNode: %v", err)
+	}
+	t.Cleanup(func() { _ = unmountedNode.Close(context.Background()) })
+
+	stDemote, err := unmountedNode.AdminDemoteToCold(ctx, AdminDemoteToColdRequest{
+		PartitionID:         partID,
+		NextEpoch:           4,
+		Prefix:              "mig-rec/" + partID,
+		PrevEpoch:           3,
+		PrevSafekeeperAddrs: skURLs,
+	})
+	if err != nil {
+		t.Fatalf("unmounted AdminDemoteToCold failed: %v", err)
+	}
+	if stDemote.Tier != controlplane.TierCold || stDemote.Epoch != 4 {
+		t.Fatalf("unexpected unmounted demote status: %+v", stDemote)
+	}
+	if got := jepsenReadMust(t, unmountedNode.HTTPURL(), 0, partID, "mr-e3", "linearizable"); !got.Found || got.Value != "hot-e3-ok" {
+		t.Fatalf("unmounted demote read mr-e3: got %+v, want hot-e3-ok", got)
+	}
+}

@@ -648,10 +648,13 @@ func (e *RemoteClusterExecutor) DemoteToCold(ctx context.Context, part *controlp
 		return err
 	}
 
+	prevSKAddrs, _ := e.resolveSafekeeperURLs(st, part.SafekeeperNodeIDs)
 	sent, err := e.postJSON(ctx, primURL, "/v1/admin/demote-to-cold", AdminDemoteToColdRequest{
-		PartitionID: part.PartitionID,
-		NextEpoch:   nextEpoch,
-		Prefix:      e.partitionPrefix(part.PartitionID),
+		PartitionID:         part.PartitionID,
+		NextEpoch:           nextEpoch,
+		Prefix:              e.partitionPrefix(part.PartitionID),
+		PrevEpoch:           part.Epoch,
+		PrevSafekeeperAddrs: prevSKAddrs,
 	}, nil)
 	if err != nil {
 		if isAmbiguousTransitionError(sent, err) {
@@ -687,6 +690,8 @@ func (e *RemoteClusterExecutor) PromoteToHot(ctx context.Context, part *controlp
 		NextEpoch:         nextEpoch,
 		SafekeeperAddrs:   skAddrs,
 		SafekeeperNodeIDs: append([]string(nil), safekeeperIDs...),
+		PrevEpoch:         part.Epoch,
+		Prefix:            e.partitionPrefix(part.PartitionID),
 	}, nil)
 	if err != nil {
 		if isAmbiguousTransitionError(sent, err) {
