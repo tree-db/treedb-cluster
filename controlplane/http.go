@@ -316,13 +316,17 @@ func (s *Server) decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any)
 		return fmt.Errorf("%w: empty request body", ErrInvalidArgument)
 	}
 	limited := http.MaxBytesReader(w, r.Body, s.maxBodyBytes)
-	dec := json.NewDecoder(limited)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
+	raw, err := io.ReadAll(limited)
+	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			return maxErr
 		}
+		return fmt.Errorf("%w: read request body: %v", ErrInvalidArgument, err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
 		return fmt.Errorf("%w: decode json body: %v", ErrInvalidArgument, err)
 	}
 	var extra struct{}
