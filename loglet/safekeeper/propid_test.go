@@ -1,6 +1,10 @@
 package safekeeper
 
-import "testing"
+import (
+	"testing"
+
+	"treedb.dev/replication"
+)
 
 func TestAllocPropID_No32BitWrapAndSkipsZero(t *testing.T) {
 	mask, err := newBootPropIDMask()
@@ -50,5 +54,52 @@ func TestAllocPropID_No32BitWrapAndSkipsZero(t *testing.T) {
 	want := l2.propIDMask ^ (l2.propIDMask + 1)
 	if id != want {
 		t.Fatalf("allocPropID after zero-skip = 0x%x, want 0x%x", id, want)
+	}
+}
+
+func TestSortedPropOutcomes_PinnedNeverEvicted(t *testing.T) {
+	total := maxCompactedSeenProps + 64
+	seen := make(map[uint64]replication.Watermark, total)
+	for i := 1; i <= total; i++ {
+		seen[uint64(i)] = replication.Watermark{
+			PartitionID: "p1",
+			Epoch:       1,
+			Term:        1,
+			Index:       uint64(i),
+		}
+	}
+	// Pin the oldest proposal ID (Index 1) so it must survive eviction even
+	// though more than maxCompactedSeenProps newer proposals exist.
+	pinned := map[uint64]struct{}{1: {}}
+
+	legacy, outcomes := sortedPropOutcomes(seen, pinned)
+	if len(legacy) != 0 {
+		t.Fatalf("expected no duplicate legacy SeenProps when outcomes carry watermarks, got %d", len(legacy))
+	}
+	if len(outcomes) != maxCompactedSeenProps {
+		t.Fatalf("expected %d outcomes, got %d", maxCompactedSeenProps, len(outcomes))
+	}
+	foundPinned := false
+	foundOldestUnpinned := false
+	foundNewest := false
+	for _, po := range outcomes {
+		if po.PropID == 1 {
+			foundPinned = true
+		}
+		if po.PropID == 2 {
+			foundOldestUnpinned = true
+		}
+		if po.PropID == uint64(total) {
+			foundNewest = true
+		}
+	}
+	if !foundPinned {
+		t.Fatalf("pinned oldest propID 1 was unexpectedly evicted")
+	}
+	if foundOldestUnpinned {
+		t.Fatalf("unpinned old propID 2 should have been evicted")
+	}
+	if !foundNewest {
+		t.Fatalf("newest propID %d missing from outcomes", total)
 	}
 }

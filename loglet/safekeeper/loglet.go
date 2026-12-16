@@ -193,29 +193,45 @@ type safekeeperSnapshotMeta struct {
 
 // sortedPropOutcomes returns bounded proposal deduplication metadata for a
 // snapshot. When outcomes carry watermark indices (all current proposals),
-// SeenProps is omitted to avoid duplicating proposal IDs in serialized JSON,
-// and SeenOutcomes is capped to the most recent maxCompactedSeenProps entries
-// ordered by Raft Index.
-func sortedPropOutcomes(seen map[uint64]replication.Watermark) ([]uint64, []snapshotPropOutcome) {
+// SeenProps is omitted to avoid duplicating proposal IDs in serialized JSON.
+// Any proposal ID present in pinned (active in-flight waiters or retained
+// Raft suffix entries) is NEVER evicted; remaining capacity up to
+// maxCompactedSeenProps retains the most recent entries ordered by Raft Index.
+func sortedPropOutcomes(seen map[uint64]replication.Watermark, pinned map[uint64]struct{}) ([]uint64, []snapshotPropOutcome) {
 	if len(seen) == 0 {
 		return nil, nil
 	}
-	var outcomes []snapshotPropOutcome
-	var legacyOnly []uint64
+	var pinnedOutcomes []snapshotPropOutcome
+	var unpinnedOutcomes []snapshotPropOutcome
+	var pinnedLegacy []uint64
+	var unpinnedLegacy []uint64
 	for id, wm := range seen {
+		_, isPinned := pinned[id]
 		if wm.Index > 0 {
-			outcomes = append(outcomes, snapshotPropOutcome{
+			po := snapshotPropOutcome{
 				PropID: id,
 				Term:   wm.Term,
 				Index:  wm.Index,
-			})
+			}
+			if isPinned {
+				pinnedOutcomes = append(pinnedOutcomes, po)
+			} else {
+				unpinnedOutcomes = append(unpinnedOutcomes, po)
+			}
+		} else if isPinned {
+			pinnedLegacy = append(pinnedLegacy, id)
 		} else {
-			legacyOnly = append(legacyOnly, id)
+			unpinnedLegacy = append(unpinnedLegacy, id)
 		}
 	}
-	if len(outcomes) > maxCompactedSeenProps {
-		// Retain the most recent maxCompactedSeenProps entries by Raft Index.
-		slices.SortFunc(outcomes, func(a, b snapshotPropOutcome) int {
+
+	budget := maxCompactedSeenProps - len(pinnedOutcomes) - len(pinnedLegacy)
+	if budget < 0 {
+		budget = 0
+	}
+	if len(unpinnedOutcomes) > budget {
+		// Retain the most recent unpinned entries by Raft Index.
+		slices.SortFunc(unpinnedOutcomes, func(a, b snapshotPropOutcome) int {
 			if a.Index != b.Index {
 				if a.Index > b.Index {
 					return -1
@@ -230,8 +246,11 @@ func sortedPropOutcomes(seen map[uint64]replication.Watermark) ([]uint64, []snap
 			}
 			return 0
 		})
-		outcomes = outcomes[:maxCompactedSeenProps]
+		unpinnedOutcomes = unpinnedOutcomes[:budget]
 	}
+	outcomes := make([]snapshotPropOutcome, 0, len(pinnedOutcomes)+len(unpinnedOutcomes))
+	outcomes = append(outcomes, pinnedOutcomes...)
+	outcomes = append(outcomes, unpinnedOutcomes...)
 	if len(outcomes) > 0 {
 		slices.SortFunc(outcomes, func(a, b snapshotPropOutcome) int {
 			if a.PropID < b.PropID {
@@ -243,14 +262,21 @@ func sortedPropOutcomes(seen map[uint64]replication.Watermark) ([]uint64, []snap
 			return 0
 		})
 	}
-	if len(legacyOnly) > 0 {
+
+	remLegacy := budget - len(unpinnedOutcomes)
+	if remLegacy < 0 {
+		remLegacy = 0
+	}
+	if len(unpinnedLegacy) > remLegacy {
+		slices.Sort(unpinnedLegacy)
+		unpinnedLegacy = unpinnedLegacy[len(unpinnedLegacy)-remLegacy:]
+	}
+	var legacyOnly []uint64
+	if len(pinnedLegacy) > 0 || len(unpinnedLegacy) > 0 {
+		legacyOnly = make([]uint64, 0, len(pinnedLegacy)+len(unpinnedLegacy))
+		legacyOnly = append(legacyOnly, pinnedLegacy...)
+		legacyOnly = append(legacyOnly, unpinnedLegacy...)
 		slices.Sort(legacyOnly)
-		remaining := maxCompactedSeenProps - len(outcomes)
-		if remaining <= 0 {
-			legacyOnly = nil
-		} else if len(legacyOnly) > remaining {
-			legacyOnly = legacyOnly[len(legacyOnly)-remaining:]
-		}
 	}
 	return legacyOnly, outcomes
 }
@@ -2058,9 +2084,61 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 	return nil
 }
 
+func (l *Loglet) collectPinnedPropIDs(g *skGroup, upToIndex uint64) (map[uint64]struct{}, error) {
+	var pinned map[uint64]struct{}
+	addPinned := func(id uint64) {
+		if pinned == nil {
+			pinned = make(map[uint64]struct{})
+		}
+		pinned[id] = struct{}{}
+	}
+
+	l.waitersMu.Lock()
+	for propID, w := range l.waiters {
+		if !w.isSeal {
+			addPinned(propID)
+		}
+	}
+	l.waitersMu.Unlock()
+
+	lastIdx, err := g.storage.LastIndex()
+	if err != nil {
+		return nil, err
+	}
+	for cur := upToIndex + 1; cur <= lastIdx; {
+		entries, err := g.storage.Entries(cur, lastIdx+1, storageScanBatchBytes)
+		if err != nil {
+			return nil, err
+		}
+		if len(entries) == 0 {
+			break
+		}
+		for _, e := range entries {
+			if e.GetType() != raftpb.EntryNormal || len(e.GetData()) == 0 {
+				continue
+			}
+			frame, err := decodeFrame(e.GetData())
+			if err != nil || frame.kind != frameKindCommand {
+				continue
+			}
+			addPinned(frame.propID)
+		}
+		lastSeen := entries[len(entries)-1].GetIndex()
+		if lastSeen < cur {
+			break
+		}
+		cur = lastSeen + 1
+	}
+	return pinned, nil
+}
+
 func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSnapshotMeta, error) {
+	pinned, err := l.collectPinnedPropIDs(g, upToIndex)
+	if err != nil {
+		return safekeeperSnapshotMeta{}, err
+	}
 	if upToIndex == g.appliedIndex {
-		seenProps, seenOutcomes := sortedPropOutcomes(g.seenProps)
+		seenProps, seenOutcomes := sortedPropOutcomes(g.seenProps, pinned)
 		return safekeeperSnapshotMeta{
 			Version:          safekeeperSnapshotMetaVersion,
 			PartitionID:      l.partitionID,
@@ -2083,7 +2161,7 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 		return safekeeperSnapshotMeta{}, err
 	}
 	if upToIndex < firstIdx {
-		meta.SeenProps, meta.SeenOutcomes = sortedPropOutcomes(seenProps)
+		meta.SeenProps, meta.SeenOutcomes = sortedPropOutcomes(seenProps, pinned)
 		return meta, nil
 	}
 	for cur := firstIdx; cur <= upToIndex; {
@@ -2138,7 +2216,7 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 		}
 		cur = lastSeen + 1
 	}
-	meta.SeenProps, meta.SeenOutcomes = sortedPropOutcomes(seenProps)
+	meta.SeenProps, meta.SeenOutcomes = sortedPropOutcomes(seenProps, pinned)
 	return meta, nil
 }
 

@@ -413,9 +413,9 @@ func TestDiskWALStore_MidFileAndEarlierSegmentCorruptionFailsClosed(t *testing.T
 		}
 		origSize := len(raw)
 		// Corrupt frame 1's payloadLen so its computed end lands exactly at EOF
-		// (10B header + payloadLen + 4B crc == len(raw)) while frame 2 remains
+		// (14B header + payloadLen + 4B crc == len(raw)) while frame 2 remains
 		// intact inside the file. Must fail closed instead of truncating frame 2!
-		binary.BigEndian.PutUint32(raw[6:10], uint32(len(raw)-14))
+		binary.BigEndian.PutUint32(raw[6:10], uint32(len(raw)-18))
 		if err := os.WriteFile(segPath, raw, 0o644); err != nil {
 			t.Fatalf("WriteFile: %v", err)
 		}
@@ -602,6 +602,54 @@ func TestDiskWALStore_MidFileAndEarlierSegmentCorruptionFailsClosed(t *testing.T
 		}
 		if fi.Size() != int64(origSize) {
 			t.Fatalf("complete final frame with bad CRC was truncated: size=%d want=%d", fi.Size(), origSize)
+		}
+	})
+
+	t.Run("final_frame_payloadlen_bitflip_fails_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		wal, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+		if err := wal.Save(makeHS(1, 1, 1), nil, []*raftpb.Entry{makeEntry(1, 1, []byte("e1"))}); err != nil {
+			t.Fatalf("Save 1: %v", err)
+		}
+		segPath := filepath.Join(dir, listSegFiles(t, dir)[0])
+		fi1, err := os.Stat(segPath)
+		if err != nil {
+			t.Fatalf("Stat after frame 1: %v", err)
+		}
+		frame2Start := int(fi1.Size())
+
+		if err := wal.Save(makeHS(2, 2, 1), nil, nil); err != nil {
+			t.Fatalf("Save 2 (HardState vote): %v", err)
+		}
+		if err := wal.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		raw, err := os.ReadFile(segPath)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		origSize := len(raw)
+		// Flip a high bit ONLY in frame 2's payloadLen field so declared length
+		// exceeds EOF; the header CRC32 MUST catch this and fail closed instead
+		// of truncating a synced HardState vote frame!
+		raw[frame2Start+6] ^= 0x01
+		if err := os.WriteFile(segPath, raw, 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		if _, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{}); !errors.Is(err, safekeeper.ErrCorruptWAL) {
+			t.Fatalf("expected ErrCorruptWAL for final frame payloadLen bit-flip, got %v", err)
+		}
+		fi, err := os.Stat(segPath)
+		if err != nil {
+			t.Fatalf("Stat: %v", err)
+		}
+		if fi.Size() != int64(origSize) {
+			t.Fatalf("corrupt final frame payloadLen was truncated: size=%d want=%d", fi.Size(), origSize)
 		}
 	})
 

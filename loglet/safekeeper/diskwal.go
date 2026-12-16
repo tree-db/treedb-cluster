@@ -30,9 +30,10 @@ const (
 	walFrameKindBatch             byte = 0x01
 	walFrameKindCompactCheckpoint byte = 0x02
 
-	walFrameHeaderBytes  = 4 + 1 + 1 + 4 // magic + version + kind + payloadLen
-	walFrameTrailerBytes = 4             // crc32c
-	walFrameMinBytes     = walFrameHeaderBytes + walFrameTrailerBytes
+	walFrameHeaderPrefixBytes = 4 + 1 + 1 + 4                 // magic + version + kind + payloadLen
+	walFrameHeaderBytes       = walFrameHeaderPrefixBytes + 4 // prefix + header crc32 (IEEE)
+	walFrameTrailerBytes      = 4                             // body crc32c
+	walFrameMinBytes          = walFrameHeaderBytes + walFrameTrailerBytes
 
 	walSegPrefix = "wal-"
 	walSegSuffix = ".seg"
@@ -592,6 +593,7 @@ func (s *DiskWALStore) rotateLocked() error {
 	s.lastSeq = nextSeq
 	s.activeFile = f
 	s.activeSize = 0
+	s.lastCheckpointValid = false
 	s.segments = append(s.segments, &diskWALSegment{
 		seq:  nextSeq,
 		path: path,
@@ -666,9 +668,11 @@ func encodeWALFrame(kind byte, payload []byte) ([]byte, error) {
 	frame[4] = walFormatVersion
 	frame[5] = kind
 	binary.BigEndian.PutUint32(frame[6:10], uint32(len(payload)))
-	copy(frame[10:10+len(payload)], payload)
-	crc := crc32.Checksum(frame[:10+len(payload)], walCRC32CTable)
-	binary.BigEndian.PutUint32(frame[10+len(payload):], crc)
+	hdrCRC := crc32.ChecksumIEEE(frame[0:walFrameHeaderPrefixBytes])
+	binary.BigEndian.PutUint32(frame[walFrameHeaderPrefixBytes:walFrameHeaderBytes], hdrCRC)
+	copy(frame[walFrameHeaderBytes:walFrameHeaderBytes+len(payload)], payload)
+	bodyCRC := crc32.Checksum(frame[:walFrameHeaderBytes+len(payload)], walCRC32CTable)
+	binary.BigEndian.PutUint32(frame[walFrameHeaderBytes+len(payload):], bodyCRC)
 	return frame, nil
 }
 
@@ -1037,7 +1041,7 @@ func scanSegmentFile(path string, seq uint64, isFirst bool, isLast bool, allowTr
 
 	for off < len(data) {
 		rem := len(data) - off
-		if rem < walFrameMinBytes {
+		if rem < walFrameHeaderBytes {
 			if !canTruncateTailAt(off) {
 				return 0, 0, fmt.Errorf("%w: truncated header in segment %q at offset %d", ErrCorruptWAL, path, off)
 			}
@@ -1055,6 +1059,15 @@ func scanSegmentFile(path string, seq uint64, isFirst bool, isLast bool, allowTr
 				break
 			}
 			return 0, 0, fmt.Errorf("%w: invalid frame header in segment %q at offset %d", ErrCorruptWAL, path, off)
+		}
+
+		wantHdrCRC := binary.BigEndian.Uint32(data[off+walFrameHeaderPrefixBytes : off+walFrameHeaderBytes])
+		gotHdrCRC := crc32.ChecksumIEEE(data[off : off+walFrameHeaderPrefixBytes])
+		if gotHdrCRC != wantHdrCRC {
+			// A complete header whose header CRC32 fails indicates corruption
+			// (e.g., bit-flip in payloadLen on a synced final frame), never a
+			// recoverable torn payload write.
+			return 0, 0, fmt.Errorf("%w: header crc32 mismatch in segment %q at offset %d (got 0x%08x, want 0x%08x)", ErrCorruptWAL, path, off, gotHdrCRC, wantHdrCRC)
 		}
 
 		kind := data[off+5]
@@ -1142,6 +1155,11 @@ func hasSubsequentValidFrame(data []byte, start int) bool {
 		}
 		if data[cand+4] == walFormatVersion &&
 			(data[cand+5] == walFrameKindBatch || data[cand+5] == walFrameKindCompactCheckpoint) {
+			wantHdrCRC := binary.BigEndian.Uint32(data[cand+walFrameHeaderPrefixBytes : cand+walFrameHeaderBytes])
+			if crc32.ChecksumIEEE(data[cand:cand+walFrameHeaderPrefixBytes]) != wantHdrCRC {
+				pos = cand + 1
+				continue
+			}
 			payloadLen := uint64(binary.BigEndian.Uint32(data[cand+6 : cand+10]))
 			total := uint64(walFrameHeaderBytes) + payloadLen + uint64(walFrameTrailerBytes)
 			if total <= uint64(rem) {
