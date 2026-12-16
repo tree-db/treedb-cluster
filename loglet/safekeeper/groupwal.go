@@ -30,9 +30,11 @@ var groupWALMagic = []byte{'S', 'K', 'G', 'W'}
 type groupFrameLoc struct {
 	segSeq       uint64
 	offset       int64
-	length       int32
+	length       uint32
 	maxEntryIdx  uint64
 	isCheckpoint bool
+	hasHS        bool
+	hasSnap      bool
 }
 
 type groupWALState struct {
@@ -68,7 +70,8 @@ type groupWriteReq struct {
 	batchMaxEntry uint64
 	isCompactSnap bool
 	compactUpTo   uint64
-	done          chan error
+	finished      bool
+	err           error
 }
 
 // GroupWALStore is a shared, crash-safe, group-commit segmented WAL per
@@ -213,13 +216,18 @@ func OpenGroupWALStore(dir string, opts DiskWALOptions) (*GroupWALStore, error) 
 	s.lastSeq = lastSeg.seq
 	s.activeFile = f
 	s.activeSize = lastValidSize
+	if lastValidSize > 0 && !s.disableSync {
+		// Mark reopened non-empty active segment unsynced so a clean Close or
+		// rotation flushes any previously unsynced commit-only tail frame.
+		s.unsynced = true
+	}
 	releaseLockOnErr = false
 	return s, nil
 }
 
-// FsyncCount returns the total number of actual os.File.Sync() syscalls
-// executed on WAL segment files by this GroupWALStore. Always 0 when
-// DisableSync is true.
+// FsyncCount returns the total number of successful os.File.Sync() syscalls
+// performed on WAL segment files during steady-state operations after open.
+// Always 0 when DisableSync is true.
 func (s *GroupWALStore) FsyncCount() int64 {
 	return s.fsyncCount.Load()
 }
@@ -256,7 +264,9 @@ func (s *GroupWALStore) Close() error {
 	}
 	if len(s.pending) > 0 {
 		s.flushing = true
-		s.drainPendingLocked()
+		for len(s.pending) > 0 {
+			s.flushOneBatchLocked()
+		}
 		s.flushing = false
 	}
 	s.closed = true
@@ -436,7 +446,6 @@ func (s *GroupWALStore) saveGroup(groupKey string, hs *raftpb.HardState, snap *r
 		snapRaw:       snapRaw,
 		snapIdx:       snapIdx,
 		batchMaxEntry: batchMaxEntryIdx,
-		done:          make(chan error, 1),
 	}
 	if hasNewHS {
 		req.hsTerm = hs.GetTerm()
@@ -493,7 +502,6 @@ func (s *GroupWALStore) saveGroupCompactSnapshot(groupKey string, hs *raftpb.Har
 		snapIdx:       snapIdx,
 		isCompactSnap: true,
 		compactUpTo:   snapIdx,
-		done:          make(chan error, 1),
 	}
 	if hasNewHS {
 		req.hsTerm = hs.GetTerm()
@@ -538,141 +546,152 @@ func (s *GroupWALStore) submitWriteReq(req *groupWriteReq, hasEntries bool) erro
 
 	gs.inflight++
 	s.pending = append(s.pending, req)
-	if s.flushing {
-		s.mu.Unlock()
-		return <-req.done
-	}
 
-	// Become the group-commit leader and drain all queued batches.
-	s.flushing = true
-	s.drainPendingLocked()
-	s.flushing = false
-	s.flushCond.Broadcast()
+	// Starvation-free 1-batch-per-turn group-commit handoff: the first arrival
+	// becomes leader for ONE batch (which includes req), unlocks s.mu during
+	// the slow disk write + os.File.Sync(), marks all requests in that batch
+	// finished, broadcasts flushCond to hand off leadership to any newly queued
+	// batch, and immediately returns its own result.
+	for !req.finished {
+		if !s.flushing {
+			s.flushing = true
+			s.flushOneBatchLocked()
+			s.flushing = false
+			s.flushCond.Broadcast()
+			break
+		}
+		s.flushCond.Wait()
+	}
+	err := req.err
 	s.mu.Unlock()
-	return <-req.done
+	return err
 }
 
-// drainPendingLocked MUST be called with s.mu held and s.flushing == true.
-// It returns with s.mu held and len(s.pending) == 0.
-func (s *GroupWALStore) drainPendingLocked() {
-	for len(s.pending) > 0 {
-		batch := s.pending
-		s.pending = nil
+// flushOneBatchLocked flushes a single coalesced snapshot of s.pending.
+// MUST be called with s.mu held and s.flushing == true; returns with s.mu held.
+func (s *GroupWALStore) flushOneBatchLocked() {
+	if len(s.pending) == 0 {
+		return
+	}
+	batch := s.pending
+	s.pending = nil
 
-		if s.closed {
-			s.failBatchLocked(batch, virtuallog.ErrClosed)
-			continue
-		}
-		if s.poisoned != nil {
-			s.failBatchLocked(batch, s.poisoned)
-			continue
-		}
+	if s.closed {
+		s.failBatchLocked(batch, virtuallog.ErrClosed)
+		return
+	}
+	if s.poisoned != nil {
+		s.failBatchLocked(batch, s.poisoned)
+		return
+	}
 
-		var totalBytes int64
-		needSync := false
+	var totalBytes int64
+	needSync := false
+	for _, req := range batch {
+		totalBytes += int64(len(req.frame))
+		if req.mustSync {
+			needSync = true
+		}
+	}
+
+	if s.activeFile == nil || (s.activeSize > 0 && s.activeSize+totalBytes > s.maxSegmentBytes) {
+		if err := s.rotateLocked(); err != nil {
+			s.failBatchLocked(batch, err)
+			return
+		}
+	}
+
+	f := s.activeFile
+	startOff := s.activeSize
+	segSeq := s.lastSeq
+	disableSync := s.disableSync
+
+	// Unlock s.mu across the slow disk write + os.File.Sync() so concurrent
+	// partitions accumulate into the next coalesced batch with zero contention.
+	s.mu.Unlock()
+
+	var batchBuf []byte
+	if len(batch) == 1 {
+		batchBuf = batch[0].frame
+	} else {
+		batchBuf = make([]byte, int(totalBytes))
+		pos := 0
 		for _, req := range batch {
-			totalBytes += int64(len(req.frame))
-			if req.mustSync {
-				needSync = true
-			}
+			pos += copy(batchBuf[pos:], req.frame)
 		}
+	}
 
-		if s.activeFile == nil || (s.activeSize > 0 && s.activeSize+totalBytes > s.maxSegmentBytes) {
-			if err := s.rotateLocked(); err != nil {
-				s.failBatchLocked(batch, err)
-				continue
-			}
-		}
-
-		f := s.activeFile
-		startOff := s.activeSize
-		segSeq := s.lastSeq
-		disableSync := s.disableSync
-
-		// Unlock s.mu across the slow disk write + os.File.Sync() so concurrent
-		// partitions accumulate into the next coalesced batch with zero contention.
-		s.mu.Unlock()
-
-		var batchBuf []byte
-		if len(batch) == 1 {
-			batchBuf = batch[0].frame
+	var ioErr error
+	if err := writeFull(f, batchBuf); err != nil {
+		ioErr = fmt.Errorf("safekeeper groupwal: write batch: %w", err)
+	} else if needSync && !disableSync {
+		if err := f.Sync(); err != nil {
+			ioErr = fmt.Errorf("safekeeper groupwal: sync batch: %w", err)
 		} else {
-			batchBuf = make([]byte, int(totalBytes))
-			pos := 0
-			for _, req := range batch {
-				pos += copy(batchBuf[pos:], req.frame)
+			s.fsyncCount.Add(1)
+		}
+	}
+
+	var truncErr, seekErr error
+	if ioErr != nil {
+		truncErr = f.Truncate(startOff)
+		_, seekErr = f.Seek(startOff, io.SeekStart)
+	}
+
+	s.mu.Lock()
+	if ioErr != nil {
+		if truncErr != nil || seekErr != nil {
+			s.poisoned = fmt.Errorf("safekeeper groupwal: poisoned after rollback failure (cause=%v, truncate=%v, seek=%v)", ioErr, truncErr, seekErr)
+		}
+		s.failBatchLocked(batch, ioErr)
+		return
+	}
+
+	s.activeSize = startOff + totalBytes
+	if needSync && !disableSync {
+		s.unsynced = false
+	} else {
+		s.unsynced = true
+	}
+
+	activeSeg := s.segments[len(s.segments)-1]
+	relOff := startOff
+	for _, req := range batch {
+		gs := s.groups[req.groupKey]
+		if gs != nil {
+			gs.inflight--
+			gs.recovered = nil
+			gs.frameLocs = append(gs.frameLocs, groupFrameLoc{
+				segSeq:       segSeq,
+				offset:       relOff,
+				length:       uint32(len(req.frame)),
+				maxEntryIdx:  req.batchMaxEntry,
+				isCheckpoint: req.isCompactSnap,
+				hasHS:        req.hasHS,
+				hasSnap:      req.hasSnap,
+			})
+			if req.batchMaxEntry > activeSeg.maxEntryIndex {
+				activeSeg.maxEntryIndex = req.batchMaxEntry
 			}
-		}
-
-		var ioErr error
-		if err := writeFull(f, batchBuf); err != nil {
-			ioErr = fmt.Errorf("safekeeper groupwal: write batch: %w", err)
-		} else if needSync && !disableSync {
-			if err := f.Sync(); err != nil {
-				ioErr = fmt.Errorf("safekeeper groupwal: sync batch: %w", err)
-			} else {
-				s.fsyncCount.Add(1)
+			if req.hasSnap {
+				gs.latestSnap = req.snapRaw
+				gs.latestSnapIndex = req.snapIdx
 			}
-		}
-
-		var truncErr, seekErr error
-		if ioErr != nil {
-			truncErr = f.Truncate(startOff)
-			_, seekErr = f.Seek(startOff, io.SeekStart)
-		}
-
-		s.mu.Lock()
-		if ioErr != nil {
-			if truncErr != nil || seekErr != nil {
-				s.poisoned = fmt.Errorf("safekeeper groupwal: poisoned after rollback failure (cause=%v, truncate=%v, seek=%v)", ioErr, truncErr, seekErr)
+			if req.hasHS {
+				gs.latestHS = req.hsRaw
+				gs.hasHS = true
+				gs.lastHSTerm = req.hsTerm
+				gs.lastHSVote = req.hsVote
+				gs.lastHSCommit = req.hsCommit
 			}
-			s.failBatchLocked(batch, ioErr)
-			continue
-		}
-
-		s.activeSize = startOff + totalBytes
-		if needSync && !disableSync {
-			s.unsynced = false
-		} else {
-			s.unsynced = true
-		}
-
-		activeSeg := s.segments[len(s.segments)-1]
-		relOff := startOff
-		for _, req := range batch {
-			gs := s.groups[req.groupKey]
-			if gs != nil {
-				gs.inflight--
-				gs.recovered = nil
-				gs.frameLocs = append(gs.frameLocs, groupFrameLoc{
-					segSeq:       segSeq,
-					offset:       relOff,
-					length:       int32(len(req.frame)),
-					maxEntryIdx:  req.batchMaxEntry,
-					isCheckpoint: req.isCompactSnap,
-				})
-				if req.batchMaxEntry > activeSeg.maxEntryIndex {
-					activeSeg.maxEntryIndex = req.batchMaxEntry
-				}
-				if req.hasSnap {
-					gs.latestSnap = req.snapRaw
-					gs.latestSnapIndex = req.snapIdx
-				}
-				if req.hasHS {
-					gs.latestHS = req.hsRaw
-					gs.hasHS = true
-					gs.lastHSTerm = req.hsTerm
-					gs.lastHSVote = req.hsVote
-					gs.lastHSCommit = req.hsCommit
-				}
-				if req.isCompactSnap && req.compactUpTo > gs.compactedUpTo {
-					gs.compactedUpTo = req.compactUpTo
-				}
-				gs.lastCheckpointValid = false
+			if req.isCompactSnap && req.compactUpTo > gs.compactedUpTo {
+				gs.compactedUpTo = req.compactUpTo
 			}
-			relOff += int64(len(req.frame))
-			req.done <- nil
+			gs.lastCheckpointValid = false
 		}
+		relOff += int64(len(req.frame))
+		req.err = nil
+		req.finished = true
 	}
 }
 
@@ -681,7 +700,8 @@ func (s *GroupWALStore) failBatchLocked(batch []*groupWriteReq, err error) {
 		if gs := s.groups[req.groupKey]; gs != nil && gs.inflight > 0 {
 			gs.inflight--
 		}
-		req.done <- err
+		req.err = err
+		req.finished = true
 	}
 }
 
@@ -697,7 +717,7 @@ func (s *GroupWALStore) loadGroup(groupKey string) (WALState, error) {
 	}
 	if len(s.pending) > 0 {
 		s.flushing = true
-		s.drainPendingLocked()
+		s.flushOneBatchLocked()
 		s.flushing = false
 		s.flushCond.Broadcast()
 	}
@@ -798,16 +818,13 @@ func (s *GroupWALStore) compactGroup(groupKey string, upToIndex uint64) error {
 
 	s.flushing = true
 	defer func() {
-		if len(s.pending) > 0 {
-			s.drainPendingLocked()
-		}
 		s.flushing = false
 		s.flushCond.Broadcast()
 		s.mu.Unlock()
 	}()
 
 	if len(s.pending) > 0 {
-		s.drainPendingLocked()
+		s.flushOneBatchLocked()
 	}
 	if s.poisoned != nil {
 		return s.poisoned
@@ -856,9 +873,11 @@ func (s *GroupWALStore) compactGroup(groupKey string, upToIndex uint64) error {
 		gs.frameLocs = append(gs.frameLocs, groupFrameLoc{
 			segSeq:       s.lastSeq,
 			offset:       off,
-			length:       int32(len(frame)),
+			length:       uint32(len(frame)),
 			maxEntryIdx:  0,
 			isCheckpoint: true,
+			hasHS:        len(gs.latestHS) > 0,
+			hasSnap:      len(gs.latestSnap) > 0,
 		})
 		gs.lastCheckpointValid = true
 		gs.lastCheckpointUpTo = upToIndex
@@ -922,9 +941,11 @@ func (s *GroupWALStore) compactGroup(groupKey string, upToIndex uint64) error {
 				og.frameLocs = []groupFrameLoc{{
 					segSeq:       s.lastSeq,
 					offset:       relOff,
-					length:       int32(len(c.frame)),
+					length:       uint32(len(c.frame)),
 					maxEntryIdx:  0,
 					isCheckpoint: true,
+					hasHS:        len(og.latestHS) > 0,
+					hasSnap:      len(og.latestSnap) > 0,
 				}}
 				og.lastCheckpointValid = true
 				og.lastCheckpointUpTo = og.compactedUpTo
@@ -982,19 +1003,49 @@ func pruneGroupFrameLocs(gs *groupWALState, upToIndex uint64) {
 	if len(gs.frameLocs) <= 1 {
 		return
 	}
-	// Find the last checkpoint index so we never prune past it.
-	lastCP := -1
+	// Never prune past the last checkpoint, nor past the latest frame carrying
+	// HardState or Snapshot (e.g., when SaveCompactSnapshot(nil, snap) did not
+	// include HardState, the earlier HardState frame must be retained until a
+	// full CompactCheckpoint supersedes both).
+	stopIdx := -1
 	for i := len(gs.frameLocs) - 1; i >= 0; i-- {
 		if gs.frameLocs[i].isCheckpoint {
-			lastCP = i
+			stopIdx = i
 			break
 		}
 	}
-	if lastCP <= 0 {
+	if stopIdx <= 0 {
+		return
+	}
+	if len(gs.latestHS) > 0 {
+		lastHS := -1
+		for i := len(gs.frameLocs) - 1; i >= 0; i-- {
+			if gs.frameLocs[i].hasHS {
+				lastHS = i
+				break
+			}
+		}
+		if lastHS >= 0 && lastHS < stopIdx {
+			stopIdx = lastHS
+		}
+	}
+	if len(gs.latestSnap) > 0 {
+		lastSnap := -1
+		for i := len(gs.frameLocs) - 1; i >= 0; i-- {
+			if gs.frameLocs[i].hasSnap {
+				lastSnap = i
+				break
+			}
+		}
+		if lastSnap >= 0 && lastSnap < stopIdx {
+			stopIdx = lastSnap
+		}
+	}
+	if stopIdx <= 0 {
 		return
 	}
 	prune := 0
-	for i := 0; i < lastCP; i++ {
+	for i := 0; i < stopIdx; i++ {
 		if gs.frameLocs[i].maxEntryIdx > upToIndex {
 			break
 		}
@@ -1095,7 +1146,7 @@ func encodeGroupWALFrame(kind byte, groupKey string, innerPayload []byte) ([]byt
 		return nil, fmt.Errorf("safekeeper groupwal: group key too large (%d bytes)", len(groupKey))
 	}
 	payloadLen := uint64(4) + uint64(len(groupKey)) + uint64(len(innerPayload))
-	if payloadLen > math.MaxUint32 {
+	if payloadLen > math.MaxUint32-walFrameMinBytes {
 		return nil, fmt.Errorf("safekeeper groupwal: frame payload too large (%d bytes)", payloadLen)
 	}
 	frame := make([]byte, walFrameHeaderBytes+int(payloadLen)+walFrameTrailerBytes)
@@ -1280,9 +1331,11 @@ func scanGroupSegmentFile(
 		gs.frameLocs = append(gs.frameLocs, groupFrameLoc{
 			segSeq:       seq,
 			offset:       int64(off),
-			length:       int32(total),
+			length:       uint32(total),
 			maxEntryIdx:  frameMaxEntryIdx,
 			isCheckpoint: kind == walFrameKindCompactCheckpoint,
+			hasHS:        len(decoded.hsRaw) > 0,
+			hasSnap:      len(decoded.snapRaw) > 0,
 		})
 
 		off = frameEnd

@@ -59,16 +59,20 @@ type Engine struct {
 
 	node *skNode
 
-	mu         sync.Mutex
-	attached   map[string]engineAttachment
-	closed     atomic.Bool
-	groupCount atomic.Int64
+	mu       sync.Mutex
+	attached map[string]engineAttachment
+	closed   atomic.Bool
 }
 
 // NewEngine creates and starts a shared multi-partition Safekeeper Engine.
 func NewEngine(cfg EngineConfig) (*Engine, error) {
 	if cfg.LocalNodeID == 0 {
 		return nil, fmt.Errorf("%w: engine LocalNodeID must be >= 1", virtuallog.ErrInvalidConfig)
+	}
+	if cfg.Transport != nil {
+		if _, ok := cfg.Transport.(ScopedTransportProvider); !ok {
+			return nil, fmt.Errorf("%w: shared Engine Transport must implement ScopedTransportProvider", virtuallog.ErrInvalidConfig)
+		}
 	}
 	workers := cfg.Workers
 	if workers <= 0 {
@@ -110,16 +114,20 @@ func (e *Engine) Workers() int {
 // GroupCount returns the number of Safekeeper Raft groups currently attached
 // to this Engine.
 func (e *Engine) GroupCount() int {
-	return int(e.groupCount.Load())
+	e.mu.Lock()
+	n := len(e.attached)
+	e.mu.Unlock()
+	return n
 }
 
 // OpenLoglet opens and attaches a Loglet for (cfg.PartitionID, cfg.Epoch) onto
 // this shared Engine in single-node mode (LocalNodeID == e.LocalNodeID()).
 func (e *Engine) OpenLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if e.closed.Load() {
 		return nil, virtuallog.ErrClosed
@@ -136,7 +144,7 @@ func (e *Engine) OpenLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 	}
 	cfg.Engine = e
 	cfg.LocalNodeID = e.localNodeID
-	return NewClusterLoglet(cfg)
+	return newClusterLoglet(ctx, cfg)
 }
 
 // Close shuts down the Engine's shared worker pool and tick loop cleanly with
@@ -159,7 +167,6 @@ func (e *Engine) Close() error {
 	e.mu.Unlock()
 
 	e.node.stop()
-	e.groupCount.Store(0)
 
 	for _, att := range attachments {
 		if att.loglet != nil {
@@ -169,7 +176,13 @@ func (e *Engine) Close() error {
 	return nil
 }
 
-func (e *Engine) attachGroup(g *skGroup) error {
+func (e *Engine) attachGroup(ctx context.Context, g *skGroup, registerTransport func()) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	e.mu.Lock()
 	if e.closed.Load() {
 		e.mu.Unlock()
@@ -186,27 +199,48 @@ func (e *Engine) attachGroup(g *skGroup) error {
 	}) {
 		return virtuallog.ErrClosed
 	}
+
+	var addErr error
 	select {
-	case err := <-errCh:
-		if err != nil {
-			return err
-		}
-		e.mu.Lock()
-		if e.closed.Load() {
-			e.mu.Unlock()
-			return virtuallog.ErrClosed
-		}
-		e.attached[g.key] = engineAttachment{
-			loglet:  g.loglet,
-			nodeID:  g.nodeID,
-			binding: g.binding,
-		}
-		e.mu.Unlock()
-		e.groupCount.Add(1)
-		return nil
+	case addErr = <-errCh:
 	case <-e.node.doneCh:
 		return virtuallog.ErrClosed
+	case <-ctx.Done():
+		// Wait for the enqueued add command to settle so we never leave an
+		// orphaned group inside the worker if it succeeded concurrently.
+		select {
+		case settledErr := <-errCh:
+			if settledErr == nil {
+				e.detachGroup(g.key)
+			}
+		case <-e.node.doneCh:
+		}
+		return ctx.Err()
 	}
+	if addErr != nil {
+		return addErr
+	}
+
+	e.mu.Lock()
+	if e.closed.Load() {
+		e.mu.Unlock()
+		return virtuallog.ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		e.mu.Unlock()
+		e.detachGroup(g.key)
+		return err
+	}
+	if registerTransport != nil {
+		registerTransport()
+	}
+	e.attached[g.key] = engineAttachment{
+		loglet:  g.loglet,
+		nodeID:  g.nodeID,
+		binding: g.binding,
+	}
+	e.mu.Unlock()
+	return nil
 }
 
 func (e *Engine) detachGroup(groupKey string) {
@@ -224,9 +258,6 @@ func (e *Engine) detachGroup(groupKey string) {
 	}
 	select {
 	case <-doneCh:
-		if e.groupCount.Add(-1) < 0 {
-			e.groupCount.Store(0)
-		}
 	case <-e.node.doneCh:
 	}
 }

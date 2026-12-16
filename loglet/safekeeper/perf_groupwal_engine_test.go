@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -958,11 +959,21 @@ func TestEngine_CloseUnblocksInFlightAttachedLogletOperations(t *testing.T) {
 	}
 	time.Sleep(40 * time.Millisecond)
 
-	if err := eng.Close(); err != nil {
-		t.Fatalf("Engine.Close: %v", err)
+	deadline := time.After(3 * time.Second)
+	closeErrCh := make(chan error, 1)
+	go func() {
+		closeErrCh <- eng.Close()
+	}()
+
+	select {
+	case err := <-closeErrCh:
+		if err != nil {
+			t.Fatalf("Engine.Close: %v", err)
+		}
+	case <-deadline:
+		t.Fatal("timed out waiting for Engine.Close() to return")
 	}
 
-	deadline := time.After(3 * time.Second)
 	for i := 0; i < 5; i++ {
 		select {
 		case res := <-resCh:
@@ -1035,6 +1046,211 @@ func TestGroupWALStore_LoadMultiSegmentReplayClosesSegmentFiles(t *testing.T) {
 				t.Fatalf("pass %d entry %d mismatch: idx=%d prefix=%q", pass, i, e.GetIndex(), string(e.GetData()[:4]))
 			}
 		}
+	}
+}
+
+func TestGroupWALStore_SaveCompactSnapshotNilHSPreservesHardState(t *testing.T) {
+	dir := t.TempDir()
+	gwal, err := safekeeper.OpenGroupWALStore(dir, safekeeper.DiskWALOptions{})
+	if err != nil {
+		t.Fatalf("OpenGroupWALStore: %v", err)
+	}
+
+	g := gwal.ForGroup("nil-hs-snap#1")
+	ents := []*raftpb.Entry{
+		makeEntry(2, 1, []byte("e1")),
+		makeEntry(2, 2, []byte("e2")),
+		makeEntry(2, 3, []byte("e3")),
+		makeEntry(2, 4, []byte("e4")),
+		makeEntry(2, 5, []byte("e5")),
+	}
+	if err := g.Save(makeHS(2, 1, 5), nil, ents); err != nil {
+		t.Fatalf("Save entries + HS: %v", err)
+	}
+	// SaveCompactSnapshot with nil HardState must NOT allow pruning to discard
+	// the earlier HardState frame on reopen / subsequent replay.
+	if err := g.SaveCompactSnapshot(nil, makeSnap(2, 5, []byte("snap-5"), []uint64{1, 2, 3})); err != nil {
+		t.Fatalf("SaveCompactSnapshot(nil, snap): %v", err)
+	}
+	if err := gwal.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	gwal2, err := safekeeper.OpenGroupWALStore(dir, safekeeper.DiskWALOptions{})
+	if err != nil {
+		t.Fatalf("reopen GroupWALStore: %v", err)
+	}
+	defer func() { _ = gwal2.Close() }()
+
+	h2 := gwal2.ForGroup("nil-hs-snap#1")
+	// Pass 1 consumes startup recovery cache; Pass 2 replays via frameLocs.
+	for pass := 1; pass <= 2; pass++ {
+		st, err := h2.Load()
+		if err != nil {
+			t.Fatalf("pass %d Load: %v", pass, err)
+		}
+		if st.HardState == nil || st.HardState.GetTerm() != 2 || st.HardState.GetVote() != 1 || st.HardState.GetCommit() != 5 {
+			t.Fatalf("pass %d lost HardState: got %+v, want term=2 vote=1 commit=5", pass, st.HardState)
+		}
+		if st.Snapshot == nil || st.Snapshot.GetMetadata().GetIndex() != 5 {
+			t.Fatalf("pass %d unexpected Snapshot: %+v", pass, st.Snapshot)
+		}
+	}
+}
+
+func TestSafekeeper_ReadRange_MathMaxIntLimitAndDupPropIDAcrossFromIndex(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	baseDir := t.TempDir()
+	nodeDirs := map[uint64]string{
+		1: filepath.Join(baseDir, "n1"),
+		2: filepath.Join(baseDir, "n2"),
+		3: filepath.Join(baseDir, "n3"),
+	}
+
+	openCluster := func(seed int64) *safekeeper.Loglet {
+		t.Helper()
+		sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID:   "readrange-dup-maxint",
+			Epoch:         1,
+			NodeIDs:       []uint64{1, 2, 3},
+			TickInterval:  10 * time.Millisecond,
+			ElectionTick:  8,
+			HeartbeatTick: 1,
+			Transport:     safekeeper.NewMemoryTransport(seed),
+			WALFactory: func(nodeID uint64) safekeeper.WALStore {
+				wal, err := safekeeper.OpenDiskWALStore(nodeDirs[nodeID], safekeeper.DiskWALOptions{DisableSync: true})
+				if err != nil {
+					panic(err)
+				}
+				return wal
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClusterLoglet: %v", err)
+		}
+		return sk
+	}
+
+	sk1 := openCluster(701)
+	if _, err := sk1.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader phase 1: %v", err)
+	}
+	wm1, err := sk1.Append(ctx, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: "readrange-dup-maxint", Epoch: 1},
+		IdempotencyKey: "k-1",
+		Payload:        []byte("cmd-1"),
+	})
+	if err != nil {
+		t.Fatalf("Append cmd-1: %v", err)
+	}
+	wm2, err := sk1.Append(ctx, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: "readrange-dup-maxint", Epoch: 1},
+		IdempotencyKey: "k-2",
+		Payload:        []byte("cmd-2"),
+	})
+	if err != nil {
+		t.Fatalf("Append cmd-2: %v", err)
+	}
+	if err := sk1.Close(); err != nil {
+		t.Fatalf("Close sk1: %v", err)
+	}
+
+	// Inject a committed duplicate of cmd-1 (identical propID/frame) at dupIdx = wm2.Index+1
+	// into every node's WAL, then reopen and verify ReadRange(ctx, dupIdx, 10) skips dupIdx!
+	dupIdx := wm2.Index + 1
+	var cmd1Data []byte
+	var maxTerm uint64
+	var refEntries []*raftpb.Entry
+	for _, id := range []uint64{1, 2, 3} {
+		wal, err := safekeeper.OpenDiskWALStore(nodeDirs[id], safekeeper.DiskWALOptions{DisableSync: true})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore(%d): %v", id, err)
+		}
+		st, err := wal.Load()
+		_ = wal.Close()
+		if err != nil {
+			t.Fatalf("Load(%d): %v", id, err)
+		}
+		if st.HardState.GetTerm() > maxTerm {
+			maxTerm = st.HardState.GetTerm()
+		}
+		for _, e := range st.Entries {
+			if e.GetIndex() == wm1.Index && len(cmd1Data) == 0 {
+				cmd1Data = append([]byte(nil), e.GetData()...)
+			}
+		}
+		if len(st.Entries) > len(refEntries) {
+			refEntries = st.Entries
+		}
+	}
+	if len(cmd1Data) == 0 {
+		t.Fatalf("failed to locate cmd-1 frame at index %d", wm1.Index)
+	}
+	if maxTerm == 0 {
+		maxTerm = wm1.Term
+	}
+	dupEntry := makeEntry(maxTerm, dupIdx, cmd1Data)
+	for _, id := range []uint64{1, 2, 3} {
+		wal, err := safekeeper.OpenDiskWALStore(nodeDirs[id], safekeeper.DiskWALOptions{DisableSync: true})
+		if err != nil {
+			t.Fatalf("reopen DiskWALStore(%d): %v", id, err)
+		}
+		entries := append(append([]*raftpb.Entry(nil), refEntries...), dupEntry)
+		if err := wal.Save(makeHS(maxTerm, id, dupIdx), nil, entries); err != nil {
+			_ = wal.Close()
+			t.Fatalf("inject dup entry on node %d: %v", id, err)
+		}
+		_ = wal.Close()
+	}
+
+	sk2 := openCluster(702)
+	defer func() { _ = sk2.Close() }()
+	if _, err := sk2.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader phase 2: %v", err)
+	}
+	wm3, err := sk2.Append(ctx, replication.CommandEnvelope{
+		Watermark:      replication.Watermark{PartitionID: "readrange-dup-maxint", Epoch: 1},
+		IdempotencyKey: "k-3",
+		Payload:        []byte("cmd-3"),
+	})
+	if err != nil {
+		t.Fatalf("Append cmd-3: %v", err)
+	}
+
+	// ReadRange starting AT dupIdx (> wm1.Index) must still suppress the duplicate
+	// propID from wm1.Index using seenPropFirstIdx and return ONLY cmd-3!
+	tailRecs, err := sk2.ReadRange(ctx, dupIdx, 10)
+	if err != nil {
+		t.Fatalf("ReadRange(dupIdx=%d): %v", dupIdx, err)
+	}
+	if len(tailRecs) != 1 || tailRecs[0].Watermark.Index != wm3.Index || tailRecs[0].IdempotencyKey != "k-3" {
+		t.Fatalf("expected only cmd-3 at index %d (duplicate at %d suppressed), got %+v", wm3.Index, dupIdx, tailRecs)
+	}
+
+	// ReadRange with limit == math.MaxInt must never overflow uint64 or panic.
+	allRecs, err := sk2.ReadRange(ctx, 1, math.MaxInt)
+	if err != nil {
+		t.Fatalf("ReadRange(1, math.MaxInt): %v", err)
+	}
+	if len(allRecs) != 3 || allRecs[0].IdempotencyKey != "k-1" || allRecs[1].IdempotencyKey != "k-2" || allRecs[2].IdempotencyKey != "k-3" {
+		t.Fatalf("unexpected records from ReadRange(1, math.MaxInt): %+v", allRecs)
+	}
+}
+
+type unscopedDummyTransport struct{}
+
+func (unscopedDummyTransport) Register(uint64, safekeeper.MessageHandler)  {}
+func (unscopedDummyTransport) Unregister(uint64)                           {}
+func (unscopedDummyTransport) Send(context.Context, *raftpb.Message) error { return nil }
+
+func TestEngine_RejectsNonScopedSharedTransport(t *testing.T) {
+	if _, err := safekeeper.NewEngine(safekeeper.EngineConfig{
+		LocalNodeID: 1,
+		Transport:   unscopedDummyTransport{},
+	}); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for non-ScopedTransportProvider shared transport, got %v", err)
 	}
 }
 

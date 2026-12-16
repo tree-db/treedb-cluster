@@ -99,8 +99,9 @@ type DiskWALStore struct {
 	fsyncCount            atomic.Int64
 }
 
-// FsyncCount returns the number of actual os.File.Sync() syscalls performed
-// on WAL segment files by this DiskWALStore. Always 0 when DisableSync is true.
+// FsyncCount returns the number of successful os.File.Sync() syscalls
+// performed on WAL segment files during steady-state operations after open.
+// Always 0 when DisableSync is true.
 func (s *DiskWALStore) FsyncCount() int64 {
 	return s.fsyncCount.Load()
 }
@@ -236,6 +237,11 @@ func OpenDiskWALStore(dir string, opts DiskWALOptions) (*DiskWALStore, error) {
 	s.lastSeq = lastSeg.seq
 	s.activeFile = f
 	s.activeSize = lastValidSize
+	if lastValidSize > 0 && !s.disableSync {
+		// Mark reopened non-empty active segment unsynced so a clean Close or
+		// rotation flushes any previously unsynced commit-only tail frame.
+		s.unsynced = true
+	}
 	s.latestHS = append([]byte(nil), acc.hsRaw...)
 	if acc.hs != nil && !raft.IsEmptyHardState(acc.hs) {
 		s.hasHS = true
