@@ -353,6 +353,13 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		}
 	}
 
+	// For dynamic control-plane compute nodes, reclaim any orphaned mount-*
+	// directories left behind by a prior crash/SIGKILL (while preserving
+	// mount_meta.json) under NODE.LOCK before restoring assigned partitions.
+	if normCfg.isDynamicControlPlane() {
+		n.reclaimStaleMountDirs()
+	}
+
 	// For dynamic control-plane compute nodes, restore any already-assigned
 	// active partitions BEFORE listening/registering as healthy so a fast
 	// restart after SIGKILL never revives an empty node while still primary or
@@ -440,9 +447,10 @@ func (n *Node) closeManagedPartitions() {
 	n.partsMu.Unlock()
 	for _, mp := range managed {
 		mp.mu.Lock()
+		var closeErr error
 		if mp.host != nil {
 			mp.host.StopTailing()
-			_ = mp.host.Close()
+			closeErr = mp.host.Close()
 		}
 		for _, l := range mp.retiredLoglets {
 			if l != nil {
@@ -453,6 +461,11 @@ func (n *Node) closeManagedPartitions() {
 		if mp.pendingNextLoglet != nil {
 			_ = mp.pendingNextLoglet.Close()
 			mp.pendingNextLoglet = nil
+		}
+		if n.cfg.isDynamicControlPlane() &&
+			(closeErr == nil || errors.Is(closeErr, virtuallog.ErrClosed)) &&
+			strings.HasPrefix(filepath.Base(mp.dbDir), "mount-") {
+			n.reclaimPartitionDir(mp.dbDir)
 		}
 		mp.mu.Unlock()
 	}
@@ -1128,13 +1141,15 @@ func (n *Node) Close(ctx context.Context) error {
 		closedInitial := false
 		for _, mp := range managed {
 			mp.mu.Lock()
+			var closeErr error
 			if mp.host != nil {
 				if mp.host == n.host {
 					closedInitial = true
 				}
 				mp.host.StopTailing()
-				if err := mp.host.Close(); err != nil && !errors.Is(err, virtuallog.ErrClosed) && n.closeErr == nil {
-					n.closeErr = err
+				closeErr = mp.host.Close()
+				if closeErr != nil && !errors.Is(closeErr, virtuallog.ErrClosed) && n.closeErr == nil {
+					n.closeErr = closeErr
 				}
 			}
 			for _, l := range mp.retiredLoglets {
@@ -1146,6 +1161,11 @@ func (n *Node) Close(ctx context.Context) error {
 			if mp.pendingNextLoglet != nil {
 				_ = mp.pendingNextLoglet.Close()
 				mp.pendingNextLoglet = nil
+			}
+			if n.cfg.isDynamicControlPlane() &&
+				(closeErr == nil || errors.Is(closeErr, virtuallog.ErrClosed)) &&
+				strings.HasPrefix(filepath.Base(mp.dbDir), "mount-") {
+				n.reclaimPartitionDir(mp.dbDir)
 			}
 			mp.mu.Unlock()
 		}

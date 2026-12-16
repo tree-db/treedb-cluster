@@ -219,6 +219,33 @@ func (n *Node) reclaimPartitionDir(dir string) {
 	_ = os.RemoveAll(cleanDir)
 }
 
+// reclaimStaleMountDirs removes any orphaned mount-* subdirectories under
+// <dataDir>/partitions/<partID>/ left behind by prior crashes or SIGKILL while
+// preserving persisted metadata files such as mount_meta.json. Must be called
+// only while holding NODE.LOCK before mounting partitions on startup.
+func (n *Node) reclaimStaleMountDirs() {
+	root := filepath.Join(n.cfg.DataDir, "partitions")
+	partEntries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	for _, pe := range partEntries {
+		if !pe.IsDir() {
+			continue
+		}
+		partDir := filepath.Join(root, pe.Name())
+		subEntries, err := os.ReadDir(partDir)
+		if err != nil {
+			continue
+		}
+		for _, se := range subEntries {
+			if se.IsDir() && strings.HasPrefix(se.Name(), "mount-") {
+				n.reclaimPartitionDir(filepath.Join(partDir, se.Name()))
+			}
+		}
+	}
+}
+
 func (n *Node) openTierLoglet(
 	ctx context.Context,
 	partID string,

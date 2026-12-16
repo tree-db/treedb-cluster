@@ -2307,3 +2307,159 @@ func TestAdminPromoteReplica_SkipsPrevEpochRecoveryWhenSuccessorSnapshotExists(t
 		t.Fatalf("cold2Retry read c3: got %+v, want cv3-e2", got)
 	}
 }
+
+// Regression test for Round-7 Codex P2 (PRRT_kwDOWU5c2M7E_PZd):
+// Dynamic compute nodes must reclaim closed mount-* directories on shutdown AND
+// reclaim orphaned mount-* directories under NODE.LOCK during startup (e.g.,
+// left behind by SIGKILL) while preserving mount_meta.json so custom prefixes
+// and repeated restarts never leak disk space.
+func TestDynamicNode_ReclaimsOrphanedMountDirsAcrossRestartsPreservingMeta(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	baseDir := t.TempDir()
+	objDir := filepath.Join(baseDir, "objstore")
+	nodeDir := filepath.Join(baseDir, "node-1")
+
+	const partID = "p-reclaim"
+	const customPrefix = "reclaim-tenant/" + partID
+
+	var (
+		mu       sync.Mutex
+		assigned []*controlplane.PartitionDescriptor
+	)
+	cpStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/partitions" && r.Method == http.MethodGet {
+			mu.Lock()
+			list := append([]*controlplane.PartitionDescriptor(nil), assigned...)
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"partitions": list})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	}))
+	defer cpStub.Close()
+
+	listMountDirs := func(pID string) []string {
+		entries, err := os.ReadDir(filepath.Join(nodeDir, "partitions", pID))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			t.Fatalf("ReadDir(%s): %v", pID, err)
+		}
+		var out []string
+		for _, e := range entries {
+			if e.IsDir() && strings.HasPrefix(e.Name(), "mount-") {
+				out = append(out, e.Name())
+			}
+		}
+		return out
+	}
+
+	startNode := func() *Node {
+		n, err := NewNode(ctx, NodeConfig{
+			ControlPlaneURL:    cpStub.URL,
+			ControlPlaneNodeID: "node-1",
+			OwnerID:            "node-1",
+			AZ:                 "az-1",
+			DataDir:            nodeDir,
+			HTTPAddr:           "127.0.0.1:0",
+			S3:                 S3Config{FSDir: objDir},
+			HeartbeatInterval:  time.Hour,
+			DisableWALSync:     true,
+		})
+		if err != nil {
+			t.Fatalf("NewNode: %v", err)
+		}
+		return n
+	}
+
+	// 1. Mount partition with custom prefix and write data.
+	n1 := startNode()
+	if _, err := n1.AdminMount(ctx, AdminMountRequest{
+		PartitionID: partID,
+		Epoch:       1,
+		Tier:        controlplane.TierCold,
+		Role:        virtuallog.RolePrimary,
+		Prefix:      customPrefix,
+	}); err != nil {
+		_ = n1.Close(context.Background())
+		t.Fatalf("AdminMount: %v", err)
+	}
+	jepsenWriteMust(t, n1.HTTPURL(), 0, partID, "rk1", "rv1")
+
+	if dirs := listMountDirs(partID); len(dirs) != 1 {
+		_ = n1.Close(context.Background())
+		t.Fatalf("mount dirs while open = %v, want 1", dirs)
+	}
+
+	// 2. Graceful Close must reclaim the closed mount-* dir while preserving mount_meta.json!
+	if err := n1.Close(ctx); err != nil {
+		t.Fatalf("n1.Close: %v", err)
+	}
+	if dirs := listMountDirs(partID); len(dirs) != 0 {
+		t.Fatalf("mount dirs after graceful Close = %v, want 0", dirs)
+	}
+	metaPath := filepath.Join(nodeDir, "partitions", partID, mountMetaFileName)
+	if _, err := os.Stat(metaPath); err != nil {
+		t.Fatalf("mount_meta.json missing after Close: %v", err)
+	}
+
+	// 3. Simulate SIGKILL crash leaving orphaned mount-* directories behind!
+	for _, orphan := range []string{
+		filepath.Join(nodeDir, "partitions", partID, "mount-orphan-1"),
+		filepath.Join(nodeDir, "partitions", partID, "mount-orphan-2"),
+		filepath.Join(nodeDir, "partitions", "p-unassigned", "mount-orphan-3"),
+	} {
+		if err := os.MkdirAll(orphan, 0o755); err != nil {
+			t.Fatalf("create orphan dir %s: %v", orphan, err)
+		}
+		if err := os.WriteFile(filepath.Join(orphan, "LOCK"), []byte("stale"), 0o600); err != nil {
+			t.Fatalf("write orphan file: %v", err)
+		}
+	}
+
+	// Configure control plane to assign p-reclaim to node-1 on startup restore.
+	mu.Lock()
+	assigned = []*controlplane.PartitionDescriptor{{
+		PartitionID:   partID,
+		Tier:          controlplane.TierCold,
+		Epoch:         1,
+		PrimaryNodeID: "node-1",
+		State:         controlplane.PartitionActive,
+	}}
+	mu.Unlock()
+
+	// 4. Restart node: stale mount-* dirs must be reclaimed under NODE.LOCK while
+	// mount_meta.json is preserved and restores data under customPrefix!
+	n2 := startNode()
+	dirsAfterRestart := listMountDirs(partID)
+	if len(dirsAfterRestart) != 1 {
+		_ = n2.Close(context.Background())
+		t.Fatalf("mount dirs after restart = %v, want exactly 1 fresh mount-* dir", dirsAfterRestart)
+	}
+	if dirsAfterRestart[0] == "mount-orphan-1" || dirsAfterRestart[0] == "mount-orphan-2" {
+		_ = n2.Close(context.Background())
+		t.Fatalf("stale orphan dir was not reclaimed: %v", dirsAfterRestart)
+	}
+	if unassignedDirs := listMountDirs("p-unassigned"); len(unassignedDirs) != 0 {
+		_ = n2.Close(context.Background())
+		t.Fatalf("unassigned orphan mount dirs not reclaimed: %v", unassignedDirs)
+	}
+	if got := jepsenReadMust(t, n2.HTTPURL(), 0, partID, "rk1", "linearizable"); !got.Found || got.Value != "rv1" {
+		_ = n2.Close(context.Background())
+		t.Fatalf("post-restart read rk1 under preserved custom prefix: got %+v, want rv1", got)
+	}
+
+	// 5. Closing n2 reclaims the fresh mount-* dir cleanly as well!
+	if err := n2.Close(ctx); err != nil {
+		t.Fatalf("n2.Close: %v", err)
+	}
+	if dirs := listMountDirs(partID); len(dirs) != 0 {
+		t.Fatalf("mount dirs after second Close = %v, want 0", dirs)
+	}
+	if _, err := os.Stat(metaPath); err != nil {
+		t.Fatalf("mount_meta.json missing after second Close: %v", err)
+	}
+}
