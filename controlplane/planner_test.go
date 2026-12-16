@@ -295,3 +295,99 @@ func TestPlanner_TieringPolicies(t *testing.T) {
 		t.Fatalf("expected p-cooldown-cold to respect MoveCooldown, got %+v", act)
 	}
 }
+
+func TestPlanner_RebalancePreserves3AZCoverage(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	cfg := controlplane.DefaultPlannerConfig()
+	cfg.MinImbalanceDelta = 2
+	cfg.MoveCooldown = 5 * time.Minute
+	cfg.MaxMovesPerCycle = 4
+	planner := controlplane.NewPlanner(cfg)
+
+	t.Run("NeverDegrades3AZTo2AZ", func(t *testing.T) {
+		st := controlplane.NewClusterState()
+		// 3 AZs: n-a1 (az-a) holds 4 Hot partitions whose replicas are on n-b1 (az-b)
+		// and n-c1 (az-c). n-b2 (az-b) and n-c2 (az-c) have 0 primaries, while n-b1
+		// and n-c1 are already loaded at 3 primaries each so only n-b2/n-c2 qualify
+		// as low-load destinations — moving onto n-b2 or n-c2 would collapse
+		// {az-a, az-b, az-c} to 2 AZs and MUST be rejected.
+		st.Nodes["n-a1"] = &controlplane.NodeInfo{NodeID: "n-a1", AZ: "az-a", Role: controlplane.NodeRoleCombined, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+		st.Nodes["n-b1"] = &controlplane.NodeInfo{NodeID: "n-b1", AZ: "az-b", Role: controlplane.NodeRoleCombined, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+		st.Nodes["n-b2"] = &controlplane.NodeInfo{NodeID: "n-b2", AZ: "az-b", Role: controlplane.NodeRoleCombined, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+		st.Nodes["n-c1"] = &controlplane.NodeInfo{NodeID: "n-c1", AZ: "az-c", Role: controlplane.NodeRoleCombined, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+		st.Nodes["n-c2"] = &controlplane.NodeInfo{NodeID: "n-c2", AZ: "az-c", Role: controlplane.NodeRoleCombined, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+
+		for _, id := range []string{"p1", "p2", "p3", "p4"} {
+			st.Partitions[id] = &controlplane.PartitionDescriptor{
+				PartitionID:       id,
+				Tier:              controlplane.TierHot,
+				Epoch:             1,
+				PrimaryNodeID:     "n-a1",
+				ReplicaNodeIDs:    []string{"n-b1", "n-c1"},
+				SafekeeperNodeIDs: []string{"n-a1", "n-b1", "n-c1"},
+				State:             controlplane.PartitionActive,
+				LastMovedAt:       now.Add(-20 * time.Minute),
+				LastWriteAt:       now,
+			}
+		}
+		// Give n-b1 and n-c1 enough cold partitions (in cooldown) so their primary
+		// load equals n-a1 and only n-b2 / n-c2 have delta >= 2.
+		for _, spec := range [][2]string{
+			{"cb1", "n-b1"}, {"cb2", "n-b1"}, {"cb3", "n-b1"}, {"cb4", "n-b1"},
+			{"cc1", "n-c1"}, {"cc2", "n-c1"}, {"cc3", "n-c1"}, {"cc4", "n-c1"},
+		} {
+			st.Partitions[spec[0]] = &controlplane.PartitionDescriptor{
+				PartitionID:   spec[0],
+				Tier:          controlplane.TierCold,
+				Epoch:         1,
+				PrimaryNodeID: spec[1],
+				State:         controlplane.PartitionActive,
+				LastMovedAt:   now.Add(-1 * time.Minute), // within cooldown
+				LastWriteAt:   now,
+			}
+		}
+
+		actions := planner.PlanReconcile(st, now)
+		for _, act := range actions {
+			if act.Type == controlplane.ActionRebalancePrimary && (act.NewNodeID == "n-b2" || act.NewNodeID == "n-c2") {
+				t.Fatalf("efficiency rebalance degraded 3-AZ coverage to 2-AZ: %+v", act)
+			}
+		}
+		if len(actions) != 0 {
+			t.Fatalf("expected 0 rebalance moves when every destination degrades 3-AZ coverage, got %+v", actions)
+		}
+	})
+
+	t.Run("AllowsRebalanceThatPreserves3AZ", func(t *testing.T) {
+		st := make3AZClusterState(now)
+		// n-a1 has 4 Hot partitions (replicas on n-b1, n-c1); n-a2 (az-a) has 0.
+		// Rebalancing onto n-a2 (or swapping onto n-b1) preserves all 3 AZs!
+		for _, id := range []string{"p1", "p2", "p3", "p4"} {
+			st.Partitions[id] = &controlplane.PartitionDescriptor{
+				PartitionID:       id,
+				Tier:              controlplane.TierHot,
+				Epoch:             1,
+				PrimaryNodeID:     "n-a1",
+				ReplicaNodeIDs:    []string{"n-b1", "n-c1"},
+				SafekeeperNodeIDs: []string{"n-a1", "n-b1", "n-c1"},
+				State:             controlplane.PartitionActive,
+				LastMovedAt:       now.Add(-20 * time.Minute),
+				LastWriteAt:       now,
+			}
+		}
+
+		actions := planner.PlanReconcile(st, now)
+		if len(actions) == 0 {
+			t.Fatalf("expected AZ-preserving rebalance actions, got 0")
+		}
+		for _, act := range actions {
+			if act.Type != controlplane.ActionRebalancePrimary {
+				t.Fatalf("unexpected non-rebalance action: %+v", act)
+			}
+			// Must never move onto non-replica n-b2 or n-c2 (would collapse 3-AZ -> 2-AZ).
+			if act.NewNodeID == "n-b2" || act.NewNodeID == "n-c2" {
+				t.Fatalf("rebalance degraded 3-AZ coverage onto %s: %+v", act.NewNodeID, act)
+			}
+		}
+	})
+}

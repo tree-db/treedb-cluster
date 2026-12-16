@@ -374,6 +374,11 @@ func (s *Server) writeError(w http.ResponseWriter, err error) {
 			Error: err.Error(),
 			Code:  "conflict",
 		})
+	case errors.Is(err, ErrUnsupportedOperation):
+		writeJSON(w, http.StatusNotImplemented, apiErrorBody{
+			Error: err.Error(),
+			Code:  "unsupported_operation",
+		})
 	default:
 		writeJSON(w, http.StatusInternalServerError, apiErrorBody{
 			Error: err.Error(),
@@ -634,6 +639,8 @@ func sentinelForAPIError(status int, code string) error {
 		return ErrNoCapacity
 	case "migration_in_progress":
 		return ErrMigrationInProgress
+	case "unsupported_operation":
+		return ErrUnsupportedOperation
 	}
 	switch status {
 	case http.StatusBadRequest:

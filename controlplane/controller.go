@@ -11,9 +11,15 @@ import (
 )
 
 const (
-	defaultSuspectTimeout = 15 * time.Second
-	defaultDeadTimeout    = 45 * time.Second
-	defaultMaxCASRetries  = 16
+	defaultSuspectTimeout    = 15 * time.Second
+	defaultDeadTimeout       = 45 * time.Second
+	defaultMaxCASRetries     = 16
+	defaultMigrationLeaseTTL = 30 * time.Second
+)
+
+var (
+	nextControllerSeq atomic.Uint64
+	errStaleAction    = errors.New("controlplane: planned action stale")
 )
 
 // ClusterExecutor executes data-plane lifecycle operations orchestrated by the
@@ -27,6 +33,20 @@ type ClusterExecutor interface {
 	DemoteToCold(ctx context.Context, part *PartitionDescriptor, nextEpoch uint64) error
 	PromoteToHot(ctx context.Context, part *PartitionDescriptor, safekeeperIDs []string, nextEpoch uint64) error
 	ReplaceSafekeeper(ctx context.Context, part *PartitionDescriptor, oldNodeID, newNodeID string) error
+}
+
+// PromoteReplicaResult summarizes the outcome of a replica-aware promotion,
+// including any surviving warm standby replicas that failed to follow the new
+// epoch and were dropped locally so the Controller removes them from metadata.
+type PromoteReplicaResult struct {
+	DroppedReplicaIDs []string
+}
+
+// ReplicaAwarePromoter is an optional interface implemented by ClusterExecutor
+// implementations that transition surviving warm standby replicas during
+// PromoteReplica and report any replicas that failed to follow nextEpoch.
+type ReplicaAwarePromoter interface {
+	PromoteReplicaWithReport(ctx context.Context, part *PartitionDescriptor, newPrimaryNodeID string, nextEpoch uint64) (PromoteReplicaResult, error)
 }
 
 // NoopExecutor is a default ClusterExecutor that succeeds without side effects,
@@ -50,28 +70,32 @@ func (NoopExecutor) ReplaceSafekeeper(context.Context, *PartitionDescriptor, str
 
 // ControllerConfig configures a Control Plane Controller.
 type ControllerConfig struct {
-	Store          MetadataStore
-	Executor       ClusterExecutor
-	Planner        *Planner
-	PlannerConfig  PlannerConfig
-	SuspectTimeout time.Duration
-	DeadTimeout    time.Duration
-	MaxCASRetries  int
-	Clock          func() time.Time
+	Store             MetadataStore
+	Executor          ClusterExecutor
+	Planner           *Planner
+	PlannerConfig     PlannerConfig
+	ControllerID      string
+	MigrationLeaseTTL time.Duration
+	SuspectTimeout    time.Duration
+	DeadTimeout       time.Duration
+	MaxCASRetries     int
+	Clock             func() time.Time
 }
 
 // Controller manages cluster node membership, liveness evaluation, partition
 // placement, routing, crash-idempotent failover, and live Hot<->Cold tier
 // migration.
 type Controller struct {
-	store          MetadataStore
-	executor       ClusterExecutor
-	planner        *Planner
-	suspectTimeout time.Duration
-	deadTimeout    time.Duration
-	maxCASRetries  int
-	clock          func() time.Time
-	migSeq         atomic.Uint64
+	store             MetadataStore
+	executor          ClusterExecutor
+	planner           *Planner
+	controllerID      string
+	migrationLeaseTTL time.Duration
+	suspectTimeout    time.Duration
+	deadTimeout       time.Duration
+	maxCASRetries     int
+	clock             func() time.Time
+	migSeq            atomic.Uint64
 }
 
 // NewController validates cfg and constructs a Controller.
@@ -94,6 +118,14 @@ func NewController(cfg ControllerConfig) (*Controller, error) {
 	if maxRetries <= 0 {
 		maxRetries = defaultMaxCASRetries
 	}
+	leaseTTL := cfg.MigrationLeaseTTL
+	if leaseTTL <= 0 {
+		leaseTTL = defaultMigrationLeaseTTL
+	}
+	ctrlID := strings.TrimSpace(cfg.ControllerID)
+	if ctrlID == "" {
+		ctrlID = fmt.Sprintf("ctrl-%d", nextControllerSeq.Add(1))
+	}
 	planner := cfg.Planner
 	if planner == nil {
 		planner = NewPlanner(cfg.PlannerConfig)
@@ -108,13 +140,15 @@ func NewController(cfg ControllerConfig) (*Controller, error) {
 	}
 
 	return &Controller{
-		store:          cfg.Store,
-		executor:       executor,
-		planner:        planner,
-		suspectTimeout: suspectTimeout,
-		deadTimeout:    deadTimeout,
-		maxCASRetries:  maxRetries,
-		clock:          clock,
+		store:             cfg.Store,
+		executor:          executor,
+		planner:           planner,
+		controllerID:      ctrlID,
+		migrationLeaseTTL: leaseTTL,
+		suspectTimeout:    suspectTimeout,
+		deadTimeout:       deadTimeout,
+		maxCASRetries:     maxRetries,
+		clock:             clock,
 	}, nil
 }
 
@@ -127,12 +161,29 @@ func (c *Controller) nextMigrationID(partID string, epoch uint64) string {
 	return fmt.Sprintf("mig-%s-e%d-%d-%d", partID, epoch, c.now().UnixNano(), seq)
 }
 
+func (c *Controller) hasActiveMigrationClaim(part *PartitionDescriptor, now time.Time) bool {
+	if part == nil || part.State != PartitionMigrating {
+		return false
+	}
+	return part.MigrationOwner != "" && !part.MigrationLeaseUntil.IsZero() && now.Before(part.MigrationLeaseUntil)
+}
+
+func migrationClaimMatches(part, prepared *PartitionDescriptor) bool {
+	if part == nil || prepared == nil {
+		return false
+	}
+	return part.State == PartitionMigrating &&
+		part.MigrationID == prepared.MigrationID &&
+		part.MigrationAttempt == prepared.MigrationAttempt &&
+		part.MigrationOwner == prepared.MigrationOwner
+}
+
 // RegisterNode registers or updates a cluster node and marks it healthy.
 func (c *Controller) RegisterNode(ctx context.Context, info NodeInfo) (*NodeInfo, error) {
 	info.NodeID = strings.TrimSpace(info.NodeID)
 	info.AZ = strings.TrimSpace(info.AZ)
-	if info.NodeID == "" {
-		return nil, fmt.Errorf("%w: node_id is empty", ErrInvalidArgument)
+	if err := validateSafeID("node_id", info.NodeID); err != nil {
+		return nil, err
 	}
 	if info.AZ == "" {
 		return nil, fmt.Errorf("%w: az is empty", ErrInvalidArgument)
@@ -175,8 +226,8 @@ func (c *Controller) RegisterNode(ctx context.Context, info NodeInfo) (*NodeInfo
 // traffic metrics.
 func (c *Controller) Heartbeat(ctx context.Context, req HeartbeatRequest) (*NodeInfo, error) {
 	req.NodeID = strings.TrimSpace(req.NodeID)
-	if req.NodeID == "" {
-		return nil, fmt.Errorf("%w: node_id is empty", ErrInvalidArgument)
+	if err := validateSafeID("node_id", req.NodeID); err != nil {
+		return nil, err
 	}
 
 	var saved *NodeInfo
@@ -287,8 +338,8 @@ func (c *Controller) EvaluateHealth(ctx context.Context, now time.Time) ([]*Node
 // atomically commits it via CAS.
 func (c *Controller) CreatePartition(ctx context.Context, partID string, tier Tier) (*PartitionDescriptor, error) {
 	partID = strings.TrimSpace(partID)
-	if partID == "" {
-		return nil, fmt.Errorf("%w: partition_id is empty", ErrInvalidArgument)
+	if err := validateSafeID("partition_id", partID); err != nil {
+		return nil, err
 	}
 	if !tier.Valid() {
 		return nil, fmt.Errorf("%w: invalid tier %q", ErrInvalidArgument, tier)
@@ -323,8 +374,8 @@ func (c *Controller) CreatePartition(ctx context.Context, partID string, tier Ti
 // GetPartition returns a copy of the PartitionDescriptor for partID.
 func (c *Controller) GetPartition(ctx context.Context, partID string) (*PartitionDescriptor, error) {
 	partID = strings.TrimSpace(partID)
-	if partID == "" {
-		return nil, fmt.Errorf("%w: partition_id is empty", ErrInvalidArgument)
+	if err := validateSafeID("partition_id", partID); err != nil {
+		return nil, err
 	}
 	st, _, err := c.store.Load(ctx)
 	if err != nil {
@@ -360,8 +411,8 @@ func (c *Controller) ListPartitions(ctx context.Context) ([]*PartitionDescriptor
 // endpoints for partID.
 func (c *Controller) RoutePartition(ctx context.Context, partID string) (*PartitionRoute, error) {
 	partID = strings.TrimSpace(partID)
-	if partID == "" {
-		return nil, fmt.Errorf("%w: partition_id is empty", ErrInvalidArgument)
+	if err := validateSafeID("partition_id", partID); err != nil {
+		return nil, err
 	}
 	st, _, err := c.store.Load(ctx)
 	if err != nil {
@@ -396,8 +447,8 @@ func (c *Controller) RoutePartition(ctx context.Context, partID string) (*Partit
 // via CAS.
 func (c *Controller) UpdatePartitionMetrics(ctx context.Context, partID string, lastWriteAt time.Time, writeOpsPerSec float64) (*PartitionDescriptor, error) {
 	partID = strings.TrimSpace(partID)
-	if partID == "" {
-		return nil, fmt.Errorf("%w: partition_id is empty", ErrInvalidArgument)
+	if err := validateSafeID("partition_id", partID); err != nil {
+		return nil, err
 	}
 	if writeOpsPerSec < 0 {
 		return nil, fmt.Errorf("%w: write_ops_per_sec must be >= 0", ErrInvalidArgument)
@@ -425,16 +476,21 @@ func (c *Controller) UpdatePartitionMetrics(ctx context.Context, partID string, 
 
 // MigrateTier executes a crash-idempotent live Hot<->Cold tier transition for
 // partID:
-//  1. Atomically CAS-marks the partition PartitionMigrating with nextEpoch and
-//     MigrationID in MetadataStore.
+//  1. Atomically CAS-marks the partition PartitionMigrating with nextEpoch,
+//     MigrationID, and a fenced execution ownership claim in MetadataStore.
 //  2. Invokes ClusterExecutor (DemoteToCold or PromoteToHot + replica updates)
 //     strictly outside store locks.
 //  3. Atomically CAS-commits the completed PartitionActive descriptor (or
-//     cleanly rolls back to PartitionActive on executor failure).
+//     cleanly rolls back on pre-fence failure, while keeping PartitionMigrating
+//     with a released claim on irreversible post-seal failure).
 func (c *Controller) MigrateTier(ctx context.Context, partID string, targetTier Tier) (*PartitionDescriptor, error) {
+	return c.migrateTier(ctx, partID, targetTier, nil)
+}
+
+func (c *Controller) migrateTier(ctx context.Context, partID string, targetTier Tier, expected *PlanAction) (*PartitionDescriptor, error) {
 	partID = strings.TrimSpace(partID)
-	if partID == "" {
-		return nil, fmt.Errorf("%w: partition_id is empty", ErrInvalidArgument)
+	if err := validateSafeID("partition_id", partID); err != nil {
+		return nil, err
 	}
 	if targetTier != TierHot && targetTier != TierCold {
 		return nil, fmt.Errorf("%w: target_tier must be %q or %q, got %q", ErrInvalidArgument, TierHot, TierCold, targetTier)
@@ -445,13 +501,26 @@ func (c *Controller) MigrateTier(ctx context.Context, partID string, targetTier 
 		alreadyDone *PartitionDescriptor
 	)
 
-	// Step 1: CAS-prepare PartitionMigrating (or detect idempotent resume/no-op).
+	// Step 1: CAS-prepare PartitionMigrating with an exclusive execution claim.
 	err := c.mutateState(ctx, func(st *ClusterState) (bool, error) {
 		part, ok := st.Partitions[partID]
 		if !ok || part == nil {
+			if expected != nil {
+				return false, errStaleAction
+			}
 			return false, fmt.Errorf("%w: partition %q", ErrNotFound, partID)
 		}
+		now := c.now()
+		if expected != nil {
+			if err := c.validatePlannedActionLocked(st, part, *expected); err != nil {
+				return false, err
+			}
+		}
 		if part.State == PartitionMigrating {
+			// Never allow overlapping execution while an active claim lease is held.
+			if c.hasActiveMigrationClaim(part, now) {
+				return false, fmt.Errorf("%w: partition %q already migrating (migration_id=%q owner=%q attempt=%d)", ErrMigrationInProgress, partID, part.MigrationID, part.MigrationOwner, part.MigrationAttempt)
+			}
 			if (part.PendingAction == ActionMigrateTier || part.PendingAction == "") && part.TargetTier == targetTier {
 				if part.PendingAction == "" {
 					part.PendingAction = ActionMigrateTier
@@ -462,12 +531,27 @@ func (c *Controller) MigrateTier(ctx context.Context, partID string, targetTier 
 				if part.MigrationID == "" {
 					part.MigrationID = c.nextMigrationID(part.PartitionID, part.PendingEpoch)
 				}
+				if targetTier == TierHot && len(part.TargetSafekeeperIDs) == 0 {
+					sks, reps, perr := c.planner.SelectPromotionPlacement(st, part)
+					if perr != nil {
+						return false, perr
+					}
+					part.TargetSafekeeperIDs = sks
+					part.TargetReplicaIDs = reps
+				}
+				part.MigrationAttempt++
+				part.MigrationOwner = c.controllerID
+				part.MigrationLeaseUntil = now.Add(c.migrationLeaseTTL)
+				part.Version++
 				prepared = part.Clone()
 				return true, nil
 			}
 			return false, fmt.Errorf("%w: partition %q already migrating (migration_id=%q)", ErrMigrationInProgress, partID, part.MigrationID)
 		}
 		if part.Tier == targetTier {
+			if expected != nil {
+				return false, errStaleAction
+			}
 			alreadyDone = part.Clone()
 			return false, nil
 		}
@@ -489,6 +573,9 @@ func (c *Controller) MigrateTier(ctx context.Context, partID string, targetTier 
 		part.PendingAction = ActionMigrateTier
 		part.PendingEpoch = nextEpoch
 		part.MigrationID = migID
+		part.MigrationOwner = c.controllerID
+		part.MigrationAttempt = 1
+		part.MigrationLeaseUntil = now.Add(c.migrationLeaseTTL)
 		part.TargetSafekeeperIDs = targetSKs
 		part.TargetReplicaIDs = targetReps
 		part.Version++
@@ -502,18 +589,18 @@ func (c *Controller) MigrateTier(ctx context.Context, partID string, targetTier 
 		return alreadyDone, nil
 	}
 
-	// Step 2 & 3: Execute outside store locks and CAS-commit (or rollback).
+	// Step 2 & 3: Execute outside store locks and CAS-commit (or rollback/release).
 	return c.completePreparedMigration(ctx, prepared)
 }
 
 // ReconcileOnce runs a complete control-plane reconciliation cycle:
-//  1. Resumes any interrupted PartitionMigrating transitions persisted before a
-//     controller crash.
+//  1. Claims and resumes any unowned or lease-expired PartitionMigrating
+//     transitions persisted before a controller crash or irreversible failure.
 //  2. Evaluates node health transitions (Healthy -> Suspect -> Dead).
 //  3. Runs Planner.PlanReconcile(state, now) prioritizing Safety -> Tiering ->
 //     Inertia-gated Efficiency.
-//  4. Executes each action using crash-idempotent CAS Prepare -> Execute
-//     (outside locks) -> CAS Commit / Rollback.
+//  4. Revalidates and executes each planned action using crash-idempotent CAS
+//     Prepare -> Execute (outside locks) -> CAS Commit / Rollback.
 func (c *Controller) ReconcileOnce(ctx context.Context) ([]PlanAction, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -527,8 +614,8 @@ func (c *Controller) ReconcileOnce(ctx context.Context) ([]PlanAction, error) {
 		errs     []error
 	)
 
-	// Step 1: Resume any interrupted PartitionMigrating transitions left behind
-	// by a prior crashed controller.
+	// Step 1: Claim and resume any unowned or lease-expired PartitionMigrating
+	// transitions left behind by a prior crashed controller.
 	st, _, err := c.store.Load(ctx)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -542,8 +629,8 @@ func (c *Controller) ReconcileOnce(ctx context.Context) ([]PlanAction, error) {
 		if part == nil || part.State != PartitionMigrating {
 			continue
 		}
-		resumedAction, rerr := c.resumeInterruptedMigration(ctx, part.Clone())
-		if resumedAction.Type != "" {
+		resumedAction, claimed, rerr := c.resumeInterruptedMigration(ctx, partID)
+		if claimed && resumedAction.Type != "" {
 			executed = append(executed, resumedAction)
 		}
 		if rerr != nil {
@@ -568,13 +655,17 @@ func (c *Controller) ReconcileOnce(ctx context.Context) ([]PlanAction, error) {
 
 	actions := c.planner.PlanReconcile(st, now)
 
-	// Step 4: Execute each planned action with crash-idempotent CAS transitions.
+	// Step 4: Revalidate and execute each planned action with crash-idempotent CAS.
 	for _, act := range actions {
 		if err := ctx.Err(); err != nil {
 			errs = append(errs, err)
 			break
 		}
 		if aerr := c.executePlannedAction(ctx, act); aerr != nil {
+			if errors.Is(aerr, errStaleAction) {
+				// Partition or target node changed since planning; skip cleanly.
+				continue
+			}
 			errs = append(errs, aerr)
 			continue
 		}
@@ -584,9 +675,93 @@ func (c *Controller) ReconcileOnce(ctx context.Context) ([]PlanAction, error) {
 	return executed, errors.Join(errs...)
 }
 
+func (c *Controller) validatePlannedActionLocked(st *ClusterState, part *PartitionDescriptor, act PlanAction) error {
+	if part == nil {
+		return errStaleAction
+	}
+	if part.State != PartitionActive {
+		return errStaleAction
+	}
+	if act.PartitionVersion != 0 && part.Version != act.PartitionVersion {
+		return errStaleAction
+	}
+	if act.Epoch != 0 && part.Epoch != act.Epoch {
+		return errStaleAction
+	}
+	if act.SourceTier != "" && part.Tier != act.SourceTier {
+		return errStaleAction
+	}
+	if act.SourcePrimary != "" && part.PrimaryNodeID != act.SourcePrimary {
+		return errStaleAction
+	}
+
+	cfg := c.planner.Config()
+	isHealthyCompute := func(nodeID string) bool {
+		n := st.Nodes[nodeID]
+		return n != nil && n.Health == NodeHealthy && n.Role.SupportsCompute() && n.DiskUtilization() < cfg.MaxDiskUtilization
+	}
+	isHealthySafekeeper := func(nodeID string) bool {
+		n := st.Nodes[nodeID]
+		return n != nil && n.Health == NodeHealthy && n.Role.SupportsSafekeeper() && n.DiskUtilization() < cfg.MaxDiskUtilization
+	}
+
+	switch act.Type {
+	case ActionFailoverPrimary:
+		if act.OldNodeID != "" && part.PrimaryNodeID != act.OldNodeID {
+			return errStaleAction
+		}
+		if act.OldNodeID != "" {
+			if oldNode := st.Nodes[act.OldNodeID]; oldNode != nil && oldNode.Health != NodeDead {
+				return errStaleAction
+			}
+		}
+		if act.NewNodeID == "" || !isHealthyCompute(act.NewNodeID) {
+			return errStaleAction
+		}
+
+	case ActionRebalancePrimary:
+		if act.OldNodeID != "" && part.PrimaryNodeID != act.OldNodeID {
+			return errStaleAction
+		}
+		if act.NewNodeID == "" || act.NewNodeID == part.PrimaryNodeID || !isHealthyCompute(act.NewNodeID) {
+			return errStaleAction
+		}
+		// If Priority 1 disk-pressure eviction, verify source primary still exceeds disk ceiling.
+		if act.Priority == 1 {
+			if oldNode := st.Nodes[part.PrimaryNodeID]; oldNode == nil || oldNode.DiskUtilization() < cfg.MaxDiskUtilization {
+				return errStaleAction
+			}
+		}
+
+	case ActionReplaceReplica:
+		if act.OldNodeID != "" && !containsString(part.ReplicaNodeIDs, act.OldNodeID) {
+			return errStaleAction
+		}
+		if act.NewNodeID != "" {
+			if !isHealthyCompute(act.NewNodeID) || act.NewNodeID == part.PrimaryNodeID || containsString(part.ReplicaNodeIDs, act.NewNodeID) {
+				return errStaleAction
+			}
+		}
+
+	case ActionReplaceSafekeeper:
+		if act.OldNodeID != "" && !containsString(part.SafekeeperNodeIDs, act.OldNodeID) {
+			return errStaleAction
+		}
+		if act.NewNodeID == "" || !isHealthySafekeeper(act.NewNodeID) || containsString(part.SafekeeperNodeIDs, act.NewNodeID) {
+			return errStaleAction
+		}
+
+	case ActionMigrateTier:
+		if part.Tier == act.TargetTier {
+			return errStaleAction
+		}
+	}
+	return nil
+}
+
 func (c *Controller) executePlannedAction(ctx context.Context, act PlanAction) error {
 	if act.Type == ActionMigrateTier {
-		_, err := c.MigrateTier(ctx, act.PartitionID, act.TargetTier)
+		_, err := c.migrateTier(ctx, act.PartitionID, act.TargetTier, &act)
 		return err
 	}
 
@@ -594,16 +769,17 @@ func (c *Controller) executePlannedAction(ctx context.Context, act PlanAction) e
 	err := c.mutateState(ctx, func(st *ClusterState) (bool, error) {
 		part, ok := st.Partitions[act.PartitionID]
 		if !ok || part == nil {
-			return false, fmt.Errorf("%w: partition %q", ErrNotFound, act.PartitionID)
+			return false, errStaleAction
 		}
-		if part.State != PartitionActive {
-			return false, fmt.Errorf("%w: partition %q state is %q", ErrMigrationInProgress, act.PartitionID, part.State)
+		if verr := c.validatePlannedActionLocked(st, part, act); verr != nil {
+			return false, verr
 		}
 
 		nextEpoch := part.Epoch
 		if act.Type == ActionFailoverPrimary || act.Type == ActionRebalancePrimary {
 			nextEpoch = part.Epoch + 1
 		}
+		now := c.now()
 		migID := c.nextMigrationID(part.PartitionID, nextEpoch)
 
 		part.State = PartitionMigrating
@@ -612,6 +788,9 @@ func (c *Controller) executePlannedAction(ctx context.Context, act PlanAction) e
 		part.PendingOldNodeID = act.OldNodeID
 		part.PendingNewNodeID = act.NewNodeID
 		part.MigrationID = migID
+		part.MigrationOwner = c.controllerID
+		part.MigrationAttempt = 1
+		part.MigrationLeaseUntil = now.Add(c.migrationLeaseTTL)
 		part.Version++
 		prepared = part.Clone()
 		return true, nil
@@ -624,63 +803,98 @@ func (c *Controller) executePlannedAction(ctx context.Context, act PlanAction) e
 	return err
 }
 
-func (c *Controller) resumeInterruptedMigration(ctx context.Context, part *PartitionDescriptor) (PlanAction, error) {
-	actType := part.PendingAction
-	if actType == "" {
-		switch {
-		case part.TargetTier != "":
-			actType = ActionMigrateTier
-		case part.PendingNewNodeID != "":
-			actType = ActionFailoverPrimary
-		default:
-			// Incomplete/unknown migrating marker: roll back cleanly so partition is not wedged.
-			_ = c.rollbackMigration(ctx, part.PartitionID, part.MigrationID)
-			return PlanAction{}, nil
-		}
-	}
+func (c *Controller) resumeInterruptedMigration(ctx context.Context, partID string) (PlanAction, bool, error) {
+	var claimed *PartitionDescriptor
 
-	// Ensure PendingEpoch and MigrationID are populated for crash-injected descriptors.
-	if (actType == ActionMigrateTier || actType == ActionFailoverPrimary || actType == ActionRebalancePrimary) &&
-		part.PendingEpoch <= part.Epoch {
-		part.PendingEpoch = part.Epoch + 1
-	}
-	if part.PendingAction == "" {
+	err := c.mutateState(ctx, func(st *ClusterState) (bool, error) {
+		part, ok := st.Partitions[partID]
+		if !ok || part == nil || part.State != PartitionMigrating {
+			return false, nil
+		}
+		now := c.now()
+		// Never overlap with another worker holding a live lease on this migration.
+		if c.hasActiveMigrationClaim(part, now) {
+			return false, nil
+		}
+
+		actType := part.PendingAction
+		if actType == "" {
+			switch {
+			case part.TargetTier != "":
+				actType = ActionMigrateTier
+			case part.PendingNewNodeID != "":
+				actType = ActionFailoverPrimary
+			default:
+				// Incomplete/unknown migrating marker: roll back cleanly so partition is not wedged.
+				part.State = PartitionActive
+				part.clearPending()
+				part.Version++
+				return true, nil
+			}
+		}
+
+		if (actType == ActionMigrateTier || actType == ActionFailoverPrimary || actType == ActionRebalancePrimary) &&
+			part.PendingEpoch <= part.Epoch {
+			part.PendingEpoch = part.Epoch + 1
+		}
 		part.PendingAction = actType
+		if part.MigrationID == "" {
+			part.MigrationID = c.nextMigrationID(part.PartitionID, part.PendingEpoch)
+		}
+		if actType == ActionMigrateTier && part.TargetTier == TierHot && len(part.TargetSafekeeperIDs) == 0 {
+			sks, reps, perr := c.planner.SelectPromotionPlacement(st, part)
+			if perr != nil {
+				part.State = PartitionActive
+				part.clearPending()
+				part.Version++
+				return true, nil
+			}
+			part.TargetSafekeeperIDs = sks
+			part.TargetReplicaIDs = reps
+		}
+
+		// CAS-bump execution claim ownership + attempt before running ClusterExecutor.
+		part.MigrationAttempt++
+		part.MigrationOwner = c.controllerID
+		part.MigrationLeaseUntil = now.Add(c.migrationLeaseTTL)
+		part.Version++
+		claimed = part.Clone()
+		return true, nil
+	})
+	if err != nil {
+		return PlanAction{}, false, err
 	}
-	if actType == ActionMigrateTier && part.TargetTier == TierHot && len(part.TargetSafekeeperIDs) == 0 {
-		st, _, err := c.store.Load(ctx)
-		if err != nil {
-			return PlanAction{}, err
-		}
-		sks, reps, perr := c.planner.SelectPromotionPlacement(st, part)
-		if perr != nil {
-			_ = c.rollbackMigration(ctx, part.PartitionID, part.MigrationID)
-			return PlanAction{}, perr
-		}
-		part.TargetSafekeeperIDs = sks
-		part.TargetReplicaIDs = reps
+	if claimed == nil {
+		return PlanAction{}, false, nil
 	}
 
 	act := PlanAction{
-		Type:          actType,
-		Priority:      1,
-		PartitionID:   part.PartitionID,
-		OldNodeID:     part.PendingOldNodeID,
-		NewNodeID:     part.PendingNewNodeID,
-		TargetTier:    part.TargetTier,
-		SafekeeperIDs: append([]string(nil), part.TargetSafekeeperIDs...),
-		ReplicaIDs:    append([]string(nil), part.TargetReplicaIDs...),
-		Reason:        "resume interrupted migration",
+		Type:             claimed.PendingAction,
+		Priority:         1,
+		PartitionID:      claimed.PartitionID,
+		PartitionVersion: claimed.Version,
+		Epoch:            claimed.Epoch,
+		SourcePrimary:    claimed.PrimaryNodeID,
+		SourceNodeID:     claimed.PendingOldNodeID,
+		SourceTier:       claimed.Tier,
+		OldNodeID:        claimed.PendingOldNodeID,
+		NewNodeID:        claimed.PendingNewNodeID,
+		TargetTier:       claimed.TargetTier,
+		SafekeeperIDs:    append([]string(nil), claimed.TargetSafekeeperIDs...),
+		ReplicaIDs:       append([]string(nil), claimed.TargetReplicaIDs...),
+		Reason:           "resume interrupted migration",
 	}
-	_, err := c.completePreparedMigration(ctx, part)
-	return act, err
+	_, execErr := c.completePreparedMigration(ctx, claimed)
+	return act, true, execErr
 }
 
 func (c *Controller) completePreparedMigration(ctx context.Context, prepared *PartitionDescriptor) (*PartitionDescriptor, error) {
 	// Step 2: Execute data-plane mutations STRICTLY outside store locks.
 	var (
-		execErr       error
-		addedReplicas []string
+		execErr                  error
+		addedReplicas            []string
+		droppedReplicas          []string
+		mountedOldPrimaryReplica bool
 	)
 
 	switch prepared.PendingAction {
@@ -711,7 +925,31 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 		}
 
 	case ActionFailoverPrimary, ActionRebalancePrimary:
-		execErr = c.executor.PromoteReplica(ctx, prepared.Clone(), prepared.PendingNewNodeID, prepared.PendingEpoch)
+		if rap, ok := c.executor.(ReplicaAwarePromoter); ok {
+			res, perr := rap.PromoteReplicaWithReport(ctx, prepared.Clone(), prepared.PendingNewNodeID, prepared.PendingEpoch)
+			execErr = perr
+			droppedReplicas = res.DroppedReplicaIDs
+		} else {
+			execErr = c.executor.PromoteReplica(ctx, prepared.Clone(), prepared.PendingNewNodeID, prepared.PendingEpoch)
+		}
+
+		// For Hot/SelfHosted primary rebalance, explicitly mount the former
+		// primary as a warm standby on nextEpoch BEFORE advertising it in
+		// ReplicaNodeIDs. If AddReplica fails or the old primary is no longer
+		// eligible, leave the slot vacant for PlanReconcile to repair.
+		if execErr == nil && prepared.PendingAction == ActionRebalancePrimary &&
+			(prepared.Tier == TierHot || prepared.Tier == TierSelfHosted) &&
+			prepared.PrimaryNodeID != "" && prepared.PrimaryNodeID != prepared.PendingNewNodeID {
+			if c.shouldMountFormerPrimaryAsReplica(ctx, prepared, droppedReplicas) {
+				rebalancedSnap := prepared.Clone()
+				rebalancedSnap.PrimaryNodeID = prepared.PendingNewNodeID
+				rebalancedSnap.Epoch = prepared.PendingEpoch
+				rebalancedSnap.ReplicaNodeIDs = removeStrings(removeString(rebalancedSnap.ReplicaNodeIDs, prepared.PendingNewNodeID), droppedReplicas)
+				if rerr := c.executor.AddReplica(ctx, rebalancedSnap, prepared.PrimaryNodeID); rerr == nil {
+					mountedOldPrimaryReplica = true
+				}
+			}
+		}
 
 	case ActionReplaceReplica:
 		if prepared.PendingNewNodeID != "" {
@@ -729,21 +967,35 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 	}
 
 	if execErr != nil {
-		// Cleanly roll back PartitionMigrating -> PartitionActive without wedging
-		// the partition.
-		_ = c.rollbackMigration(ctx, prepared.PartitionID, prepared.MigrationID)
+		if IsIrreversibleTransition(execErr) {
+			// Predecessor epoch was already sealed/fenced: keep State ==
+			// PartitionMigrating and release only the execution lease so the next
+			// ReconcileOnce can resume idempotently without advertising a sealed
+			// epoch as PartitionActive.
+			_ = c.releaseMigrationClaim(ctx, prepared)
+		} else {
+			// Safe pre-fence rollback: verify exact claim ownership before
+			// returning the partition to PartitionActive.
+			_ = c.rollbackMigration(ctx, prepared)
+		}
 		return nil, execErr
 	}
 
-	// Step 3: Atomically CAS-commit the completed PartitionActive state.
+	// Step 3: Atomically CAS-commit the completed PartitionActive state, fenced
+	// strictly by (MigrationID, MigrationAttempt, MigrationOwner).
 	var committed *PartitionDescriptor
 	commitErr := c.mutateState(ctx, func(st *ClusterState) (bool, error) {
 		part, ok := st.Partitions[prepared.PartitionID]
 		if !ok || part == nil {
 			return false, fmt.Errorf("%w: partition %q", ErrNotFound, prepared.PartitionID)
 		}
-		if part.State != PartitionMigrating || part.MigrationID != prepared.MigrationID {
-			return false, fmt.Errorf("%w: migration %q fenced by state=%q migration_id=%q", ErrConflict, prepared.MigrationID, part.State, part.MigrationID)
+		if !migrationClaimMatches(part, prepared) {
+			return false, fmt.Errorf(
+				"%w: migration claim (%q attempt=%d owner=%q) fenced by (state=%q id=%q attempt=%d owner=%q)",
+				ErrConflict,
+				prepared.MigrationID, prepared.MigrationAttempt, prepared.MigrationOwner,
+				part.State, part.MigrationID, part.MigrationAttempt, part.MigrationOwner,
+			)
 		}
 
 		now := c.now()
@@ -761,22 +1013,15 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 
 		case ActionFailoverPrimary:
 			part.PrimaryNodeID = prepared.PendingNewNodeID
-			part.ReplicaNodeIDs = removeString(part.ReplicaNodeIDs, prepared.PendingNewNodeID)
+			part.ReplicaNodeIDs = removeStrings(removeString(part.ReplicaNodeIDs, prepared.PendingNewNodeID), droppedReplicas)
 			part.Epoch = prepared.PendingEpoch
 
 		case ActionRebalancePrimary:
 			oldPrimary := part.PrimaryNodeID
 			part.PrimaryNodeID = prepared.PendingNewNodeID
-			part.ReplicaNodeIDs = removeString(part.ReplicaNodeIDs, prepared.PendingNewNodeID)
-			// Preserve warm-standby redundancy when rebalancing a Hot/SelfHosted
-			// primary if the old primary is still healthy and below disk limit.
-			if (part.Tier == TierHot || part.Tier == TierSelfHosted) &&
-				oldPrimary != "" && oldPrimary != prepared.PendingNewNodeID &&
-				len(part.ReplicaNodeIDs) < c.planner.Config().warmStandbysForTier(part.Tier) {
-				if oldNode, exists := st.Nodes[oldPrimary]; exists && oldNode != nil &&
-					oldNode.Health == NodeHealthy && oldNode.DiskUtilization() < c.planner.Config().MaxDiskUtilization {
-					part.ReplicaNodeIDs = appendUniqueString(part.ReplicaNodeIDs, oldPrimary)
-				}
+			part.ReplicaNodeIDs = removeStrings(removeString(part.ReplicaNodeIDs, prepared.PendingNewNodeID), droppedReplicas)
+			if mountedOldPrimaryReplica && oldPrimary != "" && oldPrimary != prepared.PendingNewNodeID {
+				part.ReplicaNodeIDs = appendUniqueString(part.ReplicaNodeIDs, oldPrimary)
 			}
 			part.Epoch = prepared.PendingEpoch
 
@@ -816,17 +1061,52 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 	return committed, nil
 }
 
-func (c *Controller) rollbackMigration(ctx context.Context, partID, migrationID string) error {
+func (c *Controller) shouldMountFormerPrimaryAsReplica(ctx context.Context, prepared *PartitionDescriptor, droppedReplicas []string) bool {
+	surviving := removeStrings(removeString(prepared.ReplicaNodeIDs, prepared.PendingNewNodeID), droppedReplicas)
+	if len(surviving) >= c.planner.Config().warmStandbysForTier(prepared.Tier) {
+		return false
+	}
+	st, _, err := c.store.Load(ctx)
+	if err != nil || st == nil {
+		return false
+	}
+	oldNode, exists := st.Nodes[prepared.PrimaryNodeID]
+	if !exists || oldNode == nil {
+		return false
+	}
+	return oldNode.Health == NodeHealthy && oldNode.Role.SupportsCompute() && oldNode.DiskUtilization() < c.planner.Config().MaxDiskUtilization
+}
+
+func (c *Controller) rollbackMigration(ctx context.Context, prepared *PartitionDescriptor) error {
 	return c.mutateState(ctx, func(st *ClusterState) (bool, error) {
-		part, ok := st.Partitions[partID]
+		part, ok := st.Partitions[prepared.PartitionID]
 		if !ok || part == nil {
 			return false, nil
 		}
-		if part.State != PartitionMigrating || part.MigrationID != migrationID {
+		if !migrationClaimMatches(part, prepared) {
 			return false, nil
 		}
 		part.State = PartitionActive
 		part.clearPending()
+		part.Version++
+		return true, nil
+	})
+}
+
+func (c *Controller) releaseMigrationClaim(ctx context.Context, prepared *PartitionDescriptor) error {
+	return c.mutateState(ctx, func(st *ClusterState) (bool, error) {
+		part, ok := st.Partitions[prepared.PartitionID]
+		if !ok || part == nil {
+			return false, nil
+		}
+		if !migrationClaimMatches(part, prepared) {
+			return false, nil
+		}
+		// Keep State == PartitionMigrating, MigrationID, MigrationAttempt, and
+		// Pending* fields intact; clear only the active lease/owner so recovery
+		// can take over with MigrationAttempt+1.
+		part.MigrationOwner = ""
+		part.MigrationLeaseUntil = time.Time{}
 		part.Version++
 		return true, nil
 	})
@@ -915,6 +1195,15 @@ func endpointForNode(st *ClusterState, nodeID string) NodeEndpoint {
 	}
 }
 
+func containsString(slice []string, target string) bool {
+	for _, s := range slice {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
 func removeString(slice []string, target string) []string {
 	if len(slice) == 0 {
 		return nil
@@ -922,6 +1211,26 @@ func removeString(slice []string, target string) []string {
 	out := make([]string, 0, len(slice))
 	for _, s := range slice {
 		if s != target {
+			out = append(out, s)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func removeStrings(slice []string, targets []string) []string {
+	if len(slice) == 0 || len(targets) == 0 {
+		return slice
+	}
+	drop := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		drop[t] = true
+	}
+	out := make([]string, 0, len(slice))
+	for _, s := range slice {
+		if !drop[s] {
 			out = append(out, s)
 		}
 	}

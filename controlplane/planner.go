@@ -107,17 +107,25 @@ func (c PlannerConfig) warmStandbysForTier(tier Tier) int {
 }
 
 // PlanAction describes a single placement, safety recovery, tier-migration, or
-// rebalance action produced by the Planner.
+// rebalance action produced by the Planner. Expected source-state metadata
+// (PartitionVersion, Epoch, SourcePrimary, SourceNodeID, SourceTier) allows the
+// Controller to revalidate preconditions inside CAS prepare and skip stale
+// actions cleanly.
 type PlanAction struct {
-	Type          ActionType `json:"type"`
-	Priority      int        `json:"priority"` // 1 = safety, 2 = tiering, 3 = efficiency
-	PartitionID   string     `json:"partition_id"`
-	OldNodeID     string     `json:"old_node_id,omitempty"`
-	NewNodeID     string     `json:"new_node_id,omitempty"`
-	TargetTier    Tier       `json:"target_tier,omitempty"`
-	SafekeeperIDs []string   `json:"safekeeper_ids,omitempty"`
-	ReplicaIDs    []string   `json:"replica_ids,omitempty"`
-	Reason        string     `json:"reason,omitempty"`
+	Type             ActionType `json:"type"`
+	Priority         int        `json:"priority"` // 1 = safety, 2 = tiering, 3 = efficiency
+	PartitionID      string     `json:"partition_id"`
+	PartitionVersion uint64     `json:"partition_version,omitempty"`
+	Epoch            uint64     `json:"epoch,omitempty"`
+	SourcePrimary    string     `json:"source_primary,omitempty"`
+	SourceNodeID     string     `json:"source_node_id,omitempty"`
+	SourceTier       Tier       `json:"source_tier,omitempty"`
+	OldNodeID        string     `json:"old_node_id,omitempty"`
+	NewNodeID        string     `json:"new_node_id,omitempty"`
+	TargetTier       Tier       `json:"target_tier,omitempty"`
+	SafekeeperIDs    []string   `json:"safekeeper_ids,omitempty"`
+	ReplicaIDs       []string   `json:"replica_ids,omitempty"`
+	Reason           string     `json:"reason,omitempty"`
 }
 
 // Planner is a stateless constraint-first placement macro-optimizer.
@@ -145,8 +153,8 @@ func (p *Planner) PlaceNewPartition(state *ClusterState, partID string, tier Tie
 		return nil, fmt.Errorf("%w: cluster state is nil", ErrInvalidArgument)
 	}
 	partID = strings.TrimSpace(partID)
-	if partID == "" {
-		return nil, fmt.Errorf("%w: partition_id is empty", ErrInvalidArgument)
+	if err := validateSafeID("partition_id", partID); err != nil {
+		return nil, err
 	}
 	if !tier.Valid() {
 		return nil, fmt.Errorf("%w: unsupported tier %q", ErrInvalidArgument, tier)
@@ -272,12 +280,17 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 		if part.PrimaryNodeID == "" || primNode == nil || primNode.Health == NodeDead {
 			if targetID, ok := p.pickFailoverPrimary(state, part, computeLoad); ok {
 				actions = append(actions, PlanAction{
-					Type:        ActionFailoverPrimary,
-					Priority:    1,
-					PartitionID: part.PartitionID,
-					OldNodeID:   part.PrimaryNodeID,
-					NewNodeID:   targetID,
-					Reason:      "primary node is dead or missing",
+					Type:             ActionFailoverPrimary,
+					Priority:         1,
+					PartitionID:      part.PartitionID,
+					PartitionVersion: part.Version,
+					Epoch:            part.Epoch,
+					SourcePrimary:    part.PrimaryNodeID,
+					SourceNodeID:     part.PrimaryNodeID,
+					SourceTier:       part.Tier,
+					OldNodeID:        part.PrimaryNodeID,
+					NewNodeID:        targetID,
+					Reason:           "primary node is dead or missing",
 				})
 				plannedPart[part.PartitionID] = true
 				if part.PrimaryNodeID != "" && primaryLoad[part.PrimaryNodeID] > 0 {
@@ -294,12 +307,17 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 			if deadSK, ok := findDeadNode(state, part.SafekeeperNodeIDs); ok {
 				if newSK, found := p.pickReplacementSafekeeper(state, part.SafekeeperNodeIDs, deadSK, skLoad); found {
 					actions = append(actions, PlanAction{
-						Type:        ActionReplaceSafekeeper,
-						Priority:    1,
-						PartitionID: part.PartitionID,
-						OldNodeID:   deadSK,
-						NewNodeID:   newSK,
-						Reason:      "safekeeper node is dead or missing",
+						Type:             ActionReplaceSafekeeper,
+						Priority:         1,
+						PartitionID:      part.PartitionID,
+						PartitionVersion: part.Version,
+						Epoch:            part.Epoch,
+						SourcePrimary:    part.PrimaryNodeID,
+						SourceNodeID:     deadSK,
+						SourceTier:       part.Tier,
+						OldNodeID:        deadSK,
+						NewNodeID:        newSK,
+						Reason:           "safekeeper node is dead or missing",
 					})
 					plannedPart[part.PartitionID] = true
 					skLoad[newSK]++
@@ -313,12 +331,17 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 			if deadRep, ok := findDeadNode(state, part.ReplicaNodeIDs); ok {
 				if newRep, found := p.pickReplacementReplica(state, part, deadRep, computeLoad); found {
 					actions = append(actions, PlanAction{
-						Type:        ActionReplaceReplica,
-						Priority:    1,
-						PartitionID: part.PartitionID,
-						OldNodeID:   deadRep,
-						NewNodeID:   newRep,
-						Reason:      "warm standby replica is dead or missing",
+						Type:             ActionReplaceReplica,
+						Priority:         1,
+						PartitionID:      part.PartitionID,
+						PartitionVersion: part.Version,
+						Epoch:            part.Epoch,
+						SourcePrimary:    part.PrimaryNodeID,
+						SourceNodeID:     deadRep,
+						SourceTier:       part.Tier,
+						OldNodeID:        deadRep,
+						NewNodeID:        newRep,
+						Reason:           "warm standby replica is dead or missing",
 					})
 					plannedPart[part.PartitionID] = true
 					computeLoad[newRep]++
@@ -330,11 +353,15 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 			if len(part.ReplicaNodeIDs) < wantStandbys {
 				if newRep, found := p.pickReplacementReplica(state, part, "", computeLoad); found {
 					actions = append(actions, PlanAction{
-						Type:        ActionReplaceReplica,
-						Priority:    1,
-						PartitionID: part.PartitionID,
-						NewNodeID:   newRep,
-						Reason:      "warm standby count below target",
+						Type:             ActionReplaceReplica,
+						Priority:         1,
+						PartitionID:      part.PartitionID,
+						PartitionVersion: part.Version,
+						Epoch:            part.Epoch,
+						SourcePrimary:    part.PrimaryNodeID,
+						SourceTier:       part.Tier,
+						NewNodeID:        newRep,
+						Reason:           "warm standby count below target",
 					})
 					plannedPart[part.PartitionID] = true
 					computeLoad[newRep]++
@@ -348,12 +375,17 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 			if len(healthyComputeAZs) >= 2 && len(part.ReplicaNodeIDs) > 0 {
 				if oldRep, newRep, ok := p.findComputeAZRepair(state, part, healthyComputeAZs, computeLoad); ok {
 					actions = append(actions, PlanAction{
-						Type:        ActionReplaceReplica,
-						Priority:    1,
-						PartitionID: part.PartitionID,
-						OldNodeID:   oldRep,
-						NewNodeID:   newRep,
-						Reason:      "repair compute AZ anti-affinity constraint violation",
+						Type:             ActionReplaceReplica,
+						Priority:         1,
+						PartitionID:      part.PartitionID,
+						PartitionVersion: part.Version,
+						Epoch:            part.Epoch,
+						SourcePrimary:    part.PrimaryNodeID,
+						SourceNodeID:     oldRep,
+						SourceTier:       part.Tier,
+						OldNodeID:        oldRep,
+						NewNodeID:        newRep,
+						Reason:           "repair compute AZ anti-affinity constraint violation",
 					})
 					plannedPart[part.PartitionID] = true
 					computeLoad[newRep]++
@@ -367,12 +399,17 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 			if len(healthySKAZs) >= 2 && len(part.SafekeeperNodeIDs) >= 2 {
 				if oldSK, newSK, ok := p.findSafekeeperAZRepair(state, part, healthySKAZs, skLoad); ok {
 					actions = append(actions, PlanAction{
-						Type:        ActionReplaceSafekeeper,
-						Priority:    1,
-						PartitionID: part.PartitionID,
-						OldNodeID:   oldSK,
-						NewNodeID:   newSK,
-						Reason:      "repair safekeeper AZ anti-affinity constraint violation",
+						Type:             ActionReplaceSafekeeper,
+						Priority:         1,
+						PartitionID:      part.PartitionID,
+						PartitionVersion: part.Version,
+						Epoch:            part.Epoch,
+						SourcePrimary:    part.PrimaryNodeID,
+						SourceNodeID:     oldSK,
+						SourceTier:       part.Tier,
+						OldNodeID:        oldSK,
+						NewNodeID:        newSK,
+						Reason:           "repair safekeeper AZ anti-affinity constraint violation",
 					})
 					plannedPart[part.PartitionID] = true
 					skLoad[newSK]++
@@ -388,12 +425,17 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 		if primNode != nil && primNode.DiskUtilization() >= p.cfg.MaxDiskUtilization {
 			if targetID, ok := p.pickFailoverPrimary(state, part, computeLoad); ok && targetID != part.PrimaryNodeID {
 				actions = append(actions, PlanAction{
-					Type:        ActionRebalancePrimary,
-					Priority:    1,
-					PartitionID: part.PartitionID,
-					OldNodeID:   part.PrimaryNodeID,
-					NewNodeID:   targetID,
-					Reason:      fmt.Sprintf("primary disk utilization %.2f >= %.2f", primNode.DiskUtilization(), p.cfg.MaxDiskUtilization),
+					Type:             ActionRebalancePrimary,
+					Priority:         1,
+					PartitionID:      part.PartitionID,
+					PartitionVersion: part.Version,
+					Epoch:            part.Epoch,
+					SourcePrimary:    part.PrimaryNodeID,
+					SourceNodeID:     part.PrimaryNodeID,
+					SourceTier:       part.Tier,
+					OldNodeID:        part.PrimaryNodeID,
+					NewNodeID:        targetID,
+					Reason:           fmt.Sprintf("primary disk utilization %.2f >= %.2f", primNode.DiskUtilization(), p.cfg.MaxDiskUtilization),
 				})
 				plannedPart[part.PartitionID] = true
 				if primaryLoad[part.PrimaryNodeID] > 0 {
@@ -427,11 +469,16 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 				now.Sub(part.LastWriteAt) >= p.cfg.ColdIdleThreshold &&
 				part.WriteOpsPerSec < p.cfg.HotPromoteQPS {
 				actions = append(actions, PlanAction{
-					Type:        ActionMigrateTier,
-					Priority:    2,
-					PartitionID: part.PartitionID,
-					TargetTier:  TierCold,
-					Reason:      fmt.Sprintf("hot partition idle for %s >= %s", now.Sub(part.LastWriteAt).Truncate(time.Second), p.cfg.ColdIdleThreshold),
+					Type:             ActionMigrateTier,
+					Priority:         2,
+					PartitionID:      part.PartitionID,
+					PartitionVersion: part.Version,
+					Epoch:            part.Epoch,
+					SourcePrimary:    part.PrimaryNodeID,
+					SourceNodeID:     part.PrimaryNodeID,
+					SourceTier:       part.Tier,
+					TargetTier:       TierCold,
+					Reason:           fmt.Sprintf("hot partition idle for %s >= %s", now.Sub(part.LastWriteAt).Truncate(time.Second), p.cfg.ColdIdleThreshold),
 				})
 				plannedPart[partID] = true
 			}
@@ -440,13 +487,18 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 				sks, reps, err := p.SelectPromotionPlacement(state, part)
 				if err == nil {
 					actions = append(actions, PlanAction{
-						Type:          ActionMigrateTier,
-						Priority:      2,
-						PartitionID:   part.PartitionID,
-						TargetTier:    TierHot,
-						SafekeeperIDs: sks,
-						ReplicaIDs:    reps,
-						Reason:        fmt.Sprintf("cold partition write QPS %.2f >= %.2f", part.WriteOpsPerSec, p.cfg.HotPromoteQPS),
+						Type:             ActionMigrateTier,
+						Priority:         2,
+						PartitionID:      part.PartitionID,
+						PartitionVersion: part.Version,
+						Epoch:            part.Epoch,
+						SourcePrimary:    part.PrimaryNodeID,
+						SourceNodeID:     part.PrimaryNodeID,
+						SourceTier:       part.Tier,
+						TargetTier:       TierHot,
+						SafekeeperIDs:    sks,
+						ReplicaIDs:       reps,
+						Reason:           fmt.Sprintf("cold partition write QPS %.2f >= %.2f", part.WriteOpsPerSec, p.cfg.HotPromoteQPS),
 					})
 					plannedPart[partID] = true
 					for _, skID := range sks {
@@ -469,29 +521,32 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 		rebalanceMoves := 0
 
 		for rebalanceMoves < p.cfg.MaxMovesPerCycle && len(actions) < p.cfg.MaxMovesPerCycle {
-			// Pick the lowest-loaded healthy compute node with remaining capacity.
-			minNode := ""
-			minLoad := 0
+			// Build eligible destination nodes sorted by ascending primary load, then NodeID.
+			var dests []string
 			for _, nid := range rebalanceCandidates {
 				n := state.Nodes[nid]
 				if n.CapacityPartitions > 0 && computeLoad[nid] >= n.CapacityPartitions {
 					continue
 				}
-				l := primaryLoad[nid]
-				if minNode == "" || l < minLoad || (l == minLoad && nid < minNode) {
-					minNode = nid
-					minLoad = l
-				}
+				dests = append(dests, nid)
 			}
-			if minNode == "" {
+			if len(dests) == 0 {
 				break
 			}
+			sort.Slice(dests, func(i, j int) bool {
+				li, lj := primaryLoad[dests[i]], primaryLoad[dests[j]]
+				if li != lj {
+					return li < lj
+				}
+				return dests[i] < dests[j]
+			})
+			minLoad := primaryLoad[dests[0]]
 
 			// Pick the highest-loaded non-exhausted healthy compute node.
 			maxNode := ""
 			maxLoad := 0
 			for _, nid := range rebalanceCandidates {
-				if exhaustedSources[nid] || nid == minNode {
+				if exhaustedSources[nid] {
 					continue
 				}
 				l := primaryLoad[nid]
@@ -500,34 +555,42 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 					maxLoad = l
 				}
 			}
-			if maxNode == "" {
+			if maxNode == "" || maxLoad-minLoad < p.cfg.MinImbalanceDelta {
 				break
 			}
 
-			// Inertia threshold: do NOT move unless delta >= MinImbalanceDelta.
-			if maxLoad-minLoad < p.cfg.MinImbalanceDelta {
-				break
-			}
-
-			// Pick an eligible partition on maxNode that has cleared MoveCooldown
-			// and does not violate AZ anti-affinity if moved to minNode.
+			// Pick the lowest-loaded eligible destination and partition on maxNode
+			// satisfying MoveCooldown, MinImbalanceDelta, and AZ anti-affinity.
 			chosen := ""
-			for _, partID := range partIDs {
-				if plannedPart[partID] {
+			chosenDest := ""
+			for _, destID := range dests {
+				if destID == maxNode {
 					continue
 				}
-				part := state.Partitions[partID]
-				if part == nil || part.State != PartitionActive || part.PrimaryNodeID != maxNode {
-					continue
+				if maxLoad-primaryLoad[destID] < p.cfg.MinImbalanceDelta {
+					break
 				}
-				if !p.cooldownElapsed(part, now) {
-					continue
+				for _, partID := range partIDs {
+					if plannedPart[partID] {
+						continue
+					}
+					part := state.Partitions[partID]
+					if part == nil || part.State != PartitionActive || part.PrimaryNodeID != maxNode {
+						continue
+					}
+					if !p.cooldownElapsed(part, now) {
+						continue
+					}
+					if !p.preservesAZSafetyOnMove(state, part, destID, healthyComputeAZs) {
+						continue
+					}
+					chosen = partID
+					chosenDest = destID
+					break
 				}
-				if !p.preservesAZSafetyOnMove(state, part, minNode, healthyComputeAZs) {
-					continue
+				if chosen != "" {
+					break
 				}
-				chosen = partID
-				break
 			}
 
 			if chosen == "" {
@@ -535,18 +598,25 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 				continue
 			}
 
+			destLoad := primaryLoad[chosenDest]
+			chosenPart := state.Partitions[chosen]
 			actions = append(actions, PlanAction{
-				Type:        ActionRebalancePrimary,
-				Priority:    3,
-				PartitionID: chosen,
-				OldNodeID:   maxNode,
-				NewNodeID:   minNode,
-				Reason:      fmt.Sprintf("rebalance primary load (%d -> %d, delta %d >= %d)", maxLoad, minLoad, maxLoad-minLoad, p.cfg.MinImbalanceDelta),
+				Type:             ActionRebalancePrimary,
+				Priority:         3,
+				PartitionID:      chosen,
+				PartitionVersion: chosenPart.Version,
+				Epoch:            chosenPart.Epoch,
+				SourcePrimary:    chosenPart.PrimaryNodeID,
+				SourceNodeID:     maxNode,
+				SourceTier:       chosenPart.Tier,
+				OldNodeID:        maxNode,
+				NewNodeID:        chosenDest,
+				Reason:           fmt.Sprintf("rebalance primary load (%d -> %d, delta %d >= %d)", maxLoad, destLoad, maxLoad-destLoad, p.cfg.MinImbalanceDelta),
 			})
 			plannedPart[chosen] = true
 			primaryLoad[maxNode]--
-			primaryLoad[minNode]++
-			computeLoad[minNode]++
+			primaryLoad[chosenDest]++
+			computeLoad[chosenDest]++
 			if computeLoad[maxNode] > 0 {
 				computeLoad[maxNode]--
 			}
@@ -819,27 +889,54 @@ func (p *Planner) preservesAZSafetyOnMove(
 		return true
 	}
 	newPrim := state.Nodes[newPrimaryID]
-	if newPrim == nil {
+	if newPrim == nil || newPrim.AZ == "" {
 		return false
 	}
 
-	// Check resulting distinct AZs across {newPrimary} U (replicas \ {newPrimary}).
-	azs := map[string]bool{newPrim.AZ: true}
-	otherCount := 0
+	// Measure current distinct AZ coverage of the partition's compute group.
+	currentAZs := make(map[string]bool)
+	if oldPrim, ok := state.Nodes[part.PrimaryNodeID]; ok && oldPrim != nil && oldPrim.AZ != "" {
+		currentAZs[oldPrim.AZ] = true
+	}
+	for _, repID := range part.ReplicaNodeIDs {
+		if n, ok := state.Nodes[repID]; ok && n != nil && n.AZ != "" {
+			currentAZs[n.AZ] = true
+		}
+	}
+
+	// Measure complete resulting compute placement: {newPrimary} U resultingReplicas.
+	// If newPrimaryID is an existing warm standby and the old primary is healthy
+	// and below the disk limit, rebalancing swaps roles and mounts the old primary
+	// as a standby.
+	resultingAZs := map[string]bool{newPrim.AZ: true}
+	resultingNodes := 1
+	swappedWithReplica := false
 	for _, repID := range part.ReplicaNodeIDs {
 		if repID == newPrimaryID {
+			swappedWithReplica = true
 			continue
 		}
-		otherCount++
-		if n, ok := state.Nodes[repID]; ok && n != nil {
-			azs[n.AZ] = true
+		resultingNodes++
+		if n, ok := state.Nodes[repID]; ok && n != nil && n.AZ != "" {
+			resultingAZs[n.AZ] = true
 		}
 	}
-	// Never collapse primary + all standbys into a single AZ when >= 2 AZs exist.
-	if otherCount > 0 && len(azs) < 2 {
-		return false
+	if swappedWithReplica && part.PrimaryNodeID != "" && part.PrimaryNodeID != newPrimaryID {
+		if oldPrim, ok := state.Nodes[part.PrimaryNodeID]; ok && oldPrim != nil &&
+			oldPrim.Health == NodeHealthy && oldPrim.DiskUtilization() < p.cfg.MaxDiskUtilization && oldPrim.AZ != "" {
+			resultingNodes++
+			resultingAZs[oldPrim.AZ] = true
+		}
 	}
-	return true
+
+	// Never degrade attainable distinct AZ coverage (e.g., 3-AZ -> 2-AZ) during
+	// efficiency rebalancing.
+	attainableAZs := minInt(len(healthyComputeAZs), resultingNodes)
+	requiredAZs := attainableAZs
+	if len(currentAZs) > 0 && len(currentAZs) < requiredAZs {
+		requiredAZs = len(currentAZs)
+	}
+	return len(resultingAZs) >= requiredAZs
 }
 
 // selectAntiAffinityNodes deterministically picks up to count distinct nodes

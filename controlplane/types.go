@@ -7,6 +7,7 @@ package controlplane
 
 import (
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -36,7 +37,79 @@ var (
 	// ErrMigrationInProgress indicates that a partition already has a conflicting
 	// migration or failover transition in progress.
 	ErrMigrationInProgress = errors.New("controlplane: migration in progress")
+
+	// ErrIrreversibleTransition indicates that a data-plane operation failed
+	// after irreversibly sealing or fencing the predecessor epoch, so control
+	// plane metadata must remain in PartitionMigrating for idempotent recovery
+	// rather than rolling back to PartitionActive on the sealed epoch.
+	ErrIrreversibleTransition = errors.New("controlplane: irreversible epoch transition")
+
+	// ErrUnsupportedOperation indicates that the configured executor or active
+	// Loglet does not support the requested lifecycle mutation (for example,
+	// live Safekeeper quorum reconfiguration).
+	ErrUnsupportedOperation = errors.New("controlplane: unsupported operation")
 )
+
+// IrreversibleTransitionError wraps an underlying executor error that occurred
+// after the predecessor epoch was sealed or fenced.
+type IrreversibleTransitionError struct {
+	Err error
+}
+
+func (e *IrreversibleTransitionError) Error() string {
+	if e == nil || e.Err == nil {
+		return ErrIrreversibleTransition.Error()
+	}
+	return ErrIrreversibleTransition.Error() + ": " + e.Err.Error()
+}
+
+// Unwrap exposes both ErrIrreversibleTransition and the underlying error.
+func (e *IrreversibleTransitionError) Unwrap() []error {
+	if e == nil {
+		return []error{ErrIrreversibleTransition}
+	}
+	return []error{ErrIrreversibleTransition, e.Err}
+}
+
+// WrapIrreversible marks err as an irreversible post-fence transition failure.
+func WrapIrreversible(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrIrreversibleTransition) {
+		return err
+	}
+	return &IrreversibleTransitionError{Err: err}
+}
+
+// IsIrreversibleTransition reports whether err represents a post-fence
+// irreversible failure that must not be rolled back to PartitionActive.
+func IsIrreversibleTransition(err error) bool {
+	return errors.Is(err, ErrIrreversibleTransition)
+}
+
+// validateSafeID enforces that NodeID and PartitionID values are safe single
+// path components matching [A-Za-z0-9][A-Za-z0-9._-]* (rejecting empty values,
+// ".", "..", path separators, and control characters).
+func validateSafeID(kind, id string) error {
+	if id == "" || id == "." || id == ".." {
+		return fmt.Errorf("%w: invalid %s %q", ErrInvalidArgument, kind, id)
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlphaNum {
+				return fmt.Errorf("%w: invalid %s %q", ErrInvalidArgument, kind, id)
+			}
+			continue
+		}
+		if !isAlphaNum && c != '.' && c != '_' && c != '-' {
+			return fmt.Errorf("%w: invalid %s %q", ErrInvalidArgument, kind, id)
+		}
+	}
+	return nil
+}
 
 // Tier identifies a partition's durability and serving tier.
 type Tier string
@@ -207,7 +280,11 @@ type PartitionDescriptor struct {
 	Version           uint64         `json:"version"`
 	MigrationID       string         `json:"migration_id,omitempty"`
 
-	// Crash-recovery metadata populated only while State == PartitionMigrating.
+	// Crash-recovery and execution-claim metadata populated only while
+	// State == PartitionMigrating.
+	MigrationOwner      string     `json:"migration_owner,omitempty"`
+	MigrationAttempt    uint64     `json:"migration_attempt,omitempty"`
+	MigrationLeaseUntil time.Time  `json:"migration_lease_until,omitempty"`
 	PendingAction       ActionType `json:"pending_action,omitempty"`
 	PendingEpoch        uint64     `json:"pending_epoch,omitempty"`
 	PendingOldNodeID    string     `json:"pending_old_node_id,omitempty"`
@@ -240,6 +317,9 @@ func (p *PartitionDescriptor) Clone() *PartitionDescriptor {
 func (p *PartitionDescriptor) clearPending() {
 	p.TargetTier = ""
 	p.MigrationID = ""
+	p.MigrationOwner = ""
+	p.MigrationAttempt = 0
+	p.MigrationLeaseUntil = time.Time{}
 	p.PendingAction = ""
 	p.PendingEpoch = 0
 	p.PendingOldNodeID = ""
