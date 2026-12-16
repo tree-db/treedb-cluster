@@ -151,16 +151,17 @@ type Loglet struct {
 	cachedSegsValid bool
 	nonceSeq        atomic.Uint64
 
-	stateMu         sync.RWMutex
-	manifest        EpochManifest
-	manifestETag    string
-	manifestGen     uint64
-	compactedUpTo   uint64
-	prunedThrough   uint64
-	sealed          bool
-	sealedPersisted bool
-	fenced          bool
-	closed          bool
+	stateMu               sync.RWMutex
+	manifest              EpochManifest
+	manifestETag          string
+	manifestGen           uint64
+	compactedUpTo         uint64
+	prunedThrough         uint64
+	lastCoveredProbeCount int
+	sealed                bool
+	sealedPersisted       bool
+	fenced                bool
+	closed                bool
 }
 
 var (
@@ -168,6 +169,8 @@ var (
 	_ virtuallog.LinearizableWatermarkReader = (*Loglet)(nil)
 	_ virtuallog.PartitionIDProvider         = (*Loglet)(nil)
 	_ virtuallog.ReadOnlyProvider            = (*Loglet)(nil)
+	_ virtuallog.SnapshotCutNotifier         = (*Loglet)(nil)
+	_ virtuallog.WALPruneNotifier            = (*Loglet)(nil)
 )
 
 // SealedEpochManifestKey returns the canonical GC-safe object key for the
@@ -473,6 +476,7 @@ func (l *Loglet) NotifySnapshotCut(upToIndex uint64) {
 	l.stateMu.Lock()
 	if upToIndex > l.compactedUpTo {
 		l.compactedUpTo = upToIndex
+		l.lastCoveredProbeCount = 0
 	}
 	l.stateMu.Unlock()
 }
@@ -490,10 +494,12 @@ func (l *Loglet) NotePrunedBefore(wm replication.Watermark) {
 	case wm.Epoch > l.epoch:
 		if l.manifest.LastIndex > l.prunedThrough {
 			l.prunedThrough = l.manifest.LastIndex
+			l.lastCoveredProbeCount = 0
 		}
 	case wm.Epoch == l.epoch:
 		if wm.Index > l.prunedThrough {
 			l.prunedThrough = wm.Index
+			l.lastCoveredProbeCount = 0
 		}
 	}
 	l.stateMu.Unlock()
@@ -917,6 +923,7 @@ func (l *Loglet) shouldAutoCompactLocked() bool {
 
 	var (
 		prunableCount int
+		coveredCount  int
 		runLen        int
 		maxRunLen     int
 		runBytes      int64
@@ -933,7 +940,10 @@ func (l *Loglet) shouldAutoCompactLocked() bool {
 			continue
 		}
 		if seg.LastIndex <= boundary {
-			// Snapshot-covered segment: never merged with unpruned tail.
+			// Snapshot-covered segment: never merged with unpruned tail, but
+			// track count so accumulated pruned descriptors are cleaned up once
+			// without spinning on still-live covered segments.
+			coveredCount++
 			runLen = 0
 			runBytes = 0
 			continue
@@ -958,7 +968,10 @@ func (l *Loglet) shouldAutoCompactLocked() bool {
 			return true
 		}
 	}
-	return prunableCount > 0 && prunableCount+maxRunLen >= l.autoCompactSegments
+	if prunableCount > 0 && prunableCount+maxRunLen >= l.autoCompactSegments {
+		return true
+	}
+	return coveredCount >= l.autoCompactSegments && coveredCount > l.lastCoveredProbeCount
 }
 
 // CompactSegments coalesces all WAL segments currently listed for this epoch
@@ -1194,6 +1207,9 @@ func (l *Loglet) compactSegmentsLocked(ctx context.Context) (CompactStats, error
 	}
 
 	if segmentsPruned == 0 && segmentsMerged == 0 {
+		l.stateMu.Lock()
+		l.lastCoveredProbeCount = len(coveredSegs)
+		l.stateMu.Unlock()
 		return CompactStats{}, nil
 	}
 
@@ -1250,6 +1266,7 @@ func (l *Loglet) compactSegmentsLocked(ctx context.Context) (CompactStats, error
 	if nextPrunedThrough > l.prunedThrough {
 		l.prunedThrough = nextPrunedThrough
 	}
+	l.lastCoveredProbeCount = len(coveredSegs)
 	l.manifestGen++
 	gen := l.manifestGen
 	l.stateMu.Unlock()

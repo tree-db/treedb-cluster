@@ -3,6 +3,7 @@ package virtuallog_test
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -761,5 +762,83 @@ func TestPartitionHost_SharedDB_32PartitionsLifecycleAndIsolation(t *testing.T) 
 				t.Fatalf("sharedDB.Get(%q) after host closes = %q (err=%v), want %q", k, string(got), gerr, want)
 			}
 		}
+	}
+}
+
+func TestMaintenanceWorker_NotifiesWALPruneAndBoundsS3CASManifest(t *testing.T) {
+	ctx := context.Background()
+	backend := objstore.NewMemoryBackend()
+	const (
+		partID = "p-maint-prune-notify"
+		prefix = "cluster/p-maint-prune-notify"
+	)
+
+	s3l, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID:         partID,
+		Epoch:               1,
+		OwnerID:             "owner-1",
+		Prefix:              prefix,
+		Backend:             backend,
+		AutoCompactSegments: 8,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open: %v", err)
+	}
+
+	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "owner-1",
+		DBDir:       filepath.Join(t.TempDir(), "db"),
+		Backend:     backend,
+		Prefix:      prefix,
+		Loglet:      s3l,
+		ApplyFunc:   testKVApplyFn("kv/"),
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost: %v", err)
+	}
+	defer func() { _ = host.Close() }()
+
+	mw, err := virtuallog.NewMaintenanceWorker(virtuallog.MaintenanceConfig{
+		Host: host,
+		PruneWAL: func(pctx context.Context, durableWM replication.Watermark) error {
+			_, perr := s3cas.PruneWALBefore(pctx, backend, prefix, durableWM)
+			return perr
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMaintenanceWorker: %v", err)
+	}
+
+	// Run 2 maintenance cycles of 4 appends each (8 total pruned descriptors, tail always < 8).
+	for wave := 0; wave < 2; wave++ {
+		for i := 1; i <= 4; i++ {
+			idx := wave*4 + i
+			k := fmt.Sprintf("k-%02d", idx)
+			v := fmt.Sprintf("v-%02d", idx)
+			if _, err := host.Propose(ctx, "id-"+k, encodeTestKV(k, v), nil); err != nil {
+				t.Fatalf("Propose(%s): %v", k, err)
+			}
+		}
+		res, err := mw.RunOnce(ctx)
+		if err != nil || !res.PrunedWAL {
+			t.Fatalf("RunOnce wave %d: res=%+v err=%v", wave, res, err)
+		}
+	}
+
+	// One more append triggers auto-compaction cleanup of all 8 pruned descriptors!
+	if _, err := host.Propose(ctx, "id-k-09", encodeTestKV("k-09", "v-09"), nil); err != nil {
+		t.Fatalf("Propose(k-09): %v", err)
+	}
+	rawManifest, err := backend.Get(ctx, s3cas.EpochManifestKey(prefix))
+	if err != nil {
+		t.Fatalf("Get epoch manifest: %v", err)
+	}
+	var em s3cas.EpochManifest
+	if err := json.Unmarshal(rawManifest, &em); err != nil {
+		t.Fatalf("Unmarshal epoch manifest: %v", err)
+	}
+	if em.PrunedThrough != 8 || len(em.Segments) != 1 || em.Segments[0].FirstIndex != 9 || em.Segments[0].LastIndex != 9 {
+		t.Fatalf("expected PrunedThrough=8 and 1 segment [9..9] in epoch_manifest.json, got %+v", em)
 	}
 }

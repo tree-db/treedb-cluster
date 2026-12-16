@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"treedb.dev/objstore"
@@ -774,6 +776,165 @@ func TestS3CAS_MaxCompactedSegmentBytesAvoidsRecopyingFullSegments(t *testing.T)
 			t.Fatalf("rec[%d] mismatch at idx %d", i, rec.Watermark.Index)
 		}
 	}
+}
+
+type statCountingBackend struct {
+	*objstore.MemoryBackend
+	walStats atomic.Int64
+}
+
+func (b *statCountingBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	if strings.HasSuffix(key, ".wal") {
+		b.walStats.Add(1)
+	}
+	return b.MemoryBackend.Stat(ctx, key)
+}
+
+func TestS3CAS_AutoCompactCleansUpCoveredDescriptorsAcrossShortMaintenanceCycles(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("external-prune-without-note-pruned-before", func(t *testing.T) {
+		backend := objstore.NewMemoryBackend()
+		const (
+			partID = "p-short-maint"
+			prefix = "tenant/p-short-maint"
+		)
+
+		l, err := Open(ctx, Config{
+			PartitionID:         partID,
+			Epoch:               1,
+			OwnerID:             "owner-1",
+			Prefix:              prefix,
+			Backend:             backend,
+			AutoCompactSegments: 8,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = l.Close() }()
+
+		// Wave 1: 4 single-record appends -> snapshot cut at 4 -> PruneWALBefore(4)
+		// without calling NotePrunedBefore (tail stays < 8).
+		for i := 1; i <= 4; i++ {
+			if _, err := l.Append(ctx, replication.CommandEnvelope{
+				Watermark: replication.Watermark{PartitionID: partID, Epoch: 1},
+				Payload:   []byte(fmt.Sprintf("w1-%02d", i)),
+			}); err != nil {
+				t.Fatalf("Append(%d): %v", i, err)
+			}
+		}
+		l.NotifySnapshotCut(4)
+		if _, err := PruneWALBefore(ctx, backend, prefix, replication.Watermark{PartitionID: partID, Epoch: 1, Index: 4}); err != nil {
+			t.Fatalf("PruneWALBefore(4): %v", err)
+		}
+
+		// Wave 2: 4 more appends -> snapshot cut at 8 -> PruneWALBefore(8).
+		// Total covered descriptors = 8 (>= AutoCompactSegments), tail = 0 (< 8).
+		for i := 5; i <= 8; i++ {
+			if _, err := l.Append(ctx, replication.CommandEnvelope{
+				Watermark: replication.Watermark{PartitionID: partID, Epoch: 1},
+				Payload:   []byte(fmt.Sprintf("w2-%02d", i)),
+			}); err != nil {
+				t.Fatalf("Append(%d): %v", i, err)
+			}
+		}
+		l.NotifySnapshotCut(8)
+		if _, err := PruneWALBefore(ctx, backend, prefix, replication.Watermark{PartitionID: partID, Epoch: 1, Index: 8}); err != nil {
+			t.Fatalf("PruneWALBefore(8): %v", err)
+		}
+
+		// Appending record 9 triggers covered-descriptor cleanup so manifest stays bounded!
+		if _, err := l.Append(ctx, replication.CommandEnvelope{
+			Watermark: replication.Watermark{PartitionID: partID, Epoch: 1},
+			Payload:   []byte("w3-09"),
+		}); err != nil {
+			t.Fatalf("Append(9): %v", err)
+		}
+
+		rawManifest, err := backend.Get(ctx, EpochManifestKey(prefix))
+		if err != nil {
+			t.Fatalf("Get manifest: %v", err)
+		}
+		var em EpochManifest
+		if err := json.Unmarshal(rawManifest, &em); err != nil {
+			t.Fatalf("Unmarshal manifest: %v", err)
+		}
+		if em.PrunedThrough != 8 || len(em.Segments) != 1 || em.Segments[0].FirstIndex != 9 || em.Segments[0].LastIndex != 9 {
+			t.Fatalf("expected PrunedThrough=8 and 1 live tail segment [9..9], got %+v", em)
+		}
+
+		recs, err := l.ReadRange(ctx, 9, 0)
+		if err != nil || len(recs) != 1 || string(recs[0].Payload) != "w3-09" {
+			t.Fatalf("ReadRange(9, 0) = %+v err=%v", recs, err)
+		}
+		if _, err := l.ReadRange(ctx, 1, 0); !errors.Is(err, virtuallog.ErrWALPruned) {
+			t.Fatalf("ReadRange(1, 0) = %v, want ErrWALPruned", err)
+		}
+	})
+
+	t.Run("live-unpruned-covered-segments-do-not-spin", func(t *testing.T) {
+		backend := &statCountingBackend{MemoryBackend: objstore.NewMemoryBackend()}
+		const (
+			partID = "p-no-spin"
+			prefix = "tenant/p-no-spin"
+		)
+
+		l, err := Open(ctx, Config{
+			PartitionID:         partID,
+			Epoch:               1,
+			OwnerID:             "owner-1",
+			Prefix:              prefix,
+			Backend:             backend,
+			AutoCompactSegments: 4,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = l.Close() }()
+
+		// 3 appends + NotifySnapshotCut(3) -> below threshold; then 1 more covered + NotifySnapshotCut(4)
+		// WITHOUT deleting the segments from S3 (e.g., lagging replica holds them).
+		for i := 1; i <= 3; i++ {
+			if _, err := l.Append(ctx, replication.CommandEnvelope{
+				Watermark: replication.Watermark{PartitionID: partID, Epoch: 1},
+				Payload:   []byte(fmt.Sprintf("live-%02d", i)),
+			}); err != nil {
+				t.Fatalf("Append(%d): %v", i, err)
+			}
+		}
+		l.NotifySnapshotCut(3)
+		if _, err := l.Append(ctx, replication.CommandEnvelope{
+			Watermark: replication.Watermark{PartitionID: partID, Epoch: 1},
+			Payload:   []byte("live-04"),
+		}); err != nil {
+			t.Fatalf("Append(4): %v", err)
+		}
+		l.NotifySnapshotCut(4)
+
+		// Append 5 triggers ONE probe of the 4 live covered segments and records lastCoveredProbeCount=4.
+		backend.walStats.Store(0)
+		if _, err := l.Append(ctx, replication.CommandEnvelope{
+			Watermark: replication.Watermark{PartitionID: partID, Epoch: 1},
+			Payload:   []byte("tail-05"),
+		}); err != nil {
+			t.Fatalf("Append(5): %v", err)
+		}
+		if statsAfter5 := backend.walStats.Load(); statsAfter5 == 0 {
+			t.Fatalf("expected 1 probe pass on Append(5), got 0 wal Stat calls")
+		}
+
+		// Append 6 MUST NOT re-probe the same 4 live covered segments!
+		backend.walStats.Store(0)
+		if _, err := l.Append(ctx, replication.CommandEnvelope{
+			Watermark: replication.Watermark{PartitionID: partID, Epoch: 1},
+			Payload:   []byte("tail-06"),
+		}); err != nil {
+			t.Fatalf("Append(6): %v", err)
+		}
+		if statsAfter6 := backend.walStats.Load(); statsAfter6 != 0 {
+			t.Fatalf("expected 0 wal Stat calls on Append(6) without new covered segments, got %d", statsAfter6)
+		}
+	})
 }
 
 func makeBenchManifest(n int) EpochManifest {
