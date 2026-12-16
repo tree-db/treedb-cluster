@@ -209,11 +209,49 @@ func (c *Controller) RegisterNode(ctx context.Context, info NodeInfo) (*NodeInfo
 			node.Health = NodeHealthy
 		}
 		if prev, ok := st.Nodes[node.NodeID]; ok && prev != nil {
+			if !node.Role.SupportsCompute() || !node.Role.SupportsSafekeeper() {
+				for _, part := range st.Partitions {
+					if part == nil {
+						continue
+					}
+					if !node.Role.SupportsCompute() {
+						hasCompute := part.PrimaryNodeID == node.NodeID || containsString(part.ReplicaNodeIDs, node.NodeID)
+						if !hasCompute && part.State == PartitionMigrating {
+							hasCompute = containsString(part.TargetReplicaIDs, node.NodeID) ||
+								(part.PendingAction != ActionReplaceSafekeeper &&
+									(part.PendingNewNodeID == node.NodeID || part.PendingOldNodeID == node.NodeID))
+						}
+						if hasCompute {
+							return false, fmt.Errorf(
+								"%w: cannot change node %q role to %q while hosting compute partition %q",
+								ErrConflict, node.NodeID, node.Role, part.PartitionID,
+							)
+						}
+					}
+					if !node.Role.SupportsSafekeeper() {
+						hasSK := containsString(part.SafekeeperNodeIDs, node.NodeID)
+						if !hasSK && part.State == PartitionMigrating {
+							hasSK = containsString(part.TargetSafekeeperIDs, node.NodeID) ||
+								(part.PendingAction == ActionReplaceSafekeeper &&
+									(part.PendingNewNodeID == node.NodeID || part.PendingOldNodeID == node.NodeID))
+						}
+						if hasSK {
+							return false, fmt.Errorf(
+								"%w: cannot change node %q role to %q while hosting safekeeper for partition %q",
+								ErrConflict, node.NodeID, node.Role, part.PartitionID,
+							)
+						}
+					}
+				}
+			}
 			if node.ActivePartitions == 0 {
 				node.ActivePartitions = prev.ActivePartitions
 			}
 			if node.ReportedActivePartitions == 0 {
 				node.ReportedActivePartitions = prev.ReportedActivePartitions
+				node.ReportedBaselineActivePartitions = prev.ReportedBaselineActivePartitions
+			} else if node.ReportedBaselineActivePartitions == 0 {
+				node.ReportedBaselineActivePartitions = prev.ActivePartitions
 			}
 		}
 		st.Nodes[node.NodeID] = node
@@ -251,6 +289,7 @@ func (c *Controller) Heartbeat(ctx context.Context, req HeartbeatRequest) (*Node
 		}
 		if req.ActivePartitions != nil && *req.ActivePartitions >= 0 {
 			node.ReportedActivePartitions = *req.ActivePartitions
+			node.ReportedBaselineActivePartitions = node.ActivePartitions
 		}
 		for partID, metrics := range req.PartitionMetrics {
 			part, exists := st.Partitions[partID]

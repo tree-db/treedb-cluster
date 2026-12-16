@@ -4577,3 +4577,289 @@ func TestLocalExecutor_AddReplicaFailsWhenPartitionUnmountedOrRemountedDuringOpe
 		runCase(t, true, controlplane.ErrConflict)
 	})
 }
+
+// =============================================================================
+// Final 3 Edge-Case Fixes — Targeted Regression Tests
+// =============================================================================
+
+// Edge-Case Fix #1: Disk-pressure eviction runs BEFORE AZ-duplicate repair AND
+// findComputeAZRepair / findSafekeeperAZRepair use healthy non-overloaded AZs
+// matching validatePlannedActionLocked so overloaded nodes never cause loops.
+func TestPlanner_DiskPressureTakesPrecedenceOverAZDuplicateRepairWithoutLoop(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	clk := newTestClock(t0)
+	store := controlplane.NewMemoryStore()
+
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store:    store,
+		Executor: controlplane.NoopExecutor{},
+		Clock:    clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	register3AZNodes(t, ctx, ctrl)
+	if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+		NodeID: "node-a2", AZ: "az-a", Addr: "10.0.1.2:7000",
+		Role: controlplane.NodeRoleCompute, CapacityPartitions: 64, DiskCapacityBytes: 1000,
+	}); err != nil {
+		t.Fatalf("RegisterNode node-a2: %v", err)
+	}
+
+	// Primary node-a (az-a) is OVERLOADED (92% disk >= 85%) AND shares az-a with
+	// healthy warm standby node-a2 (az-a); second standby is node-b (az-b);
+	// healthy node-c (az-c) is available.
+	st, tok, err := store.Load(ctx)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	st.Nodes["node-a"].DiskUsedBytes = 920
+	st.Nodes["node-a"].DiskCapacityBytes = 1000
+	st.Partitions["p-disk-az"] = &controlplane.PartitionDescriptor{
+		PartitionID:       "p-disk-az",
+		Tier:              controlplane.TierHot,
+		Epoch:             1,
+		PrimaryNodeID:     "node-a",
+		ReplicaNodeIDs:    []string{"node-a2", "node-b"},
+		SafekeeperNodeIDs: []string{"node-a", "node-b", "node-c"},
+		State:             controlplane.PartitionActive,
+		LastMovedAt:       t0,
+		LastWriteAt:       t0,
+		Version:           1,
+	}
+	st.Version++
+	if _, err := store.CompareAndSwap(ctx, tok, st); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	// Priority 1 MUST emit primary disk-pressure eviction FIRST (not an AZ-repair
+	// on healthy node-a2 which would drop healthy az-a and be rejected by
+	// validatePlannedActionLocked!).
+	actions, err := ctrl.ReconcileOnce(ctx)
+	if err != nil {
+		t.Fatalf("ReconcileOnce: %v", err)
+	}
+	if len(actions) != 1 || actions[0].Type != controlplane.ActionRebalancePrimary || actions[0].OldNodeID != "node-a" {
+		t.Fatalf("expected Priority-1 primary disk eviction off node-a first, got %+v", actions)
+	}
+	got, err := ctrl.GetPartition(ctx, "p-disk-az")
+	if err != nil {
+		t.Fatalf("GetPartition: %v", err)
+	}
+	if got.PrimaryNodeID == "node-a" {
+		t.Fatalf("expected primary evicted off overloaded node-a, still on %s", got.PrimaryNodeID)
+	}
+
+	// Also verify directly on Planner: if overloaded node-a (az-a) is a duplicate
+	// AZ with healthy node-a2 (az-a) and cannot be evicted (e.g. primary is
+	// node-a2 healthy, node-a is an overloaded Safekeeper with NO az-a SK spare,
+	// and node-b/node-c are healthy), findComputeAZRepair / findSafekeeperAZRepair
+	// MUST NOT loop trying to replace the only healthy member in az-a!
+	p := controlplane.NewPlanner(controlplane.DefaultPlannerConfig())
+	st2 := &controlplane.ClusterState{
+		Version: 1,
+		Nodes: map[string]*controlplane.NodeInfo{
+			"sk-a-over": {NodeID: "sk-a-over", AZ: "az-a", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy, DiskUsedBytes: 950, DiskCapacityBytes: 1000},
+			"sk-a-ok":   {NodeID: "sk-a-ok", AZ: "az-a", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy, DiskUsedBytes: 100, DiskCapacityBytes: 1000},
+			"sk-b-ok":   {NodeID: "sk-b-ok", AZ: "az-b", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy, DiskUsedBytes: 100, DiskCapacityBytes: 1000},
+			"sk-c-ok":   {NodeID: "sk-c-ok", AZ: "az-c", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy, DiskUsedBytes: 100, DiskCapacityBytes: 1000},
+			"comp-a":    {NodeID: "comp-a", AZ: "az-a", Role: controlplane.NodeRoleCompute, Health: controlplane.NodeHealthy, CapacityPartitions: 64, DiskCapacityBytes: 1000},
+			"comp-b":    {NodeID: "comp-b", AZ: "az-b", Role: controlplane.NodeRoleCompute, Health: controlplane.NodeHealthy, CapacityPartitions: 64, DiskCapacityBytes: 1000},
+			"comp-c":    {NodeID: "comp-c", AZ: "az-c", Role: controlplane.NodeRoleCompute, Health: controlplane.NodeHealthy, CapacityPartitions: 64, DiskCapacityBytes: 1000},
+		},
+		Partitions: map[string]*controlplane.PartitionDescriptor{
+			"p-sk-disk-az": {
+				PartitionID:       "p-sk-disk-az",
+				Tier:              controlplane.TierHot,
+				Epoch:             1,
+				PrimaryNodeID:     "comp-a",
+				ReplicaNodeIDs:    []string{"comp-b", "comp-c"},
+				SafekeeperNodeIDs: []string{"sk-a-over", "sk-a-ok", "sk-b-ok"},
+				State:             controlplane.PartitionActive,
+				LastMovedAt:       t0,
+				LastWriteAt:       t0,
+				Version:           1,
+			},
+		},
+	}
+	acts2 := p.PlanReconcile(st2, t0)
+	if len(acts2) != 1 || acts2[0].Type != controlplane.ActionReplaceSafekeeper || acts2[0].OldNodeID != "sk-a-over" || acts2[0].NewNodeID != "sk-c-ok" {
+		t.Fatalf("expected overloaded safekeeper sk-a-over replaced by sk-c-ok (never replacing healthy sk-a-ok), got %+v", acts2)
+	}
+}
+
+// Edge-Case Fix #2: RegisterNode rejects role updates (ErrConflict) when a node
+// has committed OR pending compute/safekeeper assignments incompatible with the
+// new role.
+func TestController_RegisterNodeRejectsRoleDowngradeWithCommittedOrPendingAssignments(t *testing.T) {
+	ctx := context.Background()
+	clk := newTestClock(time.Date(2026, 12, 17, 12, 30, 0, 0, time.UTC))
+	store := controlplane.NewMemoryStore()
+
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store: store,
+		Clock: clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	register3AZNodes(t, ctx, ctrl)
+
+	// Create Hot partition so node-a/b/c all hold BOTH compute and safekeeper assignments.
+	if _, err := ctrl.CreatePartition(ctx, "p-role-guard", controlplane.TierHot); err != nil {
+		t.Fatalf("CreatePartition: %v", err)
+	}
+
+	// Committed compute assignment blocks changing node-a to Safekeeper-only.
+	if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+		NodeID: "node-a", AZ: "az-a", SafekeeperAddr: "10.0.1.1:7100",
+		Role: controlplane.NodeRoleSafekeeper, DiskCapacityBytes: 1000,
+	}); !errors.Is(err, controlplane.ErrConflict) {
+		t.Fatalf("expected ErrConflict dropping compute role on node with committed compute partition, got %v", err)
+	}
+
+	// Committed safekeeper assignment blocks changing node-a to Compute-only.
+	if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+		NodeID: "node-a", AZ: "az-a", Addr: "10.0.1.1:7000",
+		Role: controlplane.NodeRoleCompute, CapacityPartitions: 64, DiskCapacityBytes: 1000,
+	}); !errors.Is(err, controlplane.ErrConflict) {
+		t.Fatalf("expected ErrConflict dropping safekeeper role on node with committed safekeeper partition, got %v", err)
+	}
+
+	// Register idle node-d (Combined); verify pending compute AND pending safekeeper
+	// assignments in PartitionMigrating also block incompatible role downgrades.
+	if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+		NodeID: "node-d", AZ: "az-a", Addr: "10.0.1.4:7000", SafekeeperAddr: "10.0.1.4:7100",
+		Role: controlplane.NodeRoleCombined, CapacityPartitions: 64, DiskCapacityBytes: 1000,
+	}); err != nil {
+		t.Fatalf("RegisterNode node-d: %v", err)
+	}
+
+	st, tok, err := store.Load(ctx)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	st.Partitions["p-pending-comp"] = &controlplane.PartitionDescriptor{
+		PartitionID:      "p-pending-comp",
+		Tier:             controlplane.TierCold,
+		Epoch:            1,
+		PrimaryNodeID:    "node-b",
+		State:            controlplane.PartitionMigrating,
+		PendingAction:    controlplane.ActionRebalancePrimary,
+		PendingNewNodeID: "node-d",
+		Version:          2,
+	}
+	st.Partitions["p-pending-sk"] = &controlplane.PartitionDescriptor{
+		PartitionID:         "p-pending-sk",
+		Tier:                controlplane.TierCold,
+		TargetTier:          controlplane.TierHot,
+		Epoch:               1,
+		PrimaryNodeID:       "node-c",
+		State:               controlplane.PartitionMigrating,
+		PendingAction:       controlplane.ActionMigrateTier,
+		TargetSafekeeperIDs: []string{"node-a", "node-b", "node-d"},
+		Version:             2,
+	}
+	st.Version++
+	if _, err := store.CompareAndSwap(ctx, tok, st); err != nil {
+		t.Fatalf("seed pending migrations: %v", err)
+	}
+
+	if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+		NodeID: "node-d", AZ: "az-a", SafekeeperAddr: "10.0.1.4:7100",
+		Role: controlplane.NodeRoleSafekeeper, DiskCapacityBytes: 1000,
+	}); !errors.Is(err, controlplane.ErrConflict) {
+		t.Fatalf("expected ErrConflict dropping compute role on node with pending compute migration, got %v", err)
+	}
+	if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+		NodeID: "node-d", AZ: "az-a", Addr: "10.0.1.4:7000",
+		Role: controlplane.NodeRoleCompute, CapacityPartitions: 64, DiskCapacityBytes: 1000,
+	}); !errors.Is(err, controlplane.ErrConflict) {
+		t.Fatalf("expected ErrConflict dropping safekeeper role on node with pending safekeeper migration, got %v", err)
+	}
+
+	// An idle node with zero committed or pending assignments CAN change role freely.
+	if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+		NodeID: "node-idle", AZ: "az-a", Addr: "10.0.1.5:7000", SafekeeperAddr: "10.0.1.5:7100",
+		Role: controlplane.NodeRoleCombined, CapacityPartitions: 64, DiskCapacityBytes: 1000,
+	}); err != nil {
+		t.Fatalf("RegisterNode node-idle: %v", err)
+	}
+	updated, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+		NodeID: "node-idle", AZ: "az-a", SafekeeperAddr: "10.0.1.5:7100",
+		Role: controlplane.NodeRoleSafekeeper, DiskCapacityBytes: 1000,
+	})
+	if err != nil || updated.Role != controlplane.NodeRoleSafekeeper {
+		t.Fatalf("expected idle node role change to succeed, got node=%+v err=%v", updated, err)
+	}
+}
+
+// Edge-Case Fix #3: ReportedBaselineActivePartitions ensures consecutive
+// CreatePartition calls before the next heartbeat strictly count against
+// CapacityPartitions.
+func TestController_ConsecutiveCreatePartitionsRespectReportedActiveBaselineCapacity(t *testing.T) {
+	ctx := context.Background()
+	clk := newTestClock(time.Date(2026, 12, 17, 13, 0, 0, 0, time.UTC))
+
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store: controlplane.NewMemoryStore(),
+		Clock: clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+		NodeID: "node-solo", AZ: "az-a", Addr: "10.0.1.1:7000",
+		Role: controlplane.NodeRoleCompute, CapacityPartitions: 10, DiskCapacityBytes: 1000,
+	}); err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+
+	// Node reports 9 active partitions via Heartbeat (baseline committed = 0).
+	reported9 := 9
+	hb, err := ctrl.Heartbeat(ctx, controlplane.HeartbeatRequest{
+		NodeID:           "node-solo",
+		ActivePartitions: &reported9,
+	})
+	if err != nil {
+		t.Fatalf("Heartbeat(9): %v", err)
+	}
+	if hb.ReportedActivePartitions != 9 || hb.ReportedBaselineActivePartitions != 0 {
+		t.Fatalf("expected Reported=9 Baseline=0, got %+v", hb)
+	}
+
+	// 1st CreatePartition succeeds (effective load becomes 9 + (1 - 0) = 10 == Capacity).
+	if _, err := ctrl.CreatePartition(ctx, "p-cap-1", controlplane.TierCold); err != nil {
+		t.Fatalf("1st CreatePartition should succeed at 9/10: %v", err)
+	}
+
+	// 2nd consecutive CreatePartition WITHOUT an intervening heartbeat MUST fail
+	// with ErrNoCapacity because reportedAdjusted = 9 + (1 - 0) = 10 >= 10!
+	if _, err := ctrl.CreatePartition(ctx, "p-cap-2", controlplane.TierCold); !errors.Is(err, controlplane.ErrNoCapacity) {
+		t.Fatalf("2nd consecutive CreatePartition without heartbeat MUST fail with ErrNoCapacity, got %v", err)
+	}
+
+	// Subsequent heartbeat reports 8 active partitions (baseline updates to 1
+	// committed partition) -> 2 more CreatePartitions succeed (8->9->10), 4th fails!
+	reported8 := 8
+	hb2, err := ctrl.Heartbeat(ctx, controlplane.HeartbeatRequest{
+		NodeID:           "node-solo",
+		ActivePartitions: &reported8,
+	})
+	if err != nil {
+		t.Fatalf("Heartbeat(8): %v", err)
+	}
+	if hb2.ReportedActivePartitions != 8 || hb2.ReportedBaselineActivePartitions != 1 {
+		t.Fatalf("expected Reported=8 Baseline=1, got %+v", hb2)
+	}
+	if _, err := ctrl.CreatePartition(ctx, "p-cap-2", controlplane.TierCold); err != nil {
+		t.Fatalf("CreatePartition p-cap-2 after heartbeat(8): %v", err)
+	}
+	if _, err := ctrl.CreatePartition(ctx, "p-cap-3", controlplane.TierCold); err != nil {
+		t.Fatalf("CreatePartition p-cap-3 after heartbeat(8): %v", err)
+	}
+	if _, err := ctrl.CreatePartition(ctx, "p-cap-4", controlplane.TierCold); !errors.Is(err, controlplane.ErrNoCapacity) {
+		t.Fatalf("4th CreatePartition should fail with ErrNoCapacity at 10/10, got %v", err)
+	}
+}

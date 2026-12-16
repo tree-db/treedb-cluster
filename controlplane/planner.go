@@ -370,59 +370,10 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 			}
 		}
 
-		// 1d. AZ anti-affinity constraint violation repair (Compute & Safekeepers).
-		if part.Tier == TierHot || part.Tier == TierSelfHosted {
-			if len(healthyComputeAZs) >= 2 && len(part.ReplicaNodeIDs) > 0 {
-				if oldRep, newRep, ok := p.findComputeAZRepair(state, part, healthyComputeAZs, computeLoad); ok {
-					actions = append(actions, PlanAction{
-						Type:             ActionReplaceReplica,
-						Priority:         1,
-						PartitionID:      part.PartitionID,
-						PartitionVersion: part.Version,
-						Epoch:            part.Epoch,
-						SourcePrimary:    part.PrimaryNodeID,
-						SourceNodeID:     oldRep,
-						SourceTier:       part.Tier,
-						OldNodeID:        oldRep,
-						NewNodeID:        newRep,
-						Reason:           "repair compute AZ anti-affinity constraint violation",
-					})
-					plannedPart[part.PartitionID] = true
-					computeLoad[newRep]++
-					if computeLoad[oldRep] > 0 {
-						computeLoad[oldRep]--
-					}
-					continue
-				}
-			}
-
-			if len(healthySKAZs) >= 2 && len(part.SafekeeperNodeIDs) >= 2 {
-				if oldSK, newSK, ok := p.findSafekeeperAZRepair(state, part, healthySKAZs, skLoad); ok {
-					actions = append(actions, PlanAction{
-						Type:             ActionReplaceSafekeeper,
-						Priority:         1,
-						PartitionID:      part.PartitionID,
-						PartitionVersion: part.Version,
-						Epoch:            part.Epoch,
-						SourcePrimary:    part.PrimaryNodeID,
-						SourceNodeID:     oldSK,
-						SourceTier:       part.Tier,
-						OldNodeID:        oldSK,
-						NewNodeID:        newSK,
-						Reason:           "repair safekeeper AZ anti-affinity constraint violation",
-					})
-					plannedPart[part.PartitionID] = true
-					skLoad[newSK]++
-					if skLoad[oldSK] > 0 {
-						skLoad[oldSK]--
-					}
-					continue
-				}
-			}
-		}
-
-		// 1e. Overloaded disk safety eviction (bypasses inertia) for primary,
-		// safekeepers, and warm standby replicas.
+		// 1d. Overloaded disk safety eviction (bypasses inertia) for primary,
+		// safekeepers, and warm standby replicas. Checked BEFORE AZ-duplicate
+		// repair so an overloaded node is evicted directly rather than triggering
+		// AZ-repair churn.
 		if primNode != nil && primNode.DiskUtilization() >= p.cfg.MaxDiskUtilization {
 			if targetID, ok := p.pickFailoverPrimary(state, part, computeLoad); ok && targetID != part.PrimaryNodeID {
 				actions = append(actions, PlanAction{
@@ -496,6 +447,57 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 					computeLoad[newRep]++
 					if computeLoad[overloadedRep] > 0 {
 						computeLoad[overloadedRep]--
+					}
+					continue
+				}
+			}
+		}
+
+		// 1e. AZ anti-affinity constraint violation repair (Compute & Safekeepers).
+		if part.Tier == TierHot || part.Tier == TierSelfHosted {
+			if len(healthyComputeAZs) >= 2 && len(part.ReplicaNodeIDs) > 0 {
+				if oldRep, newRep, ok := p.findComputeAZRepair(state, part, healthyComputeAZs, computeLoad); ok {
+					actions = append(actions, PlanAction{
+						Type:             ActionReplaceReplica,
+						Priority:         1,
+						PartitionID:      part.PartitionID,
+						PartitionVersion: part.Version,
+						Epoch:            part.Epoch,
+						SourcePrimary:    part.PrimaryNodeID,
+						SourceNodeID:     oldRep,
+						SourceTier:       part.Tier,
+						OldNodeID:        oldRep,
+						NewNodeID:        newRep,
+						Reason:           "repair compute AZ anti-affinity constraint violation",
+					})
+					plannedPart[part.PartitionID] = true
+					computeLoad[newRep]++
+					if computeLoad[oldRep] > 0 {
+						computeLoad[oldRep]--
+					}
+					continue
+				}
+			}
+
+			if len(healthySKAZs) >= 2 && len(part.SafekeeperNodeIDs) >= 2 {
+				if oldSK, newSK, ok := p.findSafekeeperAZRepair(state, part, healthySKAZs, skLoad); ok {
+					actions = append(actions, PlanAction{
+						Type:             ActionReplaceSafekeeper,
+						Priority:         1,
+						PartitionID:      part.PartitionID,
+						PartitionVersion: part.Version,
+						Epoch:            part.Epoch,
+						SourcePrimary:    part.PrimaryNodeID,
+						SourceNodeID:     oldSK,
+						SourceTier:       part.Tier,
+						OldNodeID:        oldSK,
+						NewNodeID:        newSK,
+						Reason:           "repair safekeeper AZ anti-affinity constraint violation",
+					})
+					plannedPart[part.PartitionID] = true
+					skLoad[newSK]++
+					if skLoad[oldSK] > 0 {
+						skLoad[oldSK]--
 					}
 					continue
 				}
@@ -860,52 +862,75 @@ func (p *Planner) findComputeAZRepair(
 	healthyComputeAZs map[string]bool,
 	computeLoad map[string]int,
 ) (oldRepID, newRepID string, ok bool) {
-	azCount := make(map[string]int)
-	exclude := make(map[string]bool)
-
-	if prim, exists := state.Nodes[part.PrimaryNodeID]; exists && prim != nil {
-		azCount[prim.AZ]++
-		exclude[prim.NodeID] = true
+	isHealthyCompute := func(n *NodeInfo) bool {
+		return n != nil && n.Health == NodeHealthy && n.Role.SupportsCompute() && n.DiskUtilization() < p.cfg.MaxDiskUtilization
 	}
-	for _, repID := range part.ReplicaNodeIDs {
-		exclude[repID] = true
-		if n, exists := state.Nodes[repID]; exists && n != nil {
-			azCount[n.AZ]++
+
+	computeMembers := make([]string, 0, 1+len(part.ReplicaNodeIDs))
+	if part.PrimaryNodeID != "" {
+		computeMembers = append(computeMembers, part.PrimaryNodeID)
+	}
+	computeMembers = append(computeMembers, part.ReplicaNodeIDs...)
+
+	azCount := make(map[string]int, len(computeMembers))
+	currentHealthyAZs := make(map[string]bool, len(computeMembers))
+	exclude := make(map[string]bool, len(computeMembers))
+	for _, id := range computeMembers {
+		exclude[id] = true
+		n := state.Nodes[id]
+		if n == nil || n.AZ == "" {
+			continue
+		}
+		azCount[n.AZ]++
+		if isHealthyCompute(n) {
+			currentHealthyAZs[n.AZ] = true
 		}
 	}
 
 	groupSize := 1 + len(part.ReplicaNodeIDs)
 	desiredAZs := minInt(len(healthyComputeAZs), groupSize)
-	if len(azCount) >= desiredAZs {
+	if len(currentHealthyAZs) >= desiredAZs {
 		return "", "", false
 	}
 
-	// Find a replica currently placed in a duplicated AZ.
-	var dupRep string
+	candidates := p.eligibleComputeNodes(state, computeLoad, exclude)
+	if len(candidates) == 0 {
+		return "", "", false
+	}
+
+	// Find a replica currently placed in a duplicated AZ whose replacement
+	// strictly improves healthy non-overloaded compute AZ spread (matching
+	// validatePlannedActionLocked).
 	for _, repID := range part.ReplicaNodeIDs {
 		n := state.Nodes[repID]
-		if n != nil && azCount[n.AZ] > 1 {
-			dupRep = repID
-			break
+		if n == nil || n.AZ == "" || azCount[n.AZ] <= 1 {
+			continue
 		}
-	}
-	if dupRep == "" {
-		return "", "", false
-	}
-
-	// Find an eligible healthy compute node in an uncovered AZ.
-	candidates := p.eligibleComputeNodes(state, computeLoad, exclude)
-	var uncovered []*NodeInfo
-	for _, c := range candidates {
-		if azCount[c.AZ] == 0 {
-			uncovered = append(uncovered, c)
+		remainingHealthyAZs := make(map[string]bool, len(computeMembers))
+		for _, id := range computeMembers {
+			if id == repID {
+				continue
+			}
+			if mn := state.Nodes[id]; mn != nil && mn.AZ != "" && isHealthyCompute(mn) {
+				remainingHealthyAZs[mn.AZ] = true
+			}
 		}
+		if len(remainingHealthyAZs)+1 <= len(currentHealthyAZs) {
+			continue
+		}
+		var uncovered []*NodeInfo
+		for _, c := range candidates {
+			if c.AZ != "" && !remainingHealthyAZs[c.AZ] {
+				uncovered = append(uncovered, c)
+			}
+		}
+		if len(uncovered) == 0 {
+			continue
+		}
+		picked := selectAntiAffinityNodes(uncovered, 1, computeLoad, nil)
+		return repID, picked[0].NodeID, true
 	}
-	if len(uncovered) == 0 {
-		return "", "", false
-	}
-	picked := selectAntiAffinityNodes(uncovered, 1, computeLoad, nil)
-	return dupRep, picked[0].NodeID, true
+	return "", "", false
 }
 
 func (p *Planner) findSafekeeperAZRepair(
@@ -914,44 +939,65 @@ func (p *Planner) findSafekeeperAZRepair(
 	healthySKAZs map[string]bool,
 	skLoad map[string]int,
 ) (oldSKID, newSKID string, ok bool) {
-	azCount := make(map[string]int)
-	exclude := make(map[string]bool)
+	isHealthySK := func(n *NodeInfo) bool {
+		return n != nil && n.Health == NodeHealthy && n.Role.SupportsSafekeeper() && n.DiskUtilization() < p.cfg.MaxDiskUtilization
+	}
 
+	azCount := make(map[string]int, len(part.SafekeeperNodeIDs))
+	currentHealthyAZs := make(map[string]bool, len(part.SafekeeperNodeIDs))
+	exclude := make(map[string]bool, len(part.SafekeeperNodeIDs))
 	for _, skID := range part.SafekeeperNodeIDs {
 		exclude[skID] = true
-		if n, exists := state.Nodes[skID]; exists && n != nil {
-			azCount[n.AZ]++
+		n := state.Nodes[skID]
+		if n == nil || n.AZ == "" {
+			continue
 		}
-	}
-	desiredAZs := minInt(len(healthySKAZs), len(part.SafekeeperNodeIDs))
-	if len(azCount) >= desiredAZs {
-		return "", "", false
+		azCount[n.AZ]++
+		if isHealthySK(n) {
+			currentHealthyAZs[n.AZ] = true
+		}
 	}
 
-	var dupSK string
-	for _, skID := range part.SafekeeperNodeIDs {
-		n := state.Nodes[skID]
-		if n != nil && azCount[n.AZ] > 1 {
-			dupSK = skID
-			break
-		}
-	}
-	if dupSK == "" {
+	desiredAZs := minInt(len(healthySKAZs), len(part.SafekeeperNodeIDs))
+	if len(currentHealthyAZs) >= desiredAZs {
 		return "", "", false
 	}
 
 	candidates := p.eligibleSafekeeperNodes(state, exclude)
-	var uncovered []*NodeInfo
-	for _, c := range candidates {
-		if azCount[c.AZ] == 0 {
-			uncovered = append(uncovered, c)
-		}
-	}
-	if len(uncovered) == 0 {
+	if len(candidates) == 0 {
 		return "", "", false
 	}
-	picked := selectAntiAffinityNodes(uncovered, 1, skLoad, nil)
-	return dupSK, picked[0].NodeID, true
+
+	for _, skID := range part.SafekeeperNodeIDs {
+		n := state.Nodes[skID]
+		if n == nil || n.AZ == "" || azCount[n.AZ] <= 1 {
+			continue
+		}
+		remainingHealthyAZs := make(map[string]bool, len(part.SafekeeperNodeIDs))
+		for _, id := range part.SafekeeperNodeIDs {
+			if id == skID {
+				continue
+			}
+			if mn := state.Nodes[id]; mn != nil && mn.AZ != "" && isHealthySK(mn) {
+				remainingHealthyAZs[mn.AZ] = true
+			}
+		}
+		if len(remainingHealthyAZs)+1 <= len(currentHealthyAZs) {
+			continue
+		}
+		var uncovered []*NodeInfo
+		for _, c := range candidates {
+			if c.AZ != "" && !remainingHealthyAZs[c.AZ] {
+				uncovered = append(uncovered, c)
+			}
+		}
+		if len(uncovered) == 0 {
+			continue
+		}
+		picked := selectAntiAffinityNodes(uncovered, 1, skLoad, nil)
+		return skID, picked[0].NodeID, true
+	}
+	return "", "", false
 }
 
 func (p *Planner) preservesAZSafetyOnMove(
@@ -1145,12 +1191,17 @@ func computeEffectiveLoads(state *ClusterState) (computeLoad map[string]int, skL
 		if n == nil {
 			continue
 		}
-		base := computeLoad[id]
+		committed := committedCompute[id]
+		base := committed
 		if n.ActivePartitions > base {
 			base = n.ActivePartitions
 		}
-		if n.ReportedActivePartitions > base {
-			base = n.ReportedActivePartitions
+		reportedAdjusted := n.ReportedActivePartitions
+		if delta := committed - n.ReportedBaselineActivePartitions; delta > 0 {
+			reportedAdjusted += delta
+		}
+		if reportedAdjusted > base {
+			base = reportedAdjusted
 		}
 		computeLoad[id] = base
 	}
