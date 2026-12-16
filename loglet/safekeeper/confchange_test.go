@@ -177,6 +177,7 @@ func TestSafekeeper_ConfChange_AddAndRemoveRollingReplacement(t *testing.T) {
 
 	// Start concurrent live writes targeting surviving node 2 during the
 	// 3 -> 4 -> 3 rolling replacement to prove zero lost writes and race safety.
+	bgNode := nodes[2]
 	var bgStop atomic.Bool
 	var bgDone sync.WaitGroup
 	var bgCommitted atomic.Int64
@@ -188,7 +189,7 @@ func TestSafekeeper_ConfChange_AddAndRemoveRollingReplacement(t *testing.T) {
 		for !bgStop.Load() {
 			seq++
 			wCtx, wCancel := context.WithTimeout(ctx, 5*time.Second)
-			_, err := nodes[2].Append(wCtx, replication.CommandEnvelope{
+			_, err := bgNode.Append(wCtx, replication.CommandEnvelope{
 				Watermark:      replication.Watermark{PartitionID: partID, Epoch: epoch},
 				IdempotencyKey: fmt.Sprintf("bg-%d", seq),
 				Payload:        []byte(fmt.Sprintf("bg-payload-%d", seq)),
@@ -255,22 +256,30 @@ func TestSafekeeper_ConfChange_AddAndRemoveRollingReplacement(t *testing.T) {
 		t.Fatalf("RemoveNode(1) via leader %d: %v", curLeader, err)
 	}
 
-	// Verify evicted node 1 cleanly rejects further writes/reads without panicking.
+	// Wait for evicted node 1 to observe its own removal via read-only Members,
+	// then verify further writes are cleanly rejected with ErrNodeEvicted
+	// without panicking or mutating the log.
 	evictDeadline := time.Now().Add(5 * time.Second)
 	for {
 		evictCtx, evictCancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		_, evErr := nodes[1].Append(evictCtx, replication.CommandEnvelope{
-			Watermark: replication.Watermark{PartitionID: partID, Epoch: epoch},
-			Payload:   []byte("after-evict"),
-		})
+		_, evErr := nodes[1].Members(evictCtx)
 		evictCancel()
 		if errors.Is(evErr, safekeeper.ErrNodeEvicted) {
 			break
 		}
 		if time.Now().After(evictDeadline) {
-			t.Fatalf("expected ErrNodeEvicted on evicted node 1, got %v", evErr)
+			t.Fatalf("expected ErrNodeEvicted on evicted node 1 Members(), got %v", evErr)
 		}
 		time.Sleep(15 * time.Millisecond)
+	}
+	evictAppendCtx, evictAppendCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	_, evAppendErr := nodes[1].Append(evictAppendCtx, replication.CommandEnvelope{
+		Watermark: replication.Watermark{PartitionID: partID, Epoch: epoch},
+		Payload:   []byte("after-evict"),
+	})
+	evictAppendCancel()
+	if !errors.Is(evAppendErr, safekeeper.ErrNodeEvicted) {
+		t.Fatalf("expected ErrNodeEvicted on evicted node 1 Append(), got %v", evAppendErr)
 	}
 
 	// Wait for {2, 3, 4} to have a live leader (not node 1) and write more records.
