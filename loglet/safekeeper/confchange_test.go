@@ -1075,50 +1075,85 @@ func TestSafekeeper_ConfChange_AddVoterAfterCompactPreservesUncompactedCommands(
 		t.Fatalf("WaitLeader: %v", err)
 	}
 
-	// Write 10 records and compact strictly through K = wms1[9].Index.
-	wms1 := mustAppendRecords(t, ctx, n1, partID, epoch, "compacted", 1, 10)
-	compactK := wms1[len(wms1)-1].Index
-	for _, l := range []*safekeeper.Loglet{n1, n2, n3} {
+	// Write 5 records with all 3 nodes online, then shut down node 3 so its WAL
+	// lags behind the upcoming compaction boundary K and MUST catch up via MsgSnap.
+	mustAppendRecords(t, ctx, n1, partID, epoch, "compacted", 1, 5)
+	if err := n3.Close(); err != nil {
+		t.Fatalf("Close lagging node 3: %v", err)
+	}
+
+	// Write 5 more records and compact live nodes {1, 2} strictly through K.
+	wms1Tail := mustAppendRecords(t, ctx, n1, partID, epoch, "compacted", 6, 5)
+	compactK := wms1Tail[len(wms1Tail)-1].Index
+	for _, l := range []*safekeeper.Loglet{n1, n2} {
 		waitCompactBefore(t, ctx, l, compactK)
 	}
 
 	// Append 10 uncompacted commands strictly after K (K+1..K+10).
 	wms2 := mustAppendRecords(t, ctx, n1, partID, epoch, "retained", 11, 10)
 
-	// Start fresh joiner 4 and admit via AddVoter.
+	// Start fresh joiner 4 and admit via AddVoter (refreshes transfer snapshot
+	// at J = appliedIndex carrying CompactedIndex = K and RetainedRecords = wms2).
 	n4 := openNode(tr1, 4, nil, true)
 	if err := n1.AddVoter(ctx, 4, "127.0.0.1:47404"); err != nil {
 		t.Fatalf("AddVoter(4): %v", err)
 	}
 
-	// Joiner 4 must catch up cleanly via transfer snapshot.
-	wm4, err := n4.LinearizableWatermark(ctx)
-	if err != nil {
-		t.Fatalf("n4.LinearizableWatermark: %v", err)
-	}
-	if wm4 != wms2[len(wms2)-1] {
-		t.Fatalf("n4 Watermark=%+v, want %+v", wm4, wms2[len(wms2)-1])
-	}
+	// Restart lagging existing follower 3 from its old WAL so it ALSO catches up
+	// via the transfer snapshot at J.
+	n3 = openNode(tr1, 3, []uint64{1, 2, 3}, false)
 
-	// Existing nodes MUST still retain ALL 10 uncompacted commands K+1..K+10
-	// (AddVoter MUST NOT destructively compact memory or WAL).
-	for id, l := range map[uint64]*safekeeper.Loglet{1: n1, 2: n2, 3: n3} {
+	// Append 2 post-join commands so snapshot receivers serve BOTH snapshot-retained
+	// records (K .. J] AND post-snapshot storage records (J .. committed] seamlessly.
+	wms3 := mustAppendRecords(t, ctx, n1, partID, epoch, "postjoin", 21, 2)
+	wantAll := append(append([]replication.Watermark(nil), wms2...), wms3...)
+
+	// ALL 4 nodes (leaders/voters 1 & 2, lagging follower 3, AND fresh joiner 4)
+	// must read EVERY uncompacted command from K+1 with zero ErrCompacted!
+	for id, l := range map[uint64]*safekeeper.Loglet{1: n1, 2: n2, 3: n3, 4: n4} {
+		wm, err := l.LinearizableWatermark(ctx)
+		if err != nil {
+			t.Fatalf("live node %d LinearizableWatermark: %v", id, err)
+		}
+		if wm != wantAll[len(wantAll)-1] {
+			t.Fatalf("live node %d Watermark=%+v, want %+v", id, wm, wantAll[len(wantAll)-1])
+		}
+		if _, err := l.ReadRange(ctx, compactK, 0); !errors.Is(err, safekeeper.ErrCompacted) {
+			t.Fatalf("live node %d ReadRange(%d) err=%v, want ErrCompacted", id, compactK, err)
+		}
 		recs, err := l.ReadRange(ctx, compactK+1, 0)
 		if err != nil {
 			t.Fatalf("live node %d ReadRange(%d): %v", id, compactK+1, err)
 		}
-		if len(recs) != 10 {
-			t.Fatalf("live node %d ReadRange(%d) returned %d records, want 10", id, compactK+1, len(recs))
+		if len(recs) != len(wantAll) {
+			t.Fatalf("live node %d ReadRange(%d) returned %d records, want %d", id, compactK+1, len(recs), len(wantAll))
 		}
-		for i, wantWM := range wms2 {
+		for i, wantWM := range wantAll {
 			if recs[i].Watermark != wantWM {
 				t.Fatalf("live node %d rec[%d] watermark=%+v, want %+v", id, i, recs[i].Watermark, wantWM)
 			}
 		}
 	}
 
-	// Close and reopen {1, 2, 3} from DiskWALStore and re-verify ReadRange(K+1)
-	// still returns ALL 10 uncompacted commands after crash/restart recovery!
+	// Also verify partial CompactBefore strictly inside the snapshot-retained
+	// window (K < partialC < J) trims RetainedRecords on joiner 4 cleanly and
+	// persists across restart.
+	partialC := wms2[2].Index // 3rd retained command (13th overall)
+	waitCompactBefore(t, ctx, n4, partialC)
+	if _, err := n4.ReadRange(ctx, partialC, 0); !errors.Is(err, safekeeper.ErrCompacted) {
+		t.Fatalf("live node 4 ReadRange(partialC=%d) err=%v, want ErrCompacted", partialC, err)
+	}
+	trimmedRecs, err := n4.ReadRange(ctx, partialC+1, 0)
+	if err != nil {
+		t.Fatalf("live node 4 ReadRange(partialC+1=%d): %v", partialC+1, err)
+	}
+	wantTrimmed := wantAll[3:] // 7 remaining retained + 2 postjoin = 9
+	if len(trimmedRecs) != len(wantTrimmed) {
+		t.Fatalf("live node 4 ReadRange(partialC+1) got %d records, want %d", len(trimmedRecs), len(wantTrimmed))
+	}
+
+	// Close and reopen ALL 4 nodes from DiskWALStore and re-verify ReadRange
+	// after crash/restart recovery on leaders, lagging follower 3, AND joiner 4!
 	_ = n4.Close()
 	_ = n1.Close()
 	_ = n2.Close()
@@ -1128,10 +1163,12 @@ func TestSafekeeper_ConfChange_AddVoterAfterCompactPreservesUncompactedCommands(
 	r1 := openNode(tr2, 1, []uint64{1, 2, 3}, false)
 	r2 := openNode(tr2, 2, []uint64{1, 2, 3}, false)
 	r3 := openNode(tr2, 3, []uint64{1, 2, 3}, false)
+	r4 := openNode(tr2, 4, nil, true)
 	defer func() {
 		_ = r1.Close()
 		_ = r2.Close()
 		_ = r3.Close()
+		_ = r4.Close()
 	}()
 
 	if _, err := r1.WaitLeader(ctx); err != nil {
@@ -1142,13 +1179,28 @@ func TestSafekeeper_ConfChange_AddVoterAfterCompactPreservesUncompactedCommands(
 		if err != nil {
 			t.Fatalf("reopened node %d ReadRange(%d): %v", id, compactK+1, err)
 		}
-		if len(recs) != 10 {
-			t.Fatalf("reopened node %d ReadRange(%d) returned %d records, want 10", id, compactK+1, len(recs))
+		if len(recs) != len(wantAll) {
+			t.Fatalf("reopened node %d ReadRange(%d) returned %d records, want %d", id, compactK+1, len(recs), len(wantAll))
 		}
-		for i, wantWM := range wms2 {
+		for i, wantWM := range wantAll {
 			if recs[i].Watermark != wantWM {
 				t.Fatalf("reopened node %d rec[%d] watermark=%+v, want %+v", id, i, recs[i].Watermark, wantWM)
 			}
+		}
+	}
+	if _, err := r4.ReadRange(ctx, partialC, 0); !errors.Is(err, safekeeper.ErrCompacted) {
+		t.Fatalf("reopened node 4 ReadRange(partialC=%d) err=%v, want ErrCompacted", partialC, err)
+	}
+	reopenTrimmed, err := r4.ReadRange(ctx, partialC+1, 0)
+	if err != nil {
+		t.Fatalf("reopened node 4 ReadRange(partialC+1=%d): %v", partialC+1, err)
+	}
+	if len(reopenTrimmed) != len(wantTrimmed) {
+		t.Fatalf("reopened node 4 ReadRange(partialC+1) got %d records, want %d", len(reopenTrimmed), len(wantTrimmed))
+	}
+	for i, wantWM := range wantTrimmed {
+		if reopenTrimmed[i].Watermark != wantWM {
+			t.Fatalf("reopened node 4 rec[%d] watermark=%+v, want %+v", i, reopenTrimmed[i].Watermark, wantWM)
 		}
 	}
 }

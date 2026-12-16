@@ -235,18 +235,83 @@ type snapshotPropOutcome struct {
 	Index  uint64 `json:"index"`
 }
 
+type snapshotRetainedRecord struct {
+	Term           uint64 `json:"term"`
+	Index          uint64 `json:"index"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	Payload        []byte `json:"payload,omitempty"`
+}
+
 type safekeeperSnapshotMeta struct {
-	Version           uint32                `json:"v"`
-	PartitionID       string                `json:"partition_id"`
-	Epoch             uint64                `json:"epoch"`
-	LastCmdWM         replication.Watermark `json:"last_cmd_wm"`
-	Sealed            bool                  `json:"sealed"`
-	SealBarrierIndex  uint64                `json:"seal_barrier_index"`
-	SeenProps         []uint64              `json:"seen_props,omitempty"`
-	SeenOutcomes      []snapshotPropOutcome `json:"seen_outcomes,omitempty"`
-	MemberAddrs       map[uint64]string     `json:"member_addrs,omitempty"`
-	SeenConfOps       []uint64              `json:"seen_conf_ops,omitempty"`
-	SeenConfOpEntries []snapshotConfOp      `json:"seen_conf_op_entries,omitempty"`
+	Version           uint32                   `json:"v"`
+	PartitionID       string                   `json:"partition_id"`
+	Epoch             uint64                   `json:"epoch"`
+	LastCmdWM         replication.Watermark    `json:"last_cmd_wm"`
+	Sealed            bool                     `json:"sealed"`
+	SealBarrierIndex  uint64                   `json:"seal_barrier_index"`
+	CompactedIndex    uint64                   `json:"compacted_index,omitempty"`
+	RetainedRecords   []snapshotRetainedRecord `json:"retained_records,omitempty"`
+	SeenProps         []uint64                 `json:"seen_props,omitempty"`
+	SeenOutcomes      []snapshotPropOutcome    `json:"seen_outcomes,omitempty"`
+	MemberAddrs       map[uint64]string        `json:"member_addrs,omitempty"`
+	SeenConfOps       []uint64                 `json:"seen_conf_ops,omitempty"`
+	SeenConfOpEntries []snapshotConfOp         `json:"seen_conf_op_entries,omitempty"`
+}
+
+func filterRetainedRecords(src []snapshotRetainedRecord, afterIndex, upToIndex uint64) []snapshotRetainedRecord {
+	if len(src) == 0 {
+		return nil
+	}
+	var out []snapshotRetainedRecord
+	for _, r := range src {
+		if r.Index <= afterIndex || (upToIndex > 0 && r.Index > upToIndex) {
+			continue
+		}
+		cp := r
+		if len(r.Payload) > 0 {
+			cp.Payload = append([]byte(nil), r.Payload...)
+		}
+		out = append(out, cp)
+	}
+	if len(out) > 1 {
+		slices.SortFunc(out, func(a, b snapshotRetainedRecord) int {
+			if a.Index < b.Index {
+				return -1
+			}
+			if a.Index > b.Index {
+				return 1
+			}
+			return 0
+		})
+	}
+	return out
+}
+
+func (l *Loglet) materializeRetainedRecord(sr snapshotRetainedRecord) (virtuallog.Record, error) {
+	payloadCopy := make([]byte, len(sr.Payload))
+	copy(payloadCopy, sr.Payload)
+	wm := replication.Watermark{
+		PartitionID: l.partitionID,
+		Epoch:       l.epoch,
+		Term:        sr.Term,
+		Index:       sr.Index,
+	}
+	env := replication.CommandEnvelope{
+		Version:        replication.EnvelopeVersionV1,
+		Watermark:      wm,
+		IdempotencyKey: sr.IdempotencyKey,
+		Payload:        payloadCopy,
+	}
+	rawEnv, err := replication.EncodeEnvelope(env)
+	if err != nil {
+		return virtuallog.Record{}, err
+	}
+	return virtuallog.Record{
+		Watermark:      wm,
+		IdempotencyKey: sr.IdempotencyKey,
+		Payload:        payloadCopy,
+		RawEnvelope:    rawEnv,
+	}, nil
 }
 
 // sortedPropOutcomes returns bounded proposal deduplication metadata for a
@@ -450,38 +515,39 @@ func (l *Loglet) validateSnapshotMeta(meta safekeeperSnapshotMeta) error {
 }
 
 type skGroup struct {
-	key                  string
-	nodeID               uint64
-	partitionID          string
-	epoch                uint64
-	loglet               *Loglet
-	binding              *skNodeBinding
-	rn                   *raft.RawNode
-	storage              *raft.MemoryStorage
-	wal                  WALStore
-	confState            *raftpb.ConfState
-	compactedIndex       uint64
-	compactedConfState   *raftpb.ConfState
-	memberAddrs          map[uint64]string
-	seenConfOps          map[uint64]uint64
-	compactedSeenConfOps map[uint64]uint64
-	peerUpdater          PeerUpdater
-	evicted              bool
-	evictionHandled      bool
-	snapMeta             safekeeperSnapshotMeta
-	appliedIndex         uint64
-	commitIndex          uint64
-	sealed               bool
-	sealBarrierIndex     uint64
-	lastCmdWM            replication.Watermark
-	compactedSeenProps   map[uint64]replication.Watermark
-	seenProps            map[uint64]replication.Watermark
-	seenPropFirstIdx     map[uint64]uint64
-	idleTicks            int
-	quiescent            bool
-	walErr               error
-	pendingWALCompactIdx uint64
-	pendingReads         map[readCtxKey]*pendingRead
+	key                     string
+	nodeID                  uint64
+	partitionID             string
+	epoch                   uint64
+	loglet                  *Loglet
+	binding                 *skNodeBinding
+	rn                      *raft.RawNode
+	storage                 *raft.MemoryStorage
+	wal                     WALStore
+	confState               *raftpb.ConfState
+	compactedIndex          uint64
+	compactedConfState      *raftpb.ConfState
+	snapshotRetainedRecords []snapshotRetainedRecord
+	memberAddrs             map[uint64]string
+	seenConfOps             map[uint64]uint64
+	compactedSeenConfOps    map[uint64]uint64
+	peerUpdater             PeerUpdater
+	evicted                 bool
+	evictionHandled         bool
+	snapMeta                safekeeperSnapshotMeta
+	appliedIndex            uint64
+	commitIndex             uint64
+	sealed                  bool
+	sealBarrierIndex        uint64
+	lastCmdWM               replication.Watermark
+	compactedSeenProps      map[uint64]replication.Watermark
+	seenProps               map[uint64]replication.Watermark
+	seenPropFirstIdx        map[uint64]uint64
+	idleTicks               int
+	quiescent               bool
+	walErr                  error
+	pendingWALCompactIdx    uint64
+	pendingReads            map[readCtxKey]*pendingRead
 }
 
 type skWorker struct {
@@ -601,6 +667,10 @@ type Loglet struct {
 	confChangeSem chan struct{}
 	confWaitersMu sync.Mutex
 	confWaiters   map[uint64]*confWaiter
+
+	peerRouteMu       sync.Mutex
+	committedRoutes   map[uint64]string
+	provisionalRoutes map[uint64]provisionalPeerRoute
 
 	waitersMu  sync.Mutex
 	waiters    map[uint64]*propWaiter
@@ -814,6 +884,8 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 		wals:               make(map[uint64]WALStore, len(startIDs)),
 		confChangeSem:      make(chan struct{}, 1),
 		confWaiters:        make(map[uint64]*confWaiter),
+		committedRoutes:    make(map[uint64]string),
+		provisionalRoutes:  make(map[uint64]provisionalPeerRoute),
 		waiters:            make(map[uint64]*propWaiter),
 		propIDMask:         propIDMask,
 		closedCh:           make(chan struct{}),
@@ -1986,6 +2058,11 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 
 	compactedSeen := propOutcomeMap(snapMeta, l.partitionID, l.epoch)
 	compactedConfOps := confOpIndexMap(snapMeta)
+	effectiveCompactedIndex := snapIndex
+	if snapIndex > 0 && snapMeta.CompactedIndex > 0 && snapMeta.CompactedIndex < snapIndex {
+		effectiveCompactedIndex = snapMeta.CompactedIndex
+	}
+	retainedSnapRecs := filterRetainedRecords(snapMeta.RetainedRecords, effectiveCompactedIndex, snapIndex)
 	var initialAddrs map[uint64]string
 	if snapIndex > 0 {
 		initialAddrs = cloneMemberAddrs(snapMeta.MemberAddrs)
@@ -1993,29 +2070,30 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 		initialAddrs = make(map[uint64]string)
 	}
 	g := &skGroup{
-		key:                  l.groupKey,
-		nodeID:               nodeID,
-		partitionID:          l.partitionID,
-		epoch:                l.epoch,
-		loglet:               l,
-		rn:                   rn,
-		storage:              storage,
-		wal:                  wal,
-		compactedIndex:       snapIndex,
-		memberAddrs:          initialAddrs,
-		seenConfOps:          cloneConfOpIndexMap(compactedConfOps),
-		compactedSeenConfOps: compactedConfOps,
-		peerUpdater:          nodePeerUpdater,
-		snapMeta:             snapMeta,
-		appliedIndex:         snapIndex,
-		commitIndex:          snapIndex,
-		sealed:               snapMeta.Sealed,
-		sealBarrierIndex:     snapMeta.SealBarrierIndex,
-		lastCmdWM:            snapMeta.LastCmdWM,
-		compactedSeenProps:   compactedSeen,
-		seenProps:            clonePropOutcomeMap(compactedSeen),
-		seenPropFirstIdx:     make(map[uint64]uint64),
-		pendingReads:         make(map[readCtxKey]*pendingRead),
+		key:                     l.groupKey,
+		nodeID:                  nodeID,
+		partitionID:             l.partitionID,
+		epoch:                   l.epoch,
+		loglet:                  l,
+		rn:                      rn,
+		storage:                 storage,
+		wal:                     wal,
+		compactedIndex:          effectiveCompactedIndex,
+		snapshotRetainedRecords: retainedSnapRecs,
+		memberAddrs:             initialAddrs,
+		seenConfOps:             cloneConfOpIndexMap(compactedConfOps),
+		compactedSeenConfOps:    compactedConfOps,
+		peerUpdater:             nodePeerUpdater,
+		snapMeta:                snapMeta,
+		appliedIndex:            snapIndex,
+		commitIndex:             snapIndex,
+		sealed:                  snapMeta.Sealed,
+		sealBarrierIndex:        snapMeta.SealBarrierIndex,
+		lastCmdWM:               snapMeta.LastCmdWM,
+		compactedSeenProps:      compactedSeen,
+		seenProps:               clonePropOutcomeMap(compactedSeen),
+		seenPropFirstIdx:        make(map[uint64]uint64),
+		pendingReads:            make(map[readCtxKey]*pendingRead),
 	}
 	if g.sealed {
 		l.stateMu.Lock()
@@ -2098,13 +2176,18 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 
 	// Sync known remote peer addresses (consensus addresses taking precedence
 	// over local seed fallback addresses) into PeerUpdater on startup / restart.
-	if nodePeerUpdater != nil && !g.evicted {
+	if !g.evicted {
+		l.peerRouteMu.Lock()
 		synced := make(map[uint64]struct{})
 		for id, addr := range g.memberAddrs {
-			if id != nodeID && addr != "" {
-				_ = nodePeerUpdater.AddPeer(id, addr)
-				synced[id] = struct{}{}
+			if id == nodeID {
+				continue
 			}
+			l.committedRoutes[id] = addr
+			if nodePeerUpdater != nil && addr != "" {
+				_ = nodePeerUpdater.AddPeer(id, addr)
+			}
+			synced[id] = struct{}{}
 		}
 		for id, addr := range l.seedPeerAddrs {
 			if id == nodeID || addr == "" {
@@ -2114,9 +2197,15 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 				continue
 			}
 			if l.join || isMemberInConfState(g.confState, id) {
-				_ = nodePeerUpdater.AddPeer(id, addr)
+				if isMemberInConfState(g.confState, id) {
+					l.committedRoutes[id] = addr
+				}
+				if nodePeerUpdater != nil {
+					_ = nodePeerUpdater.AddPeer(id, addr)
+				}
 			}
 		}
+		l.peerRouteMu.Unlock()
 	}
 
 	binding := &skNodeBinding{
@@ -2666,15 +2755,24 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 		return fmt.Errorf("safekeeper: read current snapshot on node %d: %w", g.nodeID, err)
 	}
 	existingTransferSnapIdx := curSnap.GetMetadata().GetIndex()
+	firstIdx, err := g.storage.FirstIndex()
+	if err != nil {
+		return fmt.Errorf("safekeeper: read first index before compact on node %d: %w", g.nodeID, err)
+	}
+	var storageBaseIdx uint64
+	if firstIdx > 0 {
+		storageBaseIdx = firstIdx - 1
+	}
+
 	if upToIndex <= g.compactedIndex {
-		if cw, ok := g.wal.(CompactableWALStore); ok {
-			if err := cw.Compact(g.compactedIndex); err != nil {
-				if g.compactedIndex > g.pendingWALCompactIdx {
-					g.pendingWALCompactIdx = g.compactedIndex
+		if cw, ok := g.wal.(CompactableWALStore); ok && storageBaseIdx > 0 {
+			if err := cw.Compact(storageBaseIdx); err != nil {
+				if storageBaseIdx > g.pendingWALCompactIdx {
+					g.pendingWALCompactIdx = storageBaseIdx
 				}
 				return err
 			}
-			if g.compactedIndex >= g.pendingWALCompactIdx {
+			if storageBaseIdx >= g.pendingWALCompactIdx {
 				g.pendingWALCompactIdx = 0
 			}
 		}
@@ -2684,10 +2782,99 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 		return nil
 	}
 
+	// Case B: node installed a transfer snapshot at storageBaseIdx > g.compactedIndex
+	// carrying retained records for (g.compactedIndex .. storageBaseIdx], and the
+	// caller is compacting strictly inside that retained window (upToIndex < storageBaseIdx).
+	// Trim the retained snapshot records and persist the updated compaction boundary
+	// into the snapshot at storageBaseIdx without attempting to compact g.storage below
+	// storageBaseIdx.
+	if upToIndex < storageBaseIdx {
+		trimmed := filterRetainedRecords(g.snapshotRetainedRecords, upToIndex, storageBaseIdx)
+		updatedMeta := g.snapMeta
+		updatedMeta.Version = safekeeperSnapshotMetaVersion
+		updatedMeta.PartitionID = g.loglet.partitionID
+		updatedMeta.Epoch = g.loglet.epoch
+		updatedMeta.CompactedIndex = upToIndex
+		updatedMeta.RetainedRecords = trimmed
+		metaBytes, err := encodeSnapshotMeta(updatedMeta)
+		if err != nil {
+			return err
+		}
+		snapTerm, err := g.storage.Term(storageBaseIdx)
+		if err != nil {
+			return fmt.Errorf("safekeeper: read base snapshot term at %d on node %d: %w", storageBaseIdx, g.nodeID, err)
+		}
+		hs, _, err := g.storage.InitialState()
+		if err != nil {
+			return fmt.Errorf("safekeeper: read hardstate before retained trim on node %d: %w", g.nodeID, err)
+		}
+		csCopy, _ := proto.Clone(g.compactedConfState).(*raftpb.ConfState)
+		if csCopy == nil {
+			csCopy, _ = proto.Clone(curSnap.GetMetadata().GetConfState()).(*raftpb.ConfState)
+		}
+		snap := &raftpb.Snapshot{
+			Data: metaBytes,
+			Metadata: &raftpb.SnapshotMetadata{
+				Index:     proto.Uint64(storageBaseIdx),
+				Term:      proto.Uint64(snapTerm),
+				ConfState: csCopy,
+			},
+		}
+		if cw, ok := g.wal.(CompactableWALStore); ok {
+			if err := cw.SaveCompactSnapshot(hs, snap); err != nil {
+				return fmt.Errorf("safekeeper: persist trimmed snapshot at %d on node %d: %w", storageBaseIdx, g.nodeID, err)
+			}
+		} else {
+			var retained []*raftpb.Entry
+			lastIdx, err := g.storage.LastIndex()
+			if err != nil {
+				return fmt.Errorf("safekeeper: read last index before retained trim on node %d: %w", g.nodeID, err)
+			}
+			for cur := storageBaseIdx + 1; cur <= lastIdx; {
+				ents, err := g.storage.Entries(cur, lastIdx+1, storageScanBatchBytes)
+				if err != nil {
+					return fmt.Errorf("safekeeper: read retained entries before trim on node %d: %w", g.nodeID, err)
+				}
+				if len(ents) == 0 {
+					break
+				}
+				retained = append(retained, ents...)
+				lastSeen := ents[len(ents)-1].GetIndex()
+				if lastSeen < cur {
+					break
+				}
+				cur = lastSeen + 1
+			}
+			if err := g.wal.Save(hs, snap, retained); err != nil {
+				return fmt.Errorf("safekeeper: persist trimmed snapshot at %d on node %d: %w", storageBaseIdx, g.nodeID, err)
+			}
+		}
+		g.compactedIndex = upToIndex
+		g.snapshotRetainedRecords = trimmed
+		g.snapMeta = updatedMeta
+		if g.appliedIndex > storageBaseIdx {
+			g.loglet.refreshTransferSnapshot(g)
+		}
+		if cw, ok := g.wal.(CompactableWALStore); ok {
+			if err := cw.Compact(storageBaseIdx); err != nil {
+				if storageBaseIdx > g.pendingWALCompactIdx {
+					g.pendingWALCompactIdx = storageBaseIdx
+				}
+				return fmt.Errorf("safekeeper: compact wal at %d on node %d: %w", storageBaseIdx, g.nodeID, err)
+			}
+			if storageBaseIdx >= g.pendingWALCompactIdx {
+				g.pendingWALCompactIdx = 0
+			}
+		}
+		return nil
+	}
+
 	meta, csAtIdx, err := g.loglet.snapshotMetaAtIndex(g, upToIndex)
 	if err != nil {
 		return fmt.Errorf("safekeeper: compute snapshot metadata at %d on node %d: %w", upToIndex, g.nodeID, err)
 	}
+	meta.CompactedIndex = upToIndex
+	meta.RetainedRecords = nil
 	metaBytes, err := encodeSnapshotMeta(meta)
 	if err != nil {
 		return err
@@ -2759,6 +2946,7 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 	}
 	g.compactedIndex = upToIndex
 	g.compactedConfState = csCopy
+	g.snapshotRetainedRecords = nil
 	g.snapMeta = meta
 	g.compactedSeenProps = propOutcomeMap(meta, g.loglet.partitionID, g.loglet.epoch)
 	g.compactedSeenConfOps = confOpIndexMap(meta)
@@ -2776,20 +2964,12 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 			}
 		}
 	}
-	if len(g.seenConfOps) > maxCompactedSeenConfOps {
-		for id, commitIdx := range g.seenConfOps {
-			if commitIdx <= upToIndex {
-				if _, kept := g.compactedSeenConfOps[id]; !kept {
-					delete(g.seenConfOps, id)
-				}
-			}
-		}
-	}
 
 	// Keep the in-memory Raft transfer snapshot at g.appliedIndex (WITHOUT
-	// compacting retained memory entries or advancing WAL compaction) so any
-	// lagging or offline voter admitted after upToIndex always receives a
-	// snapshot whose Metadata.ConfState includes it.
+	// compacting retained memory entries or advancing WAL compaction) whenever
+	// g.confState contains members absent from curSnap so any lagging or offline
+	// voter admitted after upToIndex always receives a snapshot whose
+	// Metadata.ConfState includes it along with all retained commands.
 	if g.appliedIndex > upToIndex {
 		g.loglet.refreshTransferSnapshot(g)
 	}
@@ -2808,12 +2988,92 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 	return nil
 }
 
+// collectRetainedCommandRecords collects all committed, deduplicated command
+// records strictly in (afterIndex .. upToIndex] from g.snapshotRetainedRecords
+// and g.storage so transfer snapshots preserve the full uncompacted command tail
+// for joiners and lagging followers.
+func (l *Loglet) collectRetainedCommandRecords(g *skGroup, afterIndex, upToIndex uint64) ([]snapshotRetainedRecord, error) {
+	if upToIndex <= afterIndex {
+		return nil, nil
+	}
+	out := filterRetainedRecords(g.snapshotRetainedRecords, afterIndex, upToIndex)
+
+	firstIdx, err := g.storage.FirstIndex()
+	if err != nil {
+		return nil, err
+	}
+	start := afterIndex + 1
+	if firstIdx > start {
+		start = firstIdx
+	}
+	if start > upToIndex {
+		return out, nil
+	}
+	maxIdx := upToIndex
+	if g.sealed && g.sealBarrierIndex > 0 && g.sealBarrierIndex < maxIdx {
+		maxIdx = g.sealBarrierIndex
+	}
+	for cur := start; cur <= maxIdx; {
+		entries, err := g.storage.Entries(cur, maxIdx+1, storageScanBatchBytes)
+		if err != nil {
+			return nil, err
+		}
+		if len(entries) == 0 {
+			break
+		}
+		for _, e := range entries {
+			idx := e.GetIndex()
+			if g.sealed && idx > g.sealBarrierIndex {
+				return out, nil
+			}
+			if e.GetType() != raftpb.EntryNormal || len(e.GetData()) == 0 {
+				continue
+			}
+			propID, ok := peekCommandPropID(e.GetData())
+			if !ok {
+				continue
+			}
+			if _, inCompact := g.compactedSeenProps[propID]; inCompact {
+				continue
+			}
+			if firstSeen, seen := g.seenPropFirstIdx[propID]; seen && firstSeen < idx {
+				continue
+			}
+			frame, err := decodeFrame(e.GetData())
+			if err != nil || frame.kind != frameKindCommand {
+				continue
+			}
+			if frame.env.Watermark.PartitionID != l.partitionID || frame.env.Watermark.Epoch != l.epoch {
+				continue
+			}
+			var payloadCopy []byte
+			if len(frame.env.Payload) > 0 {
+				payloadCopy = append([]byte(nil), frame.env.Payload...)
+			}
+			out = append(out, snapshotRetainedRecord{
+				Term:           e.GetTerm(),
+				Index:          idx,
+				IdempotencyKey: frame.env.IdempotencyKey,
+				Payload:        payloadCopy,
+			})
+		}
+		lastSeen := entries[len(entries)-1].GetIndex()
+		if lastSeen < cur {
+			break
+		}
+		cur = lastSeen + 1
+	}
+	return out, nil
+}
+
 // refreshTransferSnapshot advances ONLY the in-memory Raft transfer snapshot
-// (g.storage.CreateSnapshot) to g.appliedIndex with current g.confState and
-// metadata while preserving all uncompacted entries back to g.compactedIndex+1
-// in both raft.MemoryStorage and WALStore. This guarantees go.etcd.io/raft/v3
-// joiners catching up past a compacted prefix always receive a snapshot whose
-// Metadata.ConfState includes them, without ever discarding retained commands.
+// (g.storage.CreateSnapshot) to g.appliedIndex with current g.confState,
+// CompactedIndex = g.compactedIndex, and RetainedRecords covering
+// (g.compactedIndex .. g.appliedIndex], while preserving all uncompacted
+// entries back to g.compactedIndex+1 in both raft.MemoryStorage and WALStore.
+// This guarantees go.etcd.io/raft/v3 joiners and lagging followers catching up
+// past a compacted prefix always receive a snapshot whose Metadata.ConfState
+// includes them AND retain 100% of uncompacted command payloads for ReadRange.
 func (l *Loglet) refreshTransferSnapshot(g *skGroup) {
 	if g.compactedIndex == 0 || g.evicted || g.walErr != nil || g.appliedIndex == 0 {
 		return
@@ -2842,6 +3102,12 @@ func (l *Loglet) refreshTransferSnapshot(g *skGroup) {
 	if err != nil {
 		return
 	}
+	retained, err := l.collectRetainedCommandRecords(g, g.compactedIndex, g.appliedIndex)
+	if err != nil {
+		return
+	}
+	meta.CompactedIndex = g.compactedIndex
+	meta.RetainedRecords = retained
 	metaBytes, err := encodeSnapshotMeta(meta)
 	if err != nil {
 		return
@@ -2864,61 +3130,41 @@ func (w *skWorker) retryPendingWALCompact(g *skGroup) {
 	}
 }
 
-func (l *Loglet) collectPinnedIDs(g *skGroup, upToIndex uint64) (map[uint64]struct{}, map[uint64]struct{}, error) {
-	var pinnedProps map[uint64]struct{}
-	addPinnedProp := func(id uint64) {
-		if pinnedProps == nil {
-			pinnedProps = make(map[uint64]struct{})
+func (l *Loglet) collectPinnedPropIDs(g *skGroup, upToIndex uint64) (map[uint64]struct{}, error) {
+	var pinned map[uint64]struct{}
+	addPinned := func(id uint64) {
+		if pinned == nil {
+			pinned = make(map[uint64]struct{})
 		}
-		pinnedProps[id] = struct{}{}
-	}
-	var pinnedConfOps map[uint64]struct{}
-	addPinnedConfOp := func(id uint64) {
-		if pinnedConfOps == nil {
-			pinnedConfOps = make(map[uint64]struct{})
-		}
-		pinnedConfOps[id] = struct{}{}
+		pinned[id] = struct{}{}
 	}
 
 	l.waitersMu.Lock()
 	for propID, w := range l.waiters {
 		if !w.isSeal {
-			addPinnedProp(propID)
+			addPinned(propID)
 		}
 	}
 	l.waitersMu.Unlock()
 
-	l.confWaitersMu.Lock()
-	for opID := range l.confWaiters {
-		addPinnedConfOp(opID)
-	}
-	l.confWaitersMu.Unlock()
-
 	lastIdx, err := g.storage.LastIndex()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	for cur := upToIndex + 1; cur <= lastIdx; {
 		entries, err := g.storage.Entries(cur, lastIdx+1, storageScanBatchBytes)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if len(entries) == 0 {
 			break
 		}
 		for _, e := range entries {
-			switch e.GetType() {
-			case raftpb.EntryNormal:
-				if len(e.GetData()) == 0 {
-					continue
-				}
-				if propID, ok := peekCommandPropID(e.GetData()); ok {
-					addPinnedProp(propID)
-				}
-			case raftpb.EntryConfChange, raftpb.EntryConfChangeV2:
-				if opID, ok := peekConfChangeOpID(e); ok {
-					addPinnedConfOp(opID)
-				}
+			if e.GetType() != raftpb.EntryNormal || len(e.GetData()) == 0 {
+				continue
+			}
+			if propID, ok := peekCommandPropID(e.GetData()); ok {
+				addPinned(propID)
 			}
 		}
 		lastSeen := entries[len(entries)-1].GetIndex()
@@ -2927,17 +3173,17 @@ func (l *Loglet) collectPinnedIDs(g *skGroup, upToIndex uint64) (map[uint64]stru
 		}
 		cur = lastSeen + 1
 	}
-	return pinnedProps, pinnedConfOps, nil
+	return pinned, nil
 }
 
 func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSnapshotMeta, *raftpb.ConfState, error) {
-	pinnedProps, pinnedConfOps, err := l.collectPinnedIDs(g, upToIndex)
+	pinnedProps, err := l.collectPinnedPropIDs(g, upToIndex)
 	if err != nil {
 		return safekeeperSnapshotMeta{}, nil, err
 	}
 	if upToIndex == g.appliedIndex {
 		seenProps, seenOutcomes := sortedPropOutcomes(g.seenProps, pinnedProps)
-		seenConfLegacy, seenConfEntries := sortedConfOpEntries(g.seenConfOps, pinnedConfOps)
+		seenConfLegacy, seenConfEntries := encodeConfOpEntries(g.seenConfOps)
 		csCopy, _ := proto.Clone(g.confState).(*raftpb.ConfState)
 		return safekeeperSnapshotMeta{
 			Version:           safekeeperSnapshotMetaVersion,
@@ -2957,6 +3203,8 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 	meta.Version = safekeeperSnapshotMetaVersion
 	meta.PartitionID = l.partitionID
 	meta.Epoch = l.epoch
+	meta.CompactedIndex = 0
+	meta.RetainedRecords = nil
 	seenProps := clonePropOutcomeMap(g.compactedSeenProps)
 	seenConfOps := cloneConfOpIndexMap(g.compactedSeenConfOps)
 
@@ -2984,7 +3232,7 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 	if upToIndex < firstIdx {
 		meta.SeenProps, meta.SeenOutcomes = sortedPropOutcomes(seenProps, pinnedProps)
 		meta.MemberAddrs = cloneMemberAddrs(memberAddrs)
-		meta.SeenConfOps, meta.SeenConfOpEntries = sortedConfOpEntries(seenConfOps, pinnedConfOps)
+		meta.SeenConfOps, meta.SeenConfOpEntries = encodeConfOpEntries(seenConfOps)
 		cs := confStateFromSets(voters, learners)
 		if len(cs.Voters) == 0 && g.confState != nil {
 			cs, _ = proto.Clone(g.confState).(*raftpb.ConfState)
@@ -3062,7 +3310,7 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 	}
 	meta.SeenProps, meta.SeenOutcomes = sortedPropOutcomes(seenProps, pinnedProps)
 	meta.MemberAddrs = cloneMemberAddrs(memberAddrs)
-	meta.SeenConfOps, meta.SeenConfOpEntries = sortedConfOpEntries(seenConfOps, pinnedConfOps)
+	meta.SeenConfOps, meta.SeenConfOpEntries = encodeConfOpEntries(seenConfOps)
 	cs := confStateFromSets(voters, learners)
 	if len(cs.Voters) == 0 && g.confState != nil {
 		cs, _ = proto.Clone(g.confState).(*raftpb.ConfState)
@@ -3127,7 +3375,11 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			_ = g.storage.ApplySnapshot(rd.Snapshot)
 			clear(g.seenPropFirstIdx)
 			snapIdx := rd.Snapshot.GetMetadata().GetIndex()
-			g.compactedIndex = snapIdx
+			effectiveCompactedIdx := snapIdx
+			if hasSnapMeta && snapMeta.CompactedIndex > 0 && snapMeta.CompactedIndex < snapIdx {
+				effectiveCompactedIdx = snapMeta.CompactedIndex
+			}
+			g.compactedIndex = effectiveCompactedIdx
 			if cs := rd.Snapshot.GetMetadata().GetConfState(); cs != nil {
 				csClone, _ := proto.Clone(cs).(*raftpb.ConfState)
 				g.confState = csClone
@@ -3136,6 +3388,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			}
 			if hasSnapMeta {
 				g.snapMeta = snapMeta
+				g.snapshotRetainedRecords = filterRetainedRecords(snapMeta.RetainedRecords, effectiveCompactedIdx, snapIdx)
 				snapOutcomes = propOutcomeMap(snapMeta, l.partitionID, l.epoch)
 				g.compactedSeenProps = snapOutcomes
 				for id, wm := range snapOutcomes {
@@ -3145,11 +3398,8 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 				}
 				g.memberAddrs = cloneMemberAddrs(snapMeta.MemberAddrs)
 				g.compactedSeenConfOps = confOpIndexMap(snapMeta)
-				for opID, commitIdx := range g.compactedSeenConfOps {
-					if existingIdx, ok := g.seenConfOps[opID]; !ok || (existingIdx == 0 && commitIdx > 0) {
-						g.seenConfOps[opID] = commitIdx
-					}
-				}
+				// Adopt the exact deterministic seenConfOps state from the snapshot.
+				g.seenConfOps = cloneConfOpIndexMap(g.compactedSeenConfOps)
 				for id, addr := range g.memberAddrs {
 					if id != g.nodeID && addr != "" {
 						snapPeerUpdates = append(snapPeerUpdates, peerUpdate{
@@ -3169,6 +3419,8 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 					snapSealBarrier = snapMeta.SealBarrierIndex
 					snapSealedCmdIdx = g.lastCmdWM.Index
 				}
+			} else {
+				g.snapshotRetainedRecords = nil
 			}
 			if snapIdx > g.appliedIndex {
 				g.appliedIndex = snapIdx
@@ -3246,20 +3498,20 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 
 		// Apply transport PeerUpdater hooks BEFORE resolving conf-change waiters
 		// so callers returning from AddVoter/RemoveNode observe updated peer routes.
-		if g.peerUpdater != nil {
-			for _, pu := range snapPeerUpdates {
-				if pu.remove {
-					_ = g.peerUpdater.RemovePeer(pu.nodeID)
-				} else {
-					_ = g.peerUpdater.AddPeer(pu.nodeID, pu.addr)
-				}
+		// Route transitions are serialized under l.peerRouteMu with provisional
+		// rollbacks so a timed-out AddVoter never clobbers a committed route.
+		for _, pu := range snapPeerUpdates {
+			if pu.remove {
+				l.commitPeerRouteRemove(pu.nodeID, g.peerUpdater)
+			} else {
+				l.commitPeerRouteAdd(pu.nodeID, pu.addr, g.peerUpdater)
 			}
-			for _, pu := range summary.peerUpdates {
-				if pu.remove {
-					_ = g.peerUpdater.RemovePeer(pu.nodeID)
-				} else {
-					_ = g.peerUpdater.AddPeer(pu.nodeID, pu.addr)
-				}
+		}
+		for _, pu := range summary.peerUpdates {
+			if pu.remove {
+				l.commitPeerRouteRemove(pu.nodeID, g.peerUpdater)
+			} else {
+				l.commitPeerRouteAdd(pu.nodeID, pu.addr, g.peerUpdater)
 			}
 		}
 
@@ -3489,29 +3741,22 @@ func (l *Loglet) readCommittedRecords(ctx context.Context, g *skGroup, fromIndex
 	if err != nil {
 		return nil, err
 	}
-	if fromIndex > 0 && fromIndex < firstIdx && g.compactedIndex > 0 {
+	if fromIndex > 0 && g.compactedIndex > 0 && fromIndex <= g.compactedIndex {
+		return nil, fmt.Errorf("%w: requested index %d <= compacted index %d", ErrCompacted, fromIndex, g.compactedIndex)
+	}
+	if fromIndex > 0 && len(g.snapshotRetainedRecords) == 0 && fromIndex < firstIdx && g.compactedIndex > 0 {
 		return nil, fmt.Errorf("%w: requested index %d < first available index %d (compacted through %d)", ErrCompacted, fromIndex, firstIdx, g.compactedIndex)
 	}
+
 	start := firstIdx
+	if g.compactedIndex > 0 && len(g.snapshotRetainedRecords) > 0 && g.compactedIndex+1 < start {
+		start = g.compactedIndex + 1
+	}
 	if fromIndex > start {
 		start = fromIndex
 	}
 	if start > maxIndex {
 		return nil, nil
-	}
-
-	// Normal path: g.appliedIndex >= maxIndex, so g.seenPropFirstIdx covers all
-	// committed entries in [firstIdx .. maxIndex] and we jump directly to
-	// max(firstIdx, fromIndex) in O(limit). If a tiny unapplied committed window
-	// exists (maxIndex > g.appliedIndex), start at min(start, g.appliedIndex+1)
-	// and deduplicate only that unapplied tail locally.
-	scanStart := start
-	var unappliedSeen map[uint64]struct{}
-	if maxIndex > g.appliedIndex {
-		if g.appliedIndex+1 < scanStart {
-			scanStart = g.appliedIndex + 1
-		}
-		unappliedSeen = make(map[uint64]struct{})
 	}
 
 	var out []virtuallog.Record
@@ -3526,6 +3771,51 @@ func (l *Loglet) readCommittedRecords(ctx context.Context, g *skGroup, fromIndex
 		if capHint > 0 {
 			out = make([]virtuallog.Record, 0, capHint)
 		}
+	}
+
+	// Serve any uncompacted command records carried by an installed transfer
+	// snapshot (strictly in (g.compactedIndex .. firstIdx-1]) before scanning
+	// g.storage entries from firstIdx onward.
+	for _, sr := range g.snapshotRetainedRecords {
+		if sr.Index < start {
+			continue
+		}
+		if sr.Index >= firstIdx || sr.Index > maxIndex {
+			break
+		}
+		if g.sealed && sr.Index > g.sealBarrierIndex {
+			return out, nil
+		}
+		rec, err := l.materializeRetainedRecord(sr)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+		if limit > 0 && len(out) >= limit {
+			return out, nil
+		}
+	}
+
+	storageStart := start
+	if firstIdx > storageStart {
+		storageStart = firstIdx
+	}
+	if storageStart > maxIndex {
+		return out, nil
+	}
+
+	// Normal path: g.appliedIndex >= maxIndex, so g.seenPropFirstIdx covers all
+	// committed entries in [firstIdx .. maxIndex] and we jump directly to
+	// max(firstIdx, fromIndex) in O(limit). If a tiny unapplied committed window
+	// exists (maxIndex > g.appliedIndex), start at min(storageStart, g.appliedIndex+1)
+	// and deduplicate only that unapplied tail locally.
+	scanStart := storageStart
+	var unappliedSeen map[uint64]struct{}
+	if maxIndex > g.appliedIndex {
+		if g.appliedIndex+1 < scanStart {
+			scanStart = g.appliedIndex + 1
+		}
+		unappliedSeen = make(map[uint64]struct{})
 	}
 
 	done := false

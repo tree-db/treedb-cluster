@@ -88,7 +88,7 @@ func (a voidScopedPeerUpdaterAdapter) RemovePeer(nodeID uint64) error {
 
 const (
 	confChangeContextVersion uint32 = 1
-	maxCompactedSeenConfOps  int    = 4096
+	maxSeenConfOps           int    = 4096
 )
 
 type confChangeContext struct {
@@ -103,6 +103,11 @@ type confChangeContext struct {
 type snapshotConfOp struct {
 	OpID  uint64 `json:"op_id"`
 	Index uint64 `json:"index"`
+}
+
+type provisionalPeerRoute struct {
+	opID uint64
+	addr string
 }
 
 func encodeConfChangeContext(c confChangeContext) ([]byte, error) {
@@ -126,34 +131,6 @@ func decodeConfChangeContext(data []byte) (confChangeContext, bool) {
 		return confChangeContext{}, false
 	}
 	return c, true
-}
-
-func peekConfChangeOpID(e *raftpb.Entry) (uint64, bool) {
-	if e == nil || len(e.GetData()) == 0 {
-		return 0, false
-	}
-	var ctxBytes []byte
-	switch e.GetType() {
-	case raftpb.EntryConfChange:
-		cc := &raftpb.ConfChange{}
-		if proto.Unmarshal(e.GetData(), cc) != nil {
-			return 0, false
-		}
-		ctxBytes = cc.GetContext()
-	case raftpb.EntryConfChangeV2:
-		cc := &raftpb.ConfChangeV2{}
-		if proto.Unmarshal(e.GetData(), cc) != nil {
-			return 0, false
-		}
-		ctxBytes = cc.GetContext()
-	default:
-		return 0, false
-	}
-	meta, ok := decodeConfChangeContext(ctxBytes)
-	if !ok || meta.OpID == 0 {
-		return 0, false
-	}
-	return meta.OpID, true
 }
 
 type confWaiter struct {
@@ -238,65 +215,50 @@ func cloneConfOpIndexMap(src map[uint64]uint64) map[uint64]uint64 {
 	return out
 }
 
-// sortedConfOpEntries returns bounded conf-change deduplication metadata for a
-// snapshot. Any opID present in pinned (active in-flight confWaiters or
-// retained Raft suffix entries) is NEVER evicted; remaining capacity up to
-// maxCompactedSeenConfOps retains the most recently committed entries ordered
-// by Raft commit Index (deterministic across all replicas regardless of random
-// boot propID masks).
-func sortedConfOpEntries(seen map[uint64]uint64, pinned map[uint64]struct{}) ([]uint64, []snapshotConfOp) {
+// recordSeenConfOpDeterministic records opID at commitIdx into the replicated
+// state machine's seenConfOps map and deterministically evicts the oldest entry
+// by (commitIndex, opID) whenever len(seen) exceeds maxSeenConfOps. Because
+// every replica executes this in identical committed Raft log order (and local
+// compaction never mutates or re-prunes seenConfOps), every replica maintains
+// bit-for-bit identical seenConfOps regardless of compaction or restarts.
+func recordSeenConfOpDeterministic(seen map[uint64]uint64, opID uint64, commitIdx uint64) {
+	if opID == 0 {
+		return
+	}
+	seen[opID] = commitIdx
+	for len(seen) > maxSeenConfOps {
+		var oldestID uint64
+		var oldestIdx uint64
+		first := true
+		for id, idx := range seen {
+			if first || idx < oldestIdx || (idx == oldestIdx && id < oldestID) {
+				oldestID = id
+				oldestIdx = idx
+				first = false
+			}
+		}
+		delete(seen, oldestID)
+	}
+}
+
+// encodeConfOpEntries serializes the exact deterministic seenConfOps map
+// without pruning or local-state dependence.
+func encodeConfOpEntries(seen map[uint64]uint64) ([]uint64, []snapshotConfOp) {
 	if len(seen) == 0 {
 		return nil, nil
 	}
-	var pinnedEntries []snapshotConfOp
-	var unpinnedEntries []snapshotConfOp
-	var pinnedLegacy []uint64
-	var unpinnedLegacy []uint64
+	var legacy []uint64
+	var entries []snapshotConfOp
 	for id, idx := range seen {
 		if id == 0 {
 			continue
 		}
-		_, isPinned := pinned[id]
 		if idx > 0 {
-			entry := snapshotConfOp{OpID: id, Index: idx}
-			if isPinned {
-				pinnedEntries = append(pinnedEntries, entry)
-			} else {
-				unpinnedEntries = append(unpinnedEntries, entry)
-			}
-		} else if isPinned {
-			pinnedLegacy = append(pinnedLegacy, id)
+			entries = append(entries, snapshotConfOp{OpID: id, Index: idx})
 		} else {
-			unpinnedLegacy = append(unpinnedLegacy, id)
+			legacy = append(legacy, id)
 		}
 	}
-
-	budget := maxCompactedSeenConfOps - len(pinnedEntries) - len(pinnedLegacy)
-	if budget < 0 {
-		budget = 0
-	}
-	if len(unpinnedEntries) > budget {
-		// Retain the most recently committed unpinned entries by Raft Index.
-		slices.SortFunc(unpinnedEntries, func(a, b snapshotConfOp) int {
-			if a.Index != b.Index {
-				if a.Index > b.Index {
-					return -1
-				}
-				return 1
-			}
-			if a.OpID > b.OpID {
-				return -1
-			}
-			if a.OpID < b.OpID {
-				return 1
-			}
-			return 0
-		})
-		unpinnedEntries = unpinnedEntries[:budget]
-	}
-	entries := make([]snapshotConfOp, 0, len(pinnedEntries)+len(unpinnedEntries))
-	entries = append(entries, pinnedEntries...)
-	entries = append(entries, unpinnedEntries...)
 	if len(entries) > 0 {
 		slices.SortFunc(entries, func(a, b snapshotConfOp) int {
 			if a.OpID < b.OpID {
@@ -308,23 +270,10 @@ func sortedConfOpEntries(seen map[uint64]uint64, pinned map[uint64]struct{}) ([]
 			return 0
 		})
 	}
-
-	remLegacy := budget - len(unpinnedEntries)
-	if remLegacy < 0 {
-		remLegacy = 0
+	if len(legacy) > 0 {
+		slices.Sort(legacy)
 	}
-	if len(unpinnedLegacy) > remLegacy {
-		slices.Sort(unpinnedLegacy)
-		unpinnedLegacy = unpinnedLegacy[len(unpinnedLegacy)-remLegacy:]
-	}
-	var legacyOnly []uint64
-	if len(pinnedLegacy) > 0 || len(unpinnedLegacy) > 0 {
-		legacyOnly = make([]uint64, 0, len(pinnedLegacy)+len(unpinnedLegacy))
-		legacyOnly = append(legacyOnly, pinnedLegacy...)
-		legacyOnly = append(legacyOnly, unpinnedLegacy...)
-		slices.Sort(legacyOnly)
-	}
-	return legacyOnly, entries
+	return legacy, entries
 }
 
 func isVoter(cs *raftpb.ConfState, nodeID uint64) bool {
@@ -516,29 +465,112 @@ func (l *Loglet) allPeerUpdaters() []PeerUpdater {
 	return out
 }
 
-func (l *Loglet) preProposeAddPeer(nodeID uint64, addr string) error {
+// beginProvisionalPeerRoute registers a provisional peer route for opID under
+// l.peerRouteMu so concurrent committed route updates and deferred rollbacks
+// are strictly serialized. Returns (true, nil) if a provisional route was
+// installed and should be rolled back on uncommitted failure.
+func (l *Loglet) beginProvisionalPeerRoute(opID uint64, nodeID uint64, addr string) (bool, error) {
 	if l.localNodeID != 0 && nodeID == l.localNodeID {
-		return nil
+		return false, nil
 	}
 	updaters := l.allPeerUpdaters()
+
+	l.peerRouteMu.Lock()
+	defer l.peerRouteMu.Unlock()
+	if _, committed := l.committedRoutes[nodeID]; committed {
+		return false, nil
+	}
 	var added []PeerUpdater
 	for _, pu := range updaters {
 		if err := pu.AddPeer(nodeID, addr); err != nil {
 			for _, prev := range added {
 				_ = prev.RemovePeer(nodeID)
 			}
-			return fmt.Errorf("safekeeper: pre-propose AddPeer(%d, %q): %w", nodeID, addr, err)
+			return false, fmt.Errorf("safekeeper: pre-propose AddPeer(%d, %q): %w", nodeID, addr, err)
 		}
 		added = append(added, pu)
 	}
-	return nil
+	l.provisionalRoutes[nodeID] = provisionalPeerRoute{opID: opID, addr: addr}
+	return true, nil
+}
+
+// rollbackProvisionalPeerRoute removes a provisional peer route ONLY if nodeID
+// has not been committed in the meantime and opID still owns the active
+// provisional slot.
+func (l *Loglet) rollbackProvisionalPeerRoute(opID uint64, nodeID uint64) {
+	if l.localNodeID != 0 && nodeID == l.localNodeID {
+		return
+	}
+	updaters := l.allPeerUpdaters()
+
+	l.peerRouteMu.Lock()
+	defer l.peerRouteMu.Unlock()
+	if _, committed := l.committedRoutes[nodeID]; committed {
+		if prov, ok := l.provisionalRoutes[nodeID]; ok && prov.opID == opID {
+			delete(l.provisionalRoutes, nodeID)
+		}
+		return
+	}
+	prov, ok := l.provisionalRoutes[nodeID]
+	if !ok || prov.opID != opID {
+		return
+	}
+	delete(l.provisionalRoutes, nodeID)
+	for _, pu := range updaters {
+		_ = pu.RemovePeer(nodeID)
+	}
+}
+
+func (l *Loglet) commitPeerRouteAdd(nodeID uint64, addr string, pu PeerUpdater) {
+	l.peerRouteMu.Lock()
+	defer l.peerRouteMu.Unlock()
+	l.committedRoutes[nodeID] = addr
+	delete(l.provisionalRoutes, nodeID)
+	if pu != nil {
+		_ = pu.AddPeer(nodeID, addr)
+	}
+}
+
+func (l *Loglet) commitPeerRouteRemove(nodeID uint64, pu PeerUpdater) {
+	l.peerRouteMu.Lock()
+	defer l.peerRouteMu.Unlock()
+	delete(l.committedRoutes, nodeID)
+	if _, hasProv := l.provisionalRoutes[nodeID]; hasProv {
+		return
+	}
+	if pu != nil {
+		_ = pu.RemovePeer(nodeID)
+	}
+}
+
+func (l *Loglet) syncExistingPeerRoute(nodeID uint64, addr string) {
+	if l.localNodeID != 0 && nodeID == l.localNodeID {
+		return
+	}
+	updaters := l.allPeerUpdaters()
+
+	l.peerRouteMu.Lock()
+	defer l.peerRouteMu.Unlock()
+	l.committedRoutes[nodeID] = addr
+	delete(l.provisionalRoutes, nodeID)
+	for _, pu := range updaters {
+		_ = pu.AddPeer(nodeID, addr)
+	}
 }
 
 func (l *Loglet) notifyAllPeerUpdatersRemove(nodeID uint64) {
 	if l.localNodeID != 0 && nodeID == l.localNodeID {
 		return
 	}
-	for _, pu := range l.allPeerUpdaters() {
+	updaters := l.allPeerUpdaters()
+
+	l.peerRouteMu.Lock()
+	defer l.peerRouteMu.Unlock()
+	delete(l.committedRoutes, nodeID)
+	if _, hasProv := l.provisionalRoutes[nodeID]; hasProv {
+		return
+	}
+	for _, pu := range updaters {
 		_ = pu.RemovePeer(nodeID)
 	}
 }
@@ -690,32 +722,6 @@ func (l *Loglet) linearizableMembersReply(ctx context.Context) (membersReply, er
 	}
 }
 
-func (l *Loglet) membersLocalBestEffort(ctx context.Context) ([]Member, error) {
-	node := l.pickProposalNode()
-	if node == nil {
-		if l.allNodesEvicted() {
-			return nil, ErrNodeEvicted
-		}
-		return nil, virtuallog.ErrClosed
-	}
-	replyCh := make(chan membersReply, 1)
-	if err := node.enqueueContext(ctx, skCmd{
-		kind:      skCmdMembers,
-		groupKey:  l.groupKey,
-		membersCh: replyCh,
-	}); err != nil {
-		return nil, err
-	}
-	select {
-	case rep := <-replyCh:
-		return rep.members, rep.err
-	case <-node.doneCh:
-		return nil, virtuallog.ErrClosed
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
 // AddVoter durably adds nodeID (at optional network address addr) as a voting
 // member of the Safekeeper Raft quorum via ConfChangeV2 and waits until the
 // configuration change commits and applies.
@@ -782,41 +788,35 @@ func (l *Loglet) AddVoter(ctx context.Context, nodeID uint64, addr string) error
 			targetAddr = addr
 		}
 		if targetAddr != "" {
-			_ = l.preProposeAddPeer(nodeID, targetAddr)
+			l.syncExistingPeerRoute(nodeID, targetAddr)
 		}
 		return nil
 	}
 
-	// Register the peer route before proposing ONLY for genuinely new voters so
-	// Raft can replicate to them immediately. Existing voters updating their
-	// address keep their committed route active until the ConfChangeV2 commits
-	// and applies so a 2-voter quorum never severs its own connectivity before
-	// commit and timeout rollback cannot clobber a live route.
-	preAdded := false
+	opID := l.allocPropID()
+
+	// Register a provisional peer route before proposing ONLY for genuinely new
+	// voters so Raft can replicate to them immediately. Existing voters updating
+	// their address keep their committed route active until the ConfChangeV2
+	// commits and applies. Rollback is strictly serialized with committed route
+	// updates under peerRouteMu so a timed-out AddVoter can never remove a
+	// concurrently committed route.
+	provisionalAdded := false
 	if !isExistingVoter {
-		if err := l.preProposeAddPeer(nodeID, addr); err != nil {
+		added, err := l.beginProvisionalPeerRoute(opID, nodeID, addr)
+		if err != nil {
 			return err
 		}
-		preAdded = true
+		provisionalAdded = added
 	}
 	rollbackPeer := true
 	defer func() {
-		if !preAdded || !rollbackPeer {
+		if !provisionalAdded || !rollbackPeer {
 			return
 		}
-		checkCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		defer cancel()
-		if cur, err := l.membersLocalBestEffort(checkCtx); err == nil {
-			for _, m := range cur {
-				if m.ID == nodeID && (addr == "" || m.Addr == addr) {
-					return
-				}
-			}
-		}
-		l.notifyAllPeerUpdatersRemove(nodeID)
+		l.rollbackProvisionalPeerRoute(opID, nodeID)
 	}()
 
-	opID := l.allocPropID()
 	ccCtx, err := encodeConfChangeContext(confChangeContext{
 		Version:     confChangeContextVersion,
 		OpID:        opID,
@@ -984,6 +984,14 @@ func (l *Loglet) proposeAndWaitConfChange(ctx context.Context, opID uint64, cc *
 		if node != nil {
 			ccClone, _ := proto.Clone(cc).(*raftpb.ConfChangeV2)
 			if err := l.submitConfChangeToNode(ctx, node, ccClone); err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					select {
+					case werr := <-waiter.ch:
+						return werr
+					default:
+					}
+					return err
+				}
 				if errors.Is(err, ErrLastVoter) || errors.Is(err, virtuallog.ErrInvalidConfig) || errors.Is(err, virtuallog.ErrEpochSealed) {
 					return err
 				}
@@ -1017,6 +1025,11 @@ func (l *Loglet) proposeAndWaitConfChange(ctx context.Context, opID uint64, cc *
 			}
 			return ErrNodeEvicted
 		case <-ctx.Done():
+			select {
+			case err := <-waiter.ch:
+				return err
+			default:
+			}
 			return ctx.Err()
 		case <-retryTimer.C:
 			l.WakeAll()
@@ -1026,13 +1039,13 @@ func (l *Loglet) proposeAndWaitConfChange(ctx context.Context, opID uint64, cc *
 
 func (l *Loglet) submitConfChangeToNode(ctx context.Context, node *skNodeBinding, cc *raftpb.ConfChangeV2) error {
 	errCh := make(chan error, 1)
-	if !node.enqueue(skCmd{
+	if err := node.enqueueContext(ctx, skCmd{
 		kind:       skCmdProposeConfChange,
 		groupKey:   l.groupKey,
 		confChange: cc,
 		propErrCh:  errCh,
-	}) {
-		return virtuallog.ErrClosed
+	}); err != nil {
+		return err
 	}
 	select {
 	case err := <-errCh:
@@ -1107,7 +1120,7 @@ func (l *Loglet) applyConfChangeEntry(g *skGroup, idx uint64, cc *raftpb.ConfCha
 		g.confState = cs
 	}
 	if hasMeta && meta.OpID != 0 {
-		g.seenConfOps[meta.OpID] = idx
+		recordSeenConfOpDeterministic(g.seenConfOps, meta.OpID, idx)
 	}
 
 	for _, ch := range cc.GetChanges() {
@@ -1215,7 +1228,7 @@ func applyConfChangeToSnapshotState(
 	}
 
 	if hasMeta && meta.OpID != 0 {
-		seenConfOps[meta.OpID] = idx
+		recordSeenConfOpDeterministic(seenConfOps, meta.OpID, idx)
 	}
 	for _, ch := range cc.GetChanges() {
 		nid := ch.GetNodeId()
