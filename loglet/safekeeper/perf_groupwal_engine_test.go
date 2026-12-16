@@ -882,6 +882,162 @@ func TestSafekeeper_MaxRetainedEntries_BoundsMemoryStorageAndSurvivesReopen(t *t
 	}
 }
 
+func TestEngine_CloseUnblocksInFlightAttachedLogletOperations(t *testing.T) {
+	eng, err := safekeeper.NewEngine(safekeeper.EngineConfig{
+		LocalNodeID:  1,
+		Workers:      2,
+		TickInterval: 10 * time.Millisecond,
+		Transport:    safekeeper.NewMemoryTransport(606),
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// Open two loglets on a 3-node quorum with only node 1 running locally so
+	// WaitLeader, Append, ReadRange, Watermark, and Seal all remain blocked
+	// until Engine.Close() detaches and closes them.
+	l1, err := eng.OpenLoglet(context.Background(), safekeeper.Config{
+		PartitionID:   "close-unblock-1",
+		Epoch:         1,
+		NodeIDs:       []uint64{1, 2, 3},
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+	})
+	if err != nil {
+		t.Fatalf("OpenLoglet l1: %v", err)
+	}
+	l2, err := eng.OpenLoglet(context.Background(), safekeeper.Config{
+		PartitionID:   "close-unblock-2",
+		Epoch:         1,
+		NodeIDs:       []uint64{1, 2, 3},
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+	})
+	if err != nil {
+		t.Fatalf("OpenLoglet l2: %v", err)
+	}
+
+	type opResult struct {
+		name string
+		err  error
+	}
+	resCh := make(chan opResult, 5)
+	started := make(chan struct{}, 5)
+
+	go func() {
+		started <- struct{}{}
+		_, err := l1.WaitLeader(context.Background())
+		resCh <- opResult{name: "WaitLeader", err: err}
+	}()
+	go func() {
+		started <- struct{}{}
+		_, err := l1.Append(context.Background(), replication.CommandEnvelope{
+			Watermark: replication.Watermark{PartitionID: "close-unblock-1", Epoch: 1},
+			Payload:   []byte("inflight"),
+		})
+		resCh <- opResult{name: "Append", err: err}
+	}()
+	go func() {
+		started <- struct{}{}
+		_, err := l1.ReadRange(context.Background(), 1, 10)
+		resCh <- opResult{name: "ReadRange", err: err}
+	}()
+	go func() {
+		started <- struct{}{}
+		_, err := l1.Watermark(context.Background())
+		resCh <- opResult{name: "Watermark", err: err}
+	}()
+	go func() {
+		started <- struct{}{}
+		_, err := l2.Seal(context.Background())
+		resCh <- opResult{name: "Seal", err: err}
+	}()
+
+	for i := 0; i < 5; i++ {
+		<-started
+	}
+	time.Sleep(40 * time.Millisecond)
+
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Engine.Close: %v", err)
+	}
+
+	deadline := time.After(3 * time.Second)
+	for i := 0; i < 5; i++ {
+		select {
+		case res := <-resCh:
+			if !errors.Is(res.err, virtuallog.ErrClosed) {
+				t.Fatalf("%s returned %v, want virtuallog.ErrClosed", res.name, res.err)
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for in-flight loglet operations to unblock after Engine.Close() (completed %d/5)", i)
+		}
+	}
+
+	// Idempotent Loglet.Close() after Engine.Close() must return nil.
+	if err := l1.Close(); err != nil {
+		t.Fatalf("l1.Close after Engine.Close: %v", err)
+	}
+	if err := l2.Close(); err != nil {
+		t.Fatalf("l2.Close after Engine.Close: %v", err)
+	}
+}
+
+func TestGroupWALStore_LoadMultiSegmentReplayClosesSegmentFiles(t *testing.T) {
+	dir := t.TempDir()
+	gwal, err := safekeeper.OpenGroupWALStore(dir, safekeeper.DiskWALOptions{
+		MaxSegmentBytes: 256,
+		DisableSync:     true,
+	})
+	if err != nil {
+		t.Fatalf("OpenGroupWALStore: %v", err)
+	}
+	defer func() { _ = gwal.Close() }()
+
+	gMain := gwal.ForGroup("multi-seg#1")
+	gOther := gwal.ForGroup("other#1")
+
+	const totalEntries = 30
+	payload := bytes.Repeat([]byte("s"), 200)
+	for i := uint64(1); i <= totalEntries; i++ {
+		if err := gMain.Save(makeHS(1, 1, i), nil, []*raftpb.Entry{
+			makeEntry(1, i, append([]byte(fmt.Sprintf("%03d:", i)), payload...)),
+		}); err != nil {
+			t.Fatalf("gMain Save %d: %v", i, err)
+		}
+		if err := gOther.Save(makeHS(1, 2, i), nil, []*raftpb.Entry{
+			makeEntry(1, i, []byte("other")),
+		}); err != nil {
+			t.Fatalf("gOther Save %d: %v", i, err)
+		}
+	}
+
+	if segs := gwal.SegmentCount(); segs < 15 {
+		t.Fatalf("expected >= 15 rotated segments, got %d", segs)
+	}
+
+	// Exercise loadGroup on the live store across all rotated segments twice.
+	for pass := 0; pass < 2; pass++ {
+		st, err := gMain.Load()
+		if err != nil {
+			t.Fatalf("pass %d Load: %v", pass, err)
+		}
+		if st.HardState.GetCommit() != totalEntries {
+			t.Fatalf("pass %d Commit = %d, want %d", pass, st.HardState.GetCommit(), totalEntries)
+		}
+		if len(st.Entries) != totalEntries {
+			t.Fatalf("pass %d len(Entries) = %d, want %d", pass, len(st.Entries), totalEntries)
+		}
+		for i := uint64(1); i <= totalEntries; i++ {
+			e := st.Entries[i-1]
+			wantPrefix := fmt.Sprintf("%03d:", i)
+			if e.GetIndex() != i || !bytes.HasPrefix(e.GetData(), []byte(wantPrefix)) {
+				t.Fatalf("pass %d entry %d mismatch: idx=%d prefix=%q", pass, i, e.GetIndex(), string(e.GetData()[:4]))
+			}
+		}
+	}
+}
+
 func BenchmarkReadRangeTail(b *testing.B) {
 	ctx := context.Background()
 	sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{

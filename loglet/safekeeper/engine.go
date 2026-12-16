@@ -40,6 +40,12 @@ type EngineConfig struct {
 	Transport Transport
 }
 
+type engineAttachment struct {
+	loglet  *Loglet
+	nodeID  uint64
+	binding *skNodeBinding
+}
+
 // Engine hosts arbitrary numbers of Safekeeper Loglet Raft groups for a single
 // LocalNodeID on one bounded worker pool, one shared tick loop, and an optional
 // shared GroupWALStore (O(workers) goroutines and O(1) WAL file descriptors
@@ -54,6 +60,7 @@ type Engine struct {
 	node *skNode
 
 	mu         sync.Mutex
+	attached   map[string]engineAttachment
 	closed     atomic.Bool
 	groupCount atomic.Int64
 }
@@ -86,6 +93,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		walStore:     cfg.WALStore,
 		transport:    cfg.Transport,
 		node:         node,
+		attached:     make(map[string]engineAttachment),
 	}, nil
 }
 
@@ -132,19 +140,32 @@ func (e *Engine) OpenLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 }
 
 // Close shuts down the Engine's shared worker pool and tick loop cleanly with
-// zero goroutine leaks. Any attached groups are detached and their in-flight
-// operations unblock with virtuallog.ErrClosed. Caller-supplied WALStore and
-// Transport instances are not closed by Engine.Close.
+// zero goroutine leaks. Any attached groups are detached and loglets with no
+// remaining live local nodes are closed so in-flight Append, Seal, WaitLeader,
+// ReadRange, and Watermark callers unblock immediately with
+// virtuallog.ErrClosed. Caller-supplied WALStore and Transport instances are
+// not closed by Engine.Close.
 func (e *Engine) Close() error {
 	e.mu.Lock()
 	if e.closed.Swap(true) {
 		e.mu.Unlock()
 		return nil
 	}
+	attachments := make([]engineAttachment, 0, len(e.attached))
+	for k, att := range e.attached {
+		attachments = append(attachments, att)
+		delete(e.attached, k)
+	}
 	e.mu.Unlock()
 
 	e.node.stop()
 	e.groupCount.Store(0)
+
+	for _, att := range attachments {
+		if att.loglet != nil {
+			att.loglet.detachClosedEngine(att.nodeID, att.binding)
+		}
+	}
 	return nil
 }
 
@@ -170,6 +191,17 @@ func (e *Engine) attachGroup(g *skGroup) error {
 		if err != nil {
 			return err
 		}
+		e.mu.Lock()
+		if e.closed.Load() {
+			e.mu.Unlock()
+			return virtuallog.ErrClosed
+		}
+		e.attached[g.key] = engineAttachment{
+			loglet:  g.loglet,
+			nodeID:  g.nodeID,
+			binding: g.binding,
+		}
+		e.mu.Unlock()
 		e.groupCount.Add(1)
 		return nil
 	case <-e.node.doneCh:
@@ -178,6 +210,10 @@ func (e *Engine) attachGroup(g *skGroup) error {
 }
 
 func (e *Engine) detachGroup(groupKey string) {
+	e.mu.Lock()
+	delete(e.attached, groupKey)
+	e.mu.Unlock()
+
 	doneCh := make(chan struct{})
 	if !e.node.enqueue(skCmd{
 		kind:         skCmdRemoveGroup,

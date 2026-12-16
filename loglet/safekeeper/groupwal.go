@@ -718,10 +718,11 @@ func (s *GroupWALStore) loadGroup(groupKey string) (WALState, error) {
 	}
 
 	acc := newWALReplayAcc()
-	openFiles := make(map[uint64]*os.File)
+	var curFile *os.File
+	var curSeq uint64
 	defer func() {
-		for _, f := range openFiles {
-			_ = f.Close()
+		if curFile != nil {
+			_ = curFile.Close()
 		}
 	}()
 
@@ -730,17 +731,20 @@ func (s *GroupWALStore) loadGroup(groupKey string) (WALState, error) {
 		if seg == nil {
 			return WALState{}, fmt.Errorf("%w: group %q references missing segment seq %d", ErrCorruptWAL, groupKey, loc.segSeq)
 		}
-		f := openFiles[loc.segSeq]
-		if f == nil {
-			var err error
-			f, err = os.Open(seg.path)
+		if curFile == nil || loc.segSeq != curSeq {
+			if curFile != nil {
+				_ = curFile.Close()
+				curFile = nil
+			}
+			f, err := os.Open(seg.path)
 			if err != nil {
 				return WALState{}, fmt.Errorf("safekeeper groupwal: open segment %q for load: %w", seg.path, err)
 			}
-			openFiles[loc.segSeq] = f
+			curFile = f
+			curSeq = loc.segSeq
 		}
 		raw := make([]byte, loc.length)
-		if _, err := f.ReadAt(raw, loc.offset); err != nil {
+		if _, err := curFile.ReadAt(raw, loc.offset); err != nil {
 			return WALState{}, fmt.Errorf("%w: read group %q frame at seg %d off %d: %v", ErrCorruptWAL, groupKey, loc.segSeq, loc.offset, err)
 		}
 		gk, decoded, err := decodeCompleteGroupFrame(raw)

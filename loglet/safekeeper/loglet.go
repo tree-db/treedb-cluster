@@ -1365,6 +1365,29 @@ func (l *Loglet) Close() error {
 	return nil
 }
 
+// detachClosedEngine removes a node binding whose backing shared Engine has
+// closed. When no live local nodes remain attached to this Loglet, the Loglet
+// itself is closed so any in-flight Append, Seal, WaitLeader, ReadRange, or
+// Watermark callers unblock immediately with virtuallog.ErrClosed.
+func (l *Loglet) detachClosedEngine(nodeID uint64, binding *skNodeBinding) {
+	l.nodesMu.Lock()
+	if cur, ok := l.nodes[nodeID]; ok && cur == binding {
+		delete(l.nodes, nodeID)
+	}
+	remaining := len(l.nodes)
+	l.nodesMu.Unlock()
+
+	if binding != nil {
+		if binding.transport != nil {
+			binding.transport.Unregister(nodeID)
+		}
+		binding.markDetached()
+	}
+	if remaining == 0 {
+		_ = l.Close()
+	}
+}
+
 func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNodeBinding, error) {
 	if sealed {
 		// Once sealed, NEVER return a lagging node whose commit/applied index
