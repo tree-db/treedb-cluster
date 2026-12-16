@@ -794,11 +794,23 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 		}
 	}
 
-	oldRaftID := e.resolveOldSafekeeperRaftID(oldNodeID, oldRaftAddr, membersResp.Members)
-	if oldRaftID == 0 {
-		return fmt.Errorf("%w: could not resolve raft_id for old safekeeper %q", controlplane.ErrInvalidArgument, oldNodeID)
+	if !haveMembers {
+		return fmt.Errorf("query safekeeper members for partition %q epoch %d before replacing %q: %w", part.PartitionID, part.Epoch, oldNodeID, memberErr)
 	}
-	if newRaftID == oldRaftID {
+
+	knownOtherIDs := make(map[uint64]struct{}, len(survivors)+1)
+	knownOtherIDs[newRaftID] = struct{}{}
+	for _, s := range survivors {
+		if s.raftID > 0 {
+			knownOtherIDs[s.raftID] = struct{}{}
+		}
+	}
+
+	oldRaftID, oldAlreadyRemoved, rerr := e.resolveOldSafekeeperRaftID(oldNodeID, oldRaftAddr, newRaftID, knownOtherIDs, membersResp.Members)
+	if rerr != nil {
+		return rerr
+	}
+	if !oldAlreadyRemoved && newRaftID == oldRaftID {
 		return fmt.Errorf("%w: new safekeeper %q collides with old safekeeper %q on raft_id %d", controlplane.ErrInvalidArgument, newNodeID, oldNodeID, newRaftID)
 	}
 
@@ -814,16 +826,13 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 	}
 
 	hasNew := false
-	hasOld := true
-	if haveMembers {
-		hasOld = false
-		for _, m := range membersResp.Members {
-			if m.ID == newRaftID {
-				hasNew = true
-			}
-			if m.ID == oldRaftID {
-				hasOld = true
-			}
+	hasOld := false
+	for _, m := range membersResp.Members {
+		if m.ID == newRaftID {
+			hasNew = true
+		}
+		if !oldAlreadyRemoved && m.ID == oldRaftID {
+			hasOld = true
 		}
 	}
 
@@ -976,20 +985,60 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 	return nil
 }
 
-func (e *RemoteClusterExecutor) resolveOldSafekeeperRaftID(oldNodeID, oldRaftAddr string, members []safekeeper.Member) uint64 {
+func (e *RemoteClusterExecutor) resolveOldSafekeeperRaftID(
+	oldNodeID string,
+	oldRaftAddr string,
+	newRaftID uint64,
+	knownOtherIDs map[uint64]struct{},
+	members []safekeeper.Member,
+) (uint64, bool, error) {
 	e.raftIDMu.RLock()
 	if cached, ok := e.raftIDs[oldNodeID]; ok && cached > 0 {
 		e.raftIDMu.RUnlock()
-		return cached
+		return cached, false, nil
 	}
 	e.raftIDMu.RUnlock()
 
 	if oldRaftAddr != "" {
 		for _, m := range members {
 			if m.Addr == oldRaftAddr && m.ID > 0 {
-				return m.ID
+				e.raftIDMu.Lock()
+				e.raftIDs[oldNodeID] = m.ID
+				e.raftIDMu.Unlock()
+				return m.ID, false, nil
 			}
 		}
 	}
-	return ParseRaftNodeID(oldNodeID)
+
+	if derived := ParseRaftNodeID(oldNodeID); derived > 0 {
+		for _, m := range members {
+			if m.ID == derived {
+				e.raftIDMu.Lock()
+				e.raftIDs[oldNodeID] = derived
+				e.raftIDMu.Unlock()
+				return derived, false, nil
+			}
+		}
+	}
+
+	// If every member in the live Raft group is already accounted for by the
+	// surviving voters and newRaftID (with newRaftID confirmed present), then
+	// oldNodeID was already removed on a previous attempt (e.g., before a
+	// control-plane restart cleared the in-memory raftID cache).
+	hasNew := false
+	allAccounted := len(members) > 0
+	for _, m := range members {
+		if m.ID == newRaftID {
+			hasNew = true
+		}
+		if _, ok := knownOtherIDs[m.ID]; !ok {
+			allAccounted = false
+			break
+		}
+	}
+	if hasNew && allAccounted {
+		return 0, true, nil
+	}
+
+	return 0, false, fmt.Errorf("%w: could not confirm raft_id for old safekeeper %q (addr=%q) in members %+v", controlplane.ErrInvalidArgument, oldNodeID, oldRaftAddr, members)
 }

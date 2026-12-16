@@ -37,6 +37,7 @@ func run(args []string) error {
 		advertiseRaftAddr  = fs.String("advertise-raft-addr", "", "advertised TCP Raft address registered with Control Plane")
 		adminListen        = fs.String("admin-listen", "", "optional HTTP/JSON admin listen address (defaults to -http-addr)")
 		advertiseAdminAddr = fs.String("advertise-admin-addr", "", "advertised HTTP/Admin base URL registered with Control Plane")
+		adminToken         = fs.String("admin-token", "", "optional bearer token required on /v1/safekeeper/* admin endpoints")
 		joinFlag           = fs.Bool("join", false, "start as a joining Safekeeper member for online ConfChangeV2 admission")
 		heartbeatInterval  = fs.Duration("heartbeat-interval", 2*time.Second, "Control Plane heartbeat interval")
 		peersFlag          = fs.String("peers", "", "comma-separated Raft peers (e.g. 1=127.0.0.1:7401,2=127.0.0.1:7402,3=127.0.0.1:7403)")
@@ -98,6 +99,9 @@ func run(args []string) error {
 	}
 	if setFlags["advertise-admin-addr"] {
 		cfg.AdvertiseAdminAddr = *advertiseAdminAddr
+	}
+	if setFlags["admin-token"] {
+		cfg.AdminBearerToken = *adminToken
 	}
 	if setFlags["join"] {
 		cfg.Join = *joinFlag

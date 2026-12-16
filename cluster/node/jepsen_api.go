@@ -301,7 +301,8 @@ func (n *Node) forwardToPrimary(
 		}
 
 		targetURL := targetBase + r.URL.RequestURI()
-		fwdReq, err := http.NewRequestWithContext(ctx, r.Method, targetURL, bytes.NewReader(rawBody))
+		fwdBody := ensureForwardedPartitionID(rawBody, partID)
+		fwdReq, err := http.NewRequestWithContext(ctx, r.Method, targetURL, bytes.NewReader(fwdBody))
 		if err != nil {
 			writeJepsenError(w, http.StatusInternalServerError, "forward_build_error", err.Error(), false)
 			return
@@ -371,18 +372,41 @@ func (n *Node) forwardToPrimary(
 	}
 }
 
+func ensureForwardedPartitionID(rawBody []byte, partID string) []byte {
+	if partID == "" || len(rawBody) == 0 {
+		return rawBody
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(rawBody, &obj); err != nil || obj == nil {
+		return rawBody
+	}
+	if curRaw, ok := obj["partition_id"]; ok {
+		var existing string
+		if json.Unmarshal(curRaw, &existing) == nil && strings.TrimSpace(existing) == partID {
+			return rawBody
+		}
+	}
+	encodedPart, err := json.Marshal(partID)
+	if err != nil {
+		return rawBody
+	}
+	obj["partition_id"] = json.RawMessage(encodedPart)
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return rawBody
+	}
+	return out
+}
+
 func isDialRefused(err error) bool {
 	return errors.Is(err, syscall.ECONNREFUSED)
 }
 
-func isDeterministicPreCommitError(err error) bool {
+func isDeterministicReadForwardError(err error) bool {
 	return errors.Is(err, virtuallog.ErrReadOnlyReplica) ||
 		errors.Is(err, virtuallog.ErrEpochSealed) ||
 		errors.Is(err, virtuallog.ErrFenced) ||
-		errors.Is(err, virtuallog.ErrStaleEpoch) ||
-		errors.Is(err, virtuallog.ErrInvalidConfig) ||
-		errors.Is(err, replication.ErrInvalidWatermark) ||
-		errors.Is(err, replication.ErrInvalidIdempotency)
+		errors.Is(err, virtuallog.ErrStaleEpoch)
 }
 
 func writeJepsenOpError(w http.ResponseWriter, err error, isMutation bool) {
@@ -394,11 +418,15 @@ func writeJepsenOpError(w http.ResponseWriter, err error, isMutation bool) {
 	case errors.Is(err, virtuallog.ErrReadOnlyReplica):
 		writeJepsenError(w, http.StatusServiceUnavailable, "not_primary", err.Error(), false)
 	case errors.Is(err, virtuallog.ErrEpochSealed):
-		writeJepsenError(w, http.StatusConflict, "epoch_sealed", err.Error(), false)
+		// Once Propose has been invoked on a primary, ErrEpochSealed is
+		// indeterminate (the write may have committed right before seal).
+		writeJepsenError(w, http.StatusConflict, "epoch_sealed", err.Error(), isMutation)
 	case errors.Is(err, virtuallog.ErrFenced):
-		writeJepsenError(w, http.StatusPreconditionFailed, "fenced", err.Error(), false)
+		// Once Propose has been invoked on a primary, ErrFenced is
+		// indeterminate (the write may have committed right before fencing).
+		writeJepsenError(w, http.StatusPreconditionFailed, "fenced", err.Error(), isMutation)
 	case errors.Is(err, virtuallog.ErrStaleEpoch):
-		writeJepsenError(w, http.StatusConflict, "stale_epoch", err.Error(), false)
+		writeJepsenError(w, http.StatusConflict, "stale_epoch", err.Error(), isMutation)
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		writeJepsenError(w, http.StatusGatewayTimeout, "timeout", err.Error(), isMutation)
 	default:
@@ -547,7 +575,7 @@ func (n *Node) handleJepsenRead(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		if isDeterministicPreCommitError(err) && r.Header.Get(headerTreeDBForwarded) == "" && n.cpClient != nil {
+		if isDeterministicReadForwardError(err) && r.Header.Get(headerTreeDBForwarded) == "" && n.cpClient != nil {
 			n.forwardToPrimary(ctx, w, r, partID, rawBody, false)
 			return
 		}
@@ -600,7 +628,7 @@ func (n *Node) handleJepsenWrite(w http.ResponseWriter, r *http.Request) {
 	}
 	idemKey := n.resolveIdempotencyKey(r)
 	if _, err := mp.host.Propose(ctx, idemKey, payload, nil); err != nil {
-		if isDeterministicPreCommitError(err) && r.Header.Get(headerTreeDBForwarded) == "" && n.cpClient != nil {
+		if errors.Is(err, virtuallog.ErrReadOnlyReplica) && r.Header.Get(headerTreeDBForwarded) == "" && n.cpClient != nil {
 			n.forwardToPrimary(ctx, w, r, partID, rawBody, true)
 			return
 		}
@@ -650,7 +678,7 @@ func (n *Node) handleJepsenDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	idemKey := n.resolveIdempotencyKey(r)
 	if _, err := mp.host.Propose(ctx, idemKey, payload, nil); err != nil {
-		if isDeterministicPreCommitError(err) && r.Header.Get(headerTreeDBForwarded) == "" && n.cpClient != nil {
+		if errors.Is(err, virtuallog.ErrReadOnlyReplica) && r.Header.Get(headerTreeDBForwarded) == "" && n.cpClient != nil {
 			n.forwardToPrimary(ctx, w, r, partID, rawBody, true)
 			return
 		}
@@ -705,7 +733,7 @@ func (n *Node) handleJepsenCAS(w http.ResponseWriter, r *http.Request) {
 	idemKey := n.resolveIdempotencyKey(r)
 	res, err := mp.host.Propose(ctx, idemKey, payload, nil)
 	if err != nil {
-		if isDeterministicPreCommitError(err) && r.Header.Get(headerTreeDBForwarded) == "" && n.cpClient != nil {
+		if errors.Is(err, virtuallog.ErrReadOnlyReplica) && r.Header.Get(headerTreeDBForwarded) == "" && n.cpClient != nil {
 			n.forwardToPrimary(ctx, w, r, partID, rawBody, true)
 			return
 		}
@@ -789,7 +817,7 @@ func (n *Node) handleJepsenTxnAppend(w http.ResponseWriter, r *http.Request) {
 	idemKey := n.resolveIdempotencyKey(r)
 	res, err := mp.host.Propose(ctx, idemKey, payload, nil)
 	if err != nil {
-		if isDeterministicPreCommitError(err) && r.Header.Get(headerTreeDBForwarded) == "" && n.cpClient != nil {
+		if errors.Is(err, virtuallog.ErrReadOnlyReplica) && r.Header.Get(headerTreeDBForwarded) == "" && n.cpClient != nil {
 			n.forwardToPrimary(ctx, w, r, partID, rawBody, true)
 			return
 		}

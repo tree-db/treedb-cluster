@@ -356,6 +356,9 @@ func (n *Node) AdminMount(ctx context.Context, req AdminMountRequest) (AdminPart
 	if err := ValidatePartitionID(req.PartitionID); err != nil {
 		return AdminPartitionStatus{}, err
 	}
+	if !n.cfg.isDynamicControlPlane() && req.PartitionID != n.cfg.PartitionID {
+		return AdminPartitionStatus{}, fmt.Errorf("%w: static single-partition node (%q) cannot dynamically mount partition %q", virtuallog.ErrInvalidConfig, n.cfg.PartitionID, req.PartitionID)
+	}
 	if req.Epoch == 0 {
 		return AdminPartitionStatus{}, fmt.Errorf("%w: epoch must be >= 1", virtuallog.ErrInvalidConfig)
 	}
@@ -507,6 +510,9 @@ func (n *Node) handleV1AdminPromoteReplica(w http.ResponseWriter, r *http.Reques
 func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaRequest) (AdminPartitionStatus, error) {
 	if err := ValidatePartitionID(req.PartitionID); err != nil {
 		return AdminPartitionStatus{}, err
+	}
+	if !n.cfg.isDynamicControlPlane() && req.PartitionID != n.cfg.PartitionID {
+		return AdminPartitionStatus{}, fmt.Errorf("%w: static single-partition node (%q) cannot dynamically promote partition %q", virtuallog.ErrInvalidConfig, n.cfg.PartitionID, req.PartitionID)
 	}
 	if req.NextEpoch == 0 {
 		return AdminPartitionStatus{}, fmt.Errorf("%w: next_epoch must be >= 1", virtuallog.ErrInvalidConfig)
@@ -683,7 +689,14 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 			Backend:     n.objBackend,
 		})
 		if err != nil {
-			return AdminPartitionStatus{}, fmt.Errorf("open successor cold epoch %d loglet: %w", req.NextEpoch, err)
+			wrapped := fmt.Errorf("open successor cold epoch %d loglet: %w", req.NextEpoch, err)
+			checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			active, checkErr := n.isColdEpochActiveInObjStore(checkCtx, prefix, req.NextEpoch)
+			cancel()
+			if checkErr != nil || active {
+				return AdminPartitionStatus{}, controlplane.WrapIrreversible(wrapped)
+			}
+			return AdminPartitionStatus{}, wrapped
 		}
 
 		// From this point on, PrevEpoch is irreversibly fenced by NextEpoch.

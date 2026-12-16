@@ -177,6 +177,7 @@ type SafekeeperServerConfig struct {
 	AdvertiseRaftAddr    string            `json:"advertise_raft_addr,omitempty"`
 	AdminAddr            string            `json:"admin_addr,omitempty"`
 	AdvertiseAdminAddr   string            `json:"advertise_admin_addr,omitempty"`
+	AdminBearerToken     string            `json:"admin_bearer_token,omitempty"`
 	DataDir              string            `json:"data_dir"`
 	Peers                map[uint64]string `json:"peers"`
 	NodeIDs              []uint64          `json:"node_ids,omitempty"`
@@ -220,6 +221,7 @@ func (cfg SafekeeperServerConfig) withDefaultsAndValidate() (SafekeeperServerCon
 	}
 	out.AdvertiseRaftAddr = strings.TrimSpace(out.AdvertiseRaftAddr)
 	out.AdminAddr = strings.TrimSpace(out.AdminAddr)
+	out.AdminBearerToken = strings.TrimSpace(out.AdminBearerToken)
 	if strings.TrimSpace(out.AdvertiseAdminAddr) != "" {
 		u, err := NormalizeHTTPURL(out.AdvertiseAdminAddr)
 		if err != nil {
@@ -329,6 +331,9 @@ func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 		out.ControlPlaneURL = u
 	}
 	out.ControlPlaneNodeID = strings.TrimSpace(out.ControlPlaneNodeID)
+	if out.ControlPlaneURL != "" && out.ControlPlaneNodeID == "" {
+		return NodeConfig{}, fmt.Errorf("%w: controlplane_node_id (-node-id) is required when controlplane_url is set", virtuallog.ErrInvalidConfig)
+	}
 	out.AZ = strings.TrimSpace(out.AZ)
 	if out.ControlPlaneURL != "" && out.AZ == "" {
 		out.AZ = "az-1"

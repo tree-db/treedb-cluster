@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -179,6 +180,7 @@ type SafekeeperServer struct {
 	bgWG       sync.WaitGroup
 
 	mu      sync.Mutex
+	metaMu  sync.Mutex
 	closed  bool
 	entries map[logletKey]*logletEntry
 
@@ -264,10 +266,10 @@ func NewSafekeeperServer(cfg SafekeeperServerConfig) (*SafekeeperServer, error) 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.HandleFunc("/v1/health", s.handleV1Health)
-	mux.HandleFunc("/v1/safekeeper/open-group", s.handleOpenGroup)
-	mux.HandleFunc("/v1/safekeeper/add-voter", s.handleAddVoter)
-	mux.HandleFunc("/v1/safekeeper/remove-node", s.handleRemoveNode)
-	mux.HandleFunc("/v1/safekeeper/members", s.handleMembers)
+	mux.HandleFunc("/v1/safekeeper/open-group", s.withAdminAuth(s.handleOpenGroup))
+	mux.HandleFunc("/v1/safekeeper/add-voter", s.withAdminAuth(s.handleAddVoter))
+	mux.HandleFunc("/v1/safekeeper/remove-node", s.withAdminAuth(s.handleRemoveNode))
+	mux.HandleFunc("/v1/safekeeper/members", s.withAdminAuth(s.handleMembers))
 	mux.HandleFunc("/v1/safekeeper/", s.handleSafekeeper)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -638,9 +640,18 @@ func (s *SafekeeperServer) openOrGetLoglet(partition string, epoch uint64, expli
 			if existing.err != nil {
 				return nil, existing.err
 			}
-			// Idempotently ensure any newly provided peer routes are installed.
+			// Idempotently persist and install any newly provided peer routes
+			// BEFORE acknowledging HTTP 200 so restarts preserve updated addrs.
 			if explicitMeta != nil {
-				for id, addr := range filterRemotePeers(s.cfg.NodeID, explicitMeta.Peers) {
+				walDir, werr := s.walDirFor(partition, epoch)
+				if werr != nil {
+					return nil, werr
+				}
+				merged, merr := s.persistUpdatedGroupMeta(walDir, *explicitMeta)
+				if merr != nil {
+					return nil, merr
+				}
+				for id, addr := range filterRemotePeers(s.cfg.NodeID, merged.Peers) {
 					s.transport.AddScopedPeer(groupKey, id, addr)
 				}
 			}
@@ -685,8 +696,10 @@ func (s *SafekeeperServer) openLoglet(partition string, epoch uint64, explicitMe
 		return nil, err
 	}
 
+	s.metaMu.Lock()
 	persisted, metaErr := loadPersistedGroupMeta(walDir)
 	if metaErr != nil {
+		s.metaMu.Unlock()
 		return nil, fmt.Errorf("load group meta %q: %w", walDir, metaErr)
 	}
 
@@ -695,12 +708,14 @@ func (s *SafekeeperServer) openLoglet(partition string, epoch uint64, explicitMe
 	case explicitMeta != nil:
 		meta = *explicitMeta
 		if err := savePersistedGroupMeta(walDir, meta); err != nil {
+			s.metaMu.Unlock()
 			return nil, fmt.Errorf("save group meta %q: %w", walDir, err)
 		}
 	case persisted != nil:
 		meta = *persisted
 	default:
 		if guardUnopenedJoin && (s.cfg.Join || s.cfg.ControlPlaneURL != "") {
+			s.metaMu.Unlock()
 			return nil, fmt.Errorf("%w: safekeeper group (%s, epoch %d) not initialized via open-group", controlplane.ErrNotFound, partition, epoch)
 		}
 		meta = persistedGroupMeta{
@@ -709,6 +724,7 @@ func (s *SafekeeperServer) openLoglet(partition string, epoch uint64, explicitMe
 			Join:    s.cfg.Join,
 		}
 	}
+	s.metaMu.Unlock()
 
 	diskWAL, err := safekeeper.OpenDiskWALStore(walDir, safekeeper.DiskWALOptions{
 		DisableSync: s.cfg.DisableWALSync,
@@ -754,6 +770,60 @@ func (s *SafekeeperServer) openLoglet(partition string, epoch uint64, explicitMe
 		return nil, err
 	}
 	return sk, nil
+}
+
+func (s *SafekeeperServer) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.AdminBearerToken != "" {
+			const bearerPrefix = "Bearer "
+			auth := strings.TrimSpace(r.Header.Get("Authorization"))
+			if len(auth) <= len(bearerPrefix) || !strings.EqualFold(auth[:len(bearerPrefix)], bearerPrefix) {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="treedb-safekeeper"`)
+				writeAPIError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
+				return
+			}
+			token := strings.TrimSpace(auth[len(bearerPrefix):])
+			if subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.AdminBearerToken)) != 1 {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="treedb-safekeeper"`)
+				writeAPIError(w, http.StatusUnauthorized, "unauthorized", "invalid bearer token")
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func (s *SafekeeperServer) persistUpdatedGroupMeta(walDir string, incoming persistedGroupMeta) (persistedGroupMeta, error) {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+
+	persisted, err := loadPersistedGroupMeta(walDir)
+	if err != nil {
+		return persistedGroupMeta{}, fmt.Errorf("load group meta %q: %w", walDir, err)
+	}
+	merged := persistedGroupMeta{
+		NodeIDs: append([]uint64(nil), incoming.NodeIDs...),
+		Peers:   make(map[uint64]string, len(incoming.Peers)),
+		Join:    incoming.Join,
+	}
+	if persisted != nil {
+		if len(merged.NodeIDs) == 0 {
+			merged.NodeIDs = append([]uint64(nil), persisted.NodeIDs...)
+		}
+		merged.Join = persisted.Join
+		for id, addr := range persisted.Peers {
+			merged.Peers[id] = addr
+		}
+	}
+	for id, addr := range incoming.Peers {
+		if id > 0 && strings.TrimSpace(addr) != "" {
+			merged.Peers[id] = strings.TrimSpace(addr)
+		}
+	}
+	if err := savePersistedGroupMeta(walDir, merged); err != nil {
+		return persistedGroupMeta{}, fmt.Errorf("save group meta %q: %w", walDir, err)
+	}
+	return merged, nil
 }
 
 func (s *SafekeeperServer) handleV1Health(w http.ResponseWriter, r *http.Request) {

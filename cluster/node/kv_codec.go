@@ -342,10 +342,7 @@ func makeKVApplyFunc(db *treedb.DB) replication.ApplyFunc {
 						Result: &cp,
 					}
 				case "append":
-					next := make([]int64, len(cur)+1)
-					copy(next, cur)
-					next[len(cur)] = op.Value
-					lists[op.Key] = next
+					lists[op.Key] = append(cur, op.Value)
 					dirtyKeys[op.Key] = struct{}{}
 					v := op.Value
 					out[i] = JepsenTxnAppendOpResponse{

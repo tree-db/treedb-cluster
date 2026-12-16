@@ -1,10 +1,12 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -17,9 +19,11 @@ import (
 	"testing"
 	"time"
 
+	"treedb.dev/objstore"
 	"treedb.dev/replication"
 
 	"github.com/tree-db/treedb-cluster/controlplane"
+	"github.com/tree-db/treedb-cluster/loglet/s3cas"
 	"github.com/tree-db/treedb-cluster/loglet/safekeeper"
 	"github.com/tree-db/treedb-cluster/virtuallog"
 )
@@ -2466,5 +2470,655 @@ func TestDynamicNode_ReclaimsOrphanedMountDirsAcrossRestartsPreservingMeta(t *te
 	}
 	if _, err := os.Stat(metaPath); err != nil {
 		t.Fatalf("mount_meta.json missing after second Close: %v", err)
+	}
+}
+
+// Regression test for CodeRabbit Item #1 (Jepsen linearizability ambiguity):
+// Once Propose has been invoked on a primary, ErrEpochSealed and ErrFenced must
+// return ambiguous=true and MUST NEVER re-forward the mutation to another node.
+func TestJepsenMutation_SealedOrFencedAfterPropose_IsAmbiguousAndNeverReforwards(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Unit check of writeJepsenOpError ambiguity semantics for mutations vs reads.
+	for _, tc := range []struct {
+		name       string
+		err        error
+		isMutation bool
+		wantAmbig  bool
+	}{
+		{name: "sealed_mutation", err: virtuallog.ErrEpochSealed, isMutation: true, wantAmbig: true},
+		{name: "fenced_mutation", err: virtuallog.ErrFenced, isMutation: true, wantAmbig: true},
+		{name: "sealed_read", err: virtuallog.ErrEpochSealed, isMutation: false, wantAmbig: false},
+		{name: "fenced_read", err: virtuallog.ErrFenced, isMutation: false, wantAmbig: false},
+		{name: "readonly_mutation", err: virtuallog.ErrReadOnlyReplica, isMutation: true, wantAmbig: false},
+	} {
+		rec := httptest.NewRecorder()
+		writeJepsenOpError(rec, tc.err, tc.isMutation)
+		var resp JepsenErrorResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("%s: unmarshal error resp: %v", tc.name, err)
+		}
+		if resp.Ambiguous != tc.wantAmbig {
+			t.Fatalf("%s: ambiguous=%v, want %v (resp=%+v)", tc.name, resp.Ambiguous, tc.wantAmbig, resp)
+		}
+	}
+
+	// End-to-end check on a live Cold primary whose epoch is externally sealed/fenced:
+	// all 4 mutation endpoints must return ambiguous=true and NEVER forward to successor!
+	baseDir := t.TempDir()
+	objDir := filepath.Join(baseDir, "objstore")
+	const partID = "p-ambig"
+	const prefix = "partitions/" + partID
+
+	var (
+		mu           sync.Mutex
+		forwardCalls int
+	)
+	successorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		forwardCalls++
+		mu.Unlock()
+		writeJSON(w, http.StatusOK, JepsenWriteResponse{OK: true})
+	}))
+	defer successorSrv.Close()
+
+	cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/partitions" && r.Method == http.MethodGet {
+			writeJSON(w, http.StatusOK, map[string]any{"partitions": []any{}})
+			return
+		}
+		if r.URL.Path == "/v1/partitions/"+partID+"/route" {
+			writeJSON(w, http.StatusOK, controlplane.PartitionRoute{
+				PartitionID: partID,
+				Tier:        controlplane.TierCold,
+				Epoch:       2,
+				State:       controlplane.PartitionActive,
+				Primary:     &controlplane.NodeEndpoint{NodeID: "node-2", Addr: successorSrv.URL},
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	}))
+	defer cpSrv.Close()
+
+	n1, err := NewNode(ctx, NodeConfig{
+		ControlPlaneURL:    cpSrv.URL,
+		ControlPlaneNodeID: "node-1",
+		OwnerID:            "node-1",
+		AZ:                 "az-1",
+		DataDir:            filepath.Join(baseDir, "node-1"),
+		HTTPAddr:           "127.0.0.1:0",
+		S3:                 S3Config{FSDir: objDir},
+		HeartbeatInterval:  time.Hour,
+		DisableWALSync:     true,
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	t.Cleanup(func() { _ = n1.Close(context.Background()) })
+
+	if _, err := n1.AdminMount(ctx, AdminMountRequest{
+		PartitionID: partID,
+		Epoch:       1,
+		Tier:        controlplane.TierCold,
+		Role:        virtuallog.RolePrimary,
+		Prefix:      prefix,
+	}); err != nil {
+		t.Fatalf("AdminMount: %v", err)
+	}
+	jepsenWriteMust(t, n1.HTTPURL(), 0, partID, "init", "ok")
+
+	// Externally fence Epoch 1 by opening Epoch 2 under a different owner!
+	backend, err := objstore.NewFSBackend(objDir)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	fencer, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID: partID,
+		Epoch:       2,
+		OwnerID:     "node-2",
+		Prefix:      prefix,
+		Backend:     backend,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open fence epoch 2: %v", err)
+	}
+	_ = fencer.Close()
+
+	postMutation := func(path string, body any) (int, JepsenErrorResponse) {
+		raw, _ := json.Marshal(body)
+		resp, err := http.Post(n1.HTTPURL()+path, "application/json", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		var er JepsenErrorResponse
+		if err := json.Unmarshal(b, &er); err != nil {
+			t.Fatalf("POST %s unmarshal (%s): %v", path, string(b), err)
+		}
+		return resp.StatusCode, er
+	}
+
+	checks := []struct {
+		path string
+		body any
+	}{
+		{"/v1/kv/write", JepsenWriteRequest{PartitionID: partID, Key: "k", Value: "v"}},
+		{"/v1/kv/delete", JepsenDeleteRequest{PartitionID: partID, Key: "k"}},
+		{"/v1/kv/cas", JepsenCASRequest{PartitionID: partID, Key: "k", ExpectedExists: false, NewValue: "v"}},
+		{"/v1/txn/append", JepsenTxnAppendRequest{PartitionID: partID, Ops: []JepsenTxnAppendOpRequest{{Type: "append", Key: "l", Value: int64Ptr(1)}}}},
+	}
+	for _, c := range checks {
+		status, er := postMutation(c.path, c.body)
+		if status < 400 || !er.Ambiguous {
+			t.Fatalf("POST %s after fencing: status=%d resp=%+v, want non-2xx with ambiguous=true", c.path, status, er)
+		}
+	}
+
+	mu.Lock()
+	gotForwards := forwardCalls
+	mu.Unlock()
+	if gotForwards != 0 {
+		t.Fatalf("fenced mutation re-forwarded %d times, want 0", gotForwards)
+	}
+}
+
+// Regression test for CodeRabbit Item #2:
+// forwardToPrimary must explicitly populate "partition_id" with the resolved
+// partition ID in the forwarded JSON payload so the primary always targets the
+// exact ingress-selected partition.
+func TestJepsenForwardToPrimary_PopulatesResolvedPartitionID(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var (
+		mu             sync.Mutex
+		forwardedBody  map[string]any
+		forwardedCount int
+	)
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var decoded map[string]any
+		_ = json.Unmarshal(raw, &decoded)
+		mu.Lock()
+		forwardedBody = decoded
+		forwardedCount++
+		mu.Unlock()
+		writeJSON(w, http.StatusOK, JepsenWriteResponse{OK: true})
+	}))
+	defer primarySrv.Close()
+
+	cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/partitions":
+			writeJSON(w, http.StatusOK, map[string]any{"partitions": []any{}})
+		case "/v1/partitions/7/route":
+			writeAPIError(w, http.StatusNotFound, errCodeNotFound, "not found")
+		case "/v1/partitions/p7/route":
+			writeJSON(w, http.StatusOK, controlplane.PartitionRoute{
+				PartitionID: "p7",
+				Tier:        controlplane.TierHot,
+				Epoch:       1,
+				State:       controlplane.PartitionActive,
+				Primary:     &controlplane.NodeEndpoint{NodeID: "primary-1", Addr: primarySrv.URL},
+			})
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+		}
+	}))
+	defer cpSrv.Close()
+
+	ingress, err := NewNode(ctx, NodeConfig{
+		ControlPlaneURL:    cpSrv.URL,
+		ControlPlaneNodeID: "ingress-1",
+		AZ:                 "az-1",
+		DataDir:            filepath.Join(t.TempDir(), "ingress"),
+		HTTPAddr:           "127.0.0.1:0",
+		HeartbeatInterval:  time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewNode ingress: %v", err)
+	}
+	t.Cleanup(func() { _ = ingress.Close(context.Background()) })
+
+	// Send numeric partition: 7 without partition_id; ingress resolves "p7" and forwards.
+	resp, err := http.Post(ingress.HTTPURL()+"/v1/kv/write", "application/json",
+		strings.NewReader(`{"partition":7,"key":"k","value":"v"}`))
+	if err != nil {
+		t.Fatalf("POST /v1/kv/write: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d, want 200", resp.StatusCode)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if forwardedCount != 1 {
+		t.Fatalf("forwardedCount=%d, want 1", forwardedCount)
+	}
+	if got, _ := forwardedBody["partition_id"].(string); got != "p7" {
+		t.Fatalf("forwarded partition_id=%q (body=%v), want %q", got, forwardedBody, "p7")
+	}
+}
+
+// Regression test for CodeRabbit Item #3:
+// In unmounted TierCold failover, if s3cas.Open(NextEpoch) returns an error
+// when NextEpoch's manifest already exists in object storage, AdminPromoteReplica
+// must wrap the error with controlplane.WrapIrreversible.
+func TestAdminPromoteReplica_ColdOpenErrorAfterEpochActiveIsIrreversible(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	baseDir := t.TempDir()
+	objDir := filepath.Join(baseDir, "objstore")
+	const partID = "p-cold-irrev"
+	const prefix = "partitions/" + partID
+
+	backend, err := objstore.NewFSBackend(objDir)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	// Pre-claim Cold Epoch 2 under a different owner ("other-owner").
+	claimed, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID: partID,
+		Epoch:       2,
+		OwnerID:     "other-owner",
+		Prefix:      prefix,
+		Backend:     backend,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open epoch 2: %v", err)
+	}
+	_ = claimed.Close()
+
+	cpStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/partitions" && r.Method == http.MethodGet {
+			writeJSON(w, http.StatusOK, map[string]any{"partitions": []any{}})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	}))
+	defer cpStub.Close()
+
+	n, err := NewNode(ctx, NodeConfig{
+		ControlPlaneURL:    cpStub.URL,
+		ControlPlaneNodeID: "node-b",
+		OwnerID:            "node-b",
+		AZ:                 "az-2",
+		DataDir:            filepath.Join(baseDir, "node-b"),
+		HTTPAddr:           "127.0.0.1:0",
+		S3:                 S3Config{FSDir: objDir},
+		HeartbeatInterval:  time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	t.Cleanup(func() { _ = n.Close(context.Background()) })
+
+	_, err = n.AdminPromoteReplica(ctx, AdminPromoteReplicaRequest{
+		PartitionID: partID,
+		PrevEpoch:   1,
+		NextEpoch:   2,
+		Tier:        controlplane.TierCold,
+		Prefix:      prefix,
+	})
+	if err == nil || !controlplane.IsIrreversibleTransition(err) {
+		t.Fatalf("expected irreversible error when NextEpoch manifest already exists, got: %v", err)
+	}
+}
+
+// Regression test for CodeRabbit Item #4:
+// NodeConfig validation must require explicit non-empty ControlPlaneNodeID
+// whenever ControlPlaneURL is configured.
+func TestNodeConfig_RequiresControlPlaneNodeIDWhenControlPlaneURLSet(t *testing.T) {
+	_, err := (NodeConfig{
+		ControlPlaneURL: "http://127.0.0.1:9000",
+		DataDir:         t.TempDir(),
+	}).withDefaultsAndValidate()
+	if !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig when ControlPlaneNodeID is empty, got: %v", err)
+	}
+}
+
+// Regression test for CodeRabbit Item #5:
+// Amortized append inside a single TxnAppend transaction must preserve exact
+// point-in-time read snapshots (no slice aliasing) and element ordering.
+func TestTxnAppend_ManyAppendsInSingleTxn_PreservesReadsAndOrder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	baseDir := t.TempDir()
+	objDir := filepath.Join(baseDir, "objstore")
+	cpStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/partitions" && r.Method == http.MethodGet {
+			writeJSON(w, http.StatusOK, map[string]any{"partitions": []any{}})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	}))
+	defer cpStub.Close()
+
+	n, err := NewNode(ctx, NodeConfig{
+		ControlPlaneURL:    cpStub.URL,
+		ControlPlaneNodeID: "node-txn",
+		AZ:                 "az-1",
+		DataDir:            filepath.Join(baseDir, "node-txn"),
+		HTTPAddr:           "127.0.0.1:0",
+		S3:                 S3Config{FSDir: objDir},
+		HeartbeatInterval:  time.Hour,
+		DisableWALSync:     true,
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	t.Cleanup(func() { _ = n.Close(context.Background()) })
+
+	const partID = "p-txn-many"
+	if _, err := n.AdminMount(ctx, AdminMountRequest{
+		PartitionID: partID,
+		Epoch:       1,
+		Tier:        controlplane.TierCold,
+		Role:        virtuallog.RolePrimary,
+	}); err != nil {
+		t.Fatalf("AdminMount: %v", err)
+	}
+
+	const count = 40
+	ops := make([]JepsenTxnAppendOpRequest, 0, count*2)
+	for i := 1; i <= count; i++ {
+		ops = append(ops,
+			JepsenTxnAppendOpRequest{Type: "append", Key: "seq", Value: int64Ptr(int64(i))},
+			JepsenTxnAppendOpRequest{Type: "r", Key: "seq"},
+		)
+	}
+	res := jepsenTxnAppendMust(t, n.HTTPURL(), JepsenTxnAppendRequest{
+		PartitionID: partID,
+		Ops:         ops,
+	})
+	if len(res.Ops) != count*2 {
+		t.Fatalf("len(res.Ops) = %d, want %d", len(res.Ops), count*2)
+	}
+	for i := 1; i <= count; i++ {
+		readOp := res.Ops[i*2-1]
+		if readOp.Result == nil || len(*readOp.Result) != i {
+			t.Fatalf("op[%d] read len=%v, want %d", i*2-1, readOp.Result, i)
+		}
+		for j := 0; j < i; j++ {
+			if (*readOp.Result)[j] != int64(j+1) {
+				t.Fatalf("op[%d][%d] = %d, want %d (aliasing or ordering bug)", i*2-1, j, (*readOp.Result)[j], j+1)
+			}
+		}
+	}
+}
+
+// Regression test for CodeRabbit Item #6:
+// Static single-partition nodes must fail closed when AdminMount or
+// AdminPromoteReplica is invoked for a different (non-static) partition ID.
+func TestStaticSinglePartitionNode_RejectsDynamicAdminMountForOtherPartition(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	baseDir := t.TempDir()
+	objDir := filepath.Join(baseDir, "objstore")
+	n, err := NewNode(ctx, NodeConfig{
+		Mode:           ModeCloudCold,
+		PartitionID:    "p-static",
+		Epoch:          1,
+		OwnerID:        "static-owner",
+		DataDir:        filepath.Join(baseDir, "static-node"),
+		HTTPAddr:       "127.0.0.1:0",
+		S3:             S3Config{FSDir: objDir},
+		DisableWALSync: true,
+	})
+	if err != nil {
+		t.Fatalf("NewNode static: %v", err)
+	}
+	t.Cleanup(func() { _ = n.Close(context.Background()) })
+
+	if _, err := n.AdminMount(ctx, AdminMountRequest{
+		PartitionID: "p-other",
+		Epoch:       1,
+		Tier:        controlplane.TierCold,
+		Role:        virtuallog.RolePrimary,
+	}); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for dynamic AdminMount on static node, got: %v", err)
+	}
+
+	if _, err := n.AdminPromoteReplica(ctx, AdminPromoteReplicaRequest{
+		PartitionID: "p-other",
+		PrevEpoch:   1,
+		NextEpoch:   2,
+		Tier:        controlplane.TierCold,
+	}); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for dynamic AdminPromoteReplica on static node, got: %v", err)
+	}
+}
+
+// Regression test for CodeRabbit Item #7:
+// ReplaceSafekeeper must fail closed if the old Safekeeper's Raft ID cannot be
+// confirmed (neither cached, matched by address, nor present in /members), while
+// still succeeding on post-restart retries when oldNodeID was already removed.
+func TestRemoteClusterExecutor_ReplaceSafekeeper_FailsClosedOnUnconfirmedOldRaftID(t *testing.T) {
+	ctx := context.Background()
+	store := controlplane.NewMemoryStore()
+
+	var (
+		mu          sync.Mutex
+		members     = []safekeeper.Member{{ID: 99, Addr: "127.0.0.1:29999"}, {ID: 2, Addr: "127.0.0.1:22202"}, {ID: 3, Addr: "127.0.0.1:22203"}}
+		addCalls    int
+		removeCalls int
+	)
+
+	newSKMock := func(id uint64) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/health":
+				writeJSON(w, http.StatusOK, SafekeeperHealthResponse{OK: true, Status: "ok", RaftNodeID: id})
+			case "/v1/safekeeper/open-group":
+				writeJSON(w, http.StatusOK, SafekeeperStatus{NodeID: id, PartitionID: "p-unk", Epoch: 1})
+			case "/v1/safekeeper/members":
+				mu.Lock()
+				cp := append([]safekeeper.Member(nil), members...)
+				mu.Unlock()
+				writeJSON(w, http.StatusOK, SafekeeperMembersResponse{PartitionID: "p-unk", Epoch: 1, LeaderID: 2, Members: cp})
+			case "/v1/safekeeper/add-voter":
+				mu.Lock()
+				addCalls++
+				mu.Unlock()
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			case "/v1/safekeeper/remove-node":
+				mu.Lock()
+				removeCalls++
+				mu.Unlock()
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+	}
+
+	sk2 := newSKMock(2)
+	defer sk2.Close()
+	sk3 := newSKMock(3)
+	defer sk3.Close()
+	sk4 := newSKMock(4)
+	defer sk4.Close()
+
+	st := controlplane.NewClusterState()
+	// sk-custom has empty SafekeeperAddr and custom Raft ID 99 != ParseRaftNodeID("sk-custom").
+	st.Nodes["sk-custom"] = &controlplane.NodeInfo{NodeID: "sk-custom", AZ: "az-1", Addr: "http://127.0.0.1:1", SafekeeperAddr: "", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeDead}
+	st.Nodes["2"] = &controlplane.NodeInfo{NodeID: "2", AZ: "az-2", Addr: sk2.URL, SafekeeperAddr: "127.0.0.1:22202", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy}
+	st.Nodes["3"] = &controlplane.NodeInfo{NodeID: "3", AZ: "az-3", Addr: sk3.URL, SafekeeperAddr: "127.0.0.1:22203", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy}
+	st.Nodes["4"] = &controlplane.NodeInfo{NodeID: "4", AZ: "az-1", Addr: sk4.URL, SafekeeperAddr: "127.0.0.1:22204", Role: controlplane.NodeRoleSafekeeper, Health: controlplane.NodeHealthy}
+	if _, err := store.CompareAndSwap(ctx, "", st); err != nil {
+		t.Fatalf("seed store: %v", err)
+	}
+
+	exec, err := NewRemoteClusterExecutor(RemoteClusterExecutorConfig{Store: store})
+	if err != nil {
+		t.Fatalf("NewRemoteClusterExecutor: %v", err)
+	}
+	part := &controlplane.PartitionDescriptor{
+		PartitionID:       "p-unk",
+		Tier:              controlplane.TierHot,
+		Epoch:             1,
+		SafekeeperNodeIDs: []string{"sk-custom", "2", "3"},
+	}
+
+	// Case 1: Unconfirmed old Raft ID (99 not matched by cache, addr, or ParseRaftNodeID) -> MUST fail closed!
+	err = exec.ReplaceSafekeeper(ctx, part, "sk-custom", "4")
+	if !errors.Is(err, controlplane.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument on unconfirmed old raft_id, got: %v", err)
+	}
+	mu.Lock()
+	if addCalls != 0 || removeCalls != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 mutating calls before failing closed, got add=%d remove=%d", addCalls, removeCalls)
+	}
+	// Case 2: Post-restart retry where old Raft ID was already removed and members == {2, 3, 4}:
+	members = []safekeeper.Member{{ID: 2, Addr: "127.0.0.1:22202"}, {ID: 3, Addr: "127.0.0.1:22203"}, {ID: 4, Addr: "127.0.0.1:22204"}}
+	mu.Unlock()
+
+	if err := exec.ReplaceSafekeeper(ctx, part, "sk-custom", "4"); err != nil {
+		t.Fatalf("post-restart already-removed retry failed: %v", err)
+	}
+}
+
+// Regression test for CodeRabbit Item #8:
+// Calling OpenGroup on an already-open group with updated peer addresses must
+// atomically persist the updated group_meta.json before acknowledging HTTP 200.
+func TestSafekeeper_OpenGroupUpdatesPersistedGroupMetaOnAlreadyOpenGroup(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "sk-meta")
+	srv, err := NewSafekeeperServer(SafekeeperServerConfig{
+		NodeID:         1,
+		HTTPAddr:       "127.0.0.1:0",
+		RaftAddr:       "127.0.0.1:0",
+		DataDir:        dataDir,
+		DisableWALSync: true,
+	})
+	if err != nil {
+		t.Fatalf("NewSafekeeperServer: %v", err)
+	}
+	defer func() { _ = srv.Close(context.Background()) }()
+
+	initialPeers := map[uint64]string{
+		1: srv.RaftAddr(),
+		2: "127.0.0.1:21111",
+		3: "127.0.0.1:21112",
+	}
+	if _, err := srv.OpenGroup(SafekeeperOpenGroupRequest{
+		PartitionID: "p-meta-upd",
+		Epoch:       1,
+		Peers:       initialPeers,
+	}); err != nil {
+		t.Fatalf("initial OpenGroup: %v", err)
+	}
+
+	// Update peer 2's address on the already-open group.
+	updatedPeers := map[uint64]string{
+		1: srv.RaftAddr(),
+		2: "127.0.0.1:22222",
+		3: "127.0.0.1:21112",
+	}
+	if _, err := srv.OpenGroup(SafekeeperOpenGroupRequest{
+		PartitionID: "p-meta-upd",
+		Epoch:       1,
+		Peers:       updatedPeers,
+	}); err != nil {
+		t.Fatalf("second OpenGroup update: %v", err)
+	}
+
+	walDir, err := srv.walDirFor("p-meta-upd", 1)
+	if err != nil {
+		t.Fatalf("walDirFor: %v", err)
+	}
+	persisted, err := loadPersistedGroupMeta(walDir)
+	if err != nil || persisted == nil {
+		t.Fatalf("loadPersistedGroupMeta: (%+v, %v)", persisted, err)
+	}
+	if got := persisted.Peers[2]; got != "127.0.0.1:22222" {
+		t.Fatalf("persisted group_meta.json peer 2 = %q, want %q", got, "127.0.0.1:22222")
+	}
+}
+
+// Regression test for CodeRabbit Item #9:
+// SafekeeperServer with AdminBearerToken configured must return 401 Unauthorized
+// on missing/wrong bearer tokens for /v1/safekeeper/* admin endpoints and 200 OK
+// for valid tokens, while keeping /v1/health open.
+func TestSafekeeper_AdminBearerToken_EnforcesAuth(t *testing.T) {
+	srv, err := NewSafekeeperServer(SafekeeperServerConfig{
+		NodeID:           1,
+		HTTPAddr:         "127.0.0.1:0",
+		RaftAddr:         "127.0.0.1:0",
+		DataDir:          filepath.Join(t.TempDir(), "sk-auth"),
+		AdminBearerToken: "secret-admin-token-123",
+		DisableWALSync:   true,
+	})
+	if err != nil {
+		t.Fatalf("NewSafekeeperServer: %v", err)
+	}
+	defer func() { _ = srv.Close(context.Background()) }()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// /v1/health stays open without token.
+	hResp, err := client.Get(srv.HTTPURL() + "/v1/health")
+	if err != nil {
+		t.Fatalf("GET /v1/health: %v", err)
+	}
+	_ = hResp.Body.Close()
+	if hResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/health status=%d, want 200", hResp.StatusCode)
+	}
+
+	openBody, _ := json.Marshal(SafekeeperOpenGroupRequest{
+		PartitionID: "p-auth",
+		Epoch:       1,
+		Peers:       map[uint64]string{1: srv.RaftAddr()},
+	})
+
+	doReq := func(method, path, authHeader string, body []byte) int {
+		var r io.Reader
+		if body != nil {
+			r = bytes.NewReader(body)
+		}
+		req, err := http.NewRequest(method, srv.HTTPURL()+path, r)
+		if err != nil {
+			t.Fatalf("NewRequest %s %s: %v", method, path, err)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if authHeader != "" {
+			req.Header.Set("Authorization", authHeader)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// Missing and wrong bearer tokens must be rejected with 401 Unauthorized.
+	if st := doReq(http.MethodPost, "/v1/safekeeper/open-group", "", openBody); st != http.StatusUnauthorized {
+		t.Fatalf("open-group without token: status=%d, want 401", st)
+	}
+	if st := doReq(http.MethodPost, "/v1/safekeeper/open-group", "Bearer wrong-token", openBody); st != http.StatusUnauthorized {
+		t.Fatalf("open-group with wrong token: status=%d, want 401", st)
+	}
+	if st := doReq(http.MethodGet, "/v1/safekeeper/members?partition=p-auth&epoch=1", "", nil); st != http.StatusUnauthorized {
+		t.Fatalf("members without token: status=%d, want 401", st)
+	}
+
+	// Valid bearer token must succeed with 200 OK.
+	if st := doReq(http.MethodPost, "/v1/safekeeper/open-group", "Bearer secret-admin-token-123", openBody); st != http.StatusOK {
+		t.Fatalf("open-group with valid token: status=%d, want 200", st)
+	}
+	if st := doReq(http.MethodGet, "/v1/safekeeper/members?partition=p-auth&epoch=1", "Bearer secret-admin-token-123", nil); st != http.StatusOK {
+		t.Fatalf("members with valid token: status=%d, want 200", st)
 	}
 }
