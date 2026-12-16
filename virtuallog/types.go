@@ -106,6 +106,10 @@ var (
 	// ErrReadOnlyReplica indicates that a write or primary-only lifecycle
 	// operation was attempted on a RoleFollower PartitionHost.
 	ErrReadOnlyReplica = errors.New("virtuallog: host is a read-only replica")
+
+	// ErrWALPruned indicates that a required WAL segment has been pruned and
+	// snapshot-based catch-up is required before resuming WAL replay.
+	ErrWALPruned = errors.New("virtuallog: required WAL segment pruned; snapshot catch-up required")
 )
 
 // EpochDescriptor records immutable and lifecycle metadata for a single
