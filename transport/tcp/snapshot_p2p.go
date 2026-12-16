@@ -454,10 +454,8 @@ func (c *P2PSnapshotClient) Put(ctx context.Context, key string, data []byte, co
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusNoContent {
 		if resp.Request != nil && resp.Request.Method != http.MethodPut {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			return fmt.Errorf("p2p snapshot client: PUT %q redirected to %s (write not acknowledged)", key, resp.Request.Method)
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
@@ -489,7 +487,6 @@ func (c *P2PSnapshotClient) GetWithETag(ctx context.Context, key string) ([]byte
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, "", objstore.ErrNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -529,7 +526,6 @@ func (c *P2PSnapshotClient) GetRange(ctx context.Context, key string, offset, le
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, objstore.ErrNotFound
 	}
 	if resp.StatusCode != http.StatusPartialContent {
@@ -606,7 +602,6 @@ func (c *P2PSnapshotClient) Stat(ctx context.Context, key string) (objstore.Obje
 		return objstore.ObjectMeta{}, err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode == http.StatusNotFound {
 		return objstore.ObjectMeta{}, objstore.ErrNotFound
 	}
