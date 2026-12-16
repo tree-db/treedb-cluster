@@ -133,9 +133,11 @@ type LocalVirtualLogExecutor struct {
 	baseDir  string
 	mountSeq atomic.Uint64
 
-	mu       sync.Mutex
-	parts    map[string]*localPartitionRuntime
-	mounting map[string]bool
+	mu         sync.Mutex
+	closed     bool
+	closeEpoch uint64
+	parts      map[string]*localPartitionRuntime
+	mounting   map[string]bool
 }
 
 var (
@@ -247,10 +249,15 @@ func (e *LocalVirtualLogExecutor) MountPartition(ctx context.Context, part *Part
 	// concurrent MountPartition calls fail closed with ErrConflict instead of
 	// overwriting and leaking a live runtime.
 	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return nil, virtuallog.ErrClosed
+	}
 	if _, exists := e.parts[part.PartitionID]; exists || e.mounting[part.PartitionID] {
 		e.mu.Unlock()
 		return nil, fmt.Errorf("%w: partition %q is already mounted or mounting", ErrConflict, part.PartitionID)
 	}
+	closeEpoch := e.closeEpoch
 	e.mounting[part.PartitionID] = true
 	e.mu.Unlock()
 
@@ -342,6 +349,19 @@ func (e *LocalVirtualLogExecutor) MountPartition(ctx context.Context, part *Part
 
 	e.mu.Lock()
 	delete(e.mounting, part.PartitionID)
+	if e.closed || e.closeEpoch != closeEpoch {
+		e.mu.Unlock()
+		for id, h := range replicas {
+			h.StopTailing()
+			if cerr := h.CloseLocalOnly(); cerr == nil || errors.Is(cerr, virtuallog.ErrClosed) {
+				e.reclaimMountDir(replicaDirs[id])
+			}
+		}
+		if cerr := primary.Close(); cerr == nil || errors.Is(cerr, virtuallog.ErrClosed) {
+			e.reclaimMountDir(primaryDir)
+		}
+		return nil, virtuallog.ErrClosed
+	}
 	e.parts[part.PartitionID] = &localPartitionRuntime{
 		partID:        part.PartitionID,
 		primaryNodeID: part.PrimaryNodeID,
@@ -1373,7 +1393,7 @@ func (e *LocalVirtualLogExecutor) ReplaceSafekeeper(ctx context.Context, part *P
 				return fmt.Errorf("controlplane: add safekeeper voter %q: %w", newNodeID, err)
 			}
 			e.mu.Lock()
-			if cur, exists := e.parts[part.PartitionID]; exists {
+			if cur, exists := e.parts[part.PartitionID]; exists && cur == rt {
 				if cur.addedSafekeeperVoters == nil {
 					cur.addedSafekeeperVoters = make(map[string]bool)
 				}
@@ -1389,25 +1409,36 @@ func (e *LocalVirtualLogExecutor) ReplaceSafekeeper(ctx context.Context, part *P
 	}
 
 	e.mu.Lock()
-	if cur, exists := e.parts[part.PartitionID]; exists {
-		delete(cur.addedSafekeeperVoters, newNodeID)
-		if part.MigrationID != "" {
-			if cur.completedSafekeeperMigrations == nil {
-				cur.completedSafekeeperMigrations = make(map[string]bool)
-			}
-			cur.completedSafekeeperMigrations[part.MigrationID] = true
+	cur, exists := e.parts[part.PartitionID]
+	if !exists {
+		e.mu.Unlock()
+		return fmt.Errorf("%w: partition %q unmounted during ReplaceSafekeeper", ErrNotFound, part.PartitionID)
+	}
+	if cur != rt {
+		e.mu.Unlock()
+		return fmt.Errorf("%w: partition %q remounted during ReplaceSafekeeper", ErrConflict, part.PartitionID)
+	}
+	if cur.activeLoglet != activeLoglet {
+		e.mu.Unlock()
+		return fmt.Errorf("%w: partition %q active loglet changed during ReplaceSafekeeper", ErrConflict, part.PartitionID)
+	}
+	delete(cur.addedSafekeeperVoters, newNodeID)
+	if part.MigrationID != "" {
+		if cur.completedSafekeeperMigrations == nil {
+			cur.completedSafekeeperMigrations = make(map[string]bool)
 		}
-		replaced := false
-		for i, id := range cur.safekeeperIDs {
-			if id == oldNodeID {
-				cur.safekeeperIDs[i] = newNodeID
-				replaced = true
-				break
-			}
+		cur.completedSafekeeperMigrations[part.MigrationID] = true
+	}
+	replaced := false
+	for i, id := range cur.safekeeperIDs {
+		if id == oldNodeID {
+			cur.safekeeperIDs[i] = newNodeID
+			replaced = true
+			break
 		}
-		if !replaced {
-			cur.safekeeperIDs = appendUniqueString(cur.safekeeperIDs, newNodeID)
-		}
+	}
+	if !replaced {
+		cur.safekeeperIDs = appendUniqueString(cur.safekeeperIDs, newNodeID)
 	}
 	e.mu.Unlock()
 	return nil
@@ -1417,6 +1448,8 @@ func (e *LocalVirtualLogExecutor) ReplaceSafekeeper(ctx context.Context, part *P
 // underlying Loglets.
 func (e *LocalVirtualLogExecutor) Close() error {
 	e.mu.Lock()
+	e.closed = true
+	e.closeEpoch++
 	parts := e.parts
 	e.parts = make(map[string]*localPartitionRuntime)
 	e.mu.Unlock()

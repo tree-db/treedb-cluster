@@ -4516,6 +4516,15 @@ func TestLocalExecutor_AddReplicaFailsWhenPartitionUnmountedOrRemountedDuringOpe
 				mu.Unlock()
 				return hl, nil
 			},
+			OpenColdLoglet: func(ctx context.Context, partID string, epoch uint64, ownerID string, b objstore.Backend, pfx string) (virtuallog.Loglet, error) {
+				return s3cas.Open(ctx, s3cas.Config{
+					PartitionID: partID,
+					Epoch:       epoch,
+					OwnerID:     ownerID,
+					Prefix:      pfx,
+					Backend:     b,
+				})
+			},
 		})
 		if err != nil {
 			t.Fatalf("NewLocalVirtualLogExecutor: %v", err)
@@ -4533,14 +4542,16 @@ func TestLocalExecutor_AddReplicaFailsWhenPartitionUnmountedOrRemountedDuringOpe
 			t.Fatalf("MountPartition: %v", err)
 		}
 
-		// Arm the hook so that while AddReplica is inside OpenReplicaHost, the
-		// partition is unmounted (via exec.Close) and optionally remounted!
+		// Arm the hook so that while AddReplica is inside OpenReplicaHost, either
+		// the executor is closed (unmounting the partition) or DemoteToCold swaps
+		// cur.activeLoglet concurrently!
 		wrapped.mu.Lock()
 		wrapped.armed = true
 		wrapped.onRead = func() {
-			_ = exec.Close()
 			if remount {
-				_, _ = exec.MountPartition(ctx, desc)
+				_ = exec.DemoteToCold(ctx, desc, 2)
+			} else {
+				_ = exec.Close()
 			}
 		}
 		wrapped.mu.Unlock()
@@ -4563,7 +4574,7 @@ func TestLocalExecutor_AddReplicaFailsWhenPartitionUnmountedOrRemountedDuringOpe
 		}
 		wantDirs := 0
 		if remount {
-			wantDirs = 1 // only the newly remounted primary's dir
+			wantDirs = 1 // only the live primary's dir remains
 		}
 		if len(entries) != wantDirs {
 			t.Fatalf("expected %d dirs after aborted AddReplica cleanup, got %d", wantDirs, len(entries))
@@ -4573,7 +4584,7 @@ func TestLocalExecutor_AddReplicaFailsWhenPartitionUnmountedOrRemountedDuringOpe
 	t.Run("UnmountedDuringOpenReturnsErrNotFound", func(t *testing.T) {
 		runCase(t, false, controlplane.ErrNotFound)
 	})
-	t.Run("RemountedDuringOpenReturnsErrConflict", func(t *testing.T) {
+	t.Run("ActiveLogletChangedDuringOpenReturnsErrConflict", func(t *testing.T) {
 		runCase(t, true, controlplane.ErrConflict)
 	})
 }
@@ -4861,5 +4872,297 @@ func TestController_ConsecutiveCreatePartitionsRespectReportedActiveBaselineCapa
 	}
 	if _, err := ctrl.CreatePartition(ctx, "p-cap-4", controlplane.TierCold); !errors.Is(err, controlplane.ErrNoCapacity) {
 		t.Fatalf("4th CreatePartition should fail with ErrNoCapacity at 10/10, got %v", err)
+	}
+}
+
+// =============================================================================
+// Final 4 Pre-Merge Cleanup Fixes — Targeted Regression Tests
+// =============================================================================
+
+// Cleanup Fix #1: ReplaceSafekeeper verifies cur == rt && activeLoglet match
+// under e.mu after the membership changer returns.
+func TestLocalExecutor_ReplaceSafekeeperFailsWhenClosedOrLogletChangedDuringChange(t *testing.T) {
+	runCase := func(t *testing.T, changeLoglet bool, wantErr error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		backend := objstore.NewMemoryBackend()
+		var exec *controlplane.LocalVirtualLogExecutor
+		var err error
+		exec, err = controlplane.NewLocalVirtualLogExecutor(controlplane.LocalVirtualLogExecutorConfig{
+			BaseDir:     t.TempDir(),
+			Backend:     backend,
+			Prefix:      "sk-race",
+			ApplyFunc:   kvApplyFunc,
+			ApplierOpts: replication.Options{Sync: true},
+			OpenHotLoglet: func(ctx context.Context, partID string, epoch uint64, _ []string) (virtuallog.Loglet, error) {
+				sk, oerr := safekeeper.NewClusterLoglet(safekeeper.Config{
+					PartitionID:   partID,
+					Epoch:         epoch,
+					NodeIDs:       []uint64{1, 2, 3},
+					WorkerCount:   2,
+					TickInterval:  10 * time.Millisecond,
+					ElectionTick:  8,
+					HeartbeatTick: 1,
+					Transport:     safekeeper.NewMemoryTransport(9401 + int64(epoch)),
+				})
+				if oerr != nil {
+					return nil, oerr
+				}
+				if _, werr := sk.WaitLeader(ctx); werr != nil {
+					_ = sk.Close()
+					return nil, werr
+				}
+				return sk, nil
+			},
+			OpenColdLoglet: func(ctx context.Context, partID string, epoch uint64, ownerID string, b objstore.Backend, pfx string) (virtuallog.Loglet, error) {
+				return s3cas.Open(ctx, s3cas.Config{
+					PartitionID: partID,
+					Epoch:       epoch,
+					OwnerID:     ownerID,
+					Prefix:      pfx,
+					Backend:     b,
+				})
+			},
+			SafekeeperChanger: controlplane.SafekeeperMembershipChangerFunc(
+				func(cctx context.Context, part *controlplane.PartitionDescriptor, _ virtuallog.Loglet, _, _ string) error {
+					if changeLoglet {
+						return exec.DemoteToCold(cctx, part, part.Epoch+1)
+					}
+					return exec.Close()
+				},
+			),
+		})
+		if err != nil {
+			t.Fatalf("NewLocalVirtualLogExecutor: %v", err)
+		}
+		t.Cleanup(func() { _ = exec.Close() })
+
+		desc := &controlplane.PartitionDescriptor{
+			PartitionID:       "p-sk-race",
+			Tier:              controlplane.TierHot,
+			Epoch:             1,
+			PrimaryNodeID:     "node-a",
+			SafekeeperNodeIDs: []string{"node-a", "node-b", "node-c"},
+		}
+		if _, err := exec.MountPartition(ctx, desc); err != nil {
+			t.Fatalf("MountPartition: %v", err)
+		}
+
+		rerr := exec.ReplaceSafekeeper(ctx, desc, "node-c", "sk-d")
+		if !errors.Is(rerr, wantErr) {
+			t.Fatalf("expected %v when partition changed during ReplaceSafekeeper, got %v", wantErr, rerr)
+		}
+	}
+
+	t.Run("ClosedDuringMembershipChangeReturnsErrNotFound", func(t *testing.T) {
+		runCase(t, false, controlplane.ErrNotFound)
+	})
+	t.Run("LogletChangedDuringMembershipChangeReturnsErrConflict", func(t *testing.T) {
+		runCase(t, true, controlplane.ErrConflict)
+	})
+}
+
+// Cleanup Fix #2: MountPartition rejects calls after Close() and cleans up
+// hosts + temp dirs returning virtuallog.ErrClosed if Close() runs concurrently.
+func TestLocalExecutor_MountPartitionClosedBeforeAndDuringOpen(t *testing.T) {
+	t.Run("ClosedBeforeMount", func(t *testing.T) {
+		ctx := context.Background()
+		exec, err := controlplane.NewLocalVirtualLogExecutor(controlplane.LocalVirtualLogExecutorConfig{
+			BaseDir:     t.TempDir(),
+			Backend:     objstore.NewMemoryBackend(),
+			Prefix:      "closed-before",
+			ApplyFunc:   kvApplyFunc,
+			ApplierOpts: replication.Options{Sync: true},
+			OpenColdLoglet: func(ctx context.Context, partID string, epoch uint64, ownerID string, b objstore.Backend, pfx string) (virtuallog.Loglet, error) {
+				return s3cas.Open(ctx, s3cas.Config{
+					PartitionID: partID,
+					Epoch:       epoch,
+					OwnerID:     ownerID,
+					Prefix:      pfx,
+					Backend:     b,
+				})
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewLocalVirtualLogExecutor: %v", err)
+		}
+		if err := exec.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		_, merr := exec.MountPartition(ctx, &controlplane.PartitionDescriptor{
+			PartitionID:   "p-closed",
+			Tier:          controlplane.TierCold,
+			Epoch:         1,
+			PrimaryNodeID: "node-a",
+		})
+		if !errors.Is(merr, virtuallog.ErrClosed) {
+			t.Fatalf("expected virtuallog.ErrClosed after Close(), got %v", merr)
+		}
+	})
+
+	t.Run("ClosedConcurrentlyDuringOpen", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		baseDir := t.TempDir()
+		started := make(chan struct{})
+		proceed := make(chan struct{})
+
+		exec, err := controlplane.NewLocalVirtualLogExecutor(controlplane.LocalVirtualLogExecutorConfig{
+			BaseDir:     baseDir,
+			Backend:     objstore.NewMemoryBackend(),
+			Prefix:      "closed-during",
+			ApplyFunc:   kvApplyFunc,
+			ApplierOpts: replication.Options{Sync: true},
+			OpenColdLoglet: func(ctx context.Context, partID string, epoch uint64, ownerID string, b objstore.Backend, pfx string) (virtuallog.Loglet, error) {
+				close(started)
+				<-proceed
+				return s3cas.Open(ctx, s3cas.Config{
+					PartitionID: partID,
+					Epoch:       epoch,
+					OwnerID:     ownerID,
+					Prefix:      pfx,
+					Backend:     b,
+				})
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewLocalVirtualLogExecutor: %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			_, merr := exec.MountPartition(ctx, &controlplane.PartitionDescriptor{
+				PartitionID:   "p-closed-race",
+				Tier:          controlplane.TierCold,
+				Epoch:         1,
+				PrimaryNodeID: "node-a",
+			})
+			done <- merr
+		}()
+
+		<-started
+		if err := exec.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		close(proceed)
+
+		if merr := <-done; !errors.Is(merr, virtuallog.ErrClosed) {
+			t.Fatalf("expected virtuallog.ErrClosed when Close() raced MountPartition, got %v", merr)
+		}
+		if _, ok := exec.PrimaryHost("p-closed-race"); ok {
+			t.Fatalf("zombie runtime leaked into e.parts after concurrent Close()")
+		}
+		entries, rerr := os.ReadDir(filepath.Join(baseDir, "p-closed-race"))
+		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			t.Fatalf("ReadDir: %v", rerr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected 0 leaked mount dirs after concurrent Close(), got %d", len(entries))
+		}
+	})
+}
+
+// Cleanup Fix #3: MigrateTier rejects unsupported TierSelfHosted transitions
+// (only TierHot <-> TierCold is supported) without preparing PartitionMigrating.
+func TestController_MigrateTierRejectsSelfHostedTransitions(t *testing.T) {
+	ctx := context.Background()
+	clk := newTestClock(time.Date(2026, 12, 17, 14, 0, 0, 0, time.UTC))
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store: controlplane.NewMemoryStore(),
+		Clock: clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	register3AZNodes(t, ctx, ctrl)
+
+	if _, err := ctrl.CreatePartition(ctx, "p-self", controlplane.TierSelfHosted); err != nil {
+		t.Fatalf("CreatePartition SelfHosted: %v", err)
+	}
+	if _, err := ctrl.MigrateTier(ctx, "p-self", controlplane.TierHot); !errors.Is(err, controlplane.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for SelfHosted->Hot, got %v", err)
+	}
+	if _, err := ctrl.MigrateTier(ctx, "p-self", controlplane.TierCold); !errors.Is(err, controlplane.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for SelfHosted->Cold, got %v", err)
+	}
+	got, err := ctrl.GetPartition(ctx, "p-self")
+	if err != nil {
+		t.Fatalf("GetPartition: %v", err)
+	}
+	if got.State != controlplane.PartitionActive || got.Tier != controlplane.TierSelfHosted || got.Epoch != 1 {
+		t.Fatalf("unexpected state after rejected SelfHosted migration: %+v", got)
+	}
+
+	if _, err := ctrl.CreatePartition(ctx, "p-hot", controlplane.TierHot); err != nil {
+		t.Fatalf("CreatePartition Hot: %v", err)
+	}
+	if _, err := ctrl.MigrateTier(ctx, "p-hot", controlplane.TierSelfHosted); !errors.Is(err, controlplane.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for Hot->SelfHosted, got %v", err)
+	}
+}
+
+// Cleanup Fix #4: ReconcileOnce excludes failed resumed migrations from the
+// returned executed action slice (matching normal planned actions).
+func TestController_ReconcileOnceExcludesFailedResumedMigrationFromExecuted(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 17, 14, 30, 0, 0, time.UTC)
+	clk := newTestClock(t0)
+	store := controlplane.NewMemoryStore()
+
+	exec := &scriptedDemoteExecutor{
+		errors: []error{
+			controlplane.WrapIrreversible(errors.New("transient post-seal failure on recovery")),
+			nil,
+		},
+	}
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store:    store,
+		Executor: exec,
+		Clock:    clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	register3AZNodes(t, ctx, ctrl)
+	if _, err := ctrl.CreatePartition(ctx, "p-resume-exec", controlplane.TierHot); err != nil {
+		t.Fatalf("CreatePartition: %v", err)
+	}
+
+	// Inject an unowned interrupted Hot->Cold migration.
+	st, tok, err := store.Load(ctx)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	p := st.Partitions["p-resume-exec"]
+	p.State = controlplane.PartitionMigrating
+	p.TargetTier = controlplane.TierCold
+	p.PendingAction = controlplane.ActionMigrateTier
+	p.PendingEpoch = 2
+	p.MigrationID = "mig-resume-fail"
+	p.MigrationIrreversible = true
+	p.Version++
+	st.Version++
+	if _, err := store.CompareAndSwap(ctx, tok, st); err != nil {
+		t.Fatalf("seed interrupted migration: %v", err)
+	}
+
+	// Attempt 1 fails -> executed MUST NOT contain the failed resumed action!
+	executed1, err1 := ctrl.ReconcileOnce(ctx)
+	if err1 == nil {
+		t.Fatalf("expected error on attempt 1")
+	}
+	if len(executed1) != 0 {
+		t.Fatalf("expected 0 executed actions on failed recovery, got %+v", executed1)
+	}
+
+	// Attempt 2 succeeds -> executed MUST contain the succeeded resumed action!
+	executed2, err2 := ctrl.ReconcileOnce(ctx)
+	if err2 != nil {
+		t.Fatalf("expected nil error on attempt 2, got %v", err2)
+	}
+	if len(executed2) != 1 || executed2[0].Type != controlplane.ActionMigrateTier {
+		t.Fatalf("expected 1 executed ActionMigrateTier on successful recovery, got %+v", executed2)
 	}
 }

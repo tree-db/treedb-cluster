@@ -598,6 +598,9 @@ func (c *Controller) migrateTier(ctx context.Context, partID string, targetTier 
 			}
 			return false, fmt.Errorf("%w: partition %q already migrating (migration_id=%q)", ErrMigrationInProgress, partID, part.MigrationID)
 		}
+		if part.Tier != TierHot && part.Tier != TierCold {
+			return false, fmt.Errorf("%w: tier migration only supports %q <-> %q, got %q -> %q", ErrInvalidArgument, TierHot, TierCold, part.Tier, targetTier)
+		}
 		if part.Tier == targetTier {
 			if expected != nil {
 				return false, errStaleAction
@@ -680,11 +683,12 @@ func (c *Controller) ReconcileOnce(ctx context.Context) ([]PlanAction, error) {
 			continue
 		}
 		resumedAction, claimed, rerr := c.resumeInterruptedMigration(ctx, partID)
-		if claimed && resumedAction.Type != "" {
-			executed = append(executed, resumedAction)
-		}
 		if rerr != nil {
 			errs = append(errs, rerr)
+			continue
+		}
+		if claimed && resumedAction.Type != "" {
+			executed = append(executed, resumedAction)
 		}
 	}
 
