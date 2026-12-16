@@ -101,6 +101,8 @@ type PartitionHost struct {
 	db                *treedb.DB
 	remoteHandle      *objstore.RemoteHandle
 	lastManifest      *objstore.SnapshotManifest
+	hybridManifestKey string
+	hybridManifestRaw []byte
 	pendingGCRefresh  bool
 	pendingGCManifest *objstore.SnapshotManifest
 	applier           *replication.StateApplier
@@ -191,11 +193,13 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 
 	cleanDir := filepath.Clean(cfg.DBDir)
 	var (
-		expectedETag string
-		remoteHandle *objstore.RemoteHandle
-		lastManifest *objstore.SnapshotManifest
-		db           *treedb.DB
-		applier      *replication.StateApplier
+		expectedETag      string
+		remoteHandle      *objstore.RemoteHandle
+		lastManifest      *objstore.SnapshotManifest
+		hybridManifestKey string
+		hybridManifestRaw []byte
+		db                *treedb.DB
+		applier           *replication.StateApplier
 	)
 
 	if cfg.HybridMount {
@@ -208,6 +212,8 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 			db = hybridRes.handle.DB
 			applier = hybridRes.applier
 			lastManifest = hybridRes.manifest
+			hybridManifestKey = hybridRes.manifestKey
+			hybridManifestRaw = hybridRes.manifestRaw
 			expectedETag = hybridRes.etag
 		}
 	} else if cfg.Backend != nil {
@@ -226,7 +232,9 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 			if restoredWM.Epoch > cfg.Loglet.Epoch() {
 				return nil, fmt.Errorf("%w: restored snapshot epoch %d > loglet epoch %d", ErrStaleEpoch, restoredWM.Epoch, cfg.Loglet.Epoch())
 			}
-			expectedETag = etag
+			if objstore.SupportsConditional(cfg.Backend) {
+				expectedETag = etag
+			}
 			lastManifest = cloneSnapshotManifest(restoredManifest)
 		case errors.Is(installErr, objstore.ErrNotFound):
 			// Verify that <prefix>/manifest.json itself is absent before treating
@@ -289,7 +297,7 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		}
 	}
 
-	if cfg.Backend == nil && cfg.AllowNoSnapshotBackend {
+	if (cfg.Backend == nil && cfg.AllowNoSnapshotBackend) || (cfg.HybridMount && remoteHandle == nil) {
 		if err := validateLocalWatermark(db, applier, cfg.ApplierOpts.KeyPrefix, cfg.PartitionID, cfg.Loglet.Epoch()); err != nil {
 			closeOpened()
 			return nil, err
@@ -319,27 +327,29 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 	}
 
 	host := &PartitionHost{
-		partitionID:      cfg.PartitionID,
-		ownerID:          cfg.OwnerID,
-		dbDir:            cleanDir,
-		backend:          cfg.Backend,
-		prefix:           cfg.Prefix,
-		keyPrefix:        cfg.ApplierOpts.KeyPrefix,
-		applyFn:          applyFn,
-		applyFuncFactory: cfg.ApplyFuncFactory,
-		applierOpts:      cfg.ApplierOpts,
-		dbOpts:           dbOptsCopy,
-		hybridMount:      cfg.HybridMount,
-		hybridOpenOpts:   hybridOpenOptsCopy,
-		db:               db,
-		remoteHandle:     remoteHandle,
-		lastManifest:     lastManifest,
-		applier:          applier,
-		vlog:             vlog,
-		expectedETag:     expectedETag,
-		role:             role,
-		closeDone:        make(chan struct{}),
-		tailInterval:     defaultReplicaPollInterval,
+		partitionID:       cfg.PartitionID,
+		ownerID:           cfg.OwnerID,
+		dbDir:             cleanDir,
+		backend:           cfg.Backend,
+		prefix:            cfg.Prefix,
+		keyPrefix:         cfg.ApplierOpts.KeyPrefix,
+		applyFn:           applyFn,
+		applyFuncFactory:  cfg.ApplyFuncFactory,
+		applierOpts:       cfg.ApplierOpts,
+		dbOpts:            dbOptsCopy,
+		hybridMount:       cfg.HybridMount,
+		hybridOpenOpts:    hybridOpenOptsCopy,
+		db:                db,
+		remoteHandle:      remoteHandle,
+		lastManifest:      lastManifest,
+		hybridManifestKey: hybridManifestKey,
+		hybridManifestRaw: hybridManifestRaw,
+		applier:           applier,
+		vlog:              vlog,
+		expectedETag:      expectedETag,
+		role:              role,
+		closeDone:         make(chan struct{}),
+		tailInterval:      defaultReplicaPollInterval,
 	}
 	host.vlogPtr.Store(vlog)
 	host.roleCode.Store(roleToCode(role))
@@ -620,10 +630,17 @@ func (h *PartitionHost) checkpointCutLocked(ctx context.Context) (*objstore.Snap
 	if err != nil {
 		return nil, "", err
 	}
-	h.expectedETag = newETag
-	etagCopy := newETag
-	h.etagPtr.Store(&etagCopy)
-	h.vlog.UpdateManifestETag(newETag)
+	if objstore.SupportsConditional(h.backend) {
+		h.expectedETag = newETag
+		etagCopy := newETag
+		h.etagPtr.Store(&etagCopy)
+		h.vlog.UpdateManifestETag(newETag)
+	} else {
+		h.expectedETag = ""
+		empty := ""
+		h.etagPtr.Store(&empty)
+		h.vlog.UpdateManifestETag("")
+	}
 	h.lastManifest = cloneSnapshotManifest(manifest)
 	return cloneSnapshotManifest(manifest), newETag, nil
 }

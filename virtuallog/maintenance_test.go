@@ -1364,3 +1364,365 @@ func TestPartitionHost_RunRemoteGC_InterruptedAndTransientRefreshRecovery(t *tes
 		}
 	})
 }
+
+func TestReplica_HybridCatchUpTransientReopenRollbackAndRetry(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+	setMonotonicClock(mem)
+	const (
+		partID = "p-catchup-rollback"
+		prefix = "cluster/p-catchup-rollback"
+	)
+
+	lPrimary, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID:     partID,
+		Epoch:           1,
+		OwnerID:         "primary-1",
+		Prefix:          prefix,
+		Backend:         mem,
+		MaxBatchRecords: 1,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open primary: %v", err)
+	}
+	primary, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "primary-1",
+		DBDir:       filepath.Join(t.TempDir(), "primary"),
+		Backend:     mem,
+		Prefix:      prefix,
+		Loglet:      lPrimary,
+		ApplyFunc:   hybridKVApplyFunc,
+		DBOptions:   pointerThresholdDBOpts(64),
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost primary: %v", err)
+	}
+	defer func() { _ = primary.Close() }()
+
+	want := make(map[string][]byte, 25)
+	writeKey := func(i int) {
+		k := fmt.Sprintf("k-%03d", i)
+		v := []byte(fmt.Sprintf("val-%03d-%s", i, strings.Repeat("rollback-payload-", 12)))
+		want[k] = v
+		if _, err := primary.Propose(ctx, "cmd-"+k, hybridKVPayload(k, v), nil); err != nil {
+			t.Fatalf("Propose(%s): %v", k, err)
+		}
+	}
+
+	// Primary seeds keys 1..5 and cuts snapshot S1.
+	for i := 1; i <= 5; i++ {
+		writeKey(i)
+	}
+	if _, _, err := primary.CheckpointCut(ctx); err != nil {
+		t.Fatalf("CheckpointCut S1: %v", err)
+	}
+
+	// Hybrid follower mounts S1 via hookable backend.
+	cbFollower := newHybridCountingBackend(mem)
+	lFollower, err := s3cas.Open(ctx, s3cas.Config{
+		PartitionID: partID,
+		Epoch:       1,
+		Prefix:      prefix,
+		Backend:     mem,
+		ReadOnly:    true,
+	})
+	if err != nil {
+		t.Fatalf("s3cas.Open follower: %v", err)
+	}
+	follower, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "follower-1",
+		DBDir:       filepath.Join(t.TempDir(), "follower"),
+		Backend:     cbFollower,
+		Prefix:      prefix,
+		Loglet:      lFollower,
+		ApplyFunc:   hybridKVApplyFunc,
+		DBOptions:   pointerThresholdDBOpts(64),
+		HybridMount: true,
+	}, virtuallog.ReplicaOptions{})
+	if err != nil {
+		t.Fatalf("OpenReplicaHost hybrid follower: %v", err)
+	}
+	defer func() { _ = follower.Close() }()
+
+	// Primary writes keys 6..20, cuts S2, prunes WAL <= 20, and writes keys 21..25.
+	for i := 6; i <= 20; i++ {
+		writeKey(i)
+	}
+	m20, _, err := primary.CheckpointCut(ctx)
+	if err != nil {
+		t.Fatalf("CheckpointCut S2: %v", err)
+	}
+	if _, err := s3cas.PruneWALBefore(ctx, mem, prefix, replication.Watermark{
+		PartitionID: partID,
+		Epoch:       m20.ConsensusEpoch,
+		Index:       m20.ConsensusIndex,
+	}); err != nil {
+		t.Fatalf("PruneWALBefore: %v", err)
+	}
+	for i := 21; i <= 25; i++ {
+		writeKey(i)
+	}
+
+	// Inject a transient failure on the 3rd Get of S2's versioned manifest:
+	//   1 = Step A OpenHybridSnapshot (staging)
+	//   2 = Step A capture versionedRawBytes
+	//   3 = Step B OpenHybridSnapshot on h.dbDir after closing old S1 handle
+	errTransientReopen := errors.New("transient hybrid reopen failure")
+	versionedS2Suffix := "/snapshots/" + m20.SnapshotID + "/" + objstore.DefaultManifestFileName
+	var s2Gets atomic.Int32
+	cbFollower.mu.Lock()
+	cbFollower.onGet = func(_ context.Context, key string) ([]byte, error, bool) {
+		if strings.HasSuffix(key, versionedS2Suffix) {
+			if s2Gets.Add(1) == 3 {
+				return nil, errTransientReopen, true
+			}
+		}
+		return nil, nil, false
+	}
+	cbFollower.mu.Unlock()
+
+	if _, err := follower.SyncOnce(ctx); !errors.Is(err, errTransientReopen) {
+		t.Fatalf("expected SyncOnce to return injected reopen error, got %v", err)
+	}
+	if s2Gets.Load() != 3 {
+		t.Fatalf("expected exactly 3 versioned manifest Gets to trigger Step B failure, got %d", s2Gets.Load())
+	}
+
+	// Rollback MUST have restored a usable S1 DB (reads still succeed, NOT ErrClosed!).
+	if err := follower.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(db *treedb.DB) error {
+		for i := 1; i <= 5; i++ {
+			k := fmt.Sprintf("k-%03d", i)
+			got, gerr := db.Get([]byte(k))
+			if gerr != nil {
+				return fmt.Errorf("rollback Get(%s): %w", k, gerr)
+			}
+			if !bytes.Equal(got, want[k]) {
+				return fmt.Errorf("rollback Get(%s) mismatch", k)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("follower should remain readable after transient catch-up reopen failure: %v", err)
+	}
+
+	// Clear transient fault and retry SyncOnce: must catch up to all 25 keys cleanly!
+	cbFollower.mu.Lock()
+	cbFollower.onGet = nil
+	cbFollower.mu.Unlock()
+
+	wm, err := follower.SyncOnce(ctx)
+	if err != nil || wm.Index != 25 {
+		t.Fatalf("retry SyncOnce after rollback: wm=%+v err=%v (want index 25)", wm, err)
+	}
+	if err := follower.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(db *treedb.DB) error {
+		for k, wantVal := range want {
+			got, gerr := db.Get([]byte(k))
+			if gerr != nil {
+				return fmt.Errorf("post-retry Get(%s): %w", k, gerr)
+			}
+			if !bytes.Equal(got, wantVal) {
+				return fmt.Errorf("post-retry Get(%s) mismatch", k)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify 25 keys after catch-up retry: %v", err)
+	}
+}
+
+func TestPartitionHost_HybridEmptyMountRejectsPopulatedDBDir(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+	populatedDir := filepath.Join(t.TempDir(), "populated")
+
+	// Seed populatedDir with an unrelated partition's local TreeDB.
+	otherLoglet := newStubLoglet(virtuallog.TierColdS3CAS, "p-other", 1)
+	otherHost, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            "p-other",
+		OwnerID:                "owner-other",
+		DBDir:                  populatedDir,
+		Loglet:                 otherLoglet,
+		ApplyFunc:              hybridKVApplyFunc,
+		AllowNoSnapshotBackend: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost other: %v", err)
+	}
+	if _, err := otherHost.Propose(ctx, "other-1", hybridKVPayload("secret", []byte("other-data")), nil); err != nil {
+		_ = otherHost.Close()
+		t.Fatalf("Propose other: %v", err)
+	}
+	if err := otherHost.Close(); err != nil {
+		t.Fatalf("Close other: %v", err)
+	}
+
+	// Opening a fresh empty remote prefix with HybridMount: true into populatedDir
+	// MUST fail closed instead of adopting unrelated local DB state!
+	freshLoglet := newStubLoglet(virtuallog.TierColdS3CAS, "p-fresh", 1)
+	if _, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: "p-fresh",
+		OwnerID:     "owner-fresh",
+		DBDir:       populatedDir,
+		Backend:     mem,
+		Prefix:      "cluster/p-fresh",
+		Loglet:      freshLoglet,
+		ApplyFunc:   hybridKVApplyFunc,
+		HybridMount: true,
+	}); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig when empty hybrid mount targets populated DBDir, got %v", err)
+	}
+}
+
+// nonCondETagBackend exposes non-empty Stat and GetWithETag ETags without
+// implementing objstore.ConditionalBackend.
+type nonCondETagBackend struct {
+	inner *objstore.MemoryBackend
+}
+
+func (b *nonCondETagBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b *nonCondETagBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *nonCondETagBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
+	return b.inner.GetWithETag(ctx, key)
+}
+func (b *nonCondETagBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *nonCondETagBackend) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return b.inner.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+}
+func (b *nonCondETagBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+func TestPartitionHost_HybridConsecutiveCheckpointsOnNonConditionalBackendWithETags(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMemoryBackend()
+	nonCond := &nonCondETagBackend{inner: mem}
+	if objstore.SupportsConditional(nonCond) {
+		t.Fatal("nonCondETagBackend must not implement ConditionalBackend")
+	}
+
+	const (
+		partID = "p-noncond-hybrid"
+		prefix = "cluster/p-noncond-hybrid"
+	)
+
+	// 1. Seed initial snapshot on non-conditional backend that returns ETags.
+	l1 := newStubLoglet(virtuallog.TierColdS3CAS, partID, 1)
+	host1, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "owner-1",
+		DBDir:       filepath.Join(t.TempDir(), "src"),
+		Backend:     nonCond,
+		Prefix:      prefix,
+		Loglet:      l1,
+		ApplyFunc:   hybridKVApplyFunc,
+		DBOptions:   pointerThresholdDBOpts(64),
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost #1: %v", err)
+	}
+	want := make(map[string][]byte, 12)
+	for i := 0; i < 4; i++ {
+		k := fmt.Sprintf("seed-%d", i)
+		v := bytes.Repeat([]byte(fmt.Sprintf("seed-val-%d-", i)), 16)
+		want[k] = v
+		if _, err := host1.Propose(ctx, "s-"+k, hybridKVPayload(k, v), nil); err != nil {
+			_ = host1.Close()
+			t.Fatalf("Propose(%s): %v", k, err)
+		}
+	}
+	if _, _, err := host1.CheckpointCut(ctx); err != nil {
+		_ = host1.Close()
+		t.Fatalf("CheckpointCut #1 on non-conditional backend: %v", err)
+	}
+	if host1.CurrentETag() != "" {
+		_ = host1.Close()
+		t.Fatalf("expected empty CAS expectedETag on non-conditional backend, got %q", host1.CurrentETag())
+	}
+	if err := host1.Close(); err != nil {
+		t.Fatalf("Close host1: %v", err)
+	}
+
+	// 2. Hybrid cold-mount on nonCondETagBackend (which implements GetWithETagBackend)
+	//    and run TWO consecutive hybrid CheckpointCuts with zero ErrUnsupported!
+	l2 := newStubLoglet(virtuallog.TierColdS3CAS, partID, 2)
+	host2, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "owner-2",
+		DBDir:       filepath.Join(t.TempDir(), "hybrid"),
+		Backend:     nonCond,
+		Prefix:      prefix,
+		Loglet:      l2,
+		ApplyFunc:   hybridKVApplyFunc,
+		DBOptions:   pointerThresholdDBOpts(64),
+		HybridMount: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost hybrid on non-conditional backend: %v", err)
+	}
+	if host2.CurrentETag() != "" {
+		_ = host2.Close()
+		t.Fatalf("expected empty CAS expectedETag after hybrid mount on non-conditional backend, got %q", host2.CurrentETag())
+	}
+
+	for round := 1; round <= 2; round++ {
+		k := fmt.Sprintf("hot-r%d", round)
+		v := bytes.Repeat([]byte(fmt.Sprintf("hot-val-%d-", round)), 16)
+		want[k] = v
+		if _, err := host2.Propose(ctx, "h-"+k, hybridKVPayload(k, v), nil); err != nil {
+			_ = host2.Close()
+			t.Fatalf("Propose round %d: %v", round, err)
+		}
+		if _, _, err := host2.CheckpointCut(ctx); err != nil {
+			_ = host2.Close()
+			t.Fatalf("hybrid CheckpointCut round %d on non-conditional backend: %v", round, err)
+		}
+		if host2.CurrentETag() != "" {
+			_ = host2.Close()
+			t.Fatalf("expected empty CAS expectedETag after round %d, got %q", round, host2.CurrentETag())
+		}
+	}
+	if err := host2.Close(); err != nil {
+		t.Fatalf("Close host2: %v", err)
+	}
+
+	// 3. Reopen fresh hybrid host and verify all keys persisted cleanly.
+	l3 := newStubLoglet(virtuallog.TierColdS3CAS, partID, 3)
+	host3, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "owner-3",
+		DBDir:       filepath.Join(t.TempDir(), "verify"),
+		Backend:     nonCond,
+		Prefix:      prefix,
+		Loglet:      l3,
+		ApplyFunc:   hybridKVApplyFunc,
+		DBOptions:   pointerThresholdDBOpts(64),
+		HybridMount: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost verify: %v", err)
+	}
+	defer func() { _ = host3.Close() }()
+
+	if err := host3.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(db *treedb.DB) error {
+		for k, wantVal := range want {
+			got, gerr := db.Get([]byte(k))
+			if gerr != nil {
+				return fmt.Errorf("verify Get(%s): %w", k, gerr)
+			}
+			if !bytes.Equal(got, wantVal) {
+				return fmt.Errorf("verify Get(%s) mismatch", k)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify keys on non-conditional backend reopen: %v", err)
+	}
+}

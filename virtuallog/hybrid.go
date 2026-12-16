@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	treedb "treedb.dev"
 	"treedb.dev/objstore"
@@ -16,11 +17,96 @@ import (
 )
 
 type hybridMountResult struct {
-	handle   *objstore.RemoteHandle
-	applier  *replication.StateApplier
-	manifest *objstore.SnapshotManifest
-	etag     string
-	empty    bool
+	handle      *objstore.RemoteHandle
+	applier     *replication.StateApplier
+	manifest    *objstore.SnapshotManifest
+	manifestKey string
+	manifestRaw []byte
+	etag        string
+	empty       bool
+}
+
+type pinnedManifestBackend struct {
+	inner objstore.Backend
+	key   string
+	raw   []byte
+}
+
+func (p *pinnedManifestBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return p.inner.Put(ctx, key, data, contentType)
+}
+
+func (p *pinnedManifestBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	if key == p.key {
+		cp := make([]byte, len(p.raw))
+		copy(cp, p.raw)
+		return cp, nil
+	}
+	return p.inner.Get(ctx, key)
+}
+
+func (p *pinnedManifestBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return p.inner.GetRange(ctx, key, offset, length)
+}
+
+func (p *pinnedManifestBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return p.inner.Stat(ctx, key)
+}
+
+type pinnedManifestVerifiedBackend struct {
+	pinnedManifestBackend
+	vrb objstore.VerifiedRangeBackend
+}
+
+func (p *pinnedManifestVerifiedBackend) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	return p.vrb.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+}
+
+func newPinnedManifestBackend(inner objstore.Backend, fullKey string, raw []byte) objstore.Backend {
+	if inner == nil || fullKey == "" || len(raw) == 0 {
+		return inner
+	}
+	rawCopy := make([]byte, len(raw))
+	copy(rawCopy, raw)
+	base := pinnedManifestBackend{
+		inner: inner,
+		key:   fullKey,
+		raw:   rawCopy,
+	}
+	if vrb, ok := inner.(objstore.VerifiedRangeBackend); ok {
+		return &pinnedManifestVerifiedBackend{
+			pinnedManifestBackend: base,
+			vrb:                   vrb,
+		}
+	}
+	return &base
+}
+
+func ensureEmptyDirForFreshMount(cleanDir string) error {
+	info, err := os.Lstat(cleanDir)
+	if errors.Is(err, os.ErrNotExist) {
+		if mkErr := os.MkdirAll(cleanDir, 0o755); mkErr != nil {
+			return fmt.Errorf("virtuallog: create empty partition dir %q: %w", cleanDir, mkErr)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("virtuallog: stat empty partition dir %q: %w", cleanDir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: empty-partition hybrid mount dir %q must not be a symlink", ErrInvalidConfig, cleanDir)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%w: empty-partition hybrid mount path %q is not a directory", ErrInvalidConfig, cleanDir)
+	}
+	entries, err := os.ReadDir(cleanDir)
+	if err != nil {
+		return fmt.Errorf("virtuallog: read empty partition dir %q: %w", cleanDir, err)
+	}
+	if len(entries) > 0 {
+		return fmt.Errorf("%w: empty-partition hybrid mount requires empty DBDir %q", ErrInvalidConfig, cleanDir)
+	}
+	return nil
 }
 
 func cloneSnapshotManifest(m *objstore.SnapshotManifest) *objstore.SnapshotManifest {
@@ -125,18 +211,24 @@ func openHybridMountedDB(
 		raw, err = cfg.Backend.Get(ctx, manifestKey)
 	}
 	if errors.Is(err, objstore.ErrNotFound) {
-		// Empty-partition initial mount: no snapshot published yet.
-		if mkErr := os.MkdirAll(cleanDir, 0o755); mkErr != nil {
-			return hybridMountResult{}, fmt.Errorf("virtuallog: create empty partition dir %q: %w", cleanDir, mkErr)
+		// Empty-partition initial mount: require a fresh or verified-empty
+		// local DBDir so we never silently adopt another partition's local DB.
+		if dirErr := ensureEmptyDirForFreshMount(cleanDir); dirErr != nil {
+			return hybridMountResult{}, dirErr
 		}
 		return hybridMountResult{empty: true}, nil
 	}
 	if err != nil {
 		return hybridMountResult{}, fmt.Errorf("virtuallog: fetch hybrid manifest %q: %w", manifestKey, err)
 	}
-	etag = strings.TrimSpace(etag)
-	if supportsCond && etag == "" {
-		return hybridMountResult{}, fmt.Errorf("%w: conditional backend returned empty ETag for %q", ErrInvalidConfig, manifestKey)
+	if supportsCond {
+		etag = strings.TrimSpace(etag)
+		if etag == "" {
+			return hybridMountResult{}, fmt.Errorf("%w: conditional backend returned empty ETag for %q", ErrInvalidConfig, manifestKey)
+		}
+	} else {
+		// Never store informational ETags on non-conditional backends as a CAS fence.
+		etag = ""
 	}
 
 	var fetched objstore.SnapshotManifest
@@ -205,13 +297,18 @@ func openHybridMountedDB(
 		return hybridMountResult{}, err
 	}
 
+	rawCopy := make([]byte, len(raw))
+	copy(rawCopy, raw)
+
 	keepHandle = true
 	return hybridMountResult{
-		handle:   handle,
-		applier:  applier,
-		manifest: cloneSnapshotManifest(handle.Manifest),
-		etag:     etag,
-		empty:    false,
+		handle:      handle,
+		applier:     applier,
+		manifest:    cloneSnapshotManifest(handle.Manifest),
+		manifestKey: openOpts.ManifestKey,
+		manifestRaw: rawCopy,
+		etag:        etag,
+		empty:       false,
 	}, nil
 }
 
@@ -295,10 +392,17 @@ func (h *PartitionHost) checkpointCutHybridLocked(
 		}
 	}
 
-	h.expectedETag = newETag
-	etagCopy := newETag
-	h.etagPtr.Store(&etagCopy)
-	h.vlog.UpdateManifestETag(newETag)
+	if supportsCond {
+		h.expectedETag = newETag
+		etagCopy := newETag
+		h.etagPtr.Store(&etagCopy)
+		h.vlog.UpdateManifestETag(newETag)
+	} else {
+		h.expectedETag = ""
+		empty := ""
+		h.etagPtr.Store(&empty)
+		h.vlog.UpdateManifestETag("")
+	}
 	h.lastManifest = cloneSnapshotManifest(manifest)
 	return cloneSnapshotManifest(manifest), newETag, nil
 }
@@ -346,17 +450,18 @@ func (h *PartitionHost) catchUpFromSnapshot(
 	backupDir := filepath.Join(stageParent, "old")
 
 	var (
-		targetManifest *objstore.SnapshotManifest
-		targetWM       replication.Watermark
-		targetETag     string
-		hybridOpts     objstore.OpenOptions
+		targetManifest     *objstore.SnapshotManifest
+		targetWM           replication.Watermark
+		targetETag         string
+		hybridOpts         objstore.OpenOptions
+		versionedRawBytes  []byte
+		supportsCondTarget = objstore.SupportsConditional(h.backend)
 	)
 
 	if h.hybridMount {
 		manifestKey := joinObjstoreKey(h.prefix, objstore.DefaultManifestFileName)
-		supportsCond := objstore.SupportsConditional(h.backend)
 		gwe, hasGWE := h.backend.(objstore.GetWithETagBackend)
-		if supportsCond && !hasGWE {
+		if supportsCondTarget && !hasGWE {
 			return replication.Watermark{}, fmt.Errorf("%w: %w: conditional backend does not implement GetWithETagBackend for snapshot catch-up", ErrInvalidConfig, errors.ErrUnsupported)
 		}
 
@@ -369,9 +474,13 @@ func (h *PartitionHost) catchUpFromSnapshot(
 		if err != nil {
 			return replication.Watermark{}, fmt.Errorf("virtuallog: catch-up fetch manifest %q: %w", manifestKey, err)
 		}
-		targetETag = strings.TrimSpace(targetETag)
-		if supportsCond && targetETag == "" {
-			return replication.Watermark{}, fmt.Errorf("%w: conditional backend returned empty ETag for %q", ErrInvalidConfig, manifestKey)
+		if supportsCondTarget {
+			targetETag = strings.TrimSpace(targetETag)
+			if targetETag == "" {
+				return replication.Watermark{}, fmt.Errorf("%w: conditional backend returned empty ETag for %q", ErrInvalidConfig, manifestKey)
+			}
+		} else {
+			targetETag = ""
 		}
 
 		var fetched objstore.SnapshotManifest
@@ -442,6 +551,9 @@ func (h *PartitionHost) catchUpFromSnapshot(
 		if err := stageHandle.Close(); err != nil {
 			return replication.Watermark{}, fmt.Errorf("virtuallog: close staged hybrid catch-up handle: %w", err)
 		}
+		if vraw, verr := h.backend.Get(ctx, joinObjstoreKey(h.prefix, hybridOpts.ManifestKey)); verr == nil {
+			versionedRawBytes = vraw
+		}
 		targetManifest = cloneSnapshotManifest(&fetched)
 	} else {
 		restoredManifest, restoredWM, etag, err := replication.InstallSnapshotCutWithPrefix(
@@ -465,7 +577,11 @@ func (h *PartitionHost) catchUpFromSnapshot(
 		}
 		targetManifest = cloneSnapshotManifest(restoredManifest)
 		targetWM = restoredWM
-		targetETag = etag
+		if supportsCondTarget {
+			targetETag = strings.TrimSpace(etag)
+		} else {
+			targetETag = ""
+		}
 	}
 
 	h.opMu.Lock()
@@ -475,6 +591,9 @@ func (h *PartitionHost) catchUpFromSnapshot(
 	}
 	if h.role != RoleFollower {
 		return replication.Watermark{}, ErrReadOnlyReplica
+	}
+	if err := ctx.Err(); err != nil {
+		return replication.Watermark{}, err
 	}
 	curWM, err := h.applier.AppliedWatermark(h.partitionID)
 	if err != nil {
@@ -489,6 +608,19 @@ func (h *PartitionHost) catchUpFromSnapshot(
 	if h.dbClosed {
 		return replication.Watermark{}, ErrClosed
 	}
+	if err := ctx.Err(); err != nil {
+		return replication.Watermark{}, err
+	}
+
+	// Capture original DB reopen metadata before closing so any swap/reopen
+	// failure can cleanly restore a usable DB without permanently stranding
+	// the replica in ErrClosed.
+	hadHybrid := h.remoteHandle != nil
+	prevManifestKey := h.hybridManifestKey
+	if prevManifestKey == "" {
+		prevManifestKey = objstore.DefaultManifestFileName
+	}
+	prevManifestRaw := h.hybridManifestRaw
 
 	// Close the active local DB / hybrid handle before swapping directories.
 	if h.remoteHandle != nil {
@@ -504,19 +636,93 @@ func (h *PartitionHost) catchUpFromSnapshot(
 		h.db = nil
 	}
 
-	failClosedSwap := func(swapErr error) (replication.Watermark, error) {
-		h.dbClosed = true
-		h.db = nil
-		h.remoteHandle = nil
+	// Once committed to swapping h.dbDir, use a bounded non-canceled context so
+	// an expiring caller deadline cannot abort the swap or rollback mid-flight.
+	reopenCtx, cancelReopen := context.WithTimeout(context.WithoutCancel(ctx), defaultGCRefreshTimeout)
+	defer cancelReopen()
+
+	rollbackAndReopen := func(restoreBackup bool, swapErr error) (replication.Watermark, error) {
+		if restoreBackup {
+			_ = os.RemoveAll(h.dbDir)
+			if rerr := os.Rename(backupDir, h.dbDir); rerr != nil {
+				h.dbClosed = true
+				h.db = nil
+				h.remoteHandle = nil
+				return replication.Watermark{}, fmt.Errorf("%w (restore backup dir failed: %v)", swapErr, rerr)
+			}
+		}
+
+		var (
+			restoredHandle  *objstore.RemoteHandle
+			restoredDB      *treedb.DB
+			restoredApplier *replication.StateApplier
+			reopenErr       error
+		)
+		if hadHybrid {
+			prevOpts := h.hybridOpenOpts
+			prevOpts.ManifestKey = prevManifestKey
+			if prevOpts.DBOptions != nil {
+				cp := *prevOpts.DBOptions
+				prevOpts.DBOptions = &cp
+			} else if h.dbOpts != nil {
+				cp := *h.dbOpts
+				prevOpts.DBOptions = &cp
+			}
+			rollbackBackend := newPinnedManifestBackend(
+				h.backend,
+				joinObjstoreKey(h.prefix, prevOpts.ManifestKey),
+				prevManifestRaw,
+			)
+			restoredHandle, reopenErr = objstore.OpenHybridSnapshot(reopenCtx, h.dbDir, rollbackBackend, h.prefix, prevOpts)
+			if reopenErr == nil && (restoredHandle == nil || restoredHandle.DB == nil) {
+				if restoredHandle != nil {
+					_ = restoredHandle.Close()
+				}
+				reopenErr = errors.New("rollback OpenHybridSnapshot returned nil DB")
+			}
+			if reopenErr == nil {
+				restoredDB = restoredHandle.DB
+			}
+		} else {
+			var dbOpts treedb.Options
+			if h.dbOpts != nil {
+				dbOpts = *h.dbOpts
+			}
+			dbOpts.Dir = h.dbDir
+			restoredDB, reopenErr = treedb.Open(dbOpts)
+		}
+		if reopenErr == nil {
+			restoredApplier, reopenErr = replication.NewStateApplier(restoredDB, h.applierOpts)
+			if reopenErr != nil {
+				if restoredHandle != nil {
+					_ = restoredHandle.Close()
+				} else {
+					_ = restoredDB.Close()
+				}
+			}
+		}
+		if reopenErr != nil {
+			h.dbClosed = true
+			h.db = nil
+			h.remoteHandle = nil
+			return replication.Watermark{}, fmt.Errorf("%w (rollback reopen failed: %v)", swapErr, reopenErr)
+		}
+
+		h.remoteHandle = restoredHandle
+		h.db = restoredDB
+		h.applier = restoredApplier
+		h.dbClosed = false
+		if h.applyFuncFactory != nil {
+			h.applyFn = h.applyFuncFactory(restoredDB)
+		}
 		return replication.Watermark{}, swapErr
 	}
 
 	if err := os.Rename(h.dbDir, backupDir); err != nil {
-		return failClosedSwap(fmt.Errorf("virtuallog: backup old db dir %q for catch-up: %w", h.dbDir, err))
+		return rollbackAndReopen(false, fmt.Errorf("virtuallog: backup old db dir %q for catch-up: %w", h.dbDir, err))
 	}
 	if err := os.Rename(stagedDBDir, h.dbDir); err != nil {
-		_ = os.Rename(backupDir, h.dbDir)
-		return failClosedSwap(fmt.Errorf("virtuallog: install catch-up db dir %q: %w", h.dbDir, err))
+		return rollbackAndReopen(true, fmt.Errorf("virtuallog: install catch-up db dir %q: %w", h.dbDir, err))
 	}
 
 	var (
@@ -525,19 +731,15 @@ func (h *PartitionHost) catchUpFromSnapshot(
 		newApplier *replication.StateApplier
 	)
 	if h.hybridMount {
-		newHandle, err = objstore.OpenHybridSnapshot(ctx, h.dbDir, h.backend, h.prefix, hybridOpts)
+		newHandle, err = objstore.OpenHybridSnapshot(reopenCtx, h.dbDir, h.backend, h.prefix, hybridOpts)
 		if err != nil {
-			_ = os.RemoveAll(h.dbDir)
-			_ = os.Rename(backupDir, h.dbDir)
-			return failClosedSwap(fmt.Errorf("virtuallog: reopen caught-up hybrid snapshot: %w", err))
+			return rollbackAndReopen(true, fmt.Errorf("virtuallog: reopen caught-up hybrid snapshot: %w", err))
 		}
 		if newHandle == nil || newHandle.DB == nil {
 			if newHandle != nil {
 				_ = newHandle.Close()
 			}
-			_ = os.RemoveAll(h.dbDir)
-			_ = os.Rename(backupDir, h.dbDir)
-			return failClosedSwap(fmt.Errorf("%w: reopened hybrid catch-up handle is nil", ErrInvalidConfig))
+			return rollbackAndReopen(true, fmt.Errorf("%w: reopened hybrid catch-up handle is nil", ErrInvalidConfig))
 		}
 		newDB = newHandle.DB
 	} else {
@@ -548,9 +750,7 @@ func (h *PartitionHost) catchUpFromSnapshot(
 		dbOpts.Dir = h.dbDir
 		newDB, err = treedb.Open(dbOpts)
 		if err != nil {
-			_ = os.RemoveAll(h.dbDir)
-			_ = os.Rename(backupDir, h.dbDir)
-			return failClosedSwap(fmt.Errorf("virtuallog: reopen caught-up treedb %q: %w", h.dbDir, err))
+			return rollbackAndReopen(true, fmt.Errorf("virtuallog: reopen caught-up treedb %q: %w", h.dbDir, err))
 		}
 	}
 
@@ -561,9 +761,7 @@ func (h *PartitionHost) catchUpFromSnapshot(
 		} else {
 			_ = newDB.Close()
 		}
-		_ = os.RemoveAll(h.dbDir)
-		_ = os.Rename(backupDir, h.dbDir)
-		return failClosedSwap(fmt.Errorf("virtuallog: create caught-up state applier: %w", err))
+		return rollbackAndReopen(true, fmt.Errorf("virtuallog: create caught-up state applier: %w", err))
 	}
 
 	reopenedWM, err := newApplier.AppliedWatermark(h.partitionID)
@@ -573,23 +771,34 @@ func (h *PartitionHost) catchUpFromSnapshot(
 		} else {
 			_ = newDB.Close()
 		}
-		_ = os.RemoveAll(h.dbDir)
-		_ = os.Rename(backupDir, h.dbDir)
 		if err != nil {
-			return failClosedSwap(fmt.Errorf("virtuallog: read caught-up watermark: %w", err))
+			return rollbackAndReopen(true, fmt.Errorf("virtuallog: read caught-up watermark: %w", err))
 		}
-		return failClosedSwap(fmt.Errorf("%w: caught-up DB watermark %+v != expected %+v", replication.ErrWatermarkMismatch, reopenedWM, targetWM))
+		return rollbackAndReopen(true, fmt.Errorf("%w: caught-up DB watermark %+v != expected %+v", replication.ErrWatermarkMismatch, reopenedWM, targetWM))
 	}
 
 	h.remoteHandle = newHandle
 	h.db = newDB
 	h.applier = newApplier
 	h.lastManifest = cloneSnapshotManifest(targetManifest)
-	h.expectedETag = targetETag
-	etagCopy := targetETag
-	h.etagPtr.Store(&etagCopy)
-	if h.vlog != nil {
-		h.vlog.UpdateManifestETag(targetETag)
+	if h.hybridMount {
+		h.hybridManifestKey = hybridOpts.ManifestKey
+		h.hybridManifestRaw = versionedRawBytes
+	}
+	if supportsCondTarget {
+		h.expectedETag = targetETag
+		etagCopy := targetETag
+		h.etagPtr.Store(&etagCopy)
+		if h.vlog != nil {
+			h.vlog.UpdateManifestETag(targetETag)
+		}
+	} else {
+		h.expectedETag = ""
+		empty := ""
+		h.etagPtr.Store(&empty)
+		if h.vlog != nil {
+			h.vlog.UpdateManifestETag("")
+		}
 	}
 	if h.applyFuncFactory != nil {
 		h.applyFn = h.applyFuncFactory(newDB)
