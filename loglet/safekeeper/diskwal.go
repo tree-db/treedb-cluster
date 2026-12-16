@@ -1,0 +1,1206 @@
+package safekeeper
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+
+	"go.etcd.io/raft/v3"
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/tree-db/treedb-cluster/virtuallog"
+)
+
+const (
+	defaultDiskWALMaxSegmentBytes int64 = 16 << 20 // 16 MiB
+
+	walFormatVersion byte = 1
+
+	walFrameKindBatch             byte = 0x01
+	walFrameKindCompactCheckpoint byte = 0x02
+
+	walFrameHeaderPrefixBytes = 4 + 1 + 1 + 4                 // magic + version + kind + payloadLen
+	walFrameHeaderBytes       = walFrameHeaderPrefixBytes + 4 // prefix + header crc32 (IEEE)
+	walFrameTrailerBytes      = 4                             // body crc32c
+	walFrameMinBytes          = walFrameHeaderBytes + walFrameTrailerBytes
+
+	walSegPrefix = "wal-"
+	walSegSuffix = ".seg"
+)
+
+var (
+	walMagic       = []byte{'S', 'K', 'W', 'L'}
+	walCRC32CTable = crc32.MakeTable(crc32.Castagnoli)
+)
+
+// DiskWALOptions configures an on-disk segmented Safekeeper WALStore.
+type DiskWALOptions struct {
+	// MaxSegmentBytes controls the approximate byte size threshold at which the
+	// active WAL segment rotates to a new numbered file. Defaults to 16 MiB
+	// when <= 0.
+	MaxSegmentBytes int64
+
+	// DisableSync disables per-Save and per-Compact fsync calls when true.
+	// By default (false), every Save and CompactCheckpoint calls file.Sync()
+	// and segment creation, rotation, and deletion fsync the parent directory.
+	DisableSync bool
+}
+
+type diskWALSegment struct {
+	seq           uint64
+	path          string
+	maxEntryIndex uint64
+}
+
+// DiskWALStore is a crash-safe, fsync-batched, segmented on-disk WALStore with
+// atomic single-frame CRC32C batch persistence, torn-tail recovery, and
+// checkpoint-guarded segment compaction.
+type DiskWALStore struct {
+	dir             string
+	maxSegmentBytes int64
+	disableSync     bool
+
+	mu                    sync.Mutex
+	closed                bool
+	poisoned              error
+	lockFile              *os.File
+	segments              []*diskWALSegment
+	lastSeq               uint64
+	activeFile            *os.File
+	activeSize            int64
+	latestHS              []byte
+	latestSnap            []byte
+	latestSnapIndex       uint64
+	lastCheckpointValid   bool
+	lastCheckpointUpTo    uint64
+	lastCheckpointHS      []byte
+	lastCheckpointSnap    []byte
+	pendingCompactDirSync bool
+}
+
+var (
+	_ WALStore            = (*DiskWALStore)(nil)
+	_ CompactableWALStore = (*DiskWALStore)(nil)
+)
+
+func ensureDirDurable(dir string, disableSync bool) error {
+	cleanDir := filepath.Clean(dir)
+	var toSync []string
+	cur := cleanDir
+	for {
+		if _, err := os.Stat(cur); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("safekeeper diskwal: stat %q: %w", cur, err)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		toSync = append(toSync, parent)
+		cur = parent
+	}
+	if err := os.MkdirAll(cleanDir, 0o755); err != nil {
+		return fmt.Errorf("safekeeper diskwal: mkdir %q: %w", cleanDir, err)
+	}
+	if !disableSync {
+		if err := syncDir(cleanDir); err != nil {
+			return fmt.Errorf("safekeeper diskwal: sync dir %q: %w", cleanDir, err)
+		}
+		parent := filepath.Dir(cleanDir)
+		if parent != cleanDir {
+			if err := syncDir(parent); err != nil {
+				return fmt.Errorf("safekeeper diskwal: sync parent dir %q: %w", parent, err)
+			}
+		}
+		for _, p := range toSync {
+			if p == parent {
+				continue
+			}
+			if err := syncDir(p); err != nil {
+				return fmt.Errorf("safekeeper diskwal: sync ancestor dir %q: %w", p, err)
+			}
+		}
+	}
+	return nil
+}
+
+// OpenDiskWALStore opens or creates a segmented DiskWALStore in dir, acquiring
+// an exclusive directory lock, validating all persisted segments, and
+// truncating any torn trailing frame at EOF of the last segment. Corrupt or
+// truncated frames in earlier segments, missing interior segments, or corrupt
+// frames followed by further bytes fail closed with ErrCorruptWAL.
+func OpenDiskWALStore(dir string, opts DiskWALOptions) (*DiskWALStore, error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, fmt.Errorf("%w: disk WAL dir is empty", virtuallog.ErrInvalidConfig)
+	}
+	if err := ensureDirDurable(dir, opts.DisableSync); err != nil {
+		return nil, err
+	}
+
+	lockFile, err := lockWALDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	releaseLockOnErr := true
+	defer func() {
+		if releaseLockOnErr {
+			_ = unlockWALDir(lockFile)
+		}
+	}()
+
+	maxSeg := opts.MaxSegmentBytes
+	if maxSeg <= 0 {
+		maxSeg = defaultDiskWALMaxSegmentBytes
+	}
+
+	s := &DiskWALStore{
+		dir:             dir,
+		maxSegmentBytes: maxSeg,
+		disableSync:     opts.DisableSync,
+		lockFile:        lockFile,
+	}
+
+	segs, err := discoverWALSegments(dir)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(segs) == 0 {
+		if err := s.rotateLocked(); err != nil {
+			return nil, err
+		}
+		releaseLockOnErr = false
+		return s, nil
+	}
+
+	acc := newWALReplayAcc()
+	var lastValidSize int64
+	for i, seg := range segs {
+		isFirst := i == 0
+		isLast := i == len(segs)-1
+		validSize, maxIdx, err := scanSegmentFile(seg.path, seg.seq, isFirst, isLast, isLast, s.disableSync, acc)
+		if err != nil {
+			return nil, err
+		}
+		seg.maxEntryIndex = maxIdx
+		if isLast {
+			lastValidSize = validSize
+		}
+	}
+	if len(segs) > 0 && segs[0].seq > 1 && acc.snap == nil && acc.hs == nil {
+		return nil, fmt.Errorf("%w: compacted WAL base segment %q contains no checkpoint state", ErrCorruptWAL, segs[0].path)
+	}
+	if _, err := acc.toWALState(); err != nil {
+		return nil, err
+	}
+
+	lastSeg := segs[len(segs)-1]
+	f, err := os.OpenFile(lastSeg.path, os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("safekeeper diskwal: open active segment %q: %w", lastSeg.path, err)
+	}
+	if _, err := f.Seek(lastValidSize, io.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("safekeeper diskwal: seek active segment %q: %w", lastSeg.path, err)
+	}
+
+	s.segments = segs
+	s.lastSeq = lastSeg.seq
+	s.activeFile = f
+	s.activeSize = lastValidSize
+	s.latestHS = append([]byte(nil), acc.hsRaw...)
+	s.latestSnap = append([]byte(nil), acc.snapRaw...)
+	if acc.snap != nil {
+		s.latestSnapIndex = acc.snap.GetMetadata().GetIndex()
+	}
+	releaseLockOnErr = false
+	return s, nil
+}
+
+// Save atomically persists hs, snap, and entries in a single CRC32C-checksummed
+// batch frame, followed by file.Sync() when sync is enabled.
+func (s *DiskWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entries []*raftpb.Entry) error {
+	var hsRaw []byte
+	var snapRaw []byte
+	var snapIdx uint64
+	var entryRaws [][]byte
+	var batchMaxEntryIdx uint64
+
+	if !raft.IsEmptySnap(snap) {
+		raw, err := proto.Marshal(snap)
+		if err != nil {
+			return fmt.Errorf("safekeeper diskwal: marshal snapshot: %w", err)
+		}
+		snapRaw = raw
+		snapIdx = snap.GetMetadata().GetIndex()
+	}
+	if len(entries) > 0 {
+		entryRaws = make([][]byte, len(entries))
+		for i, e := range entries {
+			raw, err := proto.Marshal(e)
+			if err != nil {
+				return fmt.Errorf("safekeeper diskwal: marshal entry %d: %w", e.GetIndex(), err)
+			}
+			entryRaws[i] = raw
+			if idx := e.GetIndex(); idx > batchMaxEntryIdx {
+				batchMaxEntryIdx = idx
+			}
+		}
+	}
+	if !raft.IsEmptyHardState(hs) {
+		raw, err := proto.Marshal(hs)
+		if err != nil {
+			return fmt.Errorf("safekeeper diskwal: marshal hardstate: %w", err)
+		}
+		hsRaw = raw
+	}
+
+	if len(hsRaw) == 0 && len(snapRaw) == 0 && len(entryRaws) == 0 {
+		return nil
+	}
+
+	payload, err := encodeBatchPayload(hsRaw, snapRaw, entryRaws)
+	if err != nil {
+		return err
+	}
+	frame, err := encodeWALFrame(walFrameKindBatch, payload)
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return virtuallog.ErrClosed
+	}
+	if s.poisoned != nil {
+		return s.poisoned
+	}
+
+	if s.activeFile == nil || (s.activeSize > 0 && s.activeSize+int64(len(frame)) > s.maxSegmentBytes) {
+		if err := s.rotateLocked(); err != nil {
+			return err
+		}
+	}
+
+	if err := s.appendFrameLocked(frame); err != nil {
+		return err
+	}
+
+	activeSeg := s.segments[len(s.segments)-1]
+	if batchMaxEntryIdx > activeSeg.maxEntryIndex {
+		activeSeg.maxEntryIndex = batchMaxEntryIdx
+	}
+	if len(snapRaw) > 0 {
+		s.latestSnap = snapRaw
+		s.latestSnapIndex = snapIdx
+	}
+	if len(hsRaw) > 0 {
+		s.latestHS = hsRaw
+	}
+	s.lastCheckpointValid = false
+	return nil
+}
+
+// Load reconstructs the full persisted WALState by replaying all on-disk
+// segments in sequence order. Load works both on an already-open DiskWALStore
+// (e.g., KillNode -> RestartNode) and after Close() -> OpenDiskWALStore.
+func (s *DiskWALStore) Load() (WALState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return WALState{}, virtuallog.ErrClosed
+	}
+
+	acc := newWALReplayAcc()
+	for i, seg := range s.segments {
+		isFirst := i == 0
+		isLast := i == len(s.segments)-1
+		// Load on an already-open DiskWALStore is strictly read-only: never
+		// truncate or mutate the active segment behind activeFile/activeSize.
+		_, maxIdx, err := scanSegmentFile(seg.path, seg.seq, isFirst, isLast, false, s.disableSync, acc)
+		if err != nil {
+			return WALState{}, err
+		}
+		seg.maxEntryIndex = maxIdx
+	}
+
+	if len(s.segments) > 0 && s.segments[0].seq > 1 && acc.snap == nil && acc.hs == nil {
+		return WALState{}, fmt.Errorf("%w: compacted WAL base segment %q contains no checkpoint state", ErrCorruptWAL, s.segments[0].path)
+	}
+	st, err := acc.toWALState()
+	if err != nil {
+		return WALState{}, err
+	}
+	s.latestHS = append([]byte(nil), acc.hsRaw...)
+	s.latestSnap = append([]byte(nil), acc.snapRaw...)
+	if acc.snap != nil {
+		s.latestSnapIndex = acc.snap.GetMetadata().GetIndex()
+	} else {
+		s.latestSnapIndex = 0
+	}
+	return st, nil
+}
+
+// SaveCompactSnapshot atomically persists a locally created compaction snapshot
+// and HardState using a CompactCheckpoint frame so replay discards only entries
+// <= snap.Metadata.Index while preserving valid retained entries > snapIdx.
+func (s *DiskWALStore) SaveCompactSnapshot(hs *raftpb.HardState, snap *raftpb.Snapshot) error {
+	var hsRaw []byte
+	var snapRaw []byte
+	var snapIdx uint64
+
+	if !raft.IsEmptySnap(snap) {
+		raw, err := proto.Marshal(snap)
+		if err != nil {
+			return fmt.Errorf("safekeeper diskwal: marshal compact snapshot: %w", err)
+		}
+		snapRaw = raw
+		snapIdx = snap.GetMetadata().GetIndex()
+	}
+	if !raft.IsEmptyHardState(hs) {
+		raw, err := proto.Marshal(hs)
+		if err != nil {
+			return fmt.Errorf("safekeeper diskwal: marshal compact hardstate: %w", err)
+		}
+		hsRaw = raw
+	}
+	if len(hsRaw) == 0 && len(snapRaw) == 0 {
+		return nil
+	}
+
+	payload, err := encodeCompactCheckpointPayload(snapIdx, hsRaw, snapRaw)
+	if err != nil {
+		return err
+	}
+	frame, err := encodeWALFrame(walFrameKindCompactCheckpoint, payload)
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return virtuallog.ErrClosed
+	}
+	if s.poisoned != nil {
+		return s.poisoned
+	}
+
+	if s.activeFile == nil || (s.activeSize > 0 && s.activeSize+int64(len(frame)) > s.maxSegmentBytes) {
+		if err := s.rotateLocked(); err != nil {
+			return err
+		}
+	}
+	if err := s.appendFrameLocked(frame); err != nil {
+		return err
+	}
+	if len(snapRaw) > 0 {
+		s.latestSnap = snapRaw
+		s.latestSnapIndex = snapIdx
+	}
+	if len(hsRaw) > 0 {
+		s.latestHS = hsRaw
+	}
+	s.lastCheckpointValid = false
+	return nil
+}
+
+// Compact durably writes a CompactCheckpoint frame carrying the latest
+// HardState and Snapshot into a fresh active segment (fsync'd + dir-synced)
+// BEFORE unlinking older segments whose maxEntryIndex <= upToIndex.
+// Rejects upToIndex > saved snapshot index so entries not covered by a
+// persisted snapshot are never discarded.
+func (s *DiskWALStore) Compact(upToIndex uint64) error {
+	if upToIndex == 0 {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return virtuallog.ErrClosed
+	}
+	if s.poisoned != nil {
+		return s.poisoned
+	}
+	if upToIndex > s.latestSnapIndex {
+		return fmt.Errorf("%w: cannot compact index %d beyond saved snapshot index %d",
+			virtuallog.ErrInvalidConfig, upToIndex, s.latestSnapIndex)
+	}
+
+	alreadyCheckpointed := s.lastCheckpointValid &&
+		s.lastCheckpointUpTo >= upToIndex &&
+		bytes.Equal(s.lastCheckpointSnap, s.latestSnap) &&
+		bytes.Equal(s.lastCheckpointHS, s.latestHS)
+
+	if !alreadyCheckpointed {
+		payload, err := encodeCompactCheckpointPayload(upToIndex, s.latestHS, s.latestSnap)
+		if err != nil {
+			return err
+		}
+		frame, err := encodeWALFrame(walFrameKindCompactCheckpoint, payload)
+		if err != nil {
+			return err
+		}
+
+		// Rotate to a fresh active segment ONLY when the current active segment
+		// already has data (reusing an empty active segment prevents leaving a
+		// 0-byte interior segment behind while still placing the checkpoint in a
+		// segment that will never be unlinked).
+		if s.activeFile == nil || s.activeSize > 0 {
+			if err := s.rotateLocked(); err != nil {
+				return err
+			}
+		}
+		if err := s.appendFrameLocked(frame); err != nil {
+			return err
+		}
+
+		s.lastCheckpointValid = true
+		s.lastCheckpointUpTo = upToIndex
+		s.lastCheckpointHS = append([]byte(nil), s.latestHS...)
+		s.lastCheckpointSnap = append([]byte(nil), s.latestSnap...)
+	}
+
+	// Only unlink a contiguous oldest prefix of superseded segments so a later
+	// segment carrying a Raft term-conflict suffix truncation is never removed
+	// while an earlier segment containing overwritten entries still exists.
+	removeCount := 0
+	for i := 0; i < len(s.segments)-1; i++ {
+		if s.segments[i].maxEntryIndex > upToIndex {
+			break
+		}
+		if err := os.Remove(s.segments[i].path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.segments = s.segments[removeCount:]
+			if removeCount > 0 {
+				s.pendingCompactDirSync = true
+			}
+			return fmt.Errorf("safekeeper diskwal: remove compacted segment %q: %w", s.segments[0].path, err)
+		}
+		removeCount++
+	}
+	if removeCount > 0 {
+		s.segments = s.segments[removeCount:]
+		s.pendingCompactDirSync = true
+	}
+	if s.pendingCompactDirSync && !s.disableSync {
+		if err := syncDir(s.dir); err != nil {
+			return fmt.Errorf("safekeeper diskwal: sync dir after compact: %w", err)
+		}
+		s.pendingCompactDirSync = false
+	}
+	return nil
+}
+
+// Close flushes and closes the active WAL segment file and releases the
+// exclusive directory lock. Calling Close more than once is safe and returns nil.
+func (s *DiskWALStore) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+
+	var firstErr error
+	if s.activeFile != nil {
+		f := s.activeFile
+		s.activeFile = nil
+		if !s.disableSync {
+			if err := f.Sync(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if err := f.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if s.lockFile != nil {
+		lf := s.lockFile
+		s.lockFile = nil
+		if err := unlockWALDir(lf); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (s *DiskWALStore) rollbackActiveLocked(cause error) {
+	truncErr := s.activeFile.Truncate(s.activeSize)
+	_, seekErr := s.activeFile.Seek(s.activeSize, io.SeekStart)
+	if truncErr != nil || seekErr != nil {
+		s.poisoned = fmt.Errorf("safekeeper diskwal: poisoned after rollback failure (cause=%v, truncate=%v, seek=%v)", cause, truncErr, seekErr)
+	}
+}
+
+func (s *DiskWALStore) appendFrameLocked(frame []byte) error {
+	if err := writeFull(s.activeFile, frame); err != nil {
+		s.rollbackActiveLocked(err)
+		return fmt.Errorf("safekeeper diskwal: write frame: %w", err)
+	}
+	if !s.disableSync {
+		if err := s.activeFile.Sync(); err != nil {
+			s.rollbackActiveLocked(err)
+			return fmt.Errorf("safekeeper diskwal: sync frame: %w", err)
+		}
+	}
+	s.activeSize += int64(len(frame))
+	return nil
+}
+
+func (s *DiskWALStore) rotateLocked() error {
+	if s.activeFile != nil {
+		if !s.disableSync {
+			if err := s.activeFile.Sync(); err != nil {
+				return fmt.Errorf("safekeeper diskwal: sync closing segment: %w", err)
+			}
+		}
+		if err := s.activeFile.Close(); err != nil {
+			return fmt.Errorf("safekeeper diskwal: close rotating segment: %w", err)
+		}
+		s.activeFile = nil
+	}
+
+	nextSeq := s.lastSeq + 1
+	path := filepath.Join(s.dir, segmentFilename(nextSeq))
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("safekeeper diskwal: create segment %q: %w", path, err)
+	}
+	if !s.disableSync {
+		if err := syncDir(s.dir); err != nil {
+			_ = f.Close()
+			if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				s.poisoned = fmt.Errorf("safekeeper diskwal: poisoned after failed rotation cleanup %q: %v (dir sync: %v)", path, rmErr, err)
+			}
+			return fmt.Errorf("safekeeper diskwal: sync dir for segment %q: %w", path, err)
+		}
+	}
+
+	s.lastSeq = nextSeq
+	s.activeFile = f
+	s.activeSize = 0
+	s.lastCheckpointValid = false
+	s.segments = append(s.segments, &diskWALSegment{
+		seq:  nextSeq,
+		path: path,
+	})
+	return nil
+}
+
+func segmentFilename(seq uint64) string {
+	return fmt.Sprintf("%s%016d%s", walSegPrefix, seq, walSegSuffix)
+}
+
+func parseSegmentFilename(name string) (uint64, bool) {
+	if !strings.HasPrefix(name, walSegPrefix) || !strings.HasSuffix(name, walSegSuffix) {
+		return 0, false
+	}
+	numStr := name[len(walSegPrefix) : len(name)-len(walSegSuffix)]
+	if len(numStr) != 16 {
+		return 0, false
+	}
+	seq, err := strconv.ParseUint(numStr, 10, 64)
+	if err != nil || seq == 0 || segmentFilename(seq) != name {
+		return 0, false
+	}
+	return seq, true
+}
+
+func discoverWALSegments(dir string) ([]*diskWALSegment, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("safekeeper diskwal: readdir %q: %w", dir, err)
+	}
+	var segs []*diskWALSegment
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		seq, ok := parseSegmentFilename(de.Name())
+		if !ok {
+			continue
+		}
+		segs = append(segs, &diskWALSegment{
+			seq:  seq,
+			path: filepath.Join(dir, de.Name()),
+		})
+	}
+	slices.SortFunc(segs, func(a, b *diskWALSegment) int {
+		if a.seq < b.seq {
+			return -1
+		}
+		if a.seq > b.seq {
+			return 1
+		}
+		return 0
+	})
+	// Prefix compaction may start at any positive sequence number, but interior
+	// gaps indicate missing WAL segments and must fail closed.
+	for i := 1; i < len(segs); i++ {
+		if segs[i].seq != segs[i-1].seq+1 {
+			return nil, fmt.Errorf("%w: missing WAL segment(s) between %s and %s",
+				ErrCorruptWAL, segmentFilename(segs[i-1].seq), segmentFilename(segs[i].seq))
+		}
+	}
+	return segs, nil
+}
+
+func encodeWALFrame(kind byte, payload []byte) ([]byte, error) {
+	if uint64(len(payload)) > math.MaxUint32 {
+		return nil, fmt.Errorf("safekeeper diskwal: frame payload too large (%d bytes)", len(payload))
+	}
+	frame := make([]byte, walFrameHeaderBytes+len(payload)+walFrameTrailerBytes)
+	copy(frame[0:4], walMagic)
+	frame[4] = walFormatVersion
+	frame[5] = kind
+	binary.BigEndian.PutUint32(frame[6:10], uint32(len(payload)))
+	hdrCRC := crc32.ChecksumIEEE(frame[0:walFrameHeaderPrefixBytes])
+	binary.BigEndian.PutUint32(frame[walFrameHeaderPrefixBytes:walFrameHeaderBytes], hdrCRC)
+	copy(frame[walFrameHeaderBytes:walFrameHeaderBytes+len(payload)], payload)
+	bodyCRC := crc32.Checksum(frame[:walFrameHeaderBytes+len(payload)], walCRC32CTable)
+	binary.BigEndian.PutUint32(frame[walFrameHeaderBytes+len(payload):], bodyCRC)
+	return frame, nil
+}
+
+func encodeBatchPayload(hsRaw, snapRaw []byte, entryRaws [][]byte) ([]byte, error) {
+	if uint64(len(snapRaw)) > math.MaxUint32 || uint64(len(hsRaw)) > math.MaxUint32 || uint64(len(entryRaws)) > math.MaxUint32 {
+		return nil, errors.New("safekeeper diskwal: batch component exceeds uint32 length")
+	}
+	total := 4 + len(snapRaw) + 4 + len(hsRaw) + 4
+	for _, raw := range entryRaws {
+		if uint64(len(raw)) > math.MaxUint32 {
+			return nil, errors.New("safekeeper diskwal: entry exceeds uint32 length")
+		}
+		total += 4 + len(raw)
+	}
+	buf := make([]byte, total)
+	pos := 0
+	binary.BigEndian.PutUint32(buf[pos:pos+4], uint32(len(snapRaw)))
+	pos += 4
+	pos += copy(buf[pos:], snapRaw)
+
+	binary.BigEndian.PutUint32(buf[pos:pos+4], uint32(len(hsRaw)))
+	pos += 4
+	pos += copy(buf[pos:], hsRaw)
+
+	binary.BigEndian.PutUint32(buf[pos:pos+4], uint32(len(entryRaws)))
+	pos += 4
+	for _, raw := range entryRaws {
+		binary.BigEndian.PutUint32(buf[pos:pos+4], uint32(len(raw)))
+		pos += 4
+		pos += copy(buf[pos:], raw)
+	}
+	return buf, nil
+}
+
+func encodeCompactCheckpointPayload(compactedUpTo uint64, hsRaw, snapRaw []byte) ([]byte, error) {
+	if uint64(len(snapRaw)) > math.MaxUint32 || uint64(len(hsRaw)) > math.MaxUint32 {
+		return nil, errors.New("safekeeper diskwal: checkpoint component exceeds uint32 length")
+	}
+	buf := make([]byte, 8+4+len(snapRaw)+4+len(hsRaw))
+	pos := 0
+	binary.BigEndian.PutUint64(buf[pos:pos+8], compactedUpTo)
+	pos += 8
+	binary.BigEndian.PutUint32(buf[pos:pos+4], uint32(len(snapRaw)))
+	pos += 4
+	pos += copy(buf[pos:], snapRaw)
+	binary.BigEndian.PutUint32(buf[pos:pos+4], uint32(len(hsRaw)))
+	pos += 4
+	copy(buf[pos:], hsRaw)
+	return buf, nil
+}
+
+type decodedWALFrame struct {
+	kind          byte
+	compactedUpTo uint64
+	hs            *raftpb.HardState
+	hsRaw         []byte
+	snap          *raftpb.Snapshot
+	snapRaw       []byte
+	entries       []*raftpb.Entry
+}
+
+func decodeWALPayload(kind byte, payload []byte) (decodedWALFrame, error) {
+	pos := 0
+	readU32 := func() (uint32, bool) {
+		if len(payload)-pos < 4 {
+			return 0, false
+		}
+		v := binary.BigEndian.Uint32(payload[pos : pos+4])
+		pos += 4
+		return v, true
+	}
+	readBytes := func(n uint32) ([]byte, bool) {
+		if uint64(len(payload)-pos) < uint64(n) {
+			return nil, false
+		}
+		b := payload[pos : pos+int(n)]
+		pos += int(n)
+		return b, true
+	}
+
+	out := decodedWALFrame{kind: kind}
+	switch kind {
+	case walFrameKindCompactCheckpoint:
+		if len(payload)-pos < 8 {
+			return decodedWALFrame{}, fmt.Errorf("%w: truncated compact checkpoint", ErrCorruptWAL)
+		}
+		out.compactedUpTo = binary.BigEndian.Uint64(payload[pos : pos+8])
+		pos += 8
+
+		snapLen, ok := readU32()
+		if !ok {
+			return decodedWALFrame{}, fmt.Errorf("%w: truncated checkpoint snapshot length", ErrCorruptWAL)
+		}
+		snapRaw, ok := readBytes(snapLen)
+		if !ok {
+			return decodedWALFrame{}, fmt.Errorf("%w: truncated checkpoint snapshot", ErrCorruptWAL)
+		}
+		hsLen, ok := readU32()
+		if !ok {
+			return decodedWALFrame{}, fmt.Errorf("%w: truncated checkpoint hardstate length", ErrCorruptWAL)
+		}
+		hsRaw, ok := readBytes(hsLen)
+		if !ok {
+			return decodedWALFrame{}, fmt.Errorf("%w: truncated checkpoint hardstate", ErrCorruptWAL)
+		}
+		if pos != len(payload) {
+			return decodedWALFrame{}, fmt.Errorf("%w: trailing bytes in compact checkpoint payload", ErrCorruptWAL)
+		}
+		if len(snapRaw) > 0 {
+			snap := &raftpb.Snapshot{}
+			if err := proto.Unmarshal(snapRaw, snap); err != nil {
+				return decodedWALFrame{}, fmt.Errorf("%w: unmarshal checkpoint snapshot: %v", ErrCorruptWAL, err)
+			}
+			out.snap = snap
+			out.snapRaw = append([]byte(nil), snapRaw...)
+		}
+		if len(hsRaw) > 0 {
+			hs := &raftpb.HardState{}
+			if err := proto.Unmarshal(hsRaw, hs); err != nil {
+				return decodedWALFrame{}, fmt.Errorf("%w: unmarshal checkpoint hardstate: %v", ErrCorruptWAL, err)
+			}
+			out.hs = hs
+			out.hsRaw = append([]byte(nil), hsRaw...)
+		}
+		return out, nil
+
+	case walFrameKindBatch:
+		snapLen, ok := readU32()
+		if !ok {
+			return decodedWALFrame{}, fmt.Errorf("%w: truncated batch snapshot length", ErrCorruptWAL)
+		}
+		snapRaw, ok := readBytes(snapLen)
+		if !ok {
+			return decodedWALFrame{}, fmt.Errorf("%w: truncated batch snapshot", ErrCorruptWAL)
+		}
+		hsLen, ok := readU32()
+		if !ok {
+			return decodedWALFrame{}, fmt.Errorf("%w: truncated batch hardstate length", ErrCorruptWAL)
+		}
+		hsRaw, ok := readBytes(hsLen)
+		if !ok {
+			return decodedWALFrame{}, fmt.Errorf("%w: truncated batch hardstate", ErrCorruptWAL)
+		}
+		entryCount, ok := readU32()
+		if !ok {
+			return decodedWALFrame{}, fmt.Errorf("%w: truncated batch entry count", ErrCorruptWAL)
+		}
+		if uint64(entryCount)*4 > uint64(len(payload)-pos) {
+			return decodedWALFrame{}, fmt.Errorf("%w: impossible batch entry count %d", ErrCorruptWAL, entryCount)
+		}
+		entries := make([]*raftpb.Entry, 0, entryCount)
+		for i := uint32(0); i < entryCount; i++ {
+			eLen, ok := readU32()
+			if !ok {
+				return decodedWALFrame{}, fmt.Errorf("%w: truncated batch entry length", ErrCorruptWAL)
+			}
+			eRaw, ok := readBytes(eLen)
+			if !ok {
+				return decodedWALFrame{}, fmt.Errorf("%w: truncated batch entry payload", ErrCorruptWAL)
+			}
+			e := &raftpb.Entry{}
+			if err := proto.Unmarshal(eRaw, e); err != nil {
+				return decodedWALFrame{}, fmt.Errorf("%w: unmarshal batch entry: %v", ErrCorruptWAL, err)
+			}
+			entries = append(entries, e)
+		}
+		if pos != len(payload) {
+			return decodedWALFrame{}, fmt.Errorf("%w: trailing bytes in batch payload", ErrCorruptWAL)
+		}
+		if len(snapRaw) > 0 {
+			snap := &raftpb.Snapshot{}
+			if err := proto.Unmarshal(snapRaw, snap); err != nil {
+				return decodedWALFrame{}, fmt.Errorf("%w: unmarshal batch snapshot: %v", ErrCorruptWAL, err)
+			}
+			out.snap = snap
+			out.snapRaw = append([]byte(nil), snapRaw...)
+		}
+		if len(hsRaw) > 0 {
+			hs := &raftpb.HardState{}
+			if err := proto.Unmarshal(hsRaw, hs); err != nil {
+				return decodedWALFrame{}, fmt.Errorf("%w: unmarshal batch hardstate: %v", ErrCorruptWAL, err)
+			}
+			out.hs = hs
+			out.hsRaw = append([]byte(nil), hsRaw...)
+		}
+		out.entries = entries
+		return out, nil
+
+	default:
+		return decodedWALFrame{}, fmt.Errorf("%w: unknown frame kind 0x%02x", ErrCorruptWAL, kind)
+	}
+}
+
+type walReplayAcc struct {
+	hs       *raftpb.HardState
+	hsRaw    []byte
+	snap     *raftpb.Snapshot
+	snapRaw  []byte
+	entries  map[uint64]*raftpb.Entry
+	maxIndex uint64
+}
+
+func newWALReplayAcc() *walReplayAcc {
+	return &walReplayAcc{
+		entries: make(map[uint64]*raftpb.Entry),
+	}
+}
+
+func (a *walReplayAcc) apply(frame decodedWALFrame) {
+	if frame.snap != nil && !raft.IsEmptySnap(frame.snap) {
+		a.snap = frame.snap
+		a.snapRaw = frame.snapRaw
+		snapIdx := frame.snap.GetMetadata().GetIndex()
+		if frame.kind == walFrameKindBatch {
+			// Remote snapshot installation (Save from Raft Ready) replaces the
+			// entire prior log, discarding any divergent uncommitted suffix
+			// above snapIdx—mirroring raft.MemoryStorage.ApplySnapshot.
+			clear(a.entries)
+			a.maxIndex = snapIdx
+		} else {
+			// Local compaction checkpoint drops only entries <= snapIdx while
+			// preserving valid retained entries strictly after snapIdx.
+			for idx := range a.entries {
+				if idx <= snapIdx {
+					delete(a.entries, idx)
+				}
+			}
+			if snapIdx > a.maxIndex {
+				a.maxIndex = snapIdx
+			}
+		}
+	}
+	if frame.kind == walFrameKindCompactCheckpoint && frame.compactedUpTo > 0 {
+		for idx := range a.entries {
+			if idx <= frame.compactedUpTo {
+				delete(a.entries, idx)
+			}
+		}
+		if frame.compactedUpTo > a.maxIndex {
+			a.maxIndex = frame.compactedUpTo
+		}
+	}
+	if len(frame.entries) > 0 {
+		first := frame.entries[0].GetIndex()
+		// Honor Raft term-conflict suffix truncation without O(N^2) scanning on
+		// sequential WAL batches.
+		if first <= a.maxIndex {
+			if a.maxIndex-first < uint64(len(a.entries)) {
+				for idx := first; idx <= a.maxIndex; idx++ {
+					delete(a.entries, idx)
+				}
+			} else {
+				for idx := range a.entries {
+					if idx >= first {
+						delete(a.entries, idx)
+					}
+				}
+			}
+			if first > 0 {
+				a.maxIndex = first - 1
+			} else {
+				a.maxIndex = 0
+			}
+		}
+		for _, e := range frame.entries {
+			idx := e.GetIndex()
+			a.entries[idx] = e
+			if idx > a.maxIndex {
+				a.maxIndex = idx
+			}
+		}
+	}
+	if frame.hs != nil && !raft.IsEmptyHardState(frame.hs) {
+		a.hs = frame.hs
+		a.hsRaw = frame.hsRaw
+	}
+}
+
+func (a *walReplayAcc) toWALState() (WALState, error) {
+	var st WALState
+	if a.hs != nil {
+		st.HardState = a.hs
+	}
+	if a.snap != nil {
+		st.Snapshot = a.snap
+	}
+	var snapIdx uint64
+	if st.Snapshot != nil {
+		snapIdx = st.Snapshot.GetMetadata().GetIndex()
+	}
+	if len(a.entries) > 0 {
+		indices := make([]uint64, 0, len(a.entries))
+		for idx := range a.entries {
+			indices = append(indices, idx)
+		}
+		slices.Sort(indices)
+
+		wantFirst := snapIdx + 1
+		if indices[0] != wantFirst {
+			return WALState{}, fmt.Errorf("%w: non-contiguous WAL entry start %d (want %d after snapshot %d)",
+				ErrCorruptWAL, indices[0], wantFirst, snapIdx)
+		}
+		for i := 1; i < len(indices); i++ {
+			if indices[i] != indices[i-1]+1 {
+				return WALState{}, fmt.Errorf("%w: gap in recovered WAL entries between %d and %d",
+					ErrCorruptWAL, indices[i-1], indices[i])
+			}
+		}
+
+		st.Entries = make([]*raftpb.Entry, len(indices))
+		for i, idx := range indices {
+			st.Entries[i] = a.entries[idx]
+		}
+	}
+	if commit := st.HardState.GetCommit(); commit > snapIdx {
+		if len(st.Entries) == 0 || st.Entries[len(st.Entries)-1].GetIndex() < commit {
+			var lastIdx uint64
+			if len(st.Entries) > 0 {
+				lastIdx = st.Entries[len(st.Entries)-1].GetIndex()
+			}
+			return WALState{}, fmt.Errorf("%w: committed index %d exceeds recovered WAL entries (last=%d, snap=%d)",
+				ErrCorruptWAL, commit, lastIdx, snapIdx)
+		}
+	}
+	return st, nil
+}
+
+func isAllZero(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func scanSegmentFile(path string, seq uint64, isFirst bool, isLast bool, allowTruncate bool, disableSync bool, acc *walReplayAcc) (int64, uint64, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, 0, fmt.Errorf("safekeeper diskwal: read segment %q: %w", path, err)
+	}
+	if len(data) == 0 {
+		if !isLast {
+			return 0, 0, fmt.Errorf("%w: empty non-final WAL segment %q", ErrCorruptWAL, path)
+		}
+		return 0, 0, nil
+	}
+
+	// Only allow torn-tail truncation during OpenDiskWALStore recovery
+	// (allowTruncate==true) on the last segment, and never at offset 0 of a
+	// compacted base segment (seq > 1 and first surviving segment), because
+	// doing so would silently wipe the sole surviving compaction checkpoint.
+	canTruncateTailAt := func(off int) bool {
+		if !allowTruncate || !isLast {
+			return false
+		}
+		if off == 0 && isFirst && seq > 1 {
+			return false
+		}
+		return true
+	}
+
+	off := 0
+	var maxEntryIdx uint64
+	truncated := false
+
+	for off < len(data) {
+		rem := len(data) - off
+		if rem < walFrameHeaderBytes {
+			if !canTruncateTailAt(off) {
+				return 0, 0, fmt.Errorf("%w: truncated header in segment %q at offset %d", ErrCorruptWAL, path, off)
+			}
+			truncated = true
+			break
+		}
+
+		validHeader := bytes.Equal(data[off:off+4], walMagic) &&
+			data[off+4] == walFormatVersion &&
+			(data[off+5] == walFrameKindBatch || data[off+5] == walFrameKindCompactCheckpoint)
+
+		if !validHeader {
+			if canTruncateTailAt(off) && isAllZero(data[off:]) {
+				truncated = true
+				break
+			}
+			return 0, 0, fmt.Errorf("%w: invalid frame header in segment %q at offset %d", ErrCorruptWAL, path, off)
+		}
+
+		wantHdrCRC := binary.BigEndian.Uint32(data[off+walFrameHeaderPrefixBytes : off+walFrameHeaderBytes])
+		gotHdrCRC := crc32.ChecksumIEEE(data[off : off+walFrameHeaderPrefixBytes])
+		if gotHdrCRC != wantHdrCRC {
+			// A complete header whose header CRC32 fails indicates corruption
+			// (e.g., bit-flip in payloadLen on a synced final frame), never a
+			// recoverable torn payload write.
+			return 0, 0, fmt.Errorf("%w: header crc32 mismatch in segment %q at offset %d (got 0x%08x, want 0x%08x)", ErrCorruptWAL, path, off, gotHdrCRC, wantHdrCRC)
+		}
+
+		kind := data[off+5]
+		payloadLen := uint64(binary.BigEndian.Uint32(data[off+6 : off+10]))
+		total := uint64(walFrameHeaderBytes) + payloadLen + uint64(walFrameTrailerBytes)
+
+		if total > uint64(rem) {
+			if !canTruncateTailAt(off) {
+				return 0, 0, fmt.Errorf("%w: truncated frame in segment %q at offset %d (need %d bytes, have %d)", ErrCorruptWAL, path, off, total, rem)
+			}
+			if hasSubsequentValidFrame(data, off+4) {
+				return 0, 0, fmt.Errorf("%w: corrupt frame length followed by valid frame in segment %q at offset %d", ErrCorruptWAL, path, off)
+			}
+			truncated = true
+			break
+		}
+
+		frameEnd := off + int(total)
+		payloadStart := off + walFrameHeaderBytes
+		payloadEnd := frameEnd - walFrameTrailerBytes
+		wantCRC := binary.BigEndian.Uint32(data[payloadEnd:frameEnd])
+		gotCRC := crc32.Checksum(data[off:payloadEnd], walCRC32CTable)
+		if gotCRC != wantCRC {
+			// Complete frame with bad CRC must fail closed (never silently roll
+			// back a potentially synced HardState vote/term frame).
+			return 0, 0, fmt.Errorf("%w: crc32c mismatch in segment %q at offset %d (got 0x%08x, want 0x%08x)", ErrCorruptWAL, path, off, gotCRC, wantCRC)
+		}
+
+		decoded, err := decodeWALPayload(kind, data[payloadStart:payloadEnd])
+		if err != nil {
+			return 0, 0, fmt.Errorf("%w: decode frame in segment %q at offset %d: %v", ErrCorruptWAL, path, off, err)
+		}
+
+		acc.apply(decoded)
+		for _, e := range decoded.entries {
+			if idx := e.GetIndex(); idx > maxEntryIdx {
+				maxEntryIdx = idx
+			}
+		}
+		off = frameEnd
+	}
+
+	if truncated && allowTruncate {
+		f, err := os.OpenFile(path, os.O_WRONLY, 0o644)
+		if err != nil {
+			return 0, 0, fmt.Errorf("safekeeper diskwal: open %q for torn-tail truncate: %w", path, err)
+		}
+		truncErr := f.Truncate(int64(off))
+		var syncErr error
+		if truncErr == nil && !disableSync {
+			syncErr = f.Sync()
+		}
+		closeErr := f.Close()
+		if truncErr != nil {
+			return 0, 0, fmt.Errorf("safekeeper diskwal: truncate torn tail %q: %w", path, truncErr)
+		}
+		if syncErr != nil {
+			return 0, 0, fmt.Errorf("safekeeper diskwal: sync torn-tail truncate %q: %w", path, syncErr)
+		}
+		if closeErr != nil {
+			return 0, 0, fmt.Errorf("safekeeper diskwal: close after torn-tail truncate %q: %w", path, closeErr)
+		}
+	}
+
+	return int64(off), maxEntryIdx, nil
+}
+
+// hasSubsequentValidFrame scans data[start:] for any complete, CRC32C-verified
+// WAL frame, allowing torn-tail recovery to distinguish a genuinely truncated
+// trailing frame from a corrupted mid-segment header or length field.
+func hasSubsequentValidFrame(data []byte, start int) bool {
+	if start >= len(data) {
+		return false
+	}
+	pos := start
+	for pos < len(data) {
+		rel := bytes.Index(data[pos:], walMagic)
+		if rel < 0 {
+			return false
+		}
+		cand := pos + rel
+		rem := len(data) - cand
+		if rem < walFrameMinBytes {
+			return false
+		}
+		if data[cand+4] == walFormatVersion &&
+			(data[cand+5] == walFrameKindBatch || data[cand+5] == walFrameKindCompactCheckpoint) {
+			wantHdrCRC := binary.BigEndian.Uint32(data[cand+walFrameHeaderPrefixBytes : cand+walFrameHeaderBytes])
+			if crc32.ChecksumIEEE(data[cand:cand+walFrameHeaderPrefixBytes]) != wantHdrCRC {
+				pos = cand + 1
+				continue
+			}
+			payloadLen := uint64(binary.BigEndian.Uint32(data[cand+6 : cand+10]))
+			total := uint64(walFrameHeaderBytes) + payloadLen + uint64(walFrameTrailerBytes)
+			if total <= uint64(rem) {
+				frameEnd := cand + int(total)
+				payloadEnd := frameEnd - walFrameTrailerBytes
+				wantCRC := binary.BigEndian.Uint32(data[payloadEnd:frameEnd])
+				if crc32.Checksum(data[cand:payloadEnd], walCRC32CTable) == wantCRC {
+					if _, err := decodeWALPayload(data[cand+5], data[cand+walFrameHeaderBytes:payloadEnd]); err == nil {
+						return true
+					}
+				}
+			}
+		}
+		pos = cand + 1
+	}
+	return false
+}
+
+func writeFull(w io.Writer, data []byte) error {
+	for len(data) > 0 {
+		n, err := w.Write(data)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
+func syncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
