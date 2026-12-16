@@ -394,24 +394,47 @@ func (h *PartitionHost) waitForWatermark(ctx context.Context, minEpoch, minIndex
 	}
 }
 
-// syncToIndex pulls committed records from the active Loglet up to targetIndex
-// when the active Loglet matches targetEpoch (or targetEpoch == 0), bounding
-// catch-up work so ReadSession and ReadLinearizable complete promptly even
-// while new writes continue arriving.
+// syncToIndex atomically inspects local watermark and active Loglet under opMu,
+// returning immediately if (targetEpoch, targetIndex) is already satisfied, and
+// otherwise bounding catch-up on the active Loglet so ReadSession and
+// ReadLinearizable complete promptly even while new writes continue arriving.
 func (h *PartitionHost) syncToIndex(ctx context.Context, targetEpoch, targetIndex uint64) (replication.Watermark, error) {
-	var maxIdx uint64
-	if targetIndex > 0 {
-		h.opMu.Lock()
-		if h.closed {
-			h.opMu.Unlock()
-			return replication.Watermark{}, ErrClosed
-		}
-		if h.vlog != nil && (targetEpoch == 0 || h.vlog.Epoch() == targetEpoch) {
-			maxIdx = targetIndex
-		}
+	h.opMu.Lock()
+	if h.closed {
 		h.opMu.Unlock()
+		return replication.Watermark{}, ErrClosed
 	}
-	return h.drainLogletUnlocked(ctx, nil, maxIdx, true)
+	curWM, err := h.applier.AppliedWatermark(h.partitionID)
+	if err != nil {
+		h.opMu.Unlock()
+		return replication.Watermark{}, err
+	}
+	if watermarkAtLeast(curWM, targetEpoch, targetIndex) {
+		h.opMu.Unlock()
+		return curWM, nil
+	}
+	if h.vlog == nil {
+		h.opMu.Unlock()
+		return curWM, ErrNoActiveLoglet
+	}
+	activeLoglet := h.vlog.ActiveLoglet()
+	if activeLoglet == nil {
+		h.opMu.Unlock()
+		return curWM, ErrNoActiveLoglet
+	}
+	activeEpoch := activeLoglet.Epoch()
+	var maxIdx uint64
+	if targetEpoch > 0 && activeEpoch > targetEpoch {
+		// Active loglet has already advanced past targetEpoch; applying the
+		// first committed record on activeEpoch advances curWM.Epoch > targetEpoch
+		// without draining an unbounded successor tail.
+		maxIdx = 1
+	} else if targetIndex > 0 && (targetEpoch == 0 || activeEpoch == targetEpoch) {
+		maxIdx = targetIndex
+	}
+	h.opMu.Unlock()
+
+	return h.drainLogletUnlocked(ctx, activeLoglet, maxIdx, true)
 }
 
 func (h *PartitionHost) readWaitInterval() time.Duration {
@@ -493,9 +516,15 @@ func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet)
 	oldDesc := h.vlog.Descriptor()
 	oldEpoch := oldLoglet.Epoch()
 	resumingSameSuccessor := h.partialTransition == partialTransitionFollow && oldLoglet == nextEpochLoglet
-	if !resumingSameSuccessor && nextEpochLoglet.Epoch() <= oldEpoch {
-		h.opMu.Unlock()
-		return fmt.Errorf("%w: next epoch %d <= current epoch %d", ErrStaleEpoch, nextEpochLoglet.Epoch(), oldEpoch)
+	if !resumingSameSuccessor {
+		if nextEpochLoglet.Epoch() <= oldEpoch {
+			h.opMu.Unlock()
+			return fmt.Errorf("%w: next epoch %d <= current epoch %d", ErrStaleEpoch, nextEpochLoglet.Epoch(), oldEpoch)
+		}
+		if nextEpochLoglet.Epoch() != oldEpoch+1 {
+			h.opMu.Unlock()
+			return fmt.Errorf("%w: next epoch %d != expected consecutive epoch %d", ErrInvalidConfig, nextEpochLoglet.Epoch(), oldEpoch+1)
+		}
 	}
 	appliedWM, err := h.applier.AppliedWatermark(h.partitionID)
 	h.opMu.Unlock()
@@ -571,9 +600,14 @@ func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet)
 	if resumingSameSuccessor {
 		nextVlog = h.vlog
 	} else {
-		if curEpoch := h.vlog.Epoch(); nextEpochLoglet.Epoch() <= curEpoch {
+		curEpoch := h.vlog.Epoch()
+		if nextEpochLoglet.Epoch() <= curEpoch {
 			h.opMu.Unlock()
 			return fmt.Errorf("%w: next epoch %d <= current epoch %d", ErrStaleEpoch, nextEpochLoglet.Epoch(), curEpoch)
+		}
+		if nextEpochLoglet.Epoch() != curEpoch+1 {
+			h.opMu.Unlock()
+			return fmt.Errorf("%w: next epoch %d != expected consecutive epoch %d", ErrInvalidConfig, nextEpochLoglet.Epoch(), curEpoch+1)
 		}
 		nextVlog, err = NewVirtualLog(h.partitionID, h.ownerID, nextEpochLoglet, h.expectedETag)
 		if err != nil {
@@ -684,9 +718,15 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 	}
 	oldEpoch := oldLoglet.Epoch()
 	resumingSameSuccessor := h.partialTransition == partialTransitionPromote && oldLoglet == nextEpochLoglet
-	if !resumingSameSuccessor && nextEpochLoglet.Epoch() <= oldEpoch {
-		h.opMu.Unlock()
-		return fmt.Errorf("%w: next epoch %d <= current epoch %d", ErrStaleEpoch, nextEpochLoglet.Epoch(), oldEpoch)
+	if !resumingSameSuccessor {
+		if nextEpochLoglet.Epoch() <= oldEpoch {
+			h.opMu.Unlock()
+			return fmt.Errorf("%w: next epoch %d <= current epoch %d", ErrStaleEpoch, nextEpochLoglet.Epoch(), oldEpoch)
+		}
+		if nextEpochLoglet.Epoch() != oldEpoch+1 {
+			h.opMu.Unlock()
+			return fmt.Errorf("%w: next epoch %d != expected consecutive epoch %d", ErrInvalidConfig, nextEpochLoglet.Epoch(), oldEpoch+1)
+		}
 	}
 	appliedWM, err := h.applier.AppliedWatermark(h.partitionID)
 	refreshedETag := h.expectedETag
@@ -742,6 +782,11 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 		}
 	}
 
+	// Always verify successor is active and unsealed before publishing RolePrimary.
+	if err := verifySuccessorActive(ctx, nextEpochLoglet); err != nil {
+		return err
+	}
+
 	// Pre-fetch and validate any unapplied committed records from nextEpochLoglet
 	// before publishing RolePrimary so transient ReadRange failures remain
 	// cleanly retryable.
@@ -775,10 +820,19 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 	var nextVlog *VirtualLog
 	if resumingSameSuccessor {
 		nextVlog = h.vlog
+		if nextVlog.Descriptor().Sealed {
+			h.opMu.Unlock()
+			return fmt.Errorf("%w: successor epoch %d descriptor is sealed", ErrEpochSealed, nextEpochLoglet.Epoch())
+		}
 	} else {
-		if curEpoch := h.vlog.Epoch(); nextEpochLoglet.Epoch() <= curEpoch {
+		curEpoch := h.vlog.Epoch()
+		if nextEpochLoglet.Epoch() <= curEpoch {
 			h.opMu.Unlock()
 			return fmt.Errorf("%w: next epoch %d <= current epoch %d", ErrStaleEpoch, nextEpochLoglet.Epoch(), curEpoch)
+		}
+		if nextEpochLoglet.Epoch() != curEpoch+1 {
+			h.opMu.Unlock()
+			return fmt.Errorf("%w: next epoch %d != expected consecutive epoch %d", ErrInvalidConfig, nextEpochLoglet.Epoch(), curEpoch+1)
 		}
 		nextVlog, err = NewVirtualLog(h.partitionID, h.ownerID, nextEpochLoglet, refreshedETag)
 		if err != nil {
@@ -868,67 +922,96 @@ func (h *PartitionHost) PromoteToPrimaryWithFactory(ctx context.Context, openNex
 		return ErrNoActiveLoglet
 	}
 	oldEpoch := oldLoglet.Epoch()
+	resumingSameSuccessor := h.partialTransition == partialTransitionPromote
+	appliedWM, err := h.applier.AppliedWatermark(h.partitionID)
 	refreshedETag := h.expectedETag
 	h.opMu.Unlock()
-
-	// Phase 1: Seal oldLoglet BEFORE constructing the successor epoch.
-	sealedIdx, sealErr := oldLoglet.Seal(ctx)
-	if sealErr != nil && !errors.Is(sealErr, ErrEpochSealed) {
-		return fmt.Errorf("virtuallog: seal epoch %d before promotion: %w", oldEpoch, sealErr)
-	}
-
-	sealedWM, err := oldLoglet.Watermark(ctx)
 	if err != nil {
-		return fmt.Errorf("virtuallog: read sealed watermark for epoch %d: %w", oldEpoch, err)
-	}
-	targetIdx := sealedWM.Index
-	if sealedIdx > targetIdx {
-		targetIdx = sealedIdx
+		return err
 	}
 
-	drainedWM, err := h.drainLogletUnlocked(ctx, oldLoglet, targetIdx, false)
-	if err != nil {
-		return fmt.Errorf("virtuallog: drain sealed epoch %d before promotion: %w", oldEpoch, err)
-	}
-	if targetIdx > 0 && !watermarkAtLeast(drainedWM, oldEpoch, targetIdx) {
-		return fmt.Errorf("virtuallog: incomplete drain of sealed epoch %d before promotion: applied watermark %+v < sealed index %d", oldEpoch, drainedWM, targetIdx)
-	}
+	var (
+		nextEpochLoglet Loglet
+		bound           bool
+	)
+	if resumingSameSuccessor {
+		// Resume an already-bound successor from a prior partial apply failure
+		// without re-sealing or invoking openNext again.
+		nextEpochLoglet = oldLoglet
+		bound = true
+	} else {
+		// Phase 1: Seal oldLoglet BEFORE constructing the successor epoch.
+		sealedIdx, sealErr := oldLoglet.Seal(ctx)
+		if sealErr != nil && !errors.Is(sealErr, ErrEpochSealed) {
+			return fmt.Errorf("virtuallog: seal epoch %d before promotion: %w", oldEpoch, sealErr)
+		}
 
-	if h.backend != nil {
-		refreshedETag, err = h.refreshManifestETag(ctx, oldEpoch, drainedWM)
+		sealedWM, err := oldLoglet.Watermark(ctx)
 		if err != nil {
+			return fmt.Errorf("virtuallog: read sealed watermark for epoch %d: %w", oldEpoch, err)
+		}
+		targetIdx := sealedWM.Index
+		if sealedIdx > targetIdx {
+			targetIdx = sealedIdx
+		}
+
+		drainedWM, err := h.drainLogletUnlocked(ctx, oldLoglet, targetIdx, false)
+		if err != nil {
+			return fmt.Errorf("virtuallog: drain sealed epoch %d before promotion: %w", oldEpoch, err)
+		}
+		if targetIdx > 0 && !watermarkAtLeast(drainedWM, oldEpoch, targetIdx) {
+			return fmt.Errorf("virtuallog: incomplete drain of sealed epoch %d before promotion: applied watermark %+v < sealed index %d", oldEpoch, drainedWM, targetIdx)
+		}
+		appliedWM = drainedWM
+
+		if h.backend != nil {
+			refreshedETag, err = h.refreshManifestETag(ctx, oldEpoch, drainedWM)
+			if err != nil {
+				return err
+			}
+		}
+
+		// Phase 2: Construct and validate the writable successor Loglet AFTER sealing.
+		nextEpochLoglet, err = openNext(ctx)
+		if err != nil {
+			return fmt.Errorf("virtuallog: open successor loglet after sealing epoch %d: %w", oldEpoch, err)
+		}
+		if nextEpochLoglet == nil {
+			return fmt.Errorf("%w: openNext returned nil loglet", ErrNoActiveLoglet)
+		}
+		// Ensure an unbound factory-constructed Loglet is always closed on any
+		// failure before it is attached to h.vlog.
+		defer func() {
+			if !bound && nextEpochLoglet != nil {
+				_ = nextEpochLoglet.Close()
+			}
+		}()
+
+		if nextEpochLoglet.Epoch() == 0 {
+			return fmt.Errorf("%w: nextEpochLoglet epoch must be >= 1", ErrInvalidConfig)
+		}
+		if nextEpochLoglet.Epoch() <= oldEpoch {
+			return fmt.Errorf("%w: next epoch %d <= current epoch %d", ErrStaleEpoch, nextEpochLoglet.Epoch(), oldEpoch)
+		}
+		if nextEpochLoglet.Epoch() != oldEpoch+1 {
+			return fmt.Errorf("%w: next epoch %d != expected consecutive epoch %d", ErrInvalidConfig, nextEpochLoglet.Epoch(), oldEpoch+1)
+		}
+		if err := validateLogletPartition(nextEpochLoglet, h.partitionID); err != nil {
 			return err
+		}
+		if ro, ok := nextEpochLoglet.(ReadOnlyProvider); ok && ro.IsReadOnly() {
+			return fmt.Errorf("%w: nextEpochLoglet is read-only", ErrInvalidConfig)
 		}
 	}
 
-	// Phase 2: Construct and validate the writable successor Loglet AFTER sealing.
-	nextEpochLoglet, err := openNext(ctx)
-	if err != nil {
-		return fmt.Errorf("virtuallog: open successor loglet after sealing epoch %d: %w", oldEpoch, err)
-	}
-	if nextEpochLoglet == nil {
-		return fmt.Errorf("%w: openNext returned nil loglet", ErrNoActiveLoglet)
-	}
-	if nextEpochLoglet.Epoch() == 0 {
-		_ = nextEpochLoglet.Close()
-		return fmt.Errorf("%w: nextEpochLoglet epoch must be >= 1", ErrInvalidConfig)
-	}
-	if nextEpochLoglet.Epoch() <= oldEpoch {
-		_ = nextEpochLoglet.Close()
-		return fmt.Errorf("%w: next epoch %d <= current epoch %d", ErrStaleEpoch, nextEpochLoglet.Epoch(), oldEpoch)
-	}
-	if err := validateLogletPartition(nextEpochLoglet, h.partitionID); err != nil {
-		_ = nextEpochLoglet.Close()
+	// Always verify successor is active and unsealed before publishing RolePrimary.
+	if err := verifySuccessorActive(ctx, nextEpochLoglet); err != nil {
 		return err
-	}
-	if ro, ok := nextEpochLoglet.(ReadOnlyProvider); ok && ro.IsReadOnly() {
-		_ = nextEpochLoglet.Close()
-		return fmt.Errorf("%w: nextEpochLoglet is read-only", ErrInvalidConfig)
 	}
 
 	fromNextIdx := uint64(1)
-	if drainedWM.Epoch == nextEpochLoglet.Epoch() {
-		fromNextIdx = drainedWM.Index + 1
+	if appliedWM.Epoch == nextEpochLoglet.Epoch() {
+		fromNextIdx = appliedWM.Index + 1
 	}
 	nextEnvs, err := h.fetchLogletEnvelopes(ctx, nextEpochLoglet, fromNextIdx)
 	if err != nil {
@@ -954,40 +1037,67 @@ func (h *PartitionHost) PromoteToPrimaryWithFactory(ctx context.Context, openNex
 		h.opMu.Unlock()
 		return fmt.Errorf("%w: active loglet changed during promotion from epoch %d to %d", ErrFenced, oldEpoch, curEpoch)
 	}
-	if curEpoch := h.vlog.Epoch(); nextEpochLoglet.Epoch() <= curEpoch {
-		h.opMu.Unlock()
-		return fmt.Errorf("%w: next epoch %d <= current epoch %d", ErrStaleEpoch, nextEpochLoglet.Epoch(), curEpoch)
-	}
-	nextVlog, err := NewVirtualLog(h.partitionID, h.ownerID, nextEpochLoglet, refreshedETag)
-	if err != nil {
-		h.opMu.Unlock()
-		return err
+	var nextVlog *VirtualLog
+	if resumingSameSuccessor {
+		nextVlog = h.vlog
+		if nextVlog.Descriptor().Sealed {
+			h.opMu.Unlock()
+			return fmt.Errorf("%w: successor epoch %d descriptor is sealed", ErrEpochSealed, nextEpochLoglet.Epoch())
+		}
+	} else {
+		curEpoch := h.vlog.Epoch()
+		if nextEpochLoglet.Epoch() <= curEpoch {
+			h.opMu.Unlock()
+			return fmt.Errorf("%w: next epoch %d <= current epoch %d", ErrStaleEpoch, nextEpochLoglet.Epoch(), curEpoch)
+		}
+		if nextEpochLoglet.Epoch() != curEpoch+1 {
+			h.opMu.Unlock()
+			return fmt.Errorf("%w: next epoch %d != expected consecutive epoch %d", ErrInvalidConfig, nextEpochLoglet.Epoch(), curEpoch+1)
+		}
+		nextVlog, err = NewVirtualLog(h.partitionID, h.ownerID, nextEpochLoglet, refreshedETag)
+		if err != nil {
+			h.opMu.Unlock()
+			return err
+		}
 	}
 
 	appliedAnyNext, applyErr := h.applyPreFetchedEnvelopesLocked(ctx, nextEnvs, nextEpochLoglet.Epoch())
 	if applyErr != nil {
-		if appliedAnyNext {
+		if appliedAnyNext && !resumingSameSuccessor {
 			h.expectedETag = refreshedETag
 			etagCopy := refreshedETag
 			h.etagPtr.Store(&etagCopy)
 			h.vlog = nextVlog
 			h.vlogPtr.Store(nextVlog)
 			h.partialTransition = partialTransitionPromote
+			bound = true
 		}
 		h.opMu.Unlock()
 		return fmt.Errorf("virtuallog: apply epoch %d catch-up records: %w", nextEpochLoglet.Epoch(), applyErr)
 	}
-	h.expectedETag = refreshedETag
-	etagCopy := refreshedETag
-	h.etagPtr.Store(&etagCopy)
+	if !resumingSameSuccessor {
+		h.expectedETag = refreshedETag
+		etagCopy := refreshedETag
+		h.etagPtr.Store(&etagCopy)
+	}
 	h.vlog = nextVlog
 	h.vlogPtr.Store(nextVlog)
 	h.partialTransition = partialTransitionNone
+	bound = true
 	h.role = RolePrimary
 	h.roleCode.Store(roleToCode(RolePrimary))
 	h.opMu.Unlock()
 
 	promoted = true
+	return nil
+}
+
+func verifySuccessorActive(ctx context.Context, nextEpochLoglet Loglet) error {
+	if lwr, ok := nextEpochLoglet.(LinearizableWatermarkReader); ok {
+		if _, err := lwr.LinearizableWatermark(ctx); err != nil {
+			return fmt.Errorf("virtuallog: successor epoch %d is not active: %w", nextEpochLoglet.Epoch(), err)
+		}
+	}
 	return nil
 }
 
@@ -1093,17 +1203,24 @@ func (h *PartitionHost) fetchLogletEnvelopes(ctx context.Context, loglet Loglet,
 		return nil, nil
 	}
 
-	var envs []replication.CommandEnvelope
+	var (
+		envs     []replication.CommandEnvelope
+		lastSeen uint64
+	)
 	for fromIndex <= targetWM.Index {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		recs, err := loglet.ReadRange(ctx, fromIndex, defaultReplayBatchSize)
+		limit := defaultReplayBatchSize
+		if remaining := targetWM.Index - fromIndex + 1; remaining < uint64(limit) {
+			limit = int(remaining)
+		}
+		recs, err := loglet.ReadRange(ctx, fromIndex, limit)
 		if err != nil {
 			return nil, err
 		}
 		if len(recs) == 0 {
-			return envs, nil
+			return nil, fmt.Errorf("virtuallog: incomplete successor fetch for epoch %d: last index %d < target watermark %d", logletEpoch, lastSeen, targetWM.Index)
 		}
 		progressed := false
 		for _, rec := range recs {
@@ -1111,7 +1228,7 @@ func (h *PartitionHost) fetchLogletEnvelopes(ctx context.Context, loglet Loglet,
 				continue
 			}
 			if rec.Watermark.Index > targetWM.Index {
-				return envs, nil
+				break
 			}
 			env, decErr := envelopeFromRecord(rec)
 			if decErr != nil {
@@ -1121,12 +1238,19 @@ func (h *PartitionHost) fetchLogletEnvelopes(ctx context.Context, loglet Loglet,
 				return nil, err
 			}
 			envs = append(envs, env)
+			lastSeen = rec.Watermark.Index
 			fromIndex = rec.Watermark.Index + 1
 			progressed = true
 		}
-		if !progressed {
+		if lastSeen >= targetWM.Index {
 			return envs, nil
 		}
+		if !progressed {
+			return nil, fmt.Errorf("virtuallog: incomplete successor fetch for epoch %d: last index %d < target watermark %d", logletEpoch, lastSeen, targetWM.Index)
+		}
+	}
+	if lastSeen < targetWM.Index {
+		return nil, fmt.Errorf("virtuallog: incomplete successor fetch for epoch %d: last index %d < target watermark %d", logletEpoch, lastSeen, targetWM.Index)
 	}
 	return envs, nil
 }

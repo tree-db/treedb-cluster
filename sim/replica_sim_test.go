@@ -1447,4 +1447,82 @@ func TestSim_S3CASPromoteUnsealedEpochPreOpenedAndWithFactory(t *testing.T) {
 			t.Fatalf("promoted standby VerifyDB: %v", err)
 		}
 	})
+
+	t.Run("FutureEpochReadOnlyHandleUsableAfterClaimAndPrevSealedSelfHeals", func(t *testing.T) {
+		const (
+			partID = "sim-s3cas-future-ro"
+			prefix = "cluster/sim-s3cas-future-ro"
+		)
+		backend := sim.NewFaultyBackend(2026121509)
+
+		s3E1, err := s3cas.Open(ctx, s3cas.Config{
+			PartitionID: partID,
+			Epoch:       1,
+			OwnerID:     "primary-e1",
+			Prefix:      prefix,
+			Backend:     backend,
+		})
+		if err != nil {
+			t.Fatalf("s3cas.Open e1: %v", err)
+		}
+		defer func() { _ = s3E1.Close() }()
+
+		if _, err := s3E1.Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: partID, Epoch: 1},
+			IdempotencyKey: "e1-1",
+			Payload:        sim.EncodeKVOp(sim.KVOp{Op: "put", Key: "k1", Value: "v1"}),
+		}); err != nil {
+			t.Fatalf("Append e1: %v", err)
+		}
+		if _, err := s3E1.Seal(ctx); err != nil {
+			t.Fatalf("Seal e1: %v", err)
+		}
+
+		// Open ReadOnly handle for FUTURE Epoch 2 while Epoch 1 is sealed!
+		// Must NOT inherit Epoch 1's Sealed flag or poison l.fenced!
+		roFutureE2, err := s3cas.Open(ctx, s3cas.Config{
+			PartitionID: partID,
+			Epoch:       2,
+			Prefix:      prefix,
+			Backend:     backend,
+			ReadOnly:    true,
+		})
+		if err != nil {
+			t.Fatalf("s3cas.Open future roFutureE2: %v", err)
+		}
+		defer func() { _ = roFutureE2.Close() }()
+
+		if wm, err := roFutureE2.Watermark(ctx); err != nil || wm.Index != 0 {
+			t.Fatalf("future roFutureE2.Watermark before claim: wm=%+v err=%v", wm, err)
+		}
+		if _, err := roFutureE2.LinearizableWatermark(ctx); !errors.Is(err, virtuallog.ErrFenced) {
+			t.Fatalf("future roFutureE2.LinearizableWatermark before claim: got %v, want ErrFenced", err)
+		}
+
+		// Now claim Epoch 2 and commit index 1 -> roFutureE2 MUST immediately work!
+		s3E2, err := s3cas.Open(ctx, s3cas.Config{
+			PartitionID: partID,
+			Epoch:       2,
+			OwnerID:     "primary-e2",
+			Prefix:      prefix,
+			Backend:     backend,
+		})
+		if err != nil {
+			t.Fatalf("s3cas.Open e2: %v", err)
+		}
+		defer func() { _ = s3E2.Close() }()
+
+		if _, err := s3E2.Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: partID, Epoch: 2},
+			IdempotencyKey: "e2-1",
+			Payload:        sim.EncodeKVOp(sim.KVOp{Op: "put", Key: "k2", Value: "v2"}),
+		}); err != nil {
+			t.Fatalf("Append e2: %v", err)
+		}
+
+		gotWM, err := roFutureE2.LinearizableWatermark(ctx)
+		if err != nil || gotWM.Epoch != 2 || gotWM.Index != 1 {
+			t.Fatalf("roFutureE2.LinearizableWatermark after Epoch 2 claim: wm=%+v err=%v, want epoch=2 index=1", gotWM, err)
+		}
+	})
 }
