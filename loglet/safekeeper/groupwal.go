@@ -1,0 +1,1350 @@
+package safekeeper
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"go.etcd.io/raft/v3"
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/tree-db/treedb-cluster/virtuallog"
+)
+
+const (
+	groupWALFormatVersion byte = 1
+)
+
+var groupWALMagic = []byte{'S', 'K', 'G', 'W'}
+
+type groupFrameLoc struct {
+	segSeq       uint64
+	offset       int64
+	length       int32
+	maxEntryIdx  uint64
+	isCheckpoint bool
+}
+
+type groupWALState struct {
+	latestHS            []byte
+	hasHS               bool
+	lastHSTerm          uint64
+	lastHSVote          uint64
+	lastHSCommit        uint64
+	latestSnap          []byte
+	latestSnapIndex     uint64
+	compactedUpTo       uint64
+	lastCheckpointValid bool
+	lastCheckpointUpTo  uint64
+	lastCheckpointHS    []byte
+	lastCheckpointSnap  []byte
+	frameLocs           []groupFrameLoc
+	recovered           *WALState
+	inflight            int
+}
+
+type groupWriteReq struct {
+	groupKey      string
+	frame         []byte
+	mustSync      bool
+	hasHS         bool
+	hsRaw         []byte
+	hsTerm        uint64
+	hsVote        uint64
+	hsCommit      uint64
+	hasSnap       bool
+	snapRaw       []byte
+	snapIdx       uint64
+	batchMaxEntry uint64
+	isCompactSnap bool
+	compactUpTo   uint64
+	done          chan error
+}
+
+// GroupWALStore is a shared, crash-safe, group-commit segmented WAL per
+// Safekeeper node that multiplexes arbitrary Raft groupKeys over one exclusive
+// LOCK file and one active CRC32/CRC32C segmented WAL (O(1) open file
+// descriptors regardless of partition count).
+//
+// Concurrent Save calls across distinct partitions automatically coalesce into
+// a single buffered write and a single os.File.Sync() per batch while keeping
+// the batch queue unlocked during the slow disk fsync syscall.
+type GroupWALStore struct {
+	dir             string
+	maxSegmentBytes int64
+	disableSync     bool
+
+	mu                    sync.Mutex
+	flushCond             *sync.Cond
+	closed                bool
+	poisoned              error
+	lockFile              *os.File
+	flushing              bool
+	pending               []*groupWriteReq
+	segments              []*diskWALSegment
+	segBySeq              map[uint64]*diskWALSegment
+	lastSeq               uint64
+	activeFile            *os.File
+	activeSize            int64
+	unsynced              bool
+	pendingCompactDirSync bool
+	groups                map[string]*groupWALState
+	fsyncCount            atomic.Int64
+}
+
+// OpenGroupWALStore opens or creates a multiplexed GroupWALStore in dir,
+// acquiring an exclusive LOCK file, validating all persisted segments once,
+// truncating any torn trailing frame at EOF of the last segment, and building
+// per-group in-memory state indexes so ForGroup(k).Load() executes in
+// O(entries-of-group) without re-scanning disk per partition.
+func OpenGroupWALStore(dir string, opts DiskWALOptions) (*GroupWALStore, error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, fmt.Errorf("%w: group WAL dir is empty", virtuallog.ErrInvalidConfig)
+	}
+	if err := ensureDirDurable(dir, opts.DisableSync); err != nil {
+		return nil, err
+	}
+
+	lockFile, err := lockWALDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	releaseLockOnErr := true
+	defer func() {
+		if releaseLockOnErr {
+			_ = unlockWALDir(lockFile)
+		}
+	}()
+
+	maxSeg := opts.MaxSegmentBytes
+	if maxSeg <= 0 {
+		maxSeg = defaultDiskWALMaxSegmentBytes
+	}
+
+	s := &GroupWALStore{
+		dir:             dir,
+		maxSegmentBytes: maxSeg,
+		disableSync:     opts.DisableSync,
+		lockFile:        lockFile,
+		segBySeq:        make(map[uint64]*diskWALSegment),
+		groups:          make(map[string]*groupWALState),
+	}
+	s.flushCond = sync.NewCond(&s.mu)
+
+	segs, err := discoverWALSegments(dir)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(segs) == 0 {
+		if err := s.rotateLocked(); err != nil {
+			return nil, err
+		}
+		releaseLockOnErr = false
+		return s, nil
+	}
+
+	accs := make(map[string]*walReplayAcc)
+	var lastValidSize int64
+	for i, seg := range segs {
+		isFirst := i == 0
+		isLast := i == len(segs)-1
+		validSize, maxIdx, err := scanGroupSegmentFile(seg.path, seg.seq, isFirst, isLast, isLast, s.disableSync, accs, s.groups)
+		if err != nil {
+			return nil, err
+		}
+		seg.maxEntryIndex = maxIdx
+		if isLast {
+			lastValidSize = validSize
+		}
+	}
+	if len(segs) > 0 && segs[0].seq > 1 && len(accs) == 0 {
+		return nil, fmt.Errorf("%w: compacted group WAL base segment %q contains no checkpoint state", ErrCorruptWAL, segs[0].path)
+	}
+
+	for groupKey, acc := range accs {
+		st, err := acc.toWALState()
+		if err != nil {
+			return nil, fmt.Errorf("%w: group %q: %v", ErrCorruptWAL, groupKey, err)
+		}
+		gs := s.getOrCreateGroupLocked(groupKey)
+		gs.latestHS = append([]byte(nil), acc.hsRaw...)
+		if acc.hs != nil && !raft.IsEmptyHardState(acc.hs) {
+			gs.hasHS = true
+			gs.lastHSTerm = acc.hs.GetTerm()
+			gs.lastHSVote = acc.hs.GetVote()
+			gs.lastHSCommit = acc.hs.GetCommit()
+		}
+		gs.latestSnap = append([]byte(nil), acc.snapRaw...)
+		if acc.snap != nil {
+			gs.latestSnapIndex = acc.snap.GetMetadata().GetIndex()
+		}
+		if gs.compactedUpTo > 0 {
+			pruneGroupFrameLocs(gs, gs.compactedUpTo)
+		}
+		stCopy := st
+		gs.recovered = &stCopy
+	}
+
+	lastSeg := segs[len(segs)-1]
+	f, err := os.OpenFile(lastSeg.path, os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("safekeeper groupwal: open active segment %q: %w", lastSeg.path, err)
+	}
+	if _, err := f.Seek(lastValidSize, io.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("safekeeper groupwal: seek active segment %q: %w", lastSeg.path, err)
+	}
+
+	s.segments = segs
+	for _, seg := range segs {
+		s.segBySeq[seg.seq] = seg
+	}
+	s.lastSeq = lastSeg.seq
+	s.activeFile = f
+	s.activeSize = lastValidSize
+	releaseLockOnErr = false
+	return s, nil
+}
+
+// FsyncCount returns the total number of actual os.File.Sync() syscalls
+// executed on WAL segment files by this GroupWALStore. Always 0 when
+// DisableSync is true.
+func (s *GroupWALStore) FsyncCount() int64 {
+	return s.fsyncCount.Load()
+}
+
+// SegmentCount returns the number of on-disk WAL segments currently tracked by
+// this GroupWALStore.
+func (s *GroupWALStore) SegmentCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.segments)
+}
+
+// ForGroup returns a lightweight per-group CompactableWALStore handle backed
+// by s. Calling Close() on the returned handle detaches only that handle and
+// does not close s or discard the group's persisted WAL state.
+func (s *GroupWALStore) ForGroup(groupKey string) CompactableWALStore {
+	return &groupWALHandle{
+		parent:   s,
+		groupKey: groupKey,
+	}
+}
+
+// Close flushes any queued writes, syncs the active segment if unsynced writes
+// remain and sync is enabled, closes the active segment file, and releases the
+// exclusive LOCK file. Close is idempotent.
+func (s *GroupWALStore) Close() error {
+	s.mu.Lock()
+	for s.flushing {
+		s.flushCond.Wait()
+	}
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	if len(s.pending) > 0 {
+		s.flushing = true
+		s.drainPendingLocked()
+		s.flushing = false
+	}
+	s.closed = true
+	s.flushCond.Broadcast()
+
+	var firstErr error
+	if s.activeFile != nil {
+		f := s.activeFile
+		s.activeFile = nil
+		if !s.disableSync && s.unsynced {
+			if err := f.Sync(); err != nil && firstErr == nil {
+				firstErr = err
+			} else if err == nil {
+				s.fsyncCount.Add(1)
+				s.unsynced = false
+			}
+		}
+		if err := f.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if s.lockFile != nil {
+		lf := s.lockFile
+		s.lockFile = nil
+		if err := unlockWALDir(lf); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	s.mu.Unlock()
+	return firstErr
+}
+
+type groupWALHandle struct {
+	parent   *GroupWALStore
+	groupKey string
+	closed   atomic.Bool
+}
+
+var (
+	_ WALStore            = (*groupWALHandle)(nil)
+	_ CompactableWALStore = (*groupWALHandle)(nil)
+)
+
+func (h *groupWALHandle) checkReady() error {
+	if h.closed.Load() {
+		return virtuallog.ErrClosed
+	}
+	if h.groupKey == "" {
+		return fmt.Errorf("%w: group WAL key is empty", virtuallog.ErrInvalidConfig)
+	}
+	return nil
+}
+
+func (h *groupWALHandle) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entries []*raftpb.Entry) error {
+	if err := h.checkReady(); err != nil {
+		return err
+	}
+	return h.parent.saveGroup(h.groupKey, hs, snap, entries)
+}
+
+func (h *groupWALHandle) Load() (WALState, error) {
+	if err := h.checkReady(); err != nil {
+		return WALState{}, err
+	}
+	return h.parent.loadGroup(h.groupKey)
+}
+
+func (h *groupWALHandle) SaveCompactSnapshot(hs *raftpb.HardState, snap *raftpb.Snapshot) error {
+	if err := h.checkReady(); err != nil {
+		return err
+	}
+	return h.parent.saveGroupCompactSnapshot(h.groupKey, hs, snap)
+}
+
+func (h *groupWALHandle) Compact(upToIndex uint64) error {
+	if err := h.checkReady(); err != nil {
+		return err
+	}
+	return h.parent.compactGroup(h.groupKey, upToIndex)
+}
+
+func (h *groupWALHandle) Close() error {
+	h.closed.Store(true)
+	return nil
+}
+
+func (s *GroupWALStore) getOrCreateGroupLocked(groupKey string) *groupWALState {
+	gs := s.groups[groupKey]
+	if gs == nil {
+		gs = &groupWALState{}
+		s.groups[groupKey] = gs
+	}
+	return gs
+}
+
+func (s *GroupWALStore) saveGroup(groupKey string, hs *raftpb.HardState, snap *raftpb.Snapshot, entries []*raftpb.Entry) error {
+	hasSnap := !raft.IsEmptySnap(snap)
+	hasEntries := len(entries) > 0
+	hasNewHS := !raft.IsEmptyHardState(hs)
+
+	if !hasSnap && !hasEntries && !hasNewHS {
+		return nil
+	}
+
+	// Fast no-op check before marshaling when only an unchanged HardState arrived.
+	if !hasSnap && !hasEntries && hasNewHS {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return virtuallog.ErrClosed
+		}
+		if s.poisoned != nil {
+			err := s.poisoned
+			s.mu.Unlock()
+			return err
+		}
+		if gs := s.groups[groupKey]; gs != nil && gs.inflight == 0 && gs.hasHS &&
+			hs.GetTerm() == gs.lastHSTerm &&
+			hs.GetVote() == gs.lastHSVote &&
+			hs.GetCommit() == gs.lastHSCommit {
+			s.mu.Unlock()
+			return nil
+		}
+		s.mu.Unlock()
+	}
+
+	var hsRaw []byte
+	var snapRaw []byte
+	var snapIdx uint64
+	var entryRaws [][]byte
+	var batchMaxEntryIdx uint64
+
+	if hasSnap {
+		raw, err := proto.Marshal(snap)
+		if err != nil {
+			return fmt.Errorf("safekeeper groupwal: marshal snapshot: %w", err)
+		}
+		snapRaw = raw
+		snapIdx = snap.GetMetadata().GetIndex()
+	}
+	if hasEntries {
+		entryRaws = make([][]byte, len(entries))
+		for i, e := range entries {
+			raw, err := proto.Marshal(e)
+			if err != nil {
+				return fmt.Errorf("safekeeper groupwal: marshal entry %d: %w", e.GetIndex(), err)
+			}
+			entryRaws[i] = raw
+			if idx := e.GetIndex(); idx > batchMaxEntryIdx {
+				batchMaxEntryIdx = idx
+			}
+		}
+	}
+	if hasNewHS {
+		raw, err := proto.Marshal(hs)
+		if err != nil {
+			return fmt.Errorf("safekeeper groupwal: marshal hardstate: %w", err)
+		}
+		hsRaw = raw
+	}
+
+	inner, err := encodeBatchPayload(hsRaw, snapRaw, entryRaws)
+	if err != nil {
+		return err
+	}
+	frame, err := encodeGroupWALFrame(walFrameKindBatch, groupKey, inner)
+	if err != nil {
+		return err
+	}
+
+	req := &groupWriteReq{
+		groupKey:      groupKey,
+		frame:         frame,
+		hasHS:         hasNewHS,
+		hsRaw:         hsRaw,
+		hasSnap:       hasSnap,
+		snapRaw:       snapRaw,
+		snapIdx:       snapIdx,
+		batchMaxEntry: batchMaxEntryIdx,
+		done:          make(chan error, 1),
+	}
+	if hasNewHS {
+		req.hsTerm = hs.GetTerm()
+		req.hsVote = hs.GetVote()
+		req.hsCommit = hs.GetCommit()
+	}
+
+	return s.submitWriteReq(req, hasEntries)
+}
+
+func (s *GroupWALStore) saveGroupCompactSnapshot(groupKey string, hs *raftpb.HardState, snap *raftpb.Snapshot) error {
+	hasSnap := !raft.IsEmptySnap(snap)
+	hasNewHS := !raft.IsEmptyHardState(hs)
+	if !hasSnap && !hasNewHS {
+		return nil
+	}
+
+	var hsRaw []byte
+	var snapRaw []byte
+	var snapIdx uint64
+	if hasSnap {
+		raw, err := proto.Marshal(snap)
+		if err != nil {
+			return fmt.Errorf("safekeeper groupwal: marshal compact snapshot: %w", err)
+		}
+		snapRaw = raw
+		snapIdx = snap.GetMetadata().GetIndex()
+	}
+	if hasNewHS {
+		raw, err := proto.Marshal(hs)
+		if err != nil {
+			return fmt.Errorf("safekeeper groupwal: marshal compact hardstate: %w", err)
+		}
+		hsRaw = raw
+	}
+
+	inner, err := encodeCompactCheckpointPayload(snapIdx, hsRaw, snapRaw)
+	if err != nil {
+		return err
+	}
+	frame, err := encodeGroupWALFrame(walFrameKindCompactCheckpoint, groupKey, inner)
+	if err != nil {
+		return err
+	}
+
+	req := &groupWriteReq{
+		groupKey:      groupKey,
+		frame:         frame,
+		mustSync:      true,
+		hasHS:         hasNewHS,
+		hsRaw:         hsRaw,
+		hasSnap:       hasSnap,
+		snapRaw:       snapRaw,
+		snapIdx:       snapIdx,
+		isCompactSnap: true,
+		compactUpTo:   snapIdx,
+		done:          make(chan error, 1),
+	}
+	if hasNewHS {
+		req.hsTerm = hs.GetTerm()
+		req.hsVote = hs.GetVote()
+		req.hsCommit = hs.GetCommit()
+	}
+
+	return s.submitWriteReq(req, false)
+}
+
+func (s *GroupWALStore) submitWriteReq(req *groupWriteReq, hasEntries bool) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return virtuallog.ErrClosed
+	}
+	if s.poisoned != nil {
+		err := s.poisoned
+		s.mu.Unlock()
+		return err
+	}
+
+	gs := s.getOrCreateGroupLocked(req.groupKey)
+	if !req.isCompactSnap && !req.hasSnap && !hasEntries && req.hasHS {
+		if gs.inflight == 0 && gs.hasHS &&
+			req.hsTerm == gs.lastHSTerm &&
+			req.hsVote == gs.lastHSVote &&
+			req.hsCommit == gs.lastHSCommit {
+			s.mu.Unlock()
+			return nil
+		}
+		if gs.inflight == 0 && gs.hasHS &&
+			req.hsTerm == gs.lastHSTerm &&
+			req.hsVote == gs.lastHSVote {
+			req.mustSync = false
+		} else {
+			req.mustSync = true
+		}
+	} else {
+		req.mustSync = true
+	}
+
+	gs.inflight++
+	s.pending = append(s.pending, req)
+	if s.flushing {
+		s.mu.Unlock()
+		return <-req.done
+	}
+
+	// Become the group-commit leader and drain all queued batches.
+	s.flushing = true
+	s.drainPendingLocked()
+	s.flushing = false
+	s.flushCond.Broadcast()
+	s.mu.Unlock()
+	return <-req.done
+}
+
+// drainPendingLocked MUST be called with s.mu held and s.flushing == true.
+// It returns with s.mu held and len(s.pending) == 0.
+func (s *GroupWALStore) drainPendingLocked() {
+	for len(s.pending) > 0 {
+		batch := s.pending
+		s.pending = nil
+
+		if s.closed {
+			s.failBatchLocked(batch, virtuallog.ErrClosed)
+			continue
+		}
+		if s.poisoned != nil {
+			s.failBatchLocked(batch, s.poisoned)
+			continue
+		}
+
+		var totalBytes int64
+		needSync := false
+		for _, req := range batch {
+			totalBytes += int64(len(req.frame))
+			if req.mustSync {
+				needSync = true
+			}
+		}
+
+		if s.activeFile == nil || (s.activeSize > 0 && s.activeSize+totalBytes > s.maxSegmentBytes) {
+			if err := s.rotateLocked(); err != nil {
+				s.failBatchLocked(batch, err)
+				continue
+			}
+		}
+
+		f := s.activeFile
+		startOff := s.activeSize
+		segSeq := s.lastSeq
+		disableSync := s.disableSync
+
+		// Unlock s.mu across the slow disk write + os.File.Sync() so concurrent
+		// partitions accumulate into the next coalesced batch with zero contention.
+		s.mu.Unlock()
+
+		var batchBuf []byte
+		if len(batch) == 1 {
+			batchBuf = batch[0].frame
+		} else {
+			batchBuf = make([]byte, int(totalBytes))
+			pos := 0
+			for _, req := range batch {
+				pos += copy(batchBuf[pos:], req.frame)
+			}
+		}
+
+		var ioErr error
+		if err := writeFull(f, batchBuf); err != nil {
+			ioErr = fmt.Errorf("safekeeper groupwal: write batch: %w", err)
+		} else if needSync && !disableSync {
+			if err := f.Sync(); err != nil {
+				ioErr = fmt.Errorf("safekeeper groupwal: sync batch: %w", err)
+			} else {
+				s.fsyncCount.Add(1)
+			}
+		}
+
+		var truncErr, seekErr error
+		if ioErr != nil {
+			truncErr = f.Truncate(startOff)
+			_, seekErr = f.Seek(startOff, io.SeekStart)
+		}
+
+		s.mu.Lock()
+		if ioErr != nil {
+			if truncErr != nil || seekErr != nil {
+				s.poisoned = fmt.Errorf("safekeeper groupwal: poisoned after rollback failure (cause=%v, truncate=%v, seek=%v)", ioErr, truncErr, seekErr)
+			}
+			s.failBatchLocked(batch, ioErr)
+			continue
+		}
+
+		s.activeSize = startOff + totalBytes
+		if needSync && !disableSync {
+			s.unsynced = false
+		} else {
+			s.unsynced = true
+		}
+
+		activeSeg := s.segments[len(s.segments)-1]
+		relOff := startOff
+		for _, req := range batch {
+			gs := s.groups[req.groupKey]
+			if gs != nil {
+				gs.inflight--
+				gs.recovered = nil
+				gs.frameLocs = append(gs.frameLocs, groupFrameLoc{
+					segSeq:       segSeq,
+					offset:       relOff,
+					length:       int32(len(req.frame)),
+					maxEntryIdx:  req.batchMaxEntry,
+					isCheckpoint: req.isCompactSnap,
+				})
+				if req.batchMaxEntry > activeSeg.maxEntryIndex {
+					activeSeg.maxEntryIndex = req.batchMaxEntry
+				}
+				if req.hasSnap {
+					gs.latestSnap = req.snapRaw
+					gs.latestSnapIndex = req.snapIdx
+				}
+				if req.hasHS {
+					gs.latestHS = req.hsRaw
+					gs.hasHS = true
+					gs.lastHSTerm = req.hsTerm
+					gs.lastHSVote = req.hsVote
+					gs.lastHSCommit = req.hsCommit
+				}
+				if req.isCompactSnap && req.compactUpTo > gs.compactedUpTo {
+					gs.compactedUpTo = req.compactUpTo
+				}
+				gs.lastCheckpointValid = false
+			}
+			relOff += int64(len(req.frame))
+			req.done <- nil
+		}
+	}
+}
+
+func (s *GroupWALStore) failBatchLocked(batch []*groupWriteReq, err error) {
+	for _, req := range batch {
+		if gs := s.groups[req.groupKey]; gs != nil && gs.inflight > 0 {
+			gs.inflight--
+		}
+		req.done <- err
+	}
+}
+
+func (s *GroupWALStore) loadGroup(groupKey string) (WALState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for s.flushing {
+		s.flushCond.Wait()
+	}
+	if s.closed {
+		return WALState{}, virtuallog.ErrClosed
+	}
+	if len(s.pending) > 0 {
+		s.flushing = true
+		s.drainPendingLocked()
+		s.flushing = false
+		s.flushCond.Broadcast()
+	}
+
+	gs := s.groups[groupKey]
+	if gs == nil {
+		return WALState{}, nil
+	}
+	if gs.recovered != nil {
+		st := *gs.recovered
+		// Release the startup replay cache once consumed so Raft MemoryStorage
+		// is the sole owner of live entry payloads.
+		gs.recovered = nil
+		return st, nil
+	}
+	if len(gs.frameLocs) == 0 {
+		return WALState{}, nil
+	}
+
+	acc := newWALReplayAcc()
+	openFiles := make(map[uint64]*os.File)
+	defer func() {
+		for _, f := range openFiles {
+			_ = f.Close()
+		}
+	}()
+
+	for _, loc := range gs.frameLocs {
+		seg := s.segBySeq[loc.segSeq]
+		if seg == nil {
+			return WALState{}, fmt.Errorf("%w: group %q references missing segment seq %d", ErrCorruptWAL, groupKey, loc.segSeq)
+		}
+		f := openFiles[loc.segSeq]
+		if f == nil {
+			var err error
+			f, err = os.Open(seg.path)
+			if err != nil {
+				return WALState{}, fmt.Errorf("safekeeper groupwal: open segment %q for load: %w", seg.path, err)
+			}
+			openFiles[loc.segSeq] = f
+		}
+		raw := make([]byte, loc.length)
+		if _, err := f.ReadAt(raw, loc.offset); err != nil {
+			return WALState{}, fmt.Errorf("%w: read group %q frame at seg %d off %d: %v", ErrCorruptWAL, groupKey, loc.segSeq, loc.offset, err)
+		}
+		gk, decoded, err := decodeCompleteGroupFrame(raw)
+		if err != nil {
+			return WALState{}, err
+		}
+		if gk != groupKey {
+			return WALState{}, fmt.Errorf("%w: group frame mismatch at seg %d off %d (got %q, want %q)", ErrCorruptWAL, loc.segSeq, loc.offset, gk, groupKey)
+		}
+		acc.apply(decoded)
+	}
+
+	st, err := acc.toWALState()
+	if err != nil {
+		return WALState{}, fmt.Errorf("%w: group %q: %v", ErrCorruptWAL, groupKey, err)
+	}
+	gs.latestHS = append([]byte(nil), acc.hsRaw...)
+	if acc.hs != nil && !raft.IsEmptyHardState(acc.hs) {
+		gs.hasHS = true
+		gs.lastHSTerm = acc.hs.GetTerm()
+		gs.lastHSVote = acc.hs.GetVote()
+		gs.lastHSCommit = acc.hs.GetCommit()
+	}
+	gs.latestSnap = append([]byte(nil), acc.snapRaw...)
+	if acc.snap != nil {
+		gs.latestSnapIndex = acc.snap.GetMetadata().GetIndex()
+	} else {
+		gs.latestSnapIndex = 0
+	}
+	return st, nil
+}
+
+func (s *GroupWALStore) compactGroup(groupKey string, upToIndex uint64) error {
+	if upToIndex == 0 {
+		return nil
+	}
+
+	s.mu.Lock()
+	for s.flushing {
+		s.flushCond.Wait()
+	}
+	if s.closed {
+		s.mu.Unlock()
+		return virtuallog.ErrClosed
+	}
+	if s.poisoned != nil {
+		err := s.poisoned
+		s.mu.Unlock()
+		return err
+	}
+
+	s.flushing = true
+	defer func() {
+		if len(s.pending) > 0 {
+			s.drainPendingLocked()
+		}
+		s.flushing = false
+		s.flushCond.Broadcast()
+		s.mu.Unlock()
+	}()
+
+	if len(s.pending) > 0 {
+		s.drainPendingLocked()
+	}
+	if s.poisoned != nil {
+		return s.poisoned
+	}
+
+	gs := s.groups[groupKey]
+	var snapIdx uint64
+	if gs != nil {
+		snapIdx = gs.latestSnapIndex
+	}
+	if gs == nil || upToIndex > snapIdx {
+		return fmt.Errorf("%w: cannot compact index %d beyond saved snapshot index %d",
+			virtuallog.ErrInvalidConfig, upToIndex, snapIdx)
+	}
+
+	alreadyCheckpointed := gs.lastCheckpointValid &&
+		gs.lastCheckpointUpTo >= upToIndex &&
+		bytes.Equal(gs.lastCheckpointSnap, gs.latestSnap) &&
+		bytes.Equal(gs.lastCheckpointHS, gs.latestHS)
+
+	if !alreadyCheckpointed {
+		inner, err := encodeCompactCheckpointPayload(upToIndex, gs.latestHS, gs.latestSnap)
+		if err != nil {
+			return err
+		}
+		frame, err := encodeGroupWALFrame(walFrameKindCompactCheckpoint, groupKey, inner)
+		if err != nil {
+			return err
+		}
+
+		// Rotate to a fresh active segment when the current active segment has
+		// data so the checkpoint sits cleanly ahead of older segments eligible
+		// for GC while avoiding 0-byte interior segments.
+		if s.activeFile == nil || s.activeSize > 0 {
+			if err := s.rotateLocked(); err != nil {
+				return err
+			}
+		}
+
+		off := s.activeSize
+		if err := s.appendFrameSyncLocked(frame); err != nil {
+			return err
+		}
+
+		gs.recovered = nil
+		gs.frameLocs = append(gs.frameLocs, groupFrameLoc{
+			segSeq:       s.lastSeq,
+			offset:       off,
+			length:       int32(len(frame)),
+			maxEntryIdx:  0,
+			isCheckpoint: true,
+		})
+		gs.lastCheckpointValid = true
+		gs.lastCheckpointUpTo = upToIndex
+		gs.lastCheckpointHS = append([]byte(nil), gs.latestHS...)
+		gs.lastCheckpointSnap = append([]byte(nil), gs.latestSnap...)
+	}
+
+	if upToIndex > gs.compactedUpTo {
+		gs.compactedUpTo = upToIndex
+	}
+
+	// Prune the contiguous oldest prefix of gs.frameLocs superseded by upToIndex
+	// (preserving any term-conflict suffix truncation and always keeping the
+	// trailing checkpoint frame).
+	pruneGroupFrameLocs(gs, gs.compactedUpTo)
+
+	// Carry forward any other groups whose frames in older segments contain no
+	// uncompacted entries (e.g., metadata-only or already-compacted groups) so
+	// idle groups do not pin superseded segments indefinitely.
+	if len(s.segments) > 1 {
+		activeSegSeq := s.segments[len(s.segments)-1].seq
+		type carryItem struct {
+			key   string
+			state *groupWALState
+			frame []byte
+		}
+		var carries []carryItem
+		var totalCarryBytes int
+		for gk, og := range s.groups {
+			if gk == groupKey || len(og.frameLocs) == 0 || og.frameLocs[0].segSeq >= activeSegSeq {
+				continue
+			}
+			if !groupHasOnlyCompactedFrames(og) {
+				continue
+			}
+			inner, err := encodeCompactCheckpointPayload(og.compactedUpTo, og.latestHS, og.latestSnap)
+			if err != nil {
+				return err
+			}
+			frame, err := encodeGroupWALFrame(walFrameKindCompactCheckpoint, gk, inner)
+			if err != nil {
+				return err
+			}
+			carries = append(carries, carryItem{key: gk, state: og, frame: frame})
+			totalCarryBytes += len(frame)
+		}
+		if len(carries) > 0 {
+			buf := make([]byte, totalCarryBytes)
+			pos := 0
+			for _, c := range carries {
+				pos += copy(buf[pos:], c.frame)
+			}
+			startOff := s.activeSize
+			if err := s.appendFrameSyncLocked(buf); err != nil {
+				return err
+			}
+			relOff := startOff
+			for _, c := range carries {
+				og := c.state
+				og.recovered = nil
+				og.frameLocs = []groupFrameLoc{{
+					segSeq:       s.lastSeq,
+					offset:       relOff,
+					length:       int32(len(c.frame)),
+					maxEntryIdx:  0,
+					isCheckpoint: true,
+				}}
+				og.lastCheckpointValid = true
+				og.lastCheckpointUpTo = og.compactedUpTo
+				og.lastCheckpointHS = append([]byte(nil), og.latestHS...)
+				og.lastCheckpointSnap = append([]byte(nil), og.latestSnap...)
+				relOff += int64(len(c.frame))
+			}
+		}
+	}
+
+	// Determine the oldest segment still required by ANY known group.
+	minLiveSegSeq := s.segments[len(s.segments)-1].seq
+	for _, og := range s.groups {
+		if len(og.frameLocs) > 0 && og.frameLocs[0].segSeq < minLiveSegSeq {
+			minLiveSegSeq = og.frameLocs[0].segSeq
+		}
+	}
+
+	// Unlink contiguous oldest segments strictly below minLiveSegSeq (never
+	// deleting the active segment or any segment still needed by any group).
+	removeCount := 0
+	for i := 0; i < len(s.segments)-1; i++ {
+		if s.segments[i].seq >= minLiveSegSeq {
+			break
+		}
+		if err := os.Remove(s.segments[i].path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			for j := 0; j < removeCount; j++ {
+				delete(s.segBySeq, s.segments[j].seq)
+			}
+			s.segments = s.segments[removeCount:]
+			if removeCount > 0 {
+				s.pendingCompactDirSync = true
+			}
+			return fmt.Errorf("safekeeper groupwal: remove compacted segment %q: %w", s.segments[0].path, err)
+		}
+		removeCount++
+	}
+	if removeCount > 0 {
+		for j := 0; j < removeCount; j++ {
+			delete(s.segBySeq, s.segments[j].seq)
+		}
+		s.segments = s.segments[removeCount:]
+		s.pendingCompactDirSync = true
+	}
+	if s.pendingCompactDirSync && !s.disableSync {
+		if err := syncDir(s.dir); err != nil {
+			return fmt.Errorf("safekeeper groupwal: sync dir after compact: %w", err)
+		}
+		s.pendingCompactDirSync = false
+	}
+	return nil
+}
+
+func pruneGroupFrameLocs(gs *groupWALState, upToIndex uint64) {
+	if len(gs.frameLocs) <= 1 {
+		return
+	}
+	// Find the last checkpoint index so we never prune past it.
+	lastCP := -1
+	for i := len(gs.frameLocs) - 1; i >= 0; i-- {
+		if gs.frameLocs[i].isCheckpoint {
+			lastCP = i
+			break
+		}
+	}
+	if lastCP <= 0 {
+		return
+	}
+	prune := 0
+	for i := 0; i < lastCP; i++ {
+		if gs.frameLocs[i].maxEntryIdx > upToIndex {
+			break
+		}
+		prune++
+	}
+	if prune > 0 {
+		rem := make([]groupFrameLoc, len(gs.frameLocs)-prune)
+		copy(rem, gs.frameLocs[prune:])
+		gs.frameLocs = rem
+	}
+}
+
+func groupHasOnlyCompactedFrames(gs *groupWALState) bool {
+	for _, loc := range gs.frameLocs {
+		if loc.maxEntryIdx > gs.compactedUpTo {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *GroupWALStore) rollbackActiveLocked(cause error) {
+	truncErr := s.activeFile.Truncate(s.activeSize)
+	_, seekErr := s.activeFile.Seek(s.activeSize, io.SeekStart)
+	if truncErr != nil || seekErr != nil {
+		s.poisoned = fmt.Errorf("safekeeper groupwal: poisoned after rollback failure (cause=%v, truncate=%v, seek=%v)", cause, truncErr, seekErr)
+	}
+}
+
+func (s *GroupWALStore) appendFrameSyncLocked(buf []byte) error {
+	if err := writeFull(s.activeFile, buf); err != nil {
+		s.rollbackActiveLocked(err)
+		return fmt.Errorf("safekeeper groupwal: write frame: %w", err)
+	}
+	if !s.disableSync {
+		if err := s.activeFile.Sync(); err != nil {
+			s.rollbackActiveLocked(err)
+			return fmt.Errorf("safekeeper groupwal: sync frame: %w", err)
+		}
+		s.fsyncCount.Add(1)
+		s.unsynced = false
+	} else {
+		s.unsynced = true
+	}
+	s.activeSize += int64(len(buf))
+	return nil
+}
+
+func (s *GroupWALStore) rotateLocked() error {
+	if s.activeFile != nil {
+		if !s.disableSync && s.unsynced {
+			if err := s.activeFile.Sync(); err != nil {
+				return fmt.Errorf("safekeeper groupwal: sync closing segment: %w", err)
+			}
+			s.fsyncCount.Add(1)
+			s.unsynced = false
+		}
+		if err := s.activeFile.Close(); err != nil {
+			return fmt.Errorf("safekeeper groupwal: close rotating segment: %w", err)
+		}
+		s.activeFile = nil
+	}
+
+	nextSeq := s.lastSeq + 1
+	path := filepath.Join(s.dir, segmentFilename(nextSeq))
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("safekeeper groupwal: create segment %q: %w", path, err)
+	}
+	if !s.disableSync {
+		if err := syncDir(s.dir); err != nil {
+			_ = f.Close()
+			if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				s.poisoned = fmt.Errorf("safekeeper groupwal: poisoned after failed rotation cleanup %q: %v (dir sync: %v)", path, rmErr, err)
+			}
+			return fmt.Errorf("safekeeper groupwal: sync dir for segment %q: %w", path, err)
+		}
+	}
+
+	seg := &diskWALSegment{
+		seq:  nextSeq,
+		path: path,
+	}
+	s.lastSeq = nextSeq
+	s.activeFile = f
+	s.activeSize = 0
+	s.unsynced = false
+	s.segments = append(s.segments, seg)
+	s.segBySeq[nextSeq] = seg
+	return nil
+}
+
+func encodeGroupWALFrame(kind byte, groupKey string, innerPayload []byte) ([]byte, error) {
+	if len(groupKey) == 0 {
+		return nil, fmt.Errorf("%w: group key is empty", virtuallog.ErrInvalidConfig)
+	}
+	if uint64(len(groupKey)) > math.MaxUint32 {
+		return nil, fmt.Errorf("safekeeper groupwal: group key too large (%d bytes)", len(groupKey))
+	}
+	payloadLen := uint64(4) + uint64(len(groupKey)) + uint64(len(innerPayload))
+	if payloadLen > math.MaxUint32 {
+		return nil, fmt.Errorf("safekeeper groupwal: frame payload too large (%d bytes)", payloadLen)
+	}
+	frame := make([]byte, walFrameHeaderBytes+int(payloadLen)+walFrameTrailerBytes)
+	copy(frame[0:4], groupWALMagic)
+	frame[4] = groupWALFormatVersion
+	frame[5] = kind
+	binary.BigEndian.PutUint32(frame[6:10], uint32(payloadLen))
+	hdrCRC := crc32.ChecksumIEEE(frame[0:walFrameHeaderPrefixBytes])
+	binary.BigEndian.PutUint32(frame[walFrameHeaderPrefixBytes:walFrameHeaderBytes], hdrCRC)
+
+	pos := walFrameHeaderBytes
+	binary.BigEndian.PutUint32(frame[pos:pos+4], uint32(len(groupKey)))
+	pos += 4
+	pos += copy(frame[pos:], groupKey)
+	pos += copy(frame[pos:], innerPayload)
+
+	bodyCRC := crc32.Checksum(frame[:pos], walCRC32CTable)
+	binary.BigEndian.PutUint32(frame[pos:], bodyCRC)
+	return frame, nil
+}
+
+func decodeGroupWALPayload(kind byte, payload []byte) (string, decodedWALFrame, error) {
+	if len(payload) < 4 {
+		return "", decodedWALFrame{}, fmt.Errorf("%w: truncated group key length", ErrCorruptWAL)
+	}
+	gkLen := binary.BigEndian.Uint32(payload[0:4])
+	if gkLen == 0 || uint64(len(payload)-4) < uint64(gkLen) {
+		return "", decodedWALFrame{}, fmt.Errorf("%w: invalid group key length %d", ErrCorruptWAL, gkLen)
+	}
+	groupKey := string(payload[4 : 4+int(gkLen)])
+	inner, err := decodeWALPayload(kind, payload[4+int(gkLen):])
+	if err != nil {
+		return "", decodedWALFrame{}, err
+	}
+	return groupKey, inner, nil
+}
+
+func decodeCompleteGroupFrame(raw []byte) (string, decodedWALFrame, error) {
+	if len(raw) < walFrameMinBytes {
+		return "", decodedWALFrame{}, fmt.Errorf("%w: truncated group WAL frame (%d bytes)", ErrCorruptWAL, len(raw))
+	}
+	if !bytes.Equal(raw[0:4], groupWALMagic) || raw[4] != groupWALFormatVersion {
+		return "", decodedWALFrame{}, fmt.Errorf("%w: invalid group WAL frame magic/version", ErrCorruptWAL)
+	}
+	wantHdrCRC := binary.BigEndian.Uint32(raw[walFrameHeaderPrefixBytes:walFrameHeaderBytes])
+	gotHdrCRC := crc32.ChecksumIEEE(raw[0:walFrameHeaderPrefixBytes])
+	if gotHdrCRC != wantHdrCRC {
+		return "", decodedWALFrame{}, fmt.Errorf("%w: group WAL header crc32 mismatch", ErrCorruptWAL)
+	}
+	kind := raw[5]
+	payloadLen := uint64(binary.BigEndian.Uint32(raw[6:10]))
+	total := uint64(walFrameHeaderBytes) + payloadLen + uint64(walFrameTrailerBytes)
+	if total != uint64(len(raw)) {
+		return "", decodedWALFrame{}, fmt.Errorf("%w: group WAL frame length mismatch (got %d, want %d)", ErrCorruptWAL, len(raw), total)
+	}
+	payloadEnd := len(raw) - walFrameTrailerBytes
+	wantCRC := binary.BigEndian.Uint32(raw[payloadEnd:])
+	gotCRC := crc32.Checksum(raw[:payloadEnd], walCRC32CTable)
+	if gotCRC != wantCRC {
+		return "", decodedWALFrame{}, fmt.Errorf("%w: group WAL body crc32c mismatch", ErrCorruptWAL)
+	}
+	return decodeGroupWALPayload(kind, raw[walFrameHeaderBytes:payloadEnd])
+}
+
+func scanGroupSegmentFile(
+	path string,
+	seq uint64,
+	isFirst bool,
+	isLast bool,
+	allowTruncate bool,
+	disableSync bool,
+	accs map[string]*walReplayAcc,
+	groups map[string]*groupWALState,
+) (int64, uint64, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, 0, fmt.Errorf("safekeeper groupwal: read segment %q: %w", path, err)
+	}
+	if len(data) == 0 {
+		if !isLast {
+			return 0, 0, fmt.Errorf("%w: empty non-final group WAL segment %q", ErrCorruptWAL, path)
+		}
+		return 0, 0, nil
+	}
+
+	canTruncateTailAt := func(off int) bool {
+		if !allowTruncate || !isLast {
+			return false
+		}
+		if off == 0 && isFirst && seq > 1 {
+			return false
+		}
+		return true
+	}
+
+	off := 0
+	var segMaxEntryIdx uint64
+	truncated := false
+
+	for off < len(data) {
+		rem := len(data) - off
+		if rem < walFrameHeaderBytes {
+			if !canTruncateTailAt(off) {
+				return 0, 0, fmt.Errorf("%w: truncated header in group WAL segment %q at offset %d", ErrCorruptWAL, path, off)
+			}
+			truncated = true
+			break
+		}
+
+		validHeader := bytes.Equal(data[off:off+4], groupWALMagic) &&
+			data[off+4] == groupWALFormatVersion &&
+			(data[off+5] == walFrameKindBatch || data[off+5] == walFrameKindCompactCheckpoint)
+
+		if !validHeader {
+			if canTruncateTailAt(off) && isAllZero(data[off:]) {
+				truncated = true
+				break
+			}
+			return 0, 0, fmt.Errorf("%w: invalid frame header in group WAL segment %q at offset %d", ErrCorruptWAL, path, off)
+		}
+
+		wantHdrCRC := binary.BigEndian.Uint32(data[off+walFrameHeaderPrefixBytes : off+walFrameHeaderBytes])
+		gotHdrCRC := crc32.ChecksumIEEE(data[off : off+walFrameHeaderPrefixBytes])
+		if gotHdrCRC != wantHdrCRC {
+			return 0, 0, fmt.Errorf("%w: header crc32 mismatch in group WAL segment %q at offset %d (got 0x%08x, want 0x%08x)", ErrCorruptWAL, path, off, gotHdrCRC, wantHdrCRC)
+		}
+
+		kind := data[off+5]
+		payloadLen := uint64(binary.BigEndian.Uint32(data[off+6 : off+10]))
+		total := uint64(walFrameHeaderBytes) + payloadLen + uint64(walFrameTrailerBytes)
+
+		if total > uint64(rem) {
+			if !canTruncateTailAt(off) {
+				return 0, 0, fmt.Errorf("%w: truncated frame in group WAL segment %q at offset %d (need %d bytes, have %d)", ErrCorruptWAL, path, off, total, rem)
+			}
+			if hasSubsequentValidGroupFrame(data, off+4) {
+				return 0, 0, fmt.Errorf("%w: corrupt frame length followed by valid frame in group WAL segment %q at offset %d", ErrCorruptWAL, path, off)
+			}
+			truncated = true
+			break
+		}
+
+		frameEnd := off + int(total)
+		payloadStart := off + walFrameHeaderBytes
+		payloadEnd := frameEnd - walFrameTrailerBytes
+		wantCRC := binary.BigEndian.Uint32(data[payloadEnd:frameEnd])
+		gotCRC := crc32.Checksum(data[off:payloadEnd], walCRC32CTable)
+		if gotCRC != wantCRC {
+			return 0, 0, fmt.Errorf("%w: crc32c mismatch in group WAL segment %q at offset %d (got 0x%08x, want 0x%08x)", ErrCorruptWAL, path, off, gotCRC, wantCRC)
+		}
+
+		groupKey, decoded, err := decodeGroupWALPayload(kind, data[payloadStart:payloadEnd])
+		if err != nil {
+			return 0, 0, fmt.Errorf("%w: decode frame in group WAL segment %q at offset %d: %v", ErrCorruptWAL, path, off, err)
+		}
+
+		acc := accs[groupKey]
+		if acc == nil {
+			acc = newWALReplayAcc()
+			accs[groupKey] = acc
+		}
+		acc.apply(decoded)
+
+		var frameMaxEntryIdx uint64
+		for _, e := range decoded.entries {
+			if idx := e.GetIndex(); idx > frameMaxEntryIdx {
+				frameMaxEntryIdx = idx
+			}
+		}
+		if frameMaxEntryIdx > segMaxEntryIdx {
+			segMaxEntryIdx = frameMaxEntryIdx
+		}
+
+		gs := groups[groupKey]
+		if gs == nil {
+			gs = &groupWALState{}
+			groups[groupKey] = gs
+		}
+		if kind == walFrameKindCompactCheckpoint && decoded.compactedUpTo > gs.compactedUpTo {
+			gs.compactedUpTo = decoded.compactedUpTo
+		}
+		gs.frameLocs = append(gs.frameLocs, groupFrameLoc{
+			segSeq:       seq,
+			offset:       int64(off),
+			length:       int32(total),
+			maxEntryIdx:  frameMaxEntryIdx,
+			isCheckpoint: kind == walFrameKindCompactCheckpoint,
+		})
+
+		off = frameEnd
+	}
+
+	if truncated && allowTruncate {
+		f, err := os.OpenFile(path, os.O_WRONLY, 0o644)
+		if err != nil {
+			return 0, 0, fmt.Errorf("safekeeper groupwal: open %q for torn-tail truncate: %w", path, err)
+		}
+		truncErr := f.Truncate(int64(off))
+		var syncErr error
+		if truncErr == nil && !disableSync {
+			syncErr = f.Sync()
+		}
+		closeErr := f.Close()
+		if truncErr != nil {
+			return 0, 0, fmt.Errorf("safekeeper groupwal: truncate torn tail %q: %w", path, truncErr)
+		}
+		if syncErr != nil {
+			return 0, 0, fmt.Errorf("safekeeper groupwal: sync torn-tail truncate %q: %w", path, syncErr)
+		}
+		if closeErr != nil {
+			return 0, 0, fmt.Errorf("safekeeper groupwal: close after torn-tail truncate %q: %w", path, closeErr)
+		}
+	}
+
+	return int64(off), segMaxEntryIdx, nil
+}
+
+func hasSubsequentValidGroupFrame(data []byte, start int) bool {
+	if start >= len(data) {
+		return false
+	}
+	pos := start
+	for pos < len(data) {
+		rel := bytes.Index(data[pos:], groupWALMagic)
+		if rel < 0 {
+			return false
+		}
+		cand := pos + rel
+		rem := len(data) - cand
+		if rem < walFrameMinBytes {
+			return false
+		}
+		if data[cand+4] == groupWALFormatVersion &&
+			(data[cand+5] == walFrameKindBatch || data[cand+5] == walFrameKindCompactCheckpoint) {
+			wantHdrCRC := binary.BigEndian.Uint32(data[cand+walFrameHeaderPrefixBytes : cand+walFrameHeaderBytes])
+			if crc32.ChecksumIEEE(data[cand:cand+walFrameHeaderPrefixBytes]) != wantHdrCRC {
+				pos = cand + 1
+				continue
+			}
+			payloadLen := uint64(binary.BigEndian.Uint32(data[cand+6 : cand+10]))
+			total := uint64(walFrameHeaderBytes) + payloadLen + uint64(walFrameTrailerBytes)
+			if total <= uint64(rem) {
+				frameEnd := cand + int(total)
+				payloadEnd := frameEnd - walFrameTrailerBytes
+				wantCRC := binary.BigEndian.Uint32(data[payloadEnd:frameEnd])
+				if crc32.Checksum(data[cand:payloadEnd], walCRC32CTable) == wantCRC {
+					if _, _, err := decodeGroupWALPayload(data[cand+5], data[cand+walFrameHeaderBytes:payloadEnd]); err == nil {
+						return true
+					}
+				}
+			}
+		}
+		pos = cand + 1
+	}
+	return false
+}

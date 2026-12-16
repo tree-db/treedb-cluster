@@ -1,0 +1,196 @@
+package safekeeper
+
+import (
+	"context"
+	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/tree-db/treedb-cluster/virtuallog"
+)
+
+const (
+	defaultEngineMaxWorkers = 8
+	defaultEngineInboxSize  = 4096
+)
+
+// EngineConfig configures a shared multi-partition Safekeeper Engine hosting
+// one local Raft node ID with a bounded worker pool, a single shared tick loop,
+// and optional shared GroupWALStore and Transport.
+type EngineConfig struct {
+	// LocalNodeID is the Raft member ID hosted by this Engine (must be >= 1).
+	LocalNodeID uint64
+
+	// Workers sets the bounded worker-pool size shared across all hosted Raft
+	// groups. Defaults to min(8, max(1, runtime.GOMAXPROCS(0))).
+	Workers int
+
+	// TickInterval sets the shared Raft tick period for all hosted groups.
+	// Defaults to 10ms.
+	TickInterval time.Duration
+
+	// WALStore optionally provides a shared GroupWALStore for all groups opened
+	// on this Engine (each group attaches via WALStore.ForGroup(groupKey)).
+	WALStore *GroupWALStore
+
+	// Transport optionally provides a shared Transport (typically a
+	// ScopedTransportProvider such as *MemoryTransport or *tcp.TCPTransport).
+	Transport Transport
+}
+
+// Engine hosts arbitrary numbers of Safekeeper Loglet Raft groups for a single
+// LocalNodeID on one bounded worker pool, one shared tick loop, and an optional
+// shared GroupWALStore (O(workers) goroutines and O(1) WAL file descriptors
+// regardless of partition count).
+type Engine struct {
+	localNodeID  uint64
+	workers      int
+	tickInterval time.Duration
+	walStore     *GroupWALStore
+	transport    Transport
+
+	node *skNode
+
+	mu         sync.Mutex
+	closed     atomic.Bool
+	groupCount atomic.Int64
+}
+
+// NewEngine creates and starts a shared multi-partition Safekeeper Engine.
+func NewEngine(cfg EngineConfig) (*Engine, error) {
+	if cfg.LocalNodeID == 0 {
+		return nil, fmt.Errorf("%w: engine LocalNodeID must be >= 1", virtuallog.ErrInvalidConfig)
+	}
+	workers := cfg.Workers
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
+		if workers <= 0 {
+			workers = 1
+		}
+		if workers > defaultEngineMaxWorkers {
+			workers = defaultEngineMaxWorkers
+		}
+	}
+	tickInterval := cfg.TickInterval
+	if tickInterval <= 0 {
+		tickInterval = 10 * time.Millisecond
+	}
+
+	node := newSKNode(cfg.LocalNodeID, workers, defaultEngineInboxSize, tickInterval)
+	return &Engine{
+		localNodeID:  cfg.LocalNodeID,
+		workers:      workers,
+		tickInterval: tickInterval,
+		walStore:     cfg.WALStore,
+		transport:    cfg.Transport,
+		node:         node,
+	}, nil
+}
+
+// LocalNodeID returns the Raft member ID hosted by this Engine.
+func (e *Engine) LocalNodeID() uint64 {
+	return e.localNodeID
+}
+
+// Workers returns the bounded worker-pool size of this Engine.
+func (e *Engine) Workers() int {
+	return e.workers
+}
+
+// GroupCount returns the number of Safekeeper Raft groups currently attached
+// to this Engine.
+func (e *Engine) GroupCount() int {
+	return int(e.groupCount.Load())
+}
+
+// OpenLoglet opens and attaches a Loglet for (cfg.PartitionID, cfg.Epoch) onto
+// this shared Engine in single-node mode (LocalNodeID == e.LocalNodeID()).
+func (e *Engine) OpenLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if e.closed.Load() {
+		return nil, virtuallog.ErrClosed
+	}
+	if cfg.LocalNodeID != 0 && cfg.LocalNodeID != e.localNodeID {
+		return nil, fmt.Errorf("%w: config LocalNodeID %d does not match engine LocalNodeID %d",
+			virtuallog.ErrInvalidConfig, cfg.LocalNodeID, e.localNodeID)
+	}
+	if cfg.Engine != nil && cfg.Engine != e {
+		return nil, fmt.Errorf("%w: config already bound to a different Engine", virtuallog.ErrInvalidConfig)
+	}
+	if len(cfg.Engines) > 0 {
+		return nil, fmt.Errorf("%w: cannot combine Engine.OpenLoglet with Config.Engines", virtuallog.ErrInvalidConfig)
+	}
+	cfg.Engine = e
+	cfg.LocalNodeID = e.localNodeID
+	return NewClusterLoglet(cfg)
+}
+
+// Close shuts down the Engine's shared worker pool and tick loop cleanly with
+// zero goroutine leaks. Any attached groups are detached and their in-flight
+// operations unblock with virtuallog.ErrClosed. Caller-supplied WALStore and
+// Transport instances are not closed by Engine.Close.
+func (e *Engine) Close() error {
+	e.mu.Lock()
+	if e.closed.Swap(true) {
+		e.mu.Unlock()
+		return nil
+	}
+	e.mu.Unlock()
+
+	e.node.stop()
+	e.groupCount.Store(0)
+	return nil
+}
+
+func (e *Engine) attachGroup(g *skGroup) error {
+	e.mu.Lock()
+	if e.closed.Load() {
+		e.mu.Unlock()
+		return virtuallog.ErrClosed
+	}
+	e.mu.Unlock()
+
+	errCh := make(chan error, 1)
+	if !e.node.enqueue(skCmd{
+		kind:     skCmdAddGroup,
+		groupKey: g.key,
+		group:    g,
+		addErrCh: errCh,
+	}) {
+		return virtuallog.ErrClosed
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			return err
+		}
+		e.groupCount.Add(1)
+		return nil
+	case <-e.node.doneCh:
+		return virtuallog.ErrClosed
+	}
+}
+
+func (e *Engine) detachGroup(groupKey string) {
+	doneCh := make(chan struct{})
+	if !e.node.enqueue(skCmd{
+		kind:         skCmdRemoveGroup,
+		groupKey:     groupKey,
+		removeDoneCh: doneCh,
+	}) {
+		return
+	}
+	select {
+	case <-doneCh:
+		if e.groupCount.Add(-1) < 0 {
+			e.groupCount.Store(0)
+		}
+	case <-e.node.doneCh:
+	}
+}
