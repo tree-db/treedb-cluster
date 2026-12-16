@@ -365,7 +365,7 @@ func (e *LocalVirtualLogExecutor) PromoteReplica(ctx context.Context, part *Part
 	// Cold-mount failover on a compute node that was not previously a replica.
 	if oldPrimary != nil {
 		// Best-effort checkpoint if old primary is still reachable; continue failover.
-		_, _ = oldPrimary.CheckpointCut(ctx)
+		_, _, _ = oldPrimary.CheckpointCut(ctx)
 		_ = oldPrimary.CloseLocalOnly()
 	}
 	if oldLoglet != nil {
