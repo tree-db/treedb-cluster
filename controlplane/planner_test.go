@@ -1,0 +1,297 @@
+package controlplane_test
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/tree-db/treedb-cluster/controlplane"
+)
+
+func make3AZClusterState(now time.Time) *controlplane.ClusterState {
+	st := controlplane.NewClusterState()
+	nodes := []controlplane.NodeInfo{
+		{NodeID: "n-a1", AZ: "az-a", Addr: "10.0.1.1:7000", SafekeeperAddr: "10.0.1.1:7100", Role: controlplane.NodeRoleCombined, CapacityPartitions: 100, DiskUsedBytes: 10, DiskCapacityBytes: 100, LastHeartbeat: now, Health: controlplane.NodeHealthy},
+		{NodeID: "n-a2", AZ: "az-a", Addr: "10.0.1.2:7000", SafekeeperAddr: "10.0.1.2:7100", Role: controlplane.NodeRoleCombined, CapacityPartitions: 100, DiskUsedBytes: 10, DiskCapacityBytes: 100, LastHeartbeat: now, Health: controlplane.NodeHealthy},
+		{NodeID: "n-b1", AZ: "az-b", Addr: "10.0.2.1:7000", SafekeeperAddr: "10.0.2.1:7100", Role: controlplane.NodeRoleCombined, CapacityPartitions: 100, DiskUsedBytes: 10, DiskCapacityBytes: 100, LastHeartbeat: now, Health: controlplane.NodeHealthy},
+		{NodeID: "n-b2", AZ: "az-b", Addr: "10.0.2.2:7000", SafekeeperAddr: "10.0.2.2:7100", Role: controlplane.NodeRoleCombined, CapacityPartitions: 100, DiskUsedBytes: 10, DiskCapacityBytes: 100, LastHeartbeat: now, Health: controlplane.NodeHealthy},
+		{NodeID: "n-c1", AZ: "az-c", Addr: "10.0.3.1:7000", SafekeeperAddr: "10.0.3.1:7100", Role: controlplane.NodeRoleCombined, CapacityPartitions: 100, DiskUsedBytes: 10, DiskCapacityBytes: 100, LastHeartbeat: now, Health: controlplane.NodeHealthy},
+		{NodeID: "n-c2", AZ: "az-c", Addr: "10.0.3.2:7000", SafekeeperAddr: "10.0.3.2:7100", Role: controlplane.NodeRoleCombined, CapacityPartitions: 100, DiskUsedBytes: 10, DiskCapacityBytes: 100, LastHeartbeat: now, Health: controlplane.NodeHealthy},
+	}
+	for _, n := range nodes {
+		cp := n
+		st.Nodes[n.NodeID] = &cp
+	}
+	return st
+}
+
+func TestPlanner_PlaceNewPartition_Strict3AZAntiAffinityAndLoadBalance(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	st := make3AZClusterState(now)
+	// Make n-a1, n-b1, n-c1 busier than n-a2, n-b2, n-c2 so the planner must pick
+	// the least-loaded node in each of the 3 distinct AZs.
+	st.Nodes["n-a1"].ActivePartitions = 5
+	st.Nodes["n-b1"].ActivePartitions = 4
+	st.Nodes["n-c1"].ActivePartitions = 3
+
+	planner := controlplane.NewPlanner(controlplane.DefaultPlannerConfig())
+
+	desc, err := planner.PlaceNewPartition(st, "p-hot-1", controlplane.TierHot)
+	if err != nil {
+		t.Fatalf("PlaceNewPartition Hot: %v", err)
+	}
+	if len(desc.SafekeeperNodeIDs) != 3 {
+		t.Fatalf("expected 3 safekeepers, got %v", desc.SafekeeperNodeIDs)
+	}
+	if len(desc.ReplicaNodeIDs) != 2 {
+		t.Fatalf("expected 2 warm standbys, got %v", desc.ReplicaNodeIDs)
+	}
+
+	// Verify strict 3-AZ spread for compute (primary + 2 standbys).
+	computeAZs := map[string]bool{st.Nodes[desc.PrimaryNodeID].AZ: true}
+	for _, repID := range desc.ReplicaNodeIDs {
+		computeAZs[st.Nodes[repID].AZ] = true
+	}
+	if len(computeAZs) != 3 {
+		t.Fatalf("expected compute placement across 3 distinct AZs, got primary=%s replicas=%v (AZs=%v)",
+			desc.PrimaryNodeID, desc.ReplicaNodeIDs, computeAZs)
+	}
+
+	// Verify lowest-load node picked within each AZ.
+	wantCompute := map[string]bool{"n-a2": true, "n-b2": true, "n-c2": true}
+	if !wantCompute[desc.PrimaryNodeID] {
+		t.Fatalf("expected lowest-load primary in {n-a2,n-b2,n-c2}, got %s", desc.PrimaryNodeID)
+	}
+	for _, repID := range desc.ReplicaNodeIDs {
+		if !wantCompute[repID] {
+			t.Fatalf("expected lowest-load replica in {n-a2,n-b2,n-c2}, got %s", repID)
+		}
+	}
+
+	// Verify strict 3-AZ spread for safekeepers.
+	skAZs := make(map[string]bool)
+	for _, skID := range desc.SafekeeperNodeIDs {
+		skAZs[st.Nodes[skID].AZ] = true
+	}
+	if len(skAZs) != 3 {
+		t.Fatalf("expected safekeepers across 3 distinct AZs, got %v (AZs=%v)", desc.SafekeeperNodeIDs, skAZs)
+	}
+
+	// Cold partition gets 1 primary, 0 standbys, 0 safekeepers.
+	coldDesc, err := planner.PlaceNewPartition(st, "p-cold-1", controlplane.TierCold)
+	if err != nil {
+		t.Fatalf("PlaceNewPartition Cold: %v", err)
+	}
+	if coldDesc.PrimaryNodeID == "" || len(coldDesc.ReplicaNodeIDs) != 0 || len(coldDesc.SafekeeperNodeIDs) != 0 {
+		t.Fatalf("unexpected cold placement: %+v", coldDesc)
+	}
+}
+
+func TestPlanner_PlaceNewPartition_RespectsDiskAndHealthConstraints(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	st := controlplane.NewClusterState()
+	st.Nodes["n1"] = &controlplane.NodeInfo{NodeID: "n1", AZ: "az-a", Role: controlplane.NodeRoleCombined, DiskUsedBytes: 90, DiskCapacityBytes: 100, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+	st.Nodes["n2"] = &controlplane.NodeInfo{NodeID: "n2", AZ: "az-b", Role: controlplane.NodeRoleCombined, DiskUsedBytes: 10, DiskCapacityBytes: 100, Health: controlplane.NodeDead, LastHeartbeat: now}
+	st.Nodes["n3"] = &controlplane.NodeInfo{NodeID: "n3", AZ: "az-c", Role: controlplane.NodeRoleCombined, DiskUsedBytes: 10, DiskCapacityBytes: 100, Health: controlplane.NodeSuspect, LastHeartbeat: now}
+
+	planner := controlplane.NewPlanner(controlplane.DefaultPlannerConfig())
+	if _, err := planner.PlaceNewPartition(st, "p1", controlplane.TierCold); !errors.Is(err, controlplane.ErrNoCapacity) {
+		t.Fatalf("expected ErrNoCapacity when all nodes violate health/disk constraints, got %v", err)
+	}
+}
+
+func TestPlanner_SafetyOverEfficiency_DeadPrimaryBypassesInertia(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	st := make3AZClusterState(now)
+	st.Nodes["n-a1"].Health = controlplane.NodeDead
+
+	// Partition was moved only 5 seconds ago (well inside 5m MoveCooldown!).
+	// Safety failover MUST bypass MoveCooldown and immediately promote a healthy warm standby.
+	st.Partitions["p1"] = &controlplane.PartitionDescriptor{
+		PartitionID:       "p1",
+		Tier:              controlplane.TierHot,
+		Epoch:             2,
+		PrimaryNodeID:     "n-a1",
+		ReplicaNodeIDs:    []string{"n-b1", "n-c1"},
+		SafekeeperNodeIDs: []string{"n-a2", "n-b2", "n-c2"},
+		State:             controlplane.PartitionActive,
+		LastMovedAt:       now.Add(-5 * time.Second),
+		LastWriteAt:       now,
+	}
+
+	planner := controlplane.NewPlanner(controlplane.DefaultPlannerConfig())
+	actions := planner.PlanReconcile(st, now)
+	if len(actions) != 1 {
+		t.Fatalf("expected 1 failover action, got %+v", actions)
+	}
+	act := actions[0]
+	if act.Type != controlplane.ActionFailoverPrimary || act.Priority != 1 {
+		t.Fatalf("expected Priority 1 ActionFailoverPrimary, got %+v", act)
+	}
+	if act.OldNodeID != "n-a1" || (act.NewNodeID != "n-b1" && act.NewNodeID != "n-c1") {
+		t.Fatalf("expected failover from n-a1 to warm standby n-b1 or n-c1, got %+v", act)
+	}
+}
+
+func TestPlanner_SafetyRepairsAZConstraintViolation(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	st := make3AZClusterState(now)
+	// Colocate primary + replica both in az-a while az-c is uncovered!
+	st.Partitions["p-az"] = &controlplane.PartitionDescriptor{
+		PartitionID:       "p-az",
+		Tier:              controlplane.TierHot,
+		Epoch:             1,
+		PrimaryNodeID:     "n-a1",
+		ReplicaNodeIDs:    []string{"n-a2", "n-b1"},
+		SafekeeperNodeIDs: []string{"n-a1", "n-b1", "n-c1"},
+		State:             controlplane.PartitionActive,
+		LastMovedAt:       now.Add(-1 * time.Second), // inside cooldown -> safety bypasses!
+		LastWriteAt:       now,
+	}
+
+	planner := controlplane.NewPlanner(controlplane.DefaultPlannerConfig())
+	actions := planner.PlanReconcile(st, now)
+	if len(actions) != 1 {
+		t.Fatalf("expected 1 AZ repair action, got %+v", actions)
+	}
+	act := actions[0]
+	if act.Type != controlplane.ActionReplaceReplica || act.Priority != 1 {
+		t.Fatalf("expected Priority 1 ActionReplaceReplica, got %+v", act)
+	}
+	if act.OldNodeID != "n-a2" || st.Nodes[act.NewNodeID].AZ != "az-c" {
+		t.Fatalf("expected replacing duplicate az-a replica n-a2 with az-c node, got %+v", act)
+	}
+}
+
+func TestPlanner_InertiaAntiThrashing(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	cfg := controlplane.DefaultPlannerConfig()
+	cfg.MinImbalanceDelta = 2
+	cfg.MoveCooldown = 5 * time.Minute
+	cfg.MaxMovesPerCycle = 2
+	planner := controlplane.NewPlanner(cfg)
+
+	t.Run("BelowMinImbalanceDeltaEmitsZeroMoves", func(t *testing.T) {
+		st := controlplane.NewClusterState()
+		st.Nodes["n1"] = &controlplane.NodeInfo{NodeID: "n1", AZ: "az-a", Role: controlplane.NodeRoleCompute, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+		st.Nodes["n2"] = &controlplane.NodeInfo{NodeID: "n2", AZ: "az-b", Role: controlplane.NodeRoleCompute, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+		// n1 has 2 primaries, n2 has 1 primary -> delta = 1 < MinImbalanceDelta (2).
+		st.Partitions["p1"] = &controlplane.PartitionDescriptor{PartitionID: "p1", Tier: controlplane.TierCold, PrimaryNodeID: "n1", State: controlplane.PartitionActive, LastMovedAt: now.Add(-10 * time.Minute)}
+		st.Partitions["p2"] = &controlplane.PartitionDescriptor{PartitionID: "p2", Tier: controlplane.TierCold, PrimaryNodeID: "n1", State: controlplane.PartitionActive, LastMovedAt: now.Add(-10 * time.Minute)}
+		st.Partitions["p3"] = &controlplane.PartitionDescriptor{PartitionID: "p3", Tier: controlplane.TierCold, PrimaryNodeID: "n2", State: controlplane.PartitionActive, LastMovedAt: now.Add(-10 * time.Minute)}
+
+		if actions := planner.PlanReconcile(st, now); len(actions) != 0 {
+			t.Fatalf("expected 0 rebalance moves when delta < MinImbalanceDelta, got %+v", actions)
+		}
+	})
+
+	t.Run("WithinCooldownEmitsZeroMoves", func(t *testing.T) {
+		st := controlplane.NewClusterState()
+		st.Nodes["n1"] = &controlplane.NodeInfo{NodeID: "n1", AZ: "az-a", Role: controlplane.NodeRoleCompute, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+		st.Nodes["n2"] = &controlplane.NodeInfo{NodeID: "n2", AZ: "az-b", Role: controlplane.NodeRoleCompute, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+		// Delta is 5 >= 2, but all partitions moved 2 minutes ago (< 5m cooldown).
+		for _, id := range []string{"p1", "p2", "p3", "p4", "p5"} {
+			st.Partitions[id] = &controlplane.PartitionDescriptor{
+				PartitionID:   id,
+				Tier:          controlplane.TierCold,
+				PrimaryNodeID: "n1",
+				State:         controlplane.PartitionActive,
+				LastMovedAt:   now.Add(-2 * time.Minute),
+			}
+		}
+
+		if actions := planner.PlanReconcile(st, now); len(actions) != 0 {
+			t.Fatalf("expected 0 rebalance moves within MoveCooldown, got %+v", actions)
+		}
+	})
+
+	t.Run("AfterCooldownRebalancesBoundedByMaxMovesPerCycle", func(t *testing.T) {
+		st := controlplane.NewClusterState()
+		st.Nodes["n1"] = &controlplane.NodeInfo{NodeID: "n1", AZ: "az-a", Role: controlplane.NodeRoleCompute, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+		st.Nodes["n2"] = &controlplane.NodeInfo{NodeID: "n2", AZ: "az-b", Role: controlplane.NodeRoleCompute, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+		// 8 partitions on n1, 0 on n2, all past cooldown -> bounded to MaxMovesPerCycle=2!
+		for _, id := range []string{"p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"} {
+			st.Partitions[id] = &controlplane.PartitionDescriptor{
+				PartitionID:   id,
+				Tier:          controlplane.TierCold,
+				PrimaryNodeID: "n1",
+				State:         controlplane.PartitionActive,
+				LastMovedAt:   now.Add(-10 * time.Minute),
+			}
+		}
+
+		actions := planner.PlanReconcile(st, now)
+		if len(actions) != cfg.MaxMovesPerCycle {
+			t.Fatalf("expected %d rebalance moves bounded by MaxMovesPerCycle, got %d (%+v)", cfg.MaxMovesPerCycle, len(actions), actions)
+		}
+		for _, act := range actions {
+			if act.Type != controlplane.ActionRebalancePrimary || act.Priority != 3 || act.OldNodeID != "n1" || act.NewNodeID != "n2" {
+				t.Fatalf("unexpected rebalance action: %+v", act)
+			}
+		}
+	})
+}
+
+func TestPlanner_TieringPolicies(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	st := make3AZClusterState(now)
+	cfg := controlplane.DefaultPlannerConfig()
+	cfg.ColdIdleThreshold = 15 * time.Minute
+	cfg.HotPromoteQPS = 10.0
+	cfg.MoveCooldown = 5 * time.Minute
+	planner := controlplane.NewPlanner(cfg)
+
+	// Idle Hot partition -> demote to Cold.
+	st.Partitions["p-idle-hot"] = &controlplane.PartitionDescriptor{
+		PartitionID:       "p-idle-hot",
+		Tier:              controlplane.TierHot,
+		Epoch:             1,
+		PrimaryNodeID:     "n-a1",
+		ReplicaNodeIDs:    []string{"n-b1", "n-c1"},
+		SafekeeperNodeIDs: []string{"n-a2", "n-b2", "n-c2"},
+		State:             controlplane.PartitionActive,
+		LastMovedAt:       now.Add(-30 * time.Minute),
+		LastWriteAt:       now.Add(-20 * time.Minute),
+		WriteOpsPerSec:    0.1,
+	}
+
+	// Busy Cold partition -> promote to Hot.
+	st.Partitions["p-busy-cold"] = &controlplane.PartitionDescriptor{
+		PartitionID:    "p-busy-cold",
+		Tier:           controlplane.TierCold,
+		Epoch:          2,
+		PrimaryNodeID:  "n-b2",
+		State:          controlplane.PartitionActive,
+		LastMovedAt:    now.Add(-10 * time.Minute),
+		LastWriteAt:    now.Add(-1 * time.Second),
+		WriteOpsPerSec: 25.0,
+	}
+
+	// Busy Cold partition still inside MoveCooldown -> MUST NOT flap yet.
+	st.Partitions["p-cooldown-cold"] = &controlplane.PartitionDescriptor{
+		PartitionID:    "p-cooldown-cold",
+		Tier:           controlplane.TierCold,
+		Epoch:          2,
+		PrimaryNodeID:  "n-c2",
+		State:          controlplane.PartitionActive,
+		LastMovedAt:    now.Add(-1 * time.Minute),
+		LastWriteAt:    now,
+		WriteOpsPerSec: 50.0,
+	}
+
+	actions := planner.PlanReconcile(st, now)
+	byPart := make(map[string]controlplane.PlanAction, len(actions))
+	for _, a := range actions {
+		byPart[a.PartitionID] = a
+	}
+
+	if act, ok := byPart["p-idle-hot"]; !ok || act.Type != controlplane.ActionMigrateTier || act.TargetTier != controlplane.TierCold {
+		t.Fatalf("expected p-idle-hot -> TierCold migration, got %+v (all=%+v)", act, actions)
+	}
+	if act, ok := byPart["p-busy-cold"]; !ok || act.Type != controlplane.ActionMigrateTier || act.TargetTier != controlplane.TierHot || len(act.SafekeeperIDs) != 3 {
+		t.Fatalf("expected p-busy-cold -> TierHot migration with 3 safekeepers, got %+v (all=%+v)", act, actions)
+	}
+	if act, ok := byPart["p-cooldown-cold"]; ok {
+		t.Fatalf("expected p-cooldown-cold to respect MoveCooldown, got %+v", act)
+	}
+}

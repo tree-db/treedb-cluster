@@ -1,0 +1,995 @@
+package controlplane
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+)
+
+const (
+	defaultReplicationFactor  = 3
+	defaultWarmStandbyCount   = 2
+	defaultMinImbalanceDelta  = 2
+	defaultMoveCooldown       = 5 * time.Minute
+	defaultMaxMovesPerCycle   = 4
+	defaultMaxDiskUtilization = 0.85
+	defaultColdIdleThreshold  = 15 * time.Minute
+	defaultHotPromoteQPS      = 10.0
+)
+
+// PlannerConfig configures the constraint-first placement macro-optimizer.
+type PlannerConfig struct {
+	// ReplicationFactor is the Safekeeper Raft quorum size for TierHot and
+	// TierSelfHosted partitions. Defaults to 3.
+	ReplicationFactor int
+
+	// WarmStandbyCount is the target number of warm standby compute replicas for
+	// TierHot and TierSelfHosted partitions (TierCold always uses 0).
+	// Defaults to 2 when 0; set < 0 to explicitly configure 0 warm standbys.
+	WarmStandbyCount int
+
+	// MinImbalanceDelta is the inertia load-difference threshold (in primary
+	// partitions) required before an efficiency rebalance move is emitted.
+	// Defaults to 2.
+	MinImbalanceDelta int
+
+	// MoveCooldown is the per-partition inertia cooldown window enforced on
+	// efficiency rebalances and automated tiering transitions (bypassed by
+	// Priority 1 safety actions). Defaults to 5m.
+	MoveCooldown time.Duration
+
+	// MaxMovesPerCycle bounds total efficiency rebalance moves planned in a
+	// single reconciliation cycle. Defaults to 4.
+	MaxMovesPerCycle int
+
+	// MaxDiskUtilization is the hard disk-usage ceiling [0,1] for placement and
+	// safety eviction. Defaults to 0.85.
+	MaxDiskUtilization float64
+
+	// ColdIdleThreshold is the write-inactivity duration after which a TierHot
+	// partition is demoted to TierCold. Defaults to 15m.
+	ColdIdleThreshold time.Duration
+
+	// HotPromoteQPS is the sustained WriteOpsPerSec threshold at or above which a
+	// TierCold partition is promoted to TierHot. Defaults to 10.0.
+	HotPromoteQPS float64
+}
+
+// DefaultPlannerConfig returns the recommended production PlannerConfig.
+func DefaultPlannerConfig() PlannerConfig {
+	return PlannerConfig{
+		ReplicationFactor:  defaultReplicationFactor,
+		WarmStandbyCount:   defaultWarmStandbyCount,
+		MinImbalanceDelta:  defaultMinImbalanceDelta,
+		MoveCooldown:       defaultMoveCooldown,
+		MaxMovesPerCycle:   defaultMaxMovesPerCycle,
+		MaxDiskUtilization: defaultMaxDiskUtilization,
+		ColdIdleThreshold:  defaultColdIdleThreshold,
+		HotPromoteQPS:      defaultHotPromoteQPS,
+	}
+}
+
+func (c PlannerConfig) withDefaults() PlannerConfig {
+	out := c
+	if out.ReplicationFactor <= 0 {
+		out.ReplicationFactor = defaultReplicationFactor
+	}
+	if out.WarmStandbyCount == 0 {
+		out.WarmStandbyCount = defaultWarmStandbyCount
+	}
+	if out.MinImbalanceDelta <= 0 {
+		out.MinImbalanceDelta = defaultMinImbalanceDelta
+	}
+	if out.MoveCooldown <= 0 {
+		out.MoveCooldown = defaultMoveCooldown
+	}
+	if out.MaxMovesPerCycle <= 0 {
+		out.MaxMovesPerCycle = defaultMaxMovesPerCycle
+	}
+	if out.MaxDiskUtilization <= 0 || out.MaxDiskUtilization > 1.0 {
+		out.MaxDiskUtilization = defaultMaxDiskUtilization
+	}
+	if out.ColdIdleThreshold <= 0 {
+		out.ColdIdleThreshold = defaultColdIdleThreshold
+	}
+	if out.HotPromoteQPS <= 0 {
+		out.HotPromoteQPS = defaultHotPromoteQPS
+	}
+	return out
+}
+
+func (c PlannerConfig) warmStandbysForTier(tier Tier) int {
+	if tier == TierCold || c.WarmStandbyCount < 0 {
+		return 0
+	}
+	return c.WarmStandbyCount
+}
+
+// PlanAction describes a single placement, safety recovery, tier-migration, or
+// rebalance action produced by the Planner.
+type PlanAction struct {
+	Type          ActionType `json:"type"`
+	Priority      int        `json:"priority"` // 1 = safety, 2 = tiering, 3 = efficiency
+	PartitionID   string     `json:"partition_id"`
+	OldNodeID     string     `json:"old_node_id,omitempty"`
+	NewNodeID     string     `json:"new_node_id,omitempty"`
+	TargetTier    Tier       `json:"target_tier,omitempty"`
+	SafekeeperIDs []string   `json:"safekeeper_ids,omitempty"`
+	ReplicaIDs    []string   `json:"replica_ids,omitempty"`
+	Reason        string     `json:"reason,omitempty"`
+}
+
+// Planner is a stateless constraint-first placement macro-optimizer.
+type Planner struct {
+	cfg PlannerConfig
+}
+
+// NewPlanner constructs a Planner with defaults applied for zero-valued fields.
+func NewPlanner(cfg PlannerConfig) *Planner {
+	return &Planner{cfg: cfg.withDefaults()}
+}
+
+// Config returns the resolved PlannerConfig in use by p.
+func (p *Planner) Config() PlannerConfig {
+	return p.cfg
+}
+
+// PlaceNewPartition selects Safekeeper quorum members (for TierHot and
+// TierSelfHosted), a Primary compute node, and Warm Standby compute replicas
+// satisfying strict safety constraints first (health, role, disk utilization,
+// capacity, and 3-AZ anti-affinity whenever >= 3 healthy AZs exist) and load
+// balance second.
+func (p *Planner) PlaceNewPartition(state *ClusterState, partID string, tier Tier) (*PartitionDescriptor, error) {
+	if state == nil {
+		return nil, fmt.Errorf("%w: cluster state is nil", ErrInvalidArgument)
+	}
+	partID = strings.TrimSpace(partID)
+	if partID == "" {
+		return nil, fmt.Errorf("%w: partition_id is empty", ErrInvalidArgument)
+	}
+	if !tier.Valid() {
+		return nil, fmt.Errorf("%w: unsupported tier %q", ErrInvalidArgument, tier)
+	}
+
+	computeLoad, skLoad := computeEffectiveLoads(state)
+
+	var safekeepers []string
+	if tier == TierHot || tier == TierSelfHosted {
+		eligibleSK := p.eligibleSafekeeperNodes(state, nil)
+		if len(eligibleSK) < p.cfg.ReplicationFactor {
+			return nil, fmt.Errorf(
+				"%w: need %d healthy safekeeper nodes, found %d",
+				ErrNoCapacity, p.cfg.ReplicationFactor, len(eligibleSK),
+			)
+		}
+		pickedSK := selectAntiAffinityNodes(eligibleSK, p.cfg.ReplicationFactor, skLoad, nil)
+		safekeepers = nodeIDsOf(pickedSK)
+	}
+
+	eligibleCompute := p.eligibleComputeNodes(state, computeLoad, nil)
+	if len(eligibleCompute) == 0 {
+		return nil, fmt.Errorf("%w: no eligible healthy compute nodes", ErrNoCapacity)
+	}
+
+	wantStandbys := p.cfg.warmStandbysForTier(tier)
+	totalCompute := 1 + wantStandbys
+	if totalCompute > len(eligibleCompute) {
+		totalCompute = len(eligibleCompute)
+	}
+
+	pickedCompute := selectAntiAffinityNodes(eligibleCompute, totalCompute, computeLoad, nil)
+	primaryID := pickedCompute[0].NodeID
+	var replicaIDs []string
+	if len(pickedCompute) > 1 {
+		replicaIDs = nodeIDsOf(pickedCompute[1:])
+	}
+
+	return &PartitionDescriptor{
+		PartitionID:       partID,
+		Tier:              tier,
+		Epoch:             1,
+		PrimaryNodeID:     primaryID,
+		ReplicaNodeIDs:    replicaIDs,
+		SafekeeperNodeIDs: safekeepers,
+		State:             PartitionActive,
+		Version:           1,
+	}, nil
+}
+
+// SelectPromotionPlacement chooses a 3-AZ Safekeeper quorum and warm standby
+// compute replicas for promoting an existing TierCold partition to TierHot.
+func (p *Planner) SelectPromotionPlacement(state *ClusterState, part *PartitionDescriptor) (safekeepers []string, replicas []string, err error) {
+	if state == nil || part == nil {
+		return nil, nil, fmt.Errorf("%w: state and partition must be non-nil", ErrInvalidArgument)
+	}
+	computeLoad, skLoad := computeEffectiveLoads(state)
+
+	eligibleSK := p.eligibleSafekeeperNodes(state, nil)
+	if len(eligibleSK) < p.cfg.ReplicationFactor {
+		return nil, nil, fmt.Errorf(
+			"%w: need %d healthy safekeeper nodes for hot promotion, found %d",
+			ErrNoCapacity, p.cfg.ReplicationFactor, len(eligibleSK),
+		)
+	}
+	safekeepers = nodeIDsOf(selectAntiAffinityNodes(eligibleSK, p.cfg.ReplicationFactor, skLoad, nil))
+
+	wantStandbys := p.cfg.warmStandbysForTier(TierHot)
+	if wantStandbys > 0 {
+		exclude := map[string]bool{part.PrimaryNodeID: true}
+		seedAZs := make(map[string]int)
+		if prim, ok := state.Nodes[part.PrimaryNodeID]; ok && prim != nil {
+			seedAZs[prim.AZ]++
+		}
+		eligibleRep := p.eligibleComputeNodes(state, computeLoad, exclude)
+		count := wantStandbys
+		if count > len(eligibleRep) {
+			count = len(eligibleRep)
+		}
+		if count > 0 {
+			replicas = nodeIDsOf(selectAntiAffinityNodes(eligibleRep, count, computeLoad, seedAZs))
+		}
+	}
+	return safekeepers, replicas, nil
+}
+
+// PlanReconcile evaluates ClusterState at timestamp now and emits a
+// deterministic, priority-ordered list of actions:
+//
+//  1. Priority 1 (Safety — bypasses inertia): dead primary failover, dead
+//     safekeeper replacement, dead/under-replicated warm standby replacement,
+//     AZ anti-affinity violation repair, and overloaded disk eviction.
+//  2. Priority 2 (Tiering — subject to MoveCooldown): idle Hot->Cold demotion
+//     and busy Cold->Hot promotion.
+//  3. Priority 3 (Efficiency — strictly subject to MinImbalanceDelta,
+//     MoveCooldown, and MaxMovesPerCycle): primary load rebalancing.
+func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction {
+	if state == nil || len(state.Partitions) == 0 || len(state.Nodes) == 0 {
+		return nil
+	}
+
+	computeLoad, skLoad := computeEffectiveLoads(state)
+	primaryLoad := computePrimaryLoads(state)
+	partIDs := sortedPartitionIDs(state)
+	plannedPart := make(map[string]bool)
+
+	var actions []PlanAction
+
+	healthyComputeAZs := distinctHealthyAZs(state, true, p.cfg.MaxDiskUtilization)
+	healthySKAZs := distinctHealthyAZs(state, false, p.cfg.MaxDiskUtilization)
+
+	// -------------------------------------------------------------------------
+	// Priority 1: Safety Constraints (ALWAYS bypasses inertia!)
+	// -------------------------------------------------------------------------
+	for _, partID := range partIDs {
+		part := state.Partitions[partID]
+		if part == nil || part.State != PartitionActive {
+			continue
+		}
+
+		// 1a. Dead or missing primary -> immediate failover.
+		primNode := state.Nodes[part.PrimaryNodeID]
+		if part.PrimaryNodeID == "" || primNode == nil || primNode.Health == NodeDead {
+			if targetID, ok := p.pickFailoverPrimary(state, part, computeLoad); ok {
+				actions = append(actions, PlanAction{
+					Type:        ActionFailoverPrimary,
+					Priority:    1,
+					PartitionID: part.PartitionID,
+					OldNodeID:   part.PrimaryNodeID,
+					NewNodeID:   targetID,
+					Reason:      "primary node is dead or missing",
+				})
+				plannedPart[part.PartitionID] = true
+				if part.PrimaryNodeID != "" && primaryLoad[part.PrimaryNodeID] > 0 {
+					primaryLoad[part.PrimaryNodeID]--
+				}
+				primaryLoad[targetID]++
+				computeLoad[targetID]++
+				continue
+			}
+		}
+
+		// 1b. Dead or missing safekeeper (Hot / SelfHosted).
+		if part.Tier == TierHot || part.Tier == TierSelfHosted {
+			if deadSK, ok := findDeadNode(state, part.SafekeeperNodeIDs); ok {
+				if newSK, found := p.pickReplacementSafekeeper(state, part.SafekeeperNodeIDs, deadSK, skLoad); found {
+					actions = append(actions, PlanAction{
+						Type:        ActionReplaceSafekeeper,
+						Priority:    1,
+						PartitionID: part.PartitionID,
+						OldNodeID:   deadSK,
+						NewNodeID:   newSK,
+						Reason:      "safekeeper node is dead or missing",
+					})
+					plannedPart[part.PartitionID] = true
+					skLoad[newSK]++
+					continue
+				}
+			}
+		}
+
+		// 1c. Dead/missing replica replacement or under-replicated warm standbys.
+		if part.Tier == TierHot || part.Tier == TierSelfHosted {
+			if deadRep, ok := findDeadNode(state, part.ReplicaNodeIDs); ok {
+				if newRep, found := p.pickReplacementReplica(state, part, deadRep, computeLoad); found {
+					actions = append(actions, PlanAction{
+						Type:        ActionReplaceReplica,
+						Priority:    1,
+						PartitionID: part.PartitionID,
+						OldNodeID:   deadRep,
+						NewNodeID:   newRep,
+						Reason:      "warm standby replica is dead or missing",
+					})
+					plannedPart[part.PartitionID] = true
+					computeLoad[newRep]++
+					continue
+				}
+			}
+
+			wantStandbys := p.cfg.warmStandbysForTier(part.Tier)
+			if len(part.ReplicaNodeIDs) < wantStandbys {
+				if newRep, found := p.pickReplacementReplica(state, part, "", computeLoad); found {
+					actions = append(actions, PlanAction{
+						Type:        ActionReplaceReplica,
+						Priority:    1,
+						PartitionID: part.PartitionID,
+						NewNodeID:   newRep,
+						Reason:      "warm standby count below target",
+					})
+					plannedPart[part.PartitionID] = true
+					computeLoad[newRep]++
+					continue
+				}
+			}
+		}
+
+		// 1d. AZ anti-affinity constraint violation repair (Compute & Safekeepers).
+		if part.Tier == TierHot || part.Tier == TierSelfHosted {
+			if len(healthyComputeAZs) >= 2 && len(part.ReplicaNodeIDs) > 0 {
+				if oldRep, newRep, ok := p.findComputeAZRepair(state, part, healthyComputeAZs, computeLoad); ok {
+					actions = append(actions, PlanAction{
+						Type:        ActionReplaceReplica,
+						Priority:    1,
+						PartitionID: part.PartitionID,
+						OldNodeID:   oldRep,
+						NewNodeID:   newRep,
+						Reason:      "repair compute AZ anti-affinity constraint violation",
+					})
+					plannedPart[part.PartitionID] = true
+					computeLoad[newRep]++
+					if computeLoad[oldRep] > 0 {
+						computeLoad[oldRep]--
+					}
+					continue
+				}
+			}
+
+			if len(healthySKAZs) >= 2 && len(part.SafekeeperNodeIDs) >= 2 {
+				if oldSK, newSK, ok := p.findSafekeeperAZRepair(state, part, healthySKAZs, skLoad); ok {
+					actions = append(actions, PlanAction{
+						Type:        ActionReplaceSafekeeper,
+						Priority:    1,
+						PartitionID: part.PartitionID,
+						OldNodeID:   oldSK,
+						NewNodeID:   newSK,
+						Reason:      "repair safekeeper AZ anti-affinity constraint violation",
+					})
+					plannedPart[part.PartitionID] = true
+					skLoad[newSK]++
+					if skLoad[oldSK] > 0 {
+						skLoad[oldSK]--
+					}
+					continue
+				}
+			}
+		}
+
+		// 1e. Overloaded primary disk safety eviction (bypasses inertia).
+		if primNode != nil && primNode.DiskUtilization() >= p.cfg.MaxDiskUtilization {
+			if targetID, ok := p.pickFailoverPrimary(state, part, computeLoad); ok && targetID != part.PrimaryNodeID {
+				actions = append(actions, PlanAction{
+					Type:        ActionRebalancePrimary,
+					Priority:    1,
+					PartitionID: part.PartitionID,
+					OldNodeID:   part.PrimaryNodeID,
+					NewNodeID:   targetID,
+					Reason:      fmt.Sprintf("primary disk utilization %.2f >= %.2f", primNode.DiskUtilization(), p.cfg.MaxDiskUtilization),
+				})
+				plannedPart[part.PartitionID] = true
+				if primaryLoad[part.PrimaryNodeID] > 0 {
+					primaryLoad[part.PrimaryNodeID]--
+				}
+				primaryLoad[targetID]++
+				computeLoad[targetID]++
+				continue
+			}
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// Priority 2: Automated Hot <-> Cold Tiering (respects MoveCooldown)
+	// -------------------------------------------------------------------------
+	for _, partID := range partIDs {
+		if plannedPart[partID] {
+			continue
+		}
+		part := state.Partitions[partID]
+		if part == nil || part.State != PartitionActive {
+			continue
+		}
+		if !p.cooldownElapsed(part, now) {
+			continue
+		}
+
+		switch part.Tier {
+		case TierHot:
+			if !part.LastWriteAt.IsZero() &&
+				now.Sub(part.LastWriteAt) >= p.cfg.ColdIdleThreshold &&
+				part.WriteOpsPerSec < p.cfg.HotPromoteQPS {
+				actions = append(actions, PlanAction{
+					Type:        ActionMigrateTier,
+					Priority:    2,
+					PartitionID: part.PartitionID,
+					TargetTier:  TierCold,
+					Reason:      fmt.Sprintf("hot partition idle for %s >= %s", now.Sub(part.LastWriteAt).Truncate(time.Second), p.cfg.ColdIdleThreshold),
+				})
+				plannedPart[partID] = true
+			}
+		case TierCold:
+			if part.WriteOpsPerSec >= p.cfg.HotPromoteQPS {
+				sks, reps, err := p.SelectPromotionPlacement(state, part)
+				if err == nil {
+					actions = append(actions, PlanAction{
+						Type:          ActionMigrateTier,
+						Priority:      2,
+						PartitionID:   part.PartitionID,
+						TargetTier:    TierHot,
+						SafekeeperIDs: sks,
+						ReplicaIDs:    reps,
+						Reason:        fmt.Sprintf("cold partition write QPS %.2f >= %.2f", part.WriteOpsPerSec, p.cfg.HotPromoteQPS),
+					})
+					plannedPart[partID] = true
+					for _, skID := range sks {
+						skLoad[skID]++
+					}
+					for _, repID := range reps {
+						computeLoad[repID]++
+					}
+				}
+			}
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// Priority 3: Efficiency Rebalancing (STRICTLY subject to Inertia!)
+	// -------------------------------------------------------------------------
+	rebalanceCandidates := p.healthyComputeNodeIDs(state)
+	if len(rebalanceCandidates) >= 2 {
+		exhaustedSources := make(map[string]bool)
+		rebalanceMoves := 0
+
+		for rebalanceMoves < p.cfg.MaxMovesPerCycle && len(actions) < p.cfg.MaxMovesPerCycle {
+			// Pick the lowest-loaded healthy compute node with remaining capacity.
+			minNode := ""
+			minLoad := 0
+			for _, nid := range rebalanceCandidates {
+				n := state.Nodes[nid]
+				if n.CapacityPartitions > 0 && computeLoad[nid] >= n.CapacityPartitions {
+					continue
+				}
+				l := primaryLoad[nid]
+				if minNode == "" || l < minLoad || (l == minLoad && nid < minNode) {
+					minNode = nid
+					minLoad = l
+				}
+			}
+			if minNode == "" {
+				break
+			}
+
+			// Pick the highest-loaded non-exhausted healthy compute node.
+			maxNode := ""
+			maxLoad := 0
+			for _, nid := range rebalanceCandidates {
+				if exhaustedSources[nid] || nid == minNode {
+					continue
+				}
+				l := primaryLoad[nid]
+				if maxNode == "" || l > maxLoad || (l == maxLoad && nid < maxNode) {
+					maxNode = nid
+					maxLoad = l
+				}
+			}
+			if maxNode == "" {
+				break
+			}
+
+			// Inertia threshold: do NOT move unless delta >= MinImbalanceDelta.
+			if maxLoad-minLoad < p.cfg.MinImbalanceDelta {
+				break
+			}
+
+			// Pick an eligible partition on maxNode that has cleared MoveCooldown
+			// and does not violate AZ anti-affinity if moved to minNode.
+			chosen := ""
+			for _, partID := range partIDs {
+				if plannedPart[partID] {
+					continue
+				}
+				part := state.Partitions[partID]
+				if part == nil || part.State != PartitionActive || part.PrimaryNodeID != maxNode {
+					continue
+				}
+				if !p.cooldownElapsed(part, now) {
+					continue
+				}
+				if !p.preservesAZSafetyOnMove(state, part, minNode, healthyComputeAZs) {
+					continue
+				}
+				chosen = partID
+				break
+			}
+
+			if chosen == "" {
+				exhaustedSources[maxNode] = true
+				continue
+			}
+
+			actions = append(actions, PlanAction{
+				Type:        ActionRebalancePrimary,
+				Priority:    3,
+				PartitionID: chosen,
+				OldNodeID:   maxNode,
+				NewNodeID:   minNode,
+				Reason:      fmt.Sprintf("rebalance primary load (%d -> %d, delta %d >= %d)", maxLoad, minLoad, maxLoad-minLoad, p.cfg.MinImbalanceDelta),
+			})
+			plannedPart[chosen] = true
+			primaryLoad[maxNode]--
+			primaryLoad[minNode]++
+			computeLoad[minNode]++
+			if computeLoad[maxNode] > 0 {
+				computeLoad[maxNode]--
+			}
+			rebalanceMoves++
+		}
+	}
+
+	return actions
+}
+
+func (p *Planner) cooldownElapsed(part *PartitionDescriptor, now time.Time) bool {
+	if part.LastMovedAt.IsZero() || now.IsZero() {
+		return true
+	}
+	return now.Sub(part.LastMovedAt) >= p.cfg.MoveCooldown
+}
+
+func (p *Planner) eligibleComputeNodes(state *ClusterState, computeLoad map[string]int, exclude map[string]bool) []*NodeInfo {
+	var out []*NodeInfo
+	for _, n := range state.Nodes {
+		if n == nil || exclude[n.NodeID] {
+			continue
+		}
+		if n.Health != NodeHealthy || !n.Role.SupportsCompute() {
+			continue
+		}
+		if n.DiskUtilization() >= p.cfg.MaxDiskUtilization {
+			continue
+		}
+		if n.CapacityPartitions > 0 && computeLoad[n.NodeID] >= n.CapacityPartitions {
+			continue
+		}
+		out = append(out, n)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].NodeID < out[j].NodeID })
+	return out
+}
+
+func (p *Planner) eligibleSafekeeperNodes(state *ClusterState, exclude map[string]bool) []*NodeInfo {
+	var out []*NodeInfo
+	for _, n := range state.Nodes {
+		if n == nil || exclude[n.NodeID] {
+			continue
+		}
+		if n.Health != NodeHealthy || !n.Role.SupportsSafekeeper() {
+			continue
+		}
+		if n.DiskUtilization() >= p.cfg.MaxDiskUtilization {
+			continue
+		}
+		out = append(out, n)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].NodeID < out[j].NodeID })
+	return out
+}
+
+func (p *Planner) healthyComputeNodeIDs(state *ClusterState) []string {
+	var out []string
+	for _, n := range state.Nodes {
+		if n == nil || n.Health != NodeHealthy || !n.Role.SupportsCompute() {
+			continue
+		}
+		if n.DiskUtilization() >= p.cfg.MaxDiskUtilization {
+			continue
+		}
+		out = append(out, n.NodeID)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (p *Planner) pickFailoverPrimary(state *ClusterState, part *PartitionDescriptor, computeLoad map[string]int) (string, bool) {
+	// First preference: healthiest caught-up warm standby already replicating this
+	// partition in a healthy AZ.
+	var standbys []*NodeInfo
+	for _, repID := range part.ReplicaNodeIDs {
+		if repID == part.PrimaryNodeID {
+			continue
+		}
+		n := state.Nodes[repID]
+		if n == nil || n.Health != NodeHealthy || !n.Role.SupportsCompute() {
+			continue
+		}
+		if n.DiskUtilization() >= p.cfg.MaxDiskUtilization {
+			continue
+		}
+		standbys = append(standbys, n)
+	}
+	if len(standbys) > 0 {
+		sort.Slice(standbys, func(i, j int) bool {
+			li, lj := computeLoad[standbys[i].NodeID], computeLoad[standbys[j].NodeID]
+			if li != lj {
+				return li < lj
+			}
+			di, dj := standbys[i].DiskUtilization(), standbys[j].DiskUtilization()
+			if di != dj {
+				return di < dj
+			}
+			return standbys[i].NodeID < standbys[j].NodeID
+		})
+		return standbys[0].NodeID, true
+	}
+
+	// Fallback: any eligible healthy compute node (e.g., TierCold or all standbys dead).
+	exclude := map[string]bool{}
+	if part.PrimaryNodeID != "" {
+		exclude[part.PrimaryNodeID] = true
+	}
+	candidates := p.eligibleComputeNodes(state, computeLoad, exclude)
+	if len(candidates) == 0 {
+		return "", false
+	}
+	picked := selectAntiAffinityNodes(candidates, 1, computeLoad, nil)
+	return picked[0].NodeID, true
+}
+
+func (p *Planner) pickReplacementSafekeeper(state *ClusterState, current []string, replacingID string, skLoad map[string]int) (string, bool) {
+	exclude := make(map[string]bool, len(current)+1)
+	seedAZs := make(map[string]int)
+	for _, id := range current {
+		exclude[id] = true
+		if id == replacingID {
+			continue
+		}
+		if n, ok := state.Nodes[id]; ok && n != nil && n.Health == NodeHealthy {
+			seedAZs[n.AZ]++
+		}
+	}
+	candidates := p.eligibleSafekeeperNodes(state, exclude)
+	if len(candidates) == 0 {
+		return "", false
+	}
+	picked := selectAntiAffinityNodes(candidates, 1, skLoad, seedAZs)
+	return picked[0].NodeID, true
+}
+
+func (p *Planner) pickReplacementReplica(state *ClusterState, part *PartitionDescriptor, replacingID string, computeLoad map[string]int) (string, bool) {
+	exclude := make(map[string]bool, len(part.ReplicaNodeIDs)+2)
+	seedAZs := make(map[string]int)
+	if part.PrimaryNodeID != "" {
+		exclude[part.PrimaryNodeID] = true
+		if n, ok := state.Nodes[part.PrimaryNodeID]; ok && n != nil && n.Health == NodeHealthy {
+			seedAZs[n.AZ]++
+		}
+	}
+	for _, id := range part.ReplicaNodeIDs {
+		exclude[id] = true
+		if id == replacingID {
+			continue
+		}
+		if n, ok := state.Nodes[id]; ok && n != nil && n.Health == NodeHealthy {
+			seedAZs[n.AZ]++
+		}
+	}
+	candidates := p.eligibleComputeNodes(state, computeLoad, exclude)
+	if len(candidates) == 0 {
+		return "", false
+	}
+	picked := selectAntiAffinityNodes(candidates, 1, computeLoad, seedAZs)
+	return picked[0].NodeID, true
+}
+
+func (p *Planner) findComputeAZRepair(
+	state *ClusterState,
+	part *PartitionDescriptor,
+	healthyComputeAZs map[string]bool,
+	computeLoad map[string]int,
+) (oldRepID, newRepID string, ok bool) {
+	azCount := make(map[string]int)
+	exclude := make(map[string]bool)
+
+	if prim, exists := state.Nodes[part.PrimaryNodeID]; exists && prim != nil {
+		azCount[prim.AZ]++
+		exclude[prim.NodeID] = true
+	}
+	for _, repID := range part.ReplicaNodeIDs {
+		exclude[repID] = true
+		if n, exists := state.Nodes[repID]; exists && n != nil {
+			azCount[n.AZ]++
+		}
+	}
+
+	groupSize := 1 + len(part.ReplicaNodeIDs)
+	desiredAZs := minInt(len(healthyComputeAZs), groupSize)
+	if len(azCount) >= desiredAZs {
+		return "", "", false
+	}
+
+	// Find a replica currently placed in a duplicated AZ.
+	var dupRep string
+	for _, repID := range part.ReplicaNodeIDs {
+		n := state.Nodes[repID]
+		if n != nil && azCount[n.AZ] > 1 {
+			dupRep = repID
+			break
+		}
+	}
+	if dupRep == "" {
+		return "", "", false
+	}
+
+	// Find an eligible healthy compute node in an uncovered AZ.
+	candidates := p.eligibleComputeNodes(state, computeLoad, exclude)
+	var uncovered []*NodeInfo
+	for _, c := range candidates {
+		if azCount[c.AZ] == 0 {
+			uncovered = append(uncovered, c)
+		}
+	}
+	if len(uncovered) == 0 {
+		return "", "", false
+	}
+	picked := selectAntiAffinityNodes(uncovered, 1, computeLoad, nil)
+	return dupRep, picked[0].NodeID, true
+}
+
+func (p *Planner) findSafekeeperAZRepair(
+	state *ClusterState,
+	part *PartitionDescriptor,
+	healthySKAZs map[string]bool,
+	skLoad map[string]int,
+) (oldSKID, newSKID string, ok bool) {
+	azCount := make(map[string]int)
+	exclude := make(map[string]bool)
+
+	for _, skID := range part.SafekeeperNodeIDs {
+		exclude[skID] = true
+		if n, exists := state.Nodes[skID]; exists && n != nil {
+			azCount[n.AZ]++
+		}
+	}
+	desiredAZs := minInt(len(healthySKAZs), len(part.SafekeeperNodeIDs))
+	if len(azCount) >= desiredAZs {
+		return "", "", false
+	}
+
+	var dupSK string
+	for _, skID := range part.SafekeeperNodeIDs {
+		n := state.Nodes[skID]
+		if n != nil && azCount[n.AZ] > 1 {
+			dupSK = skID
+			break
+		}
+	}
+	if dupSK == "" {
+		return "", "", false
+	}
+
+	candidates := p.eligibleSafekeeperNodes(state, exclude)
+	var uncovered []*NodeInfo
+	for _, c := range candidates {
+		if azCount[c.AZ] == 0 {
+			uncovered = append(uncovered, c)
+		}
+	}
+	if len(uncovered) == 0 {
+		return "", "", false
+	}
+	picked := selectAntiAffinityNodes(uncovered, 1, skLoad, nil)
+	return dupSK, picked[0].NodeID, true
+}
+
+func (p *Planner) preservesAZSafetyOnMove(
+	state *ClusterState,
+	part *PartitionDescriptor,
+	newPrimaryID string,
+	healthyComputeAZs map[string]bool,
+) bool {
+	if len(healthyComputeAZs) < 2 || len(part.ReplicaNodeIDs) == 0 {
+		return true
+	}
+	newPrim := state.Nodes[newPrimaryID]
+	if newPrim == nil {
+		return false
+	}
+
+	// Check resulting distinct AZs across {newPrimary} U (replicas \ {newPrimary}).
+	azs := map[string]bool{newPrim.AZ: true}
+	otherCount := 0
+	for _, repID := range part.ReplicaNodeIDs {
+		if repID == newPrimaryID {
+			continue
+		}
+		otherCount++
+		if n, ok := state.Nodes[repID]; ok && n != nil {
+			azs[n.AZ] = true
+		}
+	}
+	// Never collapse primary + all standbys into a single AZ when >= 2 AZs exist.
+	if otherCount > 0 && len(azs) < 2 {
+		return false
+	}
+	return true
+}
+
+// selectAntiAffinityNodes deterministically picks up to count distinct nodes
+// from candidates prioritizing:
+//  1. Minimum already-used count in candidate.AZ (strict multi-AZ spread)
+//  2. Lowest node load
+//  3. Lowest disk utilization
+//  4. Lexicographically smallest NodeID
+func selectAntiAffinityNodes(candidates []*NodeInfo, count int, loads map[string]int, seedAZs map[string]int) []*NodeInfo {
+	if count <= 0 || len(candidates) == 0 {
+		return nil
+	}
+	if count > len(candidates) {
+		count = len(candidates)
+	}
+
+	azUsed := make(map[string]int, len(seedAZs)+count)
+	for az, c := range seedAZs {
+		azUsed[az] = c
+	}
+
+	picked := make([]*NodeInfo, 0, count)
+	taken := make(map[string]bool, count)
+
+	for len(picked) < count {
+		var best *NodeInfo
+		for _, n := range candidates {
+			if taken[n.NodeID] {
+				continue
+			}
+			if best == nil || betterPlacementNode(n, best, azUsed, loads) {
+				best = n
+			}
+		}
+		if best == nil {
+			break
+		}
+		picked = append(picked, best)
+		taken[best.NodeID] = true
+		azUsed[best.AZ]++
+	}
+	return picked
+}
+
+func betterPlacementNode(a, b *NodeInfo, azUsed map[string]int, loads map[string]int) bool {
+	if azUsed[a.AZ] != azUsed[b.AZ] {
+		return azUsed[a.AZ] < azUsed[b.AZ]
+	}
+	la, lb := loads[a.NodeID], loads[b.NodeID]
+	if la != lb {
+		return la < lb
+	}
+	da, db := a.DiskUtilization(), b.DiskUtilization()
+	if da != db {
+		return da < db
+	}
+	return a.NodeID < b.NodeID
+}
+
+func computeEffectiveLoads(state *ClusterState) (computeLoad map[string]int, skLoad map[string]int) {
+	computeLoad = make(map[string]int, len(state.Nodes))
+	skLoad = make(map[string]int, len(state.Nodes))
+
+	for _, part := range state.Partitions {
+		if part == nil {
+			continue
+		}
+		if part.PrimaryNodeID != "" {
+			computeLoad[part.PrimaryNodeID]++
+		}
+		for _, repID := range part.ReplicaNodeIDs {
+			if repID != "" && repID != part.PrimaryNodeID {
+				computeLoad[repID]++
+			}
+		}
+		for _, skID := range part.SafekeeperNodeIDs {
+			if skID != "" {
+				skLoad[skID]++
+			}
+		}
+	}
+
+	for id, n := range state.Nodes {
+		if n != nil && n.ActivePartitions > computeLoad[id] {
+			computeLoad[id] = n.ActivePartitions
+		}
+	}
+	return computeLoad, skLoad
+}
+
+func computePrimaryLoads(state *ClusterState) map[string]int {
+	loads := make(map[string]int, len(state.Nodes))
+	for _, part := range state.Partitions {
+		if part == nil || part.PrimaryNodeID == "" {
+			continue
+		}
+		loads[part.PrimaryNodeID]++
+	}
+	return loads
+}
+
+func distinctHealthyAZs(state *ClusterState, compute bool, maxDisk float64) map[string]bool {
+	azs := make(map[string]bool)
+	for _, n := range state.Nodes {
+		if n == nil || n.Health != NodeHealthy || n.DiskUtilization() >= maxDisk {
+			continue
+		}
+		if compute && !n.Role.SupportsCompute() {
+			continue
+		}
+		if !compute && !n.Role.SupportsSafekeeper() {
+			continue
+		}
+		if n.AZ != "" {
+			azs[n.AZ] = true
+		}
+	}
+	return azs
+}
+
+func findDeadNode(state *ClusterState, ids []string) (string, bool) {
+	for _, id := range ids {
+		n, ok := state.Nodes[id]
+		if !ok || n == nil || n.Health == NodeDead {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+func sortedPartitionIDs(state *ClusterState) []string {
+	ids := make([]string, 0, len(state.Partitions))
+	for id := range state.Partitions {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func nodeIDsOf(nodes []*NodeInfo) []string {
+	out := make([]string, len(nodes))
+	for i, n := range nodes {
+		out[i] = n.NodeID
+	}
+	return out
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
