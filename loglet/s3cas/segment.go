@@ -47,14 +47,15 @@ type SegmentDescriptor struct {
 
 // EpochManifest is the CAS-fenced JSON manifest stored at <prefix>/wal/epoch_manifest.json.
 type EpochManifest struct {
-	Version     int                 `json:"version"`
-	PartitionID string              `json:"partition_id"`
-	Epoch       uint64              `json:"epoch"`
-	OwnerID     string              `json:"owner_id"`
-	Sealed      bool                `json:"sealed"`
-	SealedIndex uint64              `json:"sealed_index,omitempty"`
-	LastIndex   uint64              `json:"last_index"`
-	Segments    []SegmentDescriptor `json:"segments"`
+	Version       int                 `json:"version"`
+	PartitionID   string              `json:"partition_id"`
+	Epoch         uint64              `json:"epoch"`
+	OwnerID       string              `json:"owner_id"`
+	Sealed        bool                `json:"sealed"`
+	SealedIndex   uint64              `json:"sealed_index,omitempty"`
+	LastIndex     uint64              `json:"last_index"`
+	PrunedThrough uint64              `json:"pruned_through,omitempty"`
+	Segments      []SegmentDescriptor `json:"segments"`
 	// PrevSealed embeds the final sealed manifest of an unsealed predecessor
 	// epoch during CAS epoch rollover so sealed_epoch_<prev>.json can self-heal
 	// atomically if the claiming process crashes between PutIfMatch and PutIfAbsent.
@@ -179,4 +180,64 @@ func decodeSegment(raw []byte) ([]virtuallog.Record, error) {
 		return nil, fmt.Errorf("%w: trailing %d bytes after %d records", ErrCorruptSegment, bodyEnd-off, count)
 	}
 	return records, nil
+}
+
+// mergeEncodedSegments validates framing and Castagnoli CRC32C of each raw WAL
+// segment and splices their raw record frames into a single valid immutable WAL
+// segment blob without decoding or re-encoding individual envelopes.
+func mergeEncodedSegments(rawSegs [][]byte) ([]byte, int, error) {
+	if len(rawSegs) == 0 {
+		return nil, 0, errors.New("s3cas: cannot merge zero segments")
+	}
+	totalRecords := 0
+	totalBodyBytes := 0
+	for sIdx, raw := range rawSegs {
+		if len(raw) < segmentMinBytes {
+			return nil, 0, fmt.Errorf("%w: segment %d truncated (%d < %d bytes)", ErrCorruptSegment, sIdx, len(raw), segmentMinBytes)
+		}
+		if string(raw[0:4]) != segmentMagic {
+			return nil, 0, fmt.Errorf("%w: segment %d invalid magic", ErrCorruptSegment, sIdx)
+		}
+		bodyEnd := len(raw) - segmentChecksumBytes
+		wantCRC := binary.BigEndian.Uint32(raw[bodyEnd:])
+		gotCRC := crc32.Checksum(raw[:bodyEnd], castagnoliTable)
+		if gotCRC != wantCRC {
+			return nil, 0, fmt.Errorf("%w: segment %d crc32c mismatch (got 0x%08x want 0x%08x)", ErrCorruptSegment, sIdx, gotCRC, wantCRC)
+		}
+		if raw[4] != segmentVersionV1 {
+			return nil, 0, fmt.Errorf("%w: segment %d unsupported version %d", ErrCorruptSegment, sIdx, raw[4])
+		}
+		count := int(binary.BigEndian.Uint32(raw[5:9]))
+		off := segmentHeaderBytes
+		for i := 0; i < count; i++ {
+			if off+4 > bodyEnd {
+				return nil, 0, fmt.Errorf("%w: segment %d truncated record %d length header", ErrCorruptSegment, sIdx, i)
+			}
+			recLen := int(binary.BigEndian.Uint32(raw[off : off+4]))
+			off += 4
+			if recLen <= 0 || off+recLen > bodyEnd {
+				return nil, 0, fmt.Errorf("%w: segment %d truncated record %d body", ErrCorruptSegment, sIdx, i)
+			}
+			off += recLen
+		}
+		if off != bodyEnd {
+			return nil, 0, fmt.Errorf("%w: segment %d trailing %d bytes after %d records", ErrCorruptSegment, sIdx, bodyEnd-off, count)
+		}
+		totalRecords += count
+		totalBodyBytes += bodyEnd - segmentHeaderBytes
+	}
+
+	buf := make([]byte, segmentHeaderBytes+totalBodyBytes+segmentChecksumBytes)
+	copy(buf[0:4], segmentMagic)
+	buf[4] = segmentVersionV1
+	binary.BigEndian.PutUint32(buf[5:9], uint32(totalRecords))
+
+	off := segmentHeaderBytes
+	for _, raw := range rawSegs {
+		bodyEnd := len(raw) - segmentChecksumBytes
+		off += copy(buf[off:], raw[segmentHeaderBytes:bodyEnd])
+	}
+	sum := crc32.Checksum(buf[:off], castagnoliTable)
+	binary.BigEndian.PutUint32(buf[off:off+4], sum)
+	return buf, totalRecords, nil
 }
