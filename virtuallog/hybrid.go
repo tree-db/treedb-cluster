@@ -9,7 +9,6 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
-	"time"
 
 	treedb "treedb.dev"
 	"treedb.dev/objstore"
