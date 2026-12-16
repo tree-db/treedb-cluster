@@ -29,15 +29,15 @@ This repository implements TreeDB's two-tier **`VirtualLog` / `Loglet`** consens
 5. **Raft Non-Contiguous Index Safety:**
    - `loglet/safekeeper` MUST preserve exact Raft `(Term, Index)` on committed command envelopes and cleanly skip empty leader-election no-op entries and conf-change entries without breaking `treedb.dev/replication.StateApplier`.
 
-## Phase 0 vs Phase 1 Scope Boundaries
+## Phase 0 / Phase 1 / Phase 1.5 Scope Boundaries
 
-- **Phase 0 (current):**
-  - `PartitionHost` uses **1 `*treedb.DB` per partition directory**, matching `replication.ExportSnapshotCut` / `InstallSnapshotCut` whole-`dbDir` granularity.
-  - Pluggable in-process / fault-injectable transports (`safekeeper.Transport`) and `objstore.ConditionalBackend` adapters.
+- **Phase 0 & Phase 1 / Phase 1.5 (current):**
+  - **Dedicated 1 `*treedb.DB` per partition directory (default):** remains the default `PartitionHost` layout and is required for whole-directory `replication.ExportSnapshotCut` / `InstallSnapshotCut`, lazy `objstore.OpenHybridSnapshot` cold-mount (`HybridMount: true`), and snapshot-backed Hot↔Cold tier switching.
+  - **Opt-in `PartitionHostConfig.SharedDB` (Phase 1.5 dense multi-tenant hosting):** allows mounting many partitions onto a single caller-owned `*treedb.DB` with mandatory, distinct, non-empty per-partition `ApplierOpts.KeyPrefix` values so dense nodes can host hundreds/thousands of partitions within OS FD and goroutine budgets. `SharedDB` hosts fail closed with `ErrInvalidConfig` on empty `ApplierOpts.KeyPrefix`, `HybridMount: true`, or non-nil whole-DB `Backend`, fail closed on whole-DB `CheckpointCut` and `catchUpFromSnapshot`, and never close the caller-owned `SharedDB` on `PartitionHost.Close()` / `CloseLocalOnly()`.
+  - Pluggable in-process / fault-injectable (`safekeeper.Transport`), TCP (`transport/tcp`), and `objstore.ConditionalBackend` adapters.
   - Seeded deterministic simulation tests (`sim/`) verifying leader crash, minority isolation, message drop/reorder, S3 HTTP 412 fencing, GC safety, and Hot↔Cold epoch handoff.
-- **Deferred to Phase 1+:**
-  - Wiring `github.com/tree-db/treedb-cluster` as a `ClusterDriver` in `tree-db/treedb-bench/clusterbench/`.
-  - Multi-host gRPC daemon transport, production control-plane placement service, shared multi-partition key-range adapters, and lazy `objstore.OpenHybridSnapshot` cold-mount optimization.
+- **Deferred to Phase 2+:**
+  - Production distributed control-plane placement service and key-range-scoped snapshot export/install adapters for `SharedDB` partitions.
 
 ## Required Verification Gates
 

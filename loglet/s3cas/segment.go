@@ -47,14 +47,15 @@ type SegmentDescriptor struct {
 
 // EpochManifest is the CAS-fenced JSON manifest stored at <prefix>/wal/epoch_manifest.json.
 type EpochManifest struct {
-	Version     int                 `json:"version"`
-	PartitionID string              `json:"partition_id"`
-	Epoch       uint64              `json:"epoch"`
-	OwnerID     string              `json:"owner_id"`
-	Sealed      bool                `json:"sealed"`
-	SealedIndex uint64              `json:"sealed_index,omitempty"`
-	LastIndex   uint64              `json:"last_index"`
-	Segments    []SegmentDescriptor `json:"segments"`
+	Version       int                 `json:"version"`
+	PartitionID   string              `json:"partition_id"`
+	Epoch         uint64              `json:"epoch"`
+	OwnerID       string              `json:"owner_id"`
+	Sealed        bool                `json:"sealed"`
+	SealedIndex   uint64              `json:"sealed_index,omitempty"`
+	LastIndex     uint64              `json:"last_index"`
+	PrunedThrough uint64              `json:"pruned_through,omitempty"`
+	Segments      []SegmentDescriptor `json:"segments"`
 	// PrevSealed embeds the final sealed manifest of an unsealed predecessor
 	// epoch during CAS epoch rollover so sealed_epoch_<prev>.json can self-heal
 	// atomically if the claiming process crashes between PutIfMatch and PutIfAbsent.

@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 
 	"treedb.dev/objstore"
 	"treedb.dev/replication"
+
+	"github.com/tree-db/treedb-cluster/virtuallog"
 )
 
 func TestEncodeManifestJSON_MatchesStdlibMarshal(t *testing.T) {
@@ -106,14 +109,15 @@ func TestEncodeManifestJSON_MatchesStdlibMarshal(t *testing.T) {
 		name string
 		m    EpochManifest
 	}{
-		name: "500-segments",
+		name: "500-segments-with-pruned-through",
 		m: EpochManifest{
-			Version:     1,
-			PartitionID: "p00",
-			Epoch:       3,
-			OwnerID:     "node-0",
-			LastIndex:   500,
-			Segments:    largeSegs,
+			Version:       1,
+			PartitionID:   "p00",
+			Epoch:         3,
+			OwnerID:       "node-0",
+			LastIndex:     500,
+			PrunedThrough: 42,
+			Segments:      largeSegs,
 		},
 	})
 
@@ -133,10 +137,11 @@ func TestEncodeManifestJSON_MatchesStdlibMarshal(t *testing.T) {
 	// Verify incremental manifest encoding matches json.Marshal byte-for-byte on every step.
 	var cached []byte
 	full := EpochManifest{
-		Version:     1,
-		PartitionID: "p-inc",
-		Epoch:       1,
-		OwnerID:     "owner-inc",
+		Version:       1,
+		PartitionID:   "p-inc",
+		Epoch:         1,
+		OwnerID:       "owner-inc",
+		PrunedThrough: 7,
 	}
 	for i := uint64(1); i <= 100; i++ {
 		desc := SegmentDescriptor{
@@ -148,7 +153,7 @@ func TestEncodeManifestJSON_MatchesStdlibMarshal(t *testing.T) {
 			RecordCount: 1,
 		}
 		descJSON := appendSegmentDescriptorJSON(nil, desc)
-		got := encodeIncrementalManifestJSON(1, full.PartitionID, full.Epoch, full.OwnerID, i, cached, descJSON)
+		got := encodeIncrementalManifestJSON(1, full.PartitionID, full.Epoch, full.OwnerID, i, full.PrunedThrough, cached, descJSON)
 		if len(cached) > 0 {
 			cached = append(cached, ',')
 		}
@@ -329,6 +334,220 @@ func TestS3CAS_CompactSegmentsAutoCompactAndCrashRecovery(t *testing.T) {
 	}
 }
 
+func TestS3CAS_CompactSegmentsAfterPruneWALBefore(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("durable-snapshot-manifest-and-prune-before-compact", func(t *testing.T) {
+		backend := objstore.NewMemoryBackend()
+		const (
+			partID = "p-prune-compact"
+			prefix = "tenant/p-prune-compact"
+		)
+
+		l, err := Open(ctx, Config{
+			PartitionID: partID,
+			Epoch:       1,
+			OwnerID:     "owner-1",
+			Prefix:      prefix,
+			Backend:     backend,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = l.Close() }()
+
+		for i := 1; i <= 10; i++ {
+			if _, err := l.Append(ctx, replication.CommandEnvelope{
+				Watermark:      replication.Watermark{PartitionID: partID, Epoch: 1},
+				IdempotencyKey: fmt.Sprintf("k-%02d", i),
+				Payload:        []byte(fmt.Sprintf("val-%02d", i)),
+			}); err != nil {
+				t.Fatalf("Append(%d): %v", i, err)
+			}
+		}
+
+		// Publish a durable snapshot manifest covering epoch 1 index 6, then delete
+		// segments 1..6 via PruneWALBefore (without mutating epoch_manifest.json).
+		snapManifest := objstore.SnapshotManifest{
+			Version:        1,
+			SnapshotID:     "snap-1",
+			PartitionID:    partID,
+			ConsensusEpoch: 1,
+			ConsensusIndex: 6,
+		}
+		snapRaw, err := json.Marshal(snapManifest)
+		if err != nil {
+			t.Fatalf("marshal snapshot manifest: %v", err)
+		}
+		if err := backend.Put(ctx, joinPrefix(prefix, objstore.DefaultManifestFileName), snapRaw, "application/json"); err != nil {
+			t.Fatalf("Put snapshot manifest: %v", err)
+		}
+		gcStats, err := PruneWALBefore(ctx, backend, prefix, replication.Watermark{
+			PartitionID: partID,
+			Epoch:       1,
+			Index:       6,
+		})
+		if err != nil || gcStats.Deleted != 6 {
+			t.Fatalf("PruneWALBefore: stats=%+v err=%v (want 6 deleted)", gcStats, err)
+		}
+
+		// Commit segments 11..15 after pruning 1..6.
+		for i := 11; i <= 15; i++ {
+			if _, err := l.Append(ctx, replication.CommandEnvelope{
+				Watermark:      replication.Watermark{PartitionID: partID, Epoch: 1},
+				IdempotencyKey: fmt.Sprintf("k-%02d", i),
+				Payload:        []byte(fmt.Sprintf("val-%02d", i)),
+			}); err != nil {
+				t.Fatalf("Append(%d): %v", i, err)
+			}
+		}
+
+		// CompactSegments MUST drop pruned descriptors 1..6 cleanly and merge live tail 7..15.
+		cstats, err := l.CompactSegments(ctx)
+		if err != nil {
+			t.Fatalf("CompactSegments after prune: %v", err)
+		}
+		if cstats.SegmentsPruned != 6 || cstats.SegmentsMerged != 9 || cstats.RecordsMerged != 9 {
+			t.Fatalf("unexpected CompactStats: %+v", cstats)
+		}
+
+		// Commit one more record (16) and verify PrunedThrough=6 survives incremental commitBatch.
+		if _, err := l.Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: partID, Epoch: 1},
+			IdempotencyKey: "k-16",
+			Payload:        []byte("val-16"),
+		}); err != nil {
+			t.Fatalf("Append(16): %v", err)
+		}
+
+		rawManifest, err := backend.Get(ctx, EpochManifestKey(prefix))
+		if err != nil {
+			t.Fatalf("Get epoch manifest: %v", err)
+		}
+		var em EpochManifest
+		if err := json.Unmarshal(rawManifest, &em); err != nil {
+			t.Fatalf("Unmarshal epoch manifest: %v", err)
+		}
+		if em.PrunedThrough != 6 || len(em.Segments) != 2 || em.Segments[0].FirstIndex != 7 || em.Segments[0].LastIndex != 15 {
+			t.Fatalf("unexpected manifest after compact+append: %+v", em)
+		}
+
+		// Tail records 7..16 MUST be readable; pruned range 1..6 MUST fail closed with ErrWALPruned.
+		recs, err := l.ReadRange(ctx, 7, 0)
+		if err != nil || len(recs) != 10 {
+			t.Fatalf("ReadRange(7, 0) = %d recs (err=%v), want 10", len(recs), err)
+		}
+		for i, rec := range recs {
+			wantIdx := uint64(7 + i)
+			if rec.Watermark.Index != wantIdx || string(rec.Payload) != fmt.Sprintf("val-%02d", wantIdx) {
+				t.Fatalf("rec[%d] = (idx=%d payload=%q)", i, rec.Watermark.Index, string(rec.Payload))
+			}
+		}
+		if _, err := l.ReadRange(ctx, 1, 0); !errors.Is(err, virtuallog.ErrWALPruned) {
+			t.Fatalf("ReadRange(1, 0) = %v, want ErrWALPruned", err)
+		}
+		if _, err := l.ReadRange(ctx, 6, 0); !errors.Is(err, virtuallog.ErrWALPruned) {
+			t.Fatalf("ReadRange(6, 0) = %v, want ErrWALPruned", err)
+		}
+	})
+
+	t.Run("auto-compact-with-note-pruned-before", func(t *testing.T) {
+		backend := objstore.NewMemoryBackend()
+		const (
+			partID = "p-auto-prune"
+			prefix = "tenant/p-auto-prune"
+		)
+
+		l, err := Open(ctx, Config{
+			PartitionID:         partID,
+			Epoch:               1,
+			OwnerID:             "owner-auto",
+			Prefix:              prefix,
+			Backend:             backend,
+			AutoCompactSegments: 8,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = l.Close() }()
+
+		for i := 1; i <= 6; i++ {
+			if _, err := l.Append(ctx, replication.CommandEnvelope{
+				Watermark: replication.Watermark{PartitionID: partID, Epoch: 1},
+				Payload:   []byte(fmt.Sprintf("a-%02d", i)),
+			}); err != nil {
+				t.Fatalf("Append(%d): %v", i, err)
+			}
+		}
+		pruneWM := replication.Watermark{PartitionID: partID, Epoch: 1, Index: 6}
+		if _, err := PruneWALBefore(ctx, backend, prefix, pruneWM); err != nil {
+			t.Fatalf("PruneWALBefore: %v", err)
+		}
+		l.NotePrunedBefore(pruneWM)
+
+		for i := 7; i <= 10; i++ {
+			if _, err := l.Append(ctx, replication.CommandEnvelope{
+				Watermark: replication.Watermark{PartitionID: partID, Epoch: 1},
+				Payload:   []byte(fmt.Sprintf("a-%02d", i)),
+			}); err != nil {
+				t.Fatalf("Append(%d): %v", i, err)
+			}
+		}
+
+		// Auto-compaction triggered at 8 segments must have pruned 1..6 and compacted 7..8.
+		if d := l.WALDepth(); d.Segments >= 8 {
+			t.Fatalf("expected AutoCompactSegments to drop pruned prefix and compact tail, got %+v", d)
+		}
+		recs, err := l.ReadRange(ctx, 7, 0)
+		if err != nil || len(recs) != 4 {
+			t.Fatalf("ReadRange(7, 0) = %d recs (err=%v), want 4", len(recs), err)
+		}
+		if _, err := l.ReadRange(ctx, 1, 0); !errors.Is(err, virtuallog.ErrWALPruned) {
+			t.Fatalf("ReadRange(1, 0) = %v, want ErrWALPruned", err)
+		}
+	})
+
+	t.Run("unpruned-missing-segment-fails-closed", func(t *testing.T) {
+		backend := objstore.NewMemoryBackend()
+		const (
+			partID = "p-corrupt-missing"
+			prefix = "tenant/p-corrupt-missing"
+		)
+
+		l, err := Open(ctx, Config{
+			PartitionID: partID,
+			Epoch:       1,
+			OwnerID:     "owner-1",
+			Prefix:      prefix,
+			Backend:     backend,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = l.Close() }()
+
+		for i := 1; i <= 4; i++ {
+			if _, err := l.Append(ctx, replication.CommandEnvelope{
+				Watermark: replication.Watermark{PartitionID: partID, Epoch: 1},
+				Payload:   []byte(fmt.Sprintf("c-%02d", i)),
+			}); err != nil {
+				t.Fatalf("Append(%d): %v", i, err)
+			}
+		}
+		// Delete segment 1 without any snapshot manifest or NotePrunedBefore/NotifySnapshotCut.
+		l.stateMu.RLock()
+		seg1Key := l.manifest.Segments[0].Key
+		l.stateMu.RUnlock()
+		if err := backend.Delete(ctx, seg1Key); err != nil {
+			t.Fatalf("Delete(%q): %v", seg1Key, err)
+		}
+
+		if _, err := l.CompactSegments(ctx); !errors.Is(err, virtuallog.ErrWALPruned) {
+			t.Fatalf("expected unverified missing segment to fail closed with ErrWALPruned, got %v", err)
+		}
+	})
+}
+
 func makeBenchManifest(n int) EpochManifest {
 	segs := make([]SegmentDescriptor, n)
 	for i := range segs {
@@ -384,7 +603,7 @@ func BenchmarkEpochManifest_IncrementalEncodeJSON_500Segments(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		descJSON := appendSegmentDescriptorJSON(make([]byte, 0, 224), desc)
-		out := encodeIncrementalManifestJSON(1, m.PartitionID, m.Epoch, m.OwnerID, m.LastIndex, cached, descJSON)
+		out := encodeIncrementalManifestJSON(1, m.PartitionID, m.Epoch, m.OwnerID, m.LastIndex, m.PrunedThrough, cached, descJSON)
 		if len(out) == 0 {
 			b.Fatal("empty")
 		}

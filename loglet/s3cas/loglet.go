@@ -42,6 +42,7 @@ type WALDepthStats struct {
 
 // CompactStats summarizes one S3 CAS WAL segment compaction pass.
 type CompactStats struct {
+	SegmentsPruned int
 	SegmentsMerged int
 	RecordsMerged  int
 	BytesBefore    int64
@@ -146,6 +147,7 @@ type Loglet struct {
 	manifestETag    string
 	manifestGen     uint64
 	compactedUpTo   uint64
+	prunedThrough   uint64
 	sealed          bool
 	sealedPersisted bool
 	fenced          bool
@@ -461,6 +463,28 @@ func (l *Loglet) NotifySnapshotCut(upToIndex uint64) {
 	l.stateMu.Unlock()
 }
 
+// NotePrunedBefore records that immutable WAL segments covered by wm have been
+// durably deleted by PruneWALBefore so subsequent CompactSegments passes skip
+// fetching those deleted prefix segments without touching epoch_manifest.json
+// outside the owner's CAS loop.
+func (l *Loglet) NotePrunedBefore(wm replication.Watermark) {
+	if wm.Epoch == 0 {
+		return
+	}
+	l.stateMu.Lock()
+	switch {
+	case wm.Epoch > l.epoch:
+		if l.manifest.LastIndex > l.prunedThrough {
+			l.prunedThrough = l.manifest.LastIndex
+		}
+	case wm.Epoch == l.epoch:
+		if wm.Index > l.prunedThrough {
+			l.prunedThrough = wm.Index
+		}
+	}
+	l.stateMu.Unlock()
+}
+
 func (l *Loglet) walDepthLocked() WALDepthStats {
 	var segs, recs int
 	var bytesCount int64
@@ -703,6 +727,7 @@ func (l *Loglet) commitBatch(ctx context.Context, batch []*pendingAppend) {
 	}
 	manifestVersion := l.manifest.Version
 	curLastIdx := l.manifest.LastIndex
+	curPrunedThrough := l.manifest.PrunedThrough
 	curETag := l.manifestETag
 	curSegCount := len(l.manifest.Segments)
 	curGen := l.manifestGen
@@ -764,6 +789,7 @@ func (l *Loglet) commitBatch(ctx context.Context, batch []*pendingAppend) {
 		l.epoch,
 		l.ownerID,
 		lastIdx,
+		curPrunedThrough,
 		l.cachedSegsJSON,
 		descJSON,
 	)
@@ -894,6 +920,11 @@ func (l *Loglet) compactSegmentsLocked(ctx context.Context) (CompactStats, error
 	}
 	curManifest := cloneManifest(l.manifest)
 	curETag := l.manifestETag
+	explicitPruned := curManifest.PrunedThrough
+	if l.prunedThrough > explicitPruned {
+		explicitPruned = l.prunedThrough
+	}
+	compactedUpTo := l.compactedUpTo
 	l.stateMu.RUnlock()
 
 	segs := make([]SegmentDescriptor, 0, len(curManifest.Segments))
@@ -905,61 +936,124 @@ func (l *Loglet) compactSegmentsLocked(ctx context.Context) (CompactStats, error
 			otherSegs = append(otherSegs, s)
 		}
 	}
-	if len(segs) <= 1 {
+	if len(segs) == 0 {
 		return CompactStats{}, nil
 	}
 	sort.Slice(segs, func(i, j int) bool {
 		return segs[i].FirstIndex < segs[j].FirstIndex
 	})
 
-	rawSegs := make([][]byte, len(segs))
-	var bytesBefore int64
-	for i, seg := range segs {
+	// Determine the highest index provably covered by durable state (explicit
+	// NotePrunedBefore / PrunedThrough, NotifySnapshotCut, or durable
+	// <prefix>/manifest.json). Missing leading segments strictly covered by
+	// this floor were durably pruned by PruneWALBefore and are dropped cleanly;
+	// any missing segment above this floor or after a live segment fails closed
+	// with virtuallog.ErrWALPruned.
+	durableCovered := explicitPruned
+	if compactedUpTo > durableCovered {
+		durableCovered = compactedUpTo
+	}
+	if snapIdx := l.durableSnapshotCoveredIndex(ctx, curManifest.LastIndex); snapIdx > durableCovered {
+		durableCovered = snapIdx
+	}
+	if len(segs) == 1 && segs[0].LastIndex > durableCovered {
+		return CompactStats{}, nil
+	}
+
+	var (
+		liveSegs          = make([]SegmentDescriptor, 0, len(segs))
+		rawSegs           = make([][]byte, 0, len(segs))
+		bytesBefore       int64
+		segmentsPruned    int
+		nextPrunedThrough = curManifest.PrunedThrough
+		seenLive          bool
+	)
+	for _, seg := range segs {
 		if err := ctx.Err(); err != nil {
 			return CompactStats{}, err
+		}
+		if seg.LastIndex <= explicitPruned {
+			segmentsPruned++
+			if seg.LastIndex > nextPrunedThrough {
+				nextPrunedThrough = seg.LastIndex
+			}
+			continue
 		}
 		raw, err := l.getObjectWithRetry(ctx, seg.Key)
 		if err != nil {
 			if errors.Is(err, objstore.ErrNotFound) {
+				if !seenLive && seg.LastIndex <= durableCovered {
+					segmentsPruned++
+					if seg.LastIndex > nextPrunedThrough {
+						nextPrunedThrough = seg.LastIndex
+					}
+					continue
+				}
 				return CompactStats{}, fmt.Errorf("%w: s3cas segment %q: %w", virtuallog.ErrWALPruned, seg.Key, err)
 			}
 			return CompactStats{}, fmt.Errorf("s3cas: read segment %q for compaction: %w", seg.Key, err)
 		}
-		rawSegs[i] = raw
+		seenLive = true
+		liveSegs = append(liveSegs, seg)
+		rawSegs = append(rawSegs, raw)
 		bytesBefore += int64(len(raw))
 	}
 
-	mergedBytes, totalRecords, err := mergeEncodedSegments(rawSegs)
-	if err != nil {
-		return CompactStats{}, fmt.Errorf("s3cas: merge %d segments: %w", len(segs), err)
+	if len(liveSegs) <= 1 && segmentsPruned == 0 {
+		return CompactStats{}, nil
 	}
 
-	firstIdx := segs[0].FirstIndex
-	lastIdx := segs[len(segs)-1].LastIndex
-	mergedKey := SegmentKey(l.prefix, l.epoch, firstIdx, lastIdx, l.nextNonce())
-	if _, err := l.putIfAbsentWithRetry(ctx, mergedKey, mergedBytes, "application/octet-stream"); err != nil {
-		if errors.Is(err, objstore.ErrPreconditionFailed) {
-			l.stateMu.Lock()
-			l.fenced = true
-			l.stateMu.Unlock()
-			return CompactStats{}, fmt.Errorf("%w: %w", virtuallog.ErrFenced, err)
+	var (
+		nextSegs       = make([]SegmentDescriptor, 0, len(otherSegs)+1)
+		segmentsMerged int
+		totalRecords   int
+		bytesAfter     int64
+		compactedKey   string
+	)
+	nextSegs = append(nextSegs, otherSegs...)
+
+	switch len(liveSegs) {
+	case 0:
+		// All segments in this epoch were durably pruned; publish empty live list.
+	case 1:
+		// Single surviving segment after dropping pruned prefix; keep it as-is.
+		nextSegs = append(nextSegs, liveSegs[0])
+		bytesAfter = liveSegs[0].SizeBytes
+	default:
+		mergedBytes, mergedRecords, err := mergeEncodedSegments(rawSegs)
+		if err != nil {
+			return CompactStats{}, fmt.Errorf("s3cas: merge %d segments: %w", len(liveSegs), err)
 		}
-		return CompactStats{}, err
-	}
-
-	mergedDesc := SegmentDescriptor{
-		Epoch:       l.epoch,
-		FirstIndex:  firstIdx,
-		LastIndex:   lastIdx,
-		Key:         mergedKey,
-		SizeBytes:   int64(len(mergedBytes)),
-		RecordCount: totalRecords,
+		firstIdx := liveSegs[0].FirstIndex
+		lastIdx := liveSegs[len(liveSegs)-1].LastIndex
+		mergedKey := SegmentKey(l.prefix, l.epoch, firstIdx, lastIdx, l.nextNonce())
+		if _, err := l.putIfAbsentWithRetry(ctx, mergedKey, mergedBytes, "application/octet-stream"); err != nil {
+			if errors.Is(err, objstore.ErrPreconditionFailed) {
+				l.stateMu.Lock()
+				l.fenced = true
+				l.stateMu.Unlock()
+				return CompactStats{}, fmt.Errorf("%w: %w", virtuallog.ErrFenced, err)
+			}
+			return CompactStats{}, err
+		}
+		mergedDesc := SegmentDescriptor{
+			Epoch:       l.epoch,
+			FirstIndex:  firstIdx,
+			LastIndex:   lastIdx,
+			Key:         mergedKey,
+			SizeBytes:   int64(len(mergedBytes)),
+			RecordCount: mergedRecords,
+		}
+		nextSegs = append(nextSegs, mergedDesc)
+		segmentsMerged = len(liveSegs)
+		totalRecords = mergedRecords
+		bytesAfter = int64(len(mergedBytes))
+		compactedKey = mergedKey
 	}
 
 	nextManifest := curManifest
-	nextManifest.Segments = make([]SegmentDescriptor, 0, len(otherSegs)+1)
-	nextManifest.Segments = append(nextManifest.Segments, otherSegs...)
-	nextManifest.Segments = append(nextManifest.Segments, mergedDesc)
+	nextManifest.PrunedThrough = nextPrunedThrough
+	nextManifest.Segments = nextSegs
 
 	encManifest := encodeManifestJSON(&nextManifest)
 	newETag, err := l.putIfMatchManifestWithRetry(ctx, encManifest, curETag)
@@ -1007,6 +1101,9 @@ func (l *Loglet) compactSegmentsLocked(ctx context.Context) (CompactStats, error
 	l.stateMu.Lock()
 	l.manifest = nextManifest
 	l.manifestETag = newETag
+	if nextPrunedThrough > l.prunedThrough {
+		l.prunedThrough = nextPrunedThrough
+	}
 	l.manifestGen++
 	gen := l.manifestGen
 	l.stateMu.Unlock()
@@ -1017,12 +1114,42 @@ func (l *Loglet) compactSegmentsLocked(ctx context.Context) (CompactStats, error
 	l.cachedSegsValid = true
 
 	return CompactStats{
-		SegmentsMerged: len(segs),
+		SegmentsPruned: segmentsPruned,
+		SegmentsMerged: segmentsMerged,
 		RecordsMerged:  totalRecords,
 		BytesBefore:    bytesBefore,
-		BytesAfter:     int64(len(mergedBytes)),
-		CompactedKey:   mergedKey,
+		BytesAfter:     bytesAfter,
+		CompactedKey:   compactedKey,
 	}, nil
+}
+
+// durableSnapshotCoveredIndex inspects <prefix>/manifest.json (if present) and
+// returns the highest index of l.epoch provably covered by a published
+// objstore.SnapshotManifest for l.partitionID. Returns 0 when absent or
+// unreadable (failing closed on any unverified missing segment).
+func (l *Loglet) durableSnapshotCoveredIndex(ctx context.Context, epochLastIdx uint64) uint64 {
+	if l.backend == nil || strings.TrimSpace(l.prefix) == "" {
+		return 0
+	}
+	manifestKey := joinPrefix(l.prefix, objstore.DefaultManifestFileName)
+	raw, err := l.getObjectWithRetry(ctx, manifestKey)
+	if err != nil {
+		return 0
+	}
+	var snap objstore.SnapshotManifest
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return 0
+	}
+	if snap.PartitionID != "" && snap.PartitionID != l.partitionID {
+		return 0
+	}
+	if snap.ConsensusEpoch > l.epoch {
+		return epochLastIdx
+	}
+	if snap.ConsensusEpoch == l.epoch {
+		return snap.ConsensusIndex
+	}
+	return 0
 }
 
 // Seal marks epoch_manifest.json as sealed via CAS PutIfMatch, persists the
@@ -1331,6 +1458,14 @@ func (l *Loglet) ReadRange(ctx context.Context, fromIndex uint64, limit int) ([]
 	}
 	if !found {
 		return nil, nil
+	}
+
+	effectiveFrom := fromIndex
+	if effectiveFrom == 0 {
+		effectiveFrom = 1
+	}
+	if manifest.PrunedThrough > 0 && effectiveFrom <= manifest.PrunedThrough {
+		return nil, fmt.Errorf("%w: s3cas epoch %d pruned through index %d (requested fromIndex %d)", virtuallog.ErrWALPruned, l.epoch, manifest.PrunedThrough, fromIndex)
 	}
 
 	segs := make([]SegmentDescriptor, 0, len(manifest.Segments))

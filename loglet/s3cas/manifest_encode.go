@@ -59,6 +59,10 @@ func appendEpochManifestJSON(dst []byte, m *EpochManifest) []byte {
 	}
 	dst = append(dst, `,"last_index":`...)
 	dst = strconv.AppendUint(dst, m.LastIndex, 10)
+	if m.PrunedThrough != 0 {
+		dst = append(dst, `,"pruned_through":`...)
+		dst = strconv.AppendUint(dst, m.PrunedThrough, 10)
+	}
 	if m.Segments == nil {
 		dst = append(dst, `,"segments":null`...)
 	} else {
@@ -115,10 +119,11 @@ func encodeIncrementalManifestJSON(
 	epoch uint64,
 	ownerID string,
 	lastIndex uint64,
+	prunedThrough uint64,
 	cachedSegsJSON []byte,
 	newDescJSON []byte,
 ) []byte {
-	est := 160 + len(partitionID) + len(ownerID) + len(cachedSegsJSON) + len(newDescJSON)
+	est := 192 + len(partitionID) + len(ownerID) + len(cachedSegsJSON) + len(newDescJSON)
 	dst := make([]byte, 0, est)
 	dst = append(dst, `{"version":`...)
 	dst = strconv.AppendInt(dst, int64(version), 10)
@@ -130,6 +135,10 @@ func encodeIncrementalManifestJSON(
 	dst = appendJSONString(dst, ownerID)
 	dst = append(dst, `,"sealed":false,"last_index":`...)
 	dst = strconv.AppendUint(dst, lastIndex, 10)
+	if prunedThrough != 0 {
+		dst = append(dst, `,"pruned_through":`...)
+		dst = strconv.AppendUint(dst, prunedThrough, 10)
+	}
 	dst = append(dst, `,"segments":[`...)
 	if len(cachedSegsJSON) > 0 {
 		dst = append(dst, cachedSegsJSON...)
