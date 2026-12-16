@@ -403,6 +403,7 @@ func (h *PartitionHost) checkpointCutHybridLocked(
 		h.vlog.UpdateManifestETag("")
 	}
 	h.lastManifest = cloneSnapshotManifest(manifest)
+	h.setMountedSnapshotIDLocked(manifest.SnapshotID)
 	return cloneSnapshotManifest(manifest), newETag, nil
 }
 
@@ -410,15 +411,109 @@ func watermarkStrictlyAfter(a, b replication.Watermark) bool {
 	return a.Epoch > b.Epoch || (a.Epoch == b.Epoch && a.Index > b.Index)
 }
 
+func mergePinnedSnapshotIDs(groups ...[]string) []string {
+	total := 0
+	for _, g := range groups {
+		total += len(g)
+	}
+	if total == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, total)
+	out := make([]string, 0, total)
+	for _, g := range groups {
+		for _, id := range g {
+			trimmed := strings.TrimSpace(id)
+			if trimmed == "" {
+				continue
+			}
+			if _, dup := seen[trimmed]; dup {
+				continue
+			}
+			seen[trimmed] = struct{}{}
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func isStaleRemoteReadError(err error) bool {
+	return errors.Is(err, objstore.ErrRemoteSnapshotStale) || errors.Is(err, objstore.ErrNotFound)
+}
+
+// recoverStaleHybridRead remounts a hybrid RoleFollower onto the latest live
+// remote snapshot when a lazy cold read encounters a GC-reclaimed segment
+// (ErrRemoteSnapshotStale / ErrNotFound), and then drains the active Loglet
+// back to at least max(previous local watermark, requested read watermark).
+func (h *PartitionHost) recoverStaleHybridRead(ctx context.Context, reqEpoch, reqIndex uint64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	h.opMu.Lock()
+	if h.closed {
+		h.opMu.Unlock()
+		return ErrClosed
+	}
+	if h.role != RoleFollower {
+		h.opMu.Unlock()
+		return ErrReadOnlyReplica
+	}
+	if !h.hybridMount || h.backend == nil || strings.TrimSpace(h.prefix) == "" {
+		h.opMu.Unlock()
+		return ErrInvalidConfig
+	}
+	if h.vlog == nil || h.vlog.ActiveLoglet() == nil {
+		h.opMu.Unlock()
+		return ErrNoActiveLoglet
+	}
+	activeEpoch := h.vlog.ActiveLoglet().Epoch()
+	prevWM, err := h.applier.AppliedWatermark(h.partitionID)
+	h.opMu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	if _, err := h.catchUpFromSnapshot(ctx, activeEpoch, prevWM, true); err != nil {
+		return err
+	}
+
+	needEpoch, needIndex := reqEpoch, reqIndex
+	if prevWM.Index > 0 {
+		needEpoch, needIndex = maxWatermarkFloor(needEpoch, needIndex, prevWM.Epoch, prevWM.Index)
+	}
+	if needEpoch > 0 || needIndex > 0 {
+		if err := h.waitForWatermark(ctx, needEpoch, needIndex); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func maxWatermarkFloor(e1, i1, e2, i2 uint64) (uint64, uint64) {
+	if e2 > e1 || (e2 == e1 && i2 > i1) {
+		return e2, i2
+	}
+	return e1, i1
+}
+
 // catchUpFromSnapshot recovers a lagging RoleFollower PartitionHost when a
-// required WAL segment has been pruned (ErrWALPruned) by staging the latest
-// durable remote snapshot into a sibling temporary directory outside opMu/dbMu,
-// verifying partition/epoch/watermark monotonicity, and atomically swapping the
-// local DB directory under opMu -> dbMu.
+// required WAL segment has been pruned (ErrWALPruned) or when an active hybrid
+// mount's remote segment has been reclaimed by GC (allowStaleRemount=true). It
+// stages the latest durable remote snapshot into a sibling temporary directory
+// outside opMu/dbMu, verifies partition/epoch/watermark safety, and atomically
+// swaps the local DB directory under opMu -> dbMu.
 func (h *PartitionHost) catchUpFromSnapshot(
 	ctx context.Context,
 	maxEpoch uint64,
 	minCurrentWM replication.Watermark,
+	allowStaleRemount bool,
 ) (replication.Watermark, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -456,6 +551,8 @@ func (h *PartitionHost) catchUpFromSnapshot(
 		versionedRawBytes  []byte
 		supportsCondTarget = objstore.SupportsConditional(h.backend)
 	)
+
+	curMountedSnapID := h.MountedSnapshotID()
 
 	if h.hybridMount {
 		manifestKey := joinObjstoreKey(h.prefix, objstore.DefaultManifestFileName)
@@ -501,7 +598,11 @@ func (h *PartitionHost) catchUpFromSnapshot(
 			Term:        fetched.ConsensusTerm,
 			Index:       fetched.ConsensusIndex,
 		}
-		if !watermarkStrictlyAfter(targetWM, minCurrentWM) {
+		if allowStaleRemount {
+			if fetched.SnapshotID == curMountedSnapID {
+				return replication.Watermark{}, fmt.Errorf("%w: remote snapshot %q matches currently mounted stale snapshot", objstore.ErrRemoteSnapshotStale, fetched.SnapshotID)
+			}
+		} else if !watermarkStrictlyAfter(targetWM, minCurrentWM) {
 			return replication.Watermark{}, fmt.Errorf("%w: remote snapshot watermark %+v is not ahead of local watermark %+v", ErrWALPruned, targetWM, minCurrentWM)
 		}
 
@@ -598,7 +699,17 @@ func (h *PartitionHost) catchUpFromSnapshot(
 	if err != nil {
 		return replication.Watermark{}, err
 	}
-	if !watermarkStrictlyAfter(targetWM, curWM) {
+	if allowStaleRemount {
+		if h.lastManifest != nil {
+			if h.lastManifest.SnapshotID == targetManifest.SnapshotID {
+				return curWM, nil
+			}
+			if !watermarkAtLeast(targetWM, h.lastManifest.ConsensusEpoch, h.lastManifest.ConsensusIndex) {
+				return replication.Watermark{}, fmt.Errorf("%w: remote snapshot %q watermark %+v is older than mounted snapshot %q (epoch=%d index=%d)",
+					objstore.ErrRemoteSnapshotStale, targetManifest.SnapshotID, targetWM, h.lastManifest.SnapshotID, h.lastManifest.ConsensusEpoch, h.lastManifest.ConsensusIndex)
+			}
+		}
+	} else if !watermarkStrictlyAfter(targetWM, curWM) {
 		return curWM, nil
 	}
 
@@ -780,6 +891,7 @@ func (h *PartitionHost) catchUpFromSnapshot(
 	h.db = newDB
 	h.applier = newApplier
 	h.lastManifest = cloneSnapshotManifest(targetManifest)
+	h.setMountedSnapshotIDLocked(targetManifest.SnapshotID)
 	if h.hybridMount {
 		h.hybridManifestKey = hybridOpts.ManifestKey
 		h.hybridManifestRaw = versionedRawBytes

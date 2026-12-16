@@ -101,6 +101,7 @@ type PartitionHost struct {
 	db                *treedb.DB
 	remoteHandle      *objstore.RemoteHandle
 	lastManifest      *objstore.SnapshotManifest
+	snapIDPtr         atomic.Pointer[string]
 	hybridManifestKey string
 	hybridManifestRaw []byte
 	pendingGCRefresh  bool
@@ -355,6 +356,9 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 	host.roleCode.Store(roleToCode(role))
 	etagCopy := expectedETag
 	host.etagPtr.Store(&etagCopy)
+	if lastManifest != nil {
+		host.setMountedSnapshotIDLocked(lastManifest.SnapshotID)
+	}
 
 	if err := host.replayFromLogletLocked(ctx, cfg.Loglet, 0); err != nil {
 		closeOpened()
@@ -481,6 +485,23 @@ func (h *PartitionHost) CurrentETag() string {
 		return *p
 	}
 	return ""
+}
+
+// MountedSnapshotID returns the SnapshotID currently mounted or last published
+// by this PartitionHost without acquiring opMu (empty if no snapshot has been
+// mounted or published yet). Callers coordinating remote GC across active
+// hybrid replicas can pass each replica's MountedSnapshotID into
+// MaintenanceConfig.ActiveSnapshotIDs or objstore.GCOptions.PinnedSnapshotIDs.
+func (h *PartitionHost) MountedSnapshotID() string {
+	if p := h.snapIDPtr.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+func (h *PartitionHost) setMountedSnapshotIDLocked(id string) {
+	trimmed := strings.TrimSpace(id)
+	h.snapIDPtr.Store(&trimmed)
 }
 
 // Propose appends a command envelope to the active Loglet, catches up any prior
@@ -642,6 +663,7 @@ func (h *PartitionHost) checkpointCutLocked(ctx context.Context) (*objstore.Snap
 		h.vlog.UpdateManifestETag("")
 	}
 	h.lastManifest = cloneSnapshotManifest(manifest)
+	h.setMountedSnapshotIDLocked(manifest.SnapshotID)
 	return cloneSnapshotManifest(manifest), newETag, nil
 }
 
@@ -723,6 +745,7 @@ func (h *PartitionHost) reconcilePendingGCRefreshLocked(ctx context.Context) err
 	} else {
 		h.lastManifest = cloneSnapshotManifest(&postManifest)
 	}
+	h.setMountedSnapshotIDLocked(postManifest.SnapshotID)
 	h.pendingGCRefresh = false
 	h.pendingGCManifest = nil
 	return nil
@@ -814,6 +837,13 @@ func (h *PartitionHost) RunRemoteGC(ctx context.Context, opts objstore.GCOptions
 
 	gcOpts := opts
 	gcOpts.ManifestKey = objstore.DefaultManifestFileName
+	var selfPin []string
+	if preManifest != nil && strings.TrimSpace(preManifest.SnapshotID) != "" {
+		selfPin = []string{preManifest.SnapshotID}
+	} else if h.lastManifest != nil && strings.TrimSpace(h.lastManifest.SnapshotID) != "" {
+		selfPin = []string{h.lastManifest.SnapshotID}
+	}
+	gcOpts.PinnedSnapshotIDs = mergePinnedSnapshotIDs(opts.PinnedSnapshotIDs, selfPin)
 	stats, gcErr := objstore.GarbageCollectRemote(ctx, h.backend, h.prefix, gcOpts)
 
 	if supportsCond {

@@ -62,6 +62,14 @@ type MaintenanceConfig struct {
 	// CheckpointCut (and optional PruneWAL) completes.
 	RunRemoteGC bool
 
+	// ActiveSnapshotIDs, when non-nil and RunRemoteGC is true, returns snapshot
+	// IDs currently referenced by active hybrid mounts (e.g., each warm
+	// standby's PartitionHost.MountedSnapshotID()) so they are merged into
+	// GCOptions.PinnedSnapshotIDs before running GC. If ActiveSnapshotIDs
+	// returns an error, RunRemoteGC is skipped for the cycle and the error is
+	// surfaced (fail closed).
+	ActiveSnapshotIDs func(ctx context.Context) ([]string, error)
+
 	// GCOptions configures Host.RunRemoteGC when RunRemoteGC is true.
 	GCOptions objstore.GCOptions
 
@@ -235,7 +243,21 @@ func (w *MaintenanceWorker) RunOnce(ctx context.Context) (MaintenanceCycleResult
 	}
 
 	if w.cfg.RunRemoteGC {
-		gcStats, err := w.cfg.Host.RunRemoteGC(ctx, w.cfg.GCOptions)
+		gcOpts := w.cfg.GCOptions
+		var extraPins []string
+		if w.cfg.ActiveSnapshotIDs != nil {
+			activeIDs, aerr := w.cfg.ActiveSnapshotIDs(ctx)
+			if aerr != nil {
+				return res, fmt.Errorf("virtuallog: query active snapshot IDs before remote GC: %w", aerr)
+			}
+			extraPins = append(extraPins, activeIDs...)
+		}
+		if selfID := w.cfg.Host.MountedSnapshotID(); selfID != "" {
+			extraPins = append(extraPins, selfID)
+		}
+		gcOpts.PinnedSnapshotIDs = mergePinnedSnapshotIDs(w.cfg.GCOptions.PinnedSnapshotIDs, extraPins)
+
+		gcStats, err := w.cfg.Host.RunRemoteGC(ctx, gcOpts)
 		if err != nil {
 			if errors.Is(err, ErrReadOnlyReplica) {
 				return res, nil

@@ -1726,3 +1726,321 @@ func TestPartitionHost_HybridConsecutiveCheckpointsOnNonConditionalBackendWithET
 		t.Fatalf("verify keys on non-conditional backend reopen: %v", err)
 	}
 }
+
+func TestReplica_PinnedSnapshotRetentionAndStaleRemountRecovery(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("pinned-via-MaintenanceWorker-ActiveSnapshotIDs", func(t *testing.T) {
+		mem := objstore.NewMemoryBackend()
+		setMonotonicClock(mem)
+		const (
+			partID = "p-pin-gc"
+			prefix = "cluster/p-pin-gc"
+		)
+
+		lPrimary, err := s3cas.Open(ctx, s3cas.Config{
+			PartitionID:     partID,
+			Epoch:           1,
+			OwnerID:         "primary-1",
+			Prefix:          prefix,
+			Backend:         mem,
+			MaxBatchRecords: 1,
+		})
+		if err != nil {
+			t.Fatalf("s3cas.Open primary: %v", err)
+		}
+		primary, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID: partID,
+			OwnerID:     "primary-1",
+			DBDir:       filepath.Join(t.TempDir(), "primary"),
+			Backend:     mem,
+			Prefix:      prefix,
+			Loglet:      lPrimary,
+			ApplyFunc:   hybridKVApplyFunc,
+			DBOptions:   pointerThresholdDBOpts(64),
+		})
+		if err != nil {
+			t.Fatalf("OpenPartitionHost primary: %v", err)
+		}
+		defer func() { _ = primary.Close() }()
+
+		wantS1 := make(map[string][]byte, 8)
+		for i := 1; i <= 8; i++ {
+			k := fmt.Sprintf("s1-k-%02d", i)
+			v := bytes.Repeat([]byte(fmt.Sprintf("s1-val-%02d-", i)), 24)
+			wantS1[k] = v
+			if _, err := primary.Propose(ctx, "c-"+k, hybridKVPayload(k, v), nil); err != nil {
+				t.Fatalf("Propose(%s): %v", k, err)
+			}
+		}
+		m1, _, err := primary.CheckpointCut(ctx)
+		if err != nil {
+			t.Fatalf("CheckpointCut S1: %v", err)
+		}
+		if len(m1.RemoteSegments) == 0 {
+			t.Fatal("expected S1 to have >= 1 remote segment")
+		}
+		if primary.MountedSnapshotID() != m1.SnapshotID {
+			t.Fatalf("primary MountedSnapshotID = %q, want %q", primary.MountedSnapshotID(), m1.SnapshotID)
+		}
+
+		// Hybrid replica mounts S1 with DisableDataCache: true so every cold read
+		// hits object storage directly.
+		lReplica, err := s3cas.Open(ctx, s3cas.Config{
+			PartitionID: partID,
+			Epoch:       1,
+			Prefix:      prefix,
+			Backend:     mem,
+			ReadOnly:    true,
+		})
+		if err != nil {
+			t.Fatalf("s3cas.Open replica: %v", err)
+		}
+		replica, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID:    partID,
+			OwnerID:        "replica-1",
+			DBDir:          filepath.Join(t.TempDir(), "replica"),
+			Backend:        mem,
+			Prefix:         prefix,
+			Loglet:         lReplica,
+			ApplyFunc:      hybridKVApplyFunc,
+			DBOptions:      pointerThresholdDBOpts(64),
+			HybridMount:    true,
+			HybridOpenOpts: objstore.OpenOptions{DisableDataCache: true},
+		}, virtuallog.ReplicaOptions{})
+		if err != nil {
+			t.Fatalf("OpenReplicaHost hybrid: %v", err)
+		}
+		defer func() { _ = replica.Close() }()
+
+		if replica.MountedSnapshotID() != m1.SnapshotID {
+			t.Fatalf("replica MountedSnapshotID = %q, want %q", replica.MountedSnapshotID(), m1.SnapshotID)
+		}
+
+		// Primary writes more data and cuts S2, then MaintenanceWorker runs S3 +
+		// RunRemoteGC(KeepRecentSnapshots: 1) while pinning replica.MountedSnapshotID().
+		for i := 9; i <= 16; i++ {
+			k := fmt.Sprintf("s2-k-%02d", i)
+			v := bytes.Repeat([]byte(fmt.Sprintf("s2-val-%02d-", i)), 24)
+			if _, err := primary.Propose(ctx, "c-"+k, hybridKVPayload(k, v), nil); err != nil {
+				t.Fatalf("Propose(%s): %v", k, err)
+			}
+		}
+		m2, _, err := primary.CheckpointCut(ctx)
+		if err != nil {
+			t.Fatalf("CheckpointCut S2: %v", err)
+		}
+		for i := 17; i <= 20; i++ {
+			k := fmt.Sprintf("s3-k-%02d", i)
+			v := bytes.Repeat([]byte(fmt.Sprintf("s3-val-%02d-", i)), 24)
+			if _, err := primary.Propose(ctx, "c-"+k, hybridKVPayload(k, v), nil); err != nil {
+				t.Fatalf("Propose(%s): %v", k, err)
+			}
+		}
+
+		// First verify ActiveSnapshotIDs failure fails closed (GC does NOT run).
+		errPinQuery := errors.New("control-plane active snapshots unavailable")
+		wFail, err := virtuallog.NewMaintenanceWorker(virtuallog.MaintenanceConfig{
+			Host:        primary,
+			RunRemoteGC: true,
+			GCOptions:   objstore.GCOptions{KeepRecentSnapshots: 1},
+			ActiveSnapshotIDs: func(context.Context) ([]string, error) {
+				return nil, errPinQuery
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewMaintenanceWorker fail: %v", err)
+		}
+		resFail, runErr := wFail.RunOnce(ctx)
+		if !errors.Is(runErr, errPinQuery) || resFail.RanGC {
+			t.Fatalf("expected ActiveSnapshotIDs error to fail closed without running GC: res=%+v err=%v", resFail, runErr)
+		}
+
+		// Now run MaintenanceWorker with ActiveSnapshotIDs returning replica.MountedSnapshotID().
+		wPin, err := virtuallog.NewMaintenanceWorker(virtuallog.MaintenanceConfig{
+			Host:        primary,
+			RunRemoteGC: true,
+			GCOptions:   objstore.GCOptions{KeepRecentSnapshots: 1},
+			ActiveSnapshotIDs: func(context.Context) ([]string, error) {
+				return []string{replica.MountedSnapshotID()}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewMaintenanceWorker pin: %v", err)
+		}
+		resPin, err := wPin.RunOnce(ctx)
+		if err != nil || !resPin.RanGC {
+			t.Fatalf("MaintenanceWorker pinned RunOnce: res=%+v err=%v", resPin, err)
+		}
+		// S2 (unpinned older snapshot) should be reclaimed while S1 (pinned!) survives!
+		if _, statErr := mem.Stat(ctx, prefix+"/snapshots/"+m2.SnapshotID+"/"+objstore.DefaultManifestFileName); !errors.Is(statErr, objstore.ErrNotFound) {
+			t.Fatalf("expected unpinned S2 manifest to be reclaimed by GC, statErr=%v", statErr)
+		}
+		if _, statErr := mem.Stat(ctx, prefix+"/snapshots/"+m1.SnapshotID+"/"+objstore.DefaultManifestFileName); statErr != nil {
+			t.Fatalf("expected pinned S1 manifest to survive GC, statErr=%v", statErr)
+		}
+
+		// Uncached cold Read on the hybrid replica succeeds directly from S1 without remounting!
+		if err := replica.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(db *treedb.DB) error {
+			for k, wantVal := range wantS1 {
+				got, gerr := db.Get([]byte(k))
+				if gerr != nil {
+					return fmt.Errorf("pinned S1 Get(%s): %w", k, gerr)
+				}
+				if !bytes.Equal(got, wantVal) {
+					return fmt.Errorf("pinned S1 Get(%s) mismatch", k)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("uncached cold Read on pinned hybrid replica failed: %v", err)
+		}
+		if replica.MountedSnapshotID() != m1.SnapshotID {
+			t.Fatalf("expected replica to stay on pinned S1 %q, got %q", m1.SnapshotID, replica.MountedSnapshotID())
+		}
+	})
+
+	t.Run("unpinned-gc-triggers-automatic-hybrid-remount-on-Read", func(t *testing.T) {
+		mem := objstore.NewMemoryBackend()
+		setMonotonicClock(mem)
+		const (
+			partID = "p-stale-remount"
+			prefix = "cluster/p-stale-remount"
+		)
+
+		lPrimary, err := s3cas.Open(ctx, s3cas.Config{
+			PartitionID:     partID,
+			Epoch:           1,
+			OwnerID:         "primary-1",
+			Prefix:          prefix,
+			Backend:         mem,
+			MaxBatchRecords: 1,
+		})
+		if err != nil {
+			t.Fatalf("s3cas.Open primary: %v", err)
+		}
+		primary, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID: partID,
+			OwnerID:     "primary-1",
+			DBDir:       filepath.Join(t.TempDir(), "primary"),
+			Backend:     mem,
+			Prefix:      prefix,
+			Loglet:      lPrimary,
+			ApplyFunc:   hybridKVApplyFunc,
+			DBOptions:   pointerThresholdDBOpts(64),
+		})
+		if err != nil {
+			t.Fatalf("OpenPartitionHost primary: %v", err)
+		}
+		defer func() { _ = primary.Close() }()
+
+		want := make(map[string][]byte, 24)
+		for i := 1; i <= 10; i++ {
+			k := fmt.Sprintf("k-%02d", i)
+			v := bytes.Repeat([]byte(fmt.Sprintf("v1-%02d-", i)), 24)
+			want[k] = v
+			if _, err := primary.Propose(ctx, "c-"+k, hybridKVPayload(k, v), nil); err != nil {
+				t.Fatalf("Propose(%s): %v", k, err)
+			}
+		}
+		m1, _, err := primary.CheckpointCut(ctx)
+		if err != nil {
+			t.Fatalf("CheckpointCut S1: %v", err)
+		}
+		if len(m1.RemoteSegments) == 0 {
+			t.Fatal("expected S1 to have >= 1 remote segment")
+		}
+
+		// Hybrid replica mounts S1 with DisableDataCache: true so cold reads cannot
+		// be satisfied from RAM cache once GC reclaims S1's segment object.
+		lReplica, err := s3cas.Open(ctx, s3cas.Config{
+			PartitionID: partID,
+			Epoch:       1,
+			Prefix:      prefix,
+			Backend:     mem,
+			ReadOnly:    true,
+		})
+		if err != nil {
+			t.Fatalf("s3cas.Open replica: %v", err)
+		}
+		replica, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID:    partID,
+			OwnerID:        "replica-1",
+			DBDir:          filepath.Join(t.TempDir(), "replica"),
+			Backend:        mem,
+			Prefix:         prefix,
+			Loglet:         lReplica,
+			ApplyFunc:      hybridKVApplyFunc,
+			DBOptions:      pointerThresholdDBOpts(64),
+			HybridMount:    true,
+			HybridOpenOpts: objstore.OpenOptions{DisableDataCache: true},
+		}, virtuallog.ReplicaOptions{})
+		if err != nil {
+			t.Fatalf("OpenReplicaHost hybrid: %v", err)
+		}
+		defer func() { _ = replica.Close() }()
+
+		// Primary writes 10 more large keys (growing the value-log segment to a new
+		// content-addressed object), cuts S2, and runs unpinned RunRemoteGC(KeepRecentSnapshots: 1),
+		// reclaiming S1 and its superseded segment object!
+		for i := 11; i <= 20; i++ {
+			k := fmt.Sprintf("k-%02d", i)
+			v := bytes.Repeat([]byte(fmt.Sprintf("v2-%02d-", i)), 24)
+			want[k] = v
+			if _, err := primary.Propose(ctx, "c-"+k, hybridKVPayload(k, v), nil); err != nil {
+				t.Fatalf("Propose(%s): %v", k, err)
+			}
+		}
+		m2, _, err := primary.CheckpointCut(ctx)
+		if err != nil {
+			t.Fatalf("CheckpointCut S2: %v", err)
+		}
+		// Write 2 additional WAL tail records after S2, and have replica tail up to 22
+		// BEFORE GC deletes S1 so we also exercise preserving WAL tail progress across remount!
+		for i := 21; i <= 22; i++ {
+			k := fmt.Sprintf("k-%02d", i)
+			v := bytes.Repeat([]byte(fmt.Sprintf("v3-%02d-", i)), 24)
+			want[k] = v
+			if _, err := primary.Propose(ctx, "c-"+k, hybridKVPayload(k, v), nil); err != nil {
+				t.Fatalf("Propose(%s): %v", k, err)
+			}
+		}
+		if wm, err := replica.SyncOnce(ctx); err != nil || wm.Index != 22 {
+			t.Fatalf("replica SyncOnce to 22: wm=%+v err=%v", wm, err)
+		}
+
+		gcStats, err := primary.RunRemoteGC(ctx, objstore.GCOptions{KeepRecentSnapshots: 1})
+		if err != nil {
+			t.Fatalf("RunRemoteGC unpinned: %v", err)
+		}
+		if gcStats.ExpiredManifestsDeleted < 1 {
+			t.Fatalf("expected S1 manifest reclaimed by unpinned GC, got %+v", gcStats)
+		}
+		// Verify S1's old segment object was actually deleted from object storage.
+		seg1Key := prefix + "/" + m1.RemoteSegments[0].ObjectKey
+		if _, statErr := mem.Stat(ctx, seg1Key); !errors.Is(statErr, objstore.ErrNotFound) {
+			t.Fatalf("expected S1 segment %q to be deleted by unpinned GC, statErr=%v", seg1Key, statErr)
+		}
+
+		// Now read S1 cold key k-01 AND WAL tail key k-22 on the hybrid replica:
+		// Read encounters ErrRemoteSnapshotStale on S1's reclaimed segment,
+		// automatically remounts S2, replays tail 21..22, and succeeds cleanly!
+		if err := replica.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(db *treedb.DB) error {
+			for _, k := range []string{"k-01", "k-10", "k-15", "k-22"} {
+				got, gerr := db.Get([]byte(k))
+				if gerr != nil {
+					return fmt.Errorf("Read(%s): %w", k, gerr)
+				}
+				if !bytes.Equal(got, want[k]) {
+					return fmt.Errorf("Read(%s) mismatch", k)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("hybrid replica Read failed to auto-remount after S1 was reclaimed by GC: %v", err)
+		}
+		if replica.MountedSnapshotID() != m2.SnapshotID {
+			t.Fatalf("expected replica MountedSnapshotID to advance to S2 %q after stale remount, got %q", m2.SnapshotID, replica.MountedSnapshotID())
+		}
+	})
+}
