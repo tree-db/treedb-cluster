@@ -126,12 +126,31 @@ func decodeConfRejectContext(ctx []byte) (opID uint64, code byte, ok bool) {
 }
 
 type confChangeContext struct {
-	Version     uint32 `json:"v"`
-	OpID        uint64 `json:"op_id,omitempty"`
-	NodeID      uint64 `json:"node_id"`
-	Addr        string `json:"addr,omitempty"`
-	PartitionID string `json:"partition_id"`
-	Epoch       uint64 `json:"epoch"`
+	Version       uint32 `json:"v"`
+	OpID          uint64 `json:"op_id,omitempty"`
+	NodeID        uint64 `json:"node_id"`
+	Addr          string `json:"addr,omitempty"`
+	PartitionID   string `json:"partition_id"`
+	Epoch         uint64 `json:"epoch"`
+	TransferFloor uint64 `json:"tf,omitempty"`
+}
+
+func stampConfChangeTransferFloor(cc *raftpb.ConfChangeV2, floor uint64) *raftpb.ConfChangeV2 {
+	if cc == nil || floor == 0 {
+		return cc
+	}
+	meta, ok := decodeConfChangeContext(cc.GetContext())
+	if !ok || meta.TransferFloor >= floor {
+		return cc
+	}
+	meta.TransferFloor = floor
+	raw, err := encodeConfChangeContext(meta)
+	if err != nil {
+		return cc
+	}
+	cloned, _ := proto.Clone(cc).(*raftpb.ConfChangeV2)
+	cloned.Context = raw
+	return cloned
 }
 
 type snapshotConfOp struct {
@@ -675,7 +694,7 @@ func (l *Loglet) cleanupNodePeerRoutes(localNodeID uint64) {
 // are strictly serialized. Returns (true, nil) if a provisional route was
 // installed and should be rolled back on uncommitted failure.
 func (l *Loglet) beginProvisionalPeerRoute(opID uint64, nodeID uint64, addr string) (bool, error) {
-	if l.localNodeID != 0 && nodeID == l.localNodeID {
+	if addr == "" || (l.localNodeID != 0 && nodeID == l.localNodeID) {
 		return false, nil
 	}
 	updaters := l.allNodePeerUpdaters()
@@ -747,6 +766,13 @@ func (l *Loglet) rollbackProvisionalPeerRoute(opID uint64, nodeID uint64) {
 func (l *Loglet) commitPeerRouteAdd(localNodeID, nodeID uint64, addr string, pu PeerUpdater, isScoped bool) {
 	l.peerRouteMu.Lock()
 	defer l.peerRouteMu.Unlock()
+	if addr == "" {
+		delete(l.provisionalRoutes, nodeID)
+		if l.allUpdatersConvergedLocked() {
+			l.peerRouteRetryPending.Store(false)
+		}
+		return
+	}
 	if l.committedRoutes == nil {
 		l.committedRoutes = make(map[uint64]string)
 	}
@@ -1425,8 +1451,19 @@ func (l *Loglet) applyConfChangeEntry(g *skGroup, idx uint64, cc *raftpb.ConfCha
 	if cs := g.rn.ApplyConfChange(cc); cs != nil {
 		g.confState = cs
 	}
-	if addedNew && idx > g.lastMemberAddIndex {
-		g.lastMemberAddIndex = idx
+	if addedNew {
+		if idx > g.lastMemberAddIndex {
+			g.lastMemberAddIndex = idx
+		}
+		if hasMeta && meta.TransferFloor > 0 {
+			tf := meta.TransferFloor
+			if tf > idx {
+				tf = idx
+			}
+			if tf > g.lastMemberAddTransferFloor {
+				g.lastMemberAddTransferFloor = tf
+			}
+		}
 	}
 	if hasMeta && meta.OpID != 0 {
 		recordSeenConfOpDeterministic(g.seenConfOps, meta.OpID, idx)
@@ -1494,21 +1531,21 @@ func applyConfChangeToSnapshotState(
 	learners map[uint64]struct{},
 	memberAddrs map[uint64]string,
 	seenConfOps map[uint64]uint64,
-) bool {
+) (bool, uint64) {
 	if cc == nil {
-		return false
+		return false, 0
 	}
 	meta, hasMeta := decodeConfChangeContext(cc.GetContext())
 	if hasMeta {
 		if meta.PartitionID != partitionID || meta.Epoch != epoch {
-			return false
+			return false, 0
 		}
 		if sealed && idx > sealBarrierIndex {
-			return false
+			return false, 0
 		}
 		if meta.OpID != 0 {
 			if _, dup := seenConfOps[meta.OpID]; dup {
-				return false
+				return false, 0
 			}
 		}
 	}
@@ -1533,7 +1570,7 @@ func applyConfChangeToSnapshotState(
 		}
 	}
 	if hadRemoval && len(nextVoters) == 0 {
-		return false
+		return false, 0
 	}
 
 	if hasMeta && meta.OpID != 0 {
@@ -1578,7 +1615,14 @@ func applyConfChangeToSnapshotState(
 			delete(memberAddrs, nid)
 		}
 	}
-	return addedNew
+	var tf uint64
+	if addedNew && hasMeta && meta.TransferFloor > 0 {
+		tf = meta.TransferFloor
+		if tf > idx {
+			tf = idx
+		}
+	}
+	return addedNew, tf
 }
 
 func confStateFromSets(voters, learners map[uint64]struct{}) *raftpb.ConfState {

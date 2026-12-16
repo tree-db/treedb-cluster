@@ -251,20 +251,21 @@ type snapshotRetainedRecord struct {
 }
 
 type safekeeperSnapshotMeta struct {
-	Version            uint32                   `json:"v"`
-	PartitionID        string                   `json:"partition_id"`
-	Epoch              uint64                   `json:"epoch"`
-	LastCmdWM          replication.Watermark    `json:"last_cmd_wm"`
-	Sealed             bool                     `json:"sealed"`
-	SealBarrierIndex   uint64                   `json:"seal_barrier_index"`
-	CompactedIndex     uint64                   `json:"compacted_index,omitempty"`
-	LastMemberAddIndex uint64                   `json:"last_member_add_index,omitempty"`
-	RetainedRecords    []snapshotRetainedRecord `json:"retained_records,omitempty"`
-	SeenProps          []uint64                 `json:"seen_props,omitempty"`
-	SeenOutcomes       []snapshotPropOutcome    `json:"seen_outcomes,omitempty"`
-	MemberAddrs        map[uint64]string        `json:"member_addrs,omitempty"`
-	SeenConfOps        []uint64                 `json:"seen_conf_ops,omitempty"`
-	SeenConfOpEntries  []snapshotConfOp         `json:"seen_conf_op_entries,omitempty"`
+	Version                    uint32                   `json:"v"`
+	PartitionID                string                   `json:"partition_id"`
+	Epoch                      uint64                   `json:"epoch"`
+	LastCmdWM                  replication.Watermark    `json:"last_cmd_wm"`
+	Sealed                     bool                     `json:"sealed"`
+	SealBarrierIndex           uint64                   `json:"seal_barrier_index"`
+	CompactedIndex             uint64                   `json:"compacted_index,omitempty"`
+	LastMemberAddIndex         uint64                   `json:"last_member_add_index,omitempty"`
+	LastMemberAddTransferFloor uint64                   `json:"last_member_add_transfer_floor,omitempty"`
+	RetainedRecords            []snapshotRetainedRecord `json:"retained_records,omitempty"`
+	SeenProps                  []uint64                 `json:"seen_props,omitempty"`
+	SeenOutcomes               []snapshotPropOutcome    `json:"seen_outcomes,omitempty"`
+	MemberAddrs                map[uint64]string        `json:"member_addrs,omitempty"`
+	SeenConfOps                []uint64                 `json:"seen_conf_ops,omitempty"`
+	SeenConfOpEntries          []snapshotConfOp         `json:"seen_conf_op_entries,omitempty"`
 }
 
 func filterRetainedRecords(src []snapshotRetainedRecord, afterIndex, upToIndex uint64) []snapshotRetainedRecord {
@@ -542,41 +543,42 @@ func (l *Loglet) validateSnapshotMeta(meta safekeeperSnapshotMeta) error {
 }
 
 type skGroup struct {
-	key                     string
-	nodeID                  uint64
-	partitionID             string
-	epoch                   uint64
-	loglet                  *Loglet
-	binding                 *skNodeBinding
-	rn                      *raft.RawNode
-	storage                 *raft.MemoryStorage
-	wal                     WALStore
-	confState               *raftpb.ConfState
-	compactedIndex          uint64
-	compactedConfState      *raftpb.ConfState
-	lastMemberAddIndex      uint64
-	snapshotRetainedRecords []snapshotRetainedRecord
-	memberAddrs             map[uint64]string
-	seenConfOps             map[uint64]uint64
-	compactedSeenConfOps    map[uint64]uint64
-	peerUpdater             PeerUpdater
-	peerUpdaterScoped       bool
-	evicted                 bool
-	evictionHandled         bool
-	snapMeta                safekeeperSnapshotMeta
-	appliedIndex            uint64
-	commitIndex             uint64
-	sealed                  bool
-	sealBarrierIndex        uint64
-	lastCmdWM               replication.Watermark
-	compactedSeenProps      map[uint64]replication.Watermark
-	seenProps               map[uint64]replication.Watermark
-	seenPropFirstIdx        map[uint64]uint64
-	idleTicks               int
-	quiescent               bool
-	walErr                  error
-	pendingWALCompactIdx    uint64
-	pendingReads            map[readCtxKey]*pendingRead
+	key                        string
+	nodeID                     uint64
+	partitionID                string
+	epoch                      uint64
+	loglet                     *Loglet
+	binding                    *skNodeBinding
+	rn                         *raft.RawNode
+	storage                    *raft.MemoryStorage
+	wal                        WALStore
+	confState                  *raftpb.ConfState
+	compactedIndex             uint64
+	compactedConfState         *raftpb.ConfState
+	lastMemberAddIndex         uint64
+	lastMemberAddTransferFloor uint64
+	snapshotRetainedRecords    []snapshotRetainedRecord
+	memberAddrs                map[uint64]string
+	seenConfOps                map[uint64]uint64
+	compactedSeenConfOps       map[uint64]uint64
+	peerUpdater                PeerUpdater
+	peerUpdaterScoped          bool
+	evicted                    bool
+	evictionHandled            bool
+	snapMeta                   safekeeperSnapshotMeta
+	appliedIndex               uint64
+	commitIndex                uint64
+	sealed                     bool
+	sealBarrierIndex           uint64
+	lastCmdWM                  replication.Watermark
+	compactedSeenProps         map[uint64]replication.Watermark
+	seenProps                  map[uint64]replication.Watermark
+	seenPropFirstIdx           map[uint64]uint64
+	idleTicks                  int
+	quiescent                  bool
+	walErr                     error
+	pendingWALCompactIdx       uint64
+	pendingReads               map[readCtxKey]*pendingRead
 }
 
 type skWorker struct {
@@ -2118,32 +2120,33 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 		initialAddrs = make(map[uint64]string)
 	}
 	g := &skGroup{
-		key:                     l.groupKey,
-		nodeID:                  nodeID,
-		partitionID:             l.partitionID,
-		epoch:                   l.epoch,
-		loglet:                  l,
-		rn:                      rn,
-		storage:                 storage,
-		wal:                     wal,
-		compactedIndex:          effectiveCompactedIndex,
-		lastMemberAddIndex:      snapMeta.LastMemberAddIndex,
-		snapshotRetainedRecords: retainedSnapRecs,
-		memberAddrs:             initialAddrs,
-		seenConfOps:             cloneConfOpIndexMap(compactedConfOps),
-		compactedSeenConfOps:    compactedConfOps,
-		peerUpdater:             nodePeerUpdater,
-		peerUpdaterScoped:       nodePeerUpdaterScoped,
-		snapMeta:                snapMeta,
-		appliedIndex:            snapIndex,
-		commitIndex:             snapIndex,
-		sealed:                  snapMeta.Sealed,
-		sealBarrierIndex:        snapMeta.SealBarrierIndex,
-		lastCmdWM:               snapMeta.LastCmdWM,
-		compactedSeenProps:      compactedSeen,
-		seenProps:               clonePropOutcomeMap(compactedSeen),
-		seenPropFirstIdx:        make(map[uint64]uint64),
-		pendingReads:            make(map[readCtxKey]*pendingRead),
+		key:                        l.groupKey,
+		nodeID:                     nodeID,
+		partitionID:                l.partitionID,
+		epoch:                      l.epoch,
+		loglet:                     l,
+		rn:                         rn,
+		storage:                    storage,
+		wal:                        wal,
+		compactedIndex:             effectiveCompactedIndex,
+		lastMemberAddIndex:         snapMeta.LastMemberAddIndex,
+		lastMemberAddTransferFloor: snapMeta.LastMemberAddTransferFloor,
+		snapshotRetainedRecords:    retainedSnapRecs,
+		memberAddrs:                initialAddrs,
+		seenConfOps:                cloneConfOpIndexMap(compactedConfOps),
+		compactedSeenConfOps:       compactedConfOps,
+		peerUpdater:                nodePeerUpdater,
+		peerUpdaterScoped:          nodePeerUpdaterScoped,
+		snapMeta:                   snapMeta,
+		appliedIndex:               snapIndex,
+		commitIndex:                snapIndex,
+		sealed:                     snapMeta.Sealed,
+		sealBarrierIndex:           snapMeta.SealBarrierIndex,
+		lastCmdWM:                  snapMeta.LastCmdWM,
+		compactedSeenProps:         compactedSeen,
+		seenProps:                  clonePropOutcomeMap(compactedSeen),
+		seenPropFirstIdx:           make(map[uint64]uint64),
+		pendingReads:               make(map[readCtxKey]*pendingRead),
 	}
 	if g.sealed {
 		l.stateMu.Lock()
@@ -2708,12 +2711,12 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 					return
 				}
 			}
-			// Enforce MaxTransferSnapshotBytes on the Raft leader for
-			// follower-forwarded ConfChange proposals so an uncompacted follower
-			// cannot admit an uncatchable joiner when the leader's compacted
-			// transfer snapshot (including pending/unapplied entries) exceeds
-			// the transport frame budget.
-			if cmd.msg.GetType() == raftpb.MsgProp && g.compactedIndex > 0 && g.rn.BasicStatus().RaftState == raft.StateLeader && msgHasConfChange(cmd.msg) {
+			// Enforce MaxTransferSnapshotBytes and stamp TransferFloor on the
+			// Raft leader for follower-forwarded ConfChange proposals so an
+			// uncompacted follower cannot admit an uncatchable joiner and every
+			// potential successor leader builds an identically bounded snapshot.
+			stepMsg := cmd.msg
+			if stepMsg.GetType() == raftpb.MsgProp && g.compactedIndex > 0 && g.rn.BasicStatus().RaftState == raft.StateLeader && msgHasConfChange(stepMsg) {
 				if g.rn.HasReady() {
 					dirty[g.key] = g
 				}
@@ -2723,11 +2726,15 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 				if g.walErr != nil || g.evicted {
 					return
 				}
-				if g.rn.BasicStatus().RaftState == raft.StateLeader && g.loglet.rejectOversizedForwardedConfChange(g, cmd.msg) {
-					return
+				if g.rn.BasicStatus().RaftState == raft.StateLeader {
+					var rejected bool
+					stepMsg, rejected = g.loglet.prepareOrRejectForwardedConfChange(g, stepMsg)
+					if rejected {
+						return
+					}
 				}
 			}
-			mt := cmd.msg.GetType()
+			mt := stepMsg.GetType()
 			isHeartbeat := mt == raftpb.MsgHeartbeat || mt == raftpb.MsgHeartbeatResp
 			if !isHeartbeat {
 				w.wakeGroup(g)
@@ -2736,7 +2743,7 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 				g.quiescent = false
 				g.binding.quiescent.Store(false)
 			}
-			_ = g.rn.Step(cmd.msg)
+			_ = g.rn.Step(stepMsg)
 			dirty[g.key] = g
 		}
 	case skCmdWake:
@@ -2808,6 +2815,7 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 				return
 			}
 			if g.compactedIndex > 0 && addsNewMember(g.confState, cmd.confChange) {
+				cmd.confChange = stampConfChangeTransferFloor(cmd.confChange, g.compactedIndex)
 				if err := g.loglet.checkTransferSnapshotBudget(g, cmd.confChange, nil); err != nil {
 					cmd.propErrCh <- err
 					return
@@ -3014,27 +3022,12 @@ func (w *skWorker) handleCompact(g *skGroup, upToIndex uint64) error {
 		return fmt.Errorf("safekeeper: compute snapshot metadata at %d on node %d: %w", upToIndex, g.nodeID, err)
 	}
 	// Preflight transfer snapshot budget BEFORE mutating WAL or g.storage when
-	// compacting a pre-admission prefix: if g.confState contains a member absent
-	// from csAtIdx (e.g., an offline voter admitted while g.compactedIndex == 0),
-	// refreshTransferSnapshot must build a transfer snapshot at lastMemberAddIndex
-	// carrying retained commands (upToIndex .. lastMemberAddIndex]. Fail closed
-	// with ErrTransferSnapshotTooLarge if that snapshot exceeds MaxTransferSnapshotBytes
-	// so WAL and MemoryStorage remain uncompacted and the offline voter can still catch up.
-	if g.loglet.maxTransferSnapshotBytes > 0 && hasMembersNotIn(g.confState, csAtIdx) {
-		targetIdx := g.lastMemberAddIndex
-		if targetIdx == 0 || targetIdx > g.appliedIndex {
-			targetIdx = g.appliedIndex
-		}
-		if targetIdx > upToIndex {
-			transferBytes, _, err := g.loglet.buildTransferSnapshotPayloadWithCompacted(g, upToIndex, targetIdx)
-			if err != nil {
-				return fmt.Errorf("safekeeper: preflight transfer snapshot at %d (compacted %d) on node %d: %w", targetIdx, upToIndex, g.nodeID, err)
-			}
-			if len(transferBytes) > g.loglet.maxTransferSnapshotBytes {
-				return fmt.Errorf("%w: compacting through %d before member addition at %d requires transfer snapshot %d bytes exceeding limit %d bytes; compact through at least %d",
-					ErrTransferSnapshotTooLarge, upToIndex, targetIdx, len(transferBytes), g.loglet.maxTransferSnapshotBytes, targetIdx)
-			}
-		}
+	// compacting a pre-admission prefix — covering BOTH already-applied member
+	// additions AND pending uncommitted member additions in g.storage so neither
+	// an offline nor an in-flight joiner can ever be stranded above
+	// MaxTransferSnapshotBytes.
+	if err := g.loglet.preflightCompactTransferSnapshot(g, upToIndex, csAtIdx); err != nil {
+		return err
 	}
 	meta.CompactedIndex = upToIndex
 	meta.RetainedRecords = nil
@@ -3320,17 +3313,139 @@ func (l *Loglet) buildTransferSnapshotPayloadWithCompacted(g *skGroup, compacted
 	return metaBytes, csAtTarget, nil
 }
 
-func (l *Loglet) checkTransferSnapshotBudget(g *skGroup, cc *raftpb.ConfChangeV2, precedingEntries []*raftpb.Entry) error {
+func (l *Loglet) preflightCompactTransferSnapshot(g *skGroup, upToIndex uint64, csAtIdx *raftpb.ConfState) error {
 	limit := l.maxTransferSnapshotBytes
-	if limit <= 0 || g.compactedIndex == 0 {
+	if limit <= 0 {
 		return nil
 	}
 
-	// Build the exact projected safekeeperSnapshotMeta that
-	// buildTransferSnapshotPayload will serialize once all pending unapplied
-	// entries (in g.storage and precedingEntries) plus the incoming ConfChangeV2
-	// have applied, so the preflight byte size matches the serialized transfer
-	// snapshot byte-for-byte with no hardcoded slack.
+	// Scan pending unapplied g.storage entries (g.appliedIndex .. lastIdx] for
+	// any ConfChange / ConfChangeV2 adding a member absent from csAtIdx.
+	var pendingAddIdx uint64
+	pendingFloor := g.lastMemberAddTransferFloor
+	if lastIdx, err := g.storage.LastIndex(); err == nil && lastIdx > g.appliedIndex {
+		simVoters := make(map[uint64]struct{})
+		simLearners := make(map[uint64]struct{})
+		if g.confState != nil {
+			for _, id := range g.confState.GetVoters() {
+				simVoters[id] = struct{}{}
+			}
+			for _, id := range g.confState.GetLearners() {
+				simLearners[id] = struct{}{}
+			}
+		}
+		simAddrs := cloneMemberAddrs(g.memberAddrs)
+		simConfOps := cloneConfOpIndexMap(g.seenConfOps)
+		simSealed := g.sealed
+		simSealBarrier := g.sealBarrierIndex
+
+		for cur := g.appliedIndex + 1; cur <= lastIdx; {
+			entries, err := g.storage.Entries(cur, lastIdx+1, storageScanBatchBytes)
+			if err != nil {
+				return fmt.Errorf("safekeeper: scan pending entries before compact on node %d: %w", g.nodeID, err)
+			}
+			if len(entries) == 0 {
+				break
+			}
+			for _, e := range entries {
+				idx := e.GetIndex()
+				switch e.GetType() {
+				case raftpb.EntryConfChange:
+					c := &raftpb.ConfChange{}
+					if proto.Unmarshal(e.GetData(), c) == nil {
+						ccV2 := c.AsV2()
+						addedNew, tf := applyConfChangeToSnapshotState(ccV2, l.partitionID, l.epoch, simSealed, simSealBarrier, idx, simVoters, simLearners, simAddrs, simConfOps)
+						if addedNew && addsNewMember(csAtIdx, ccV2) {
+							if idx > pendingAddIdx {
+								pendingAddIdx = idx
+							}
+							if tf > pendingFloor {
+								pendingFloor = tf
+							}
+						}
+					}
+				case raftpb.EntryConfChangeV2:
+					c := &raftpb.ConfChangeV2{}
+					if proto.Unmarshal(e.GetData(), c) == nil {
+						addedNew, tf := applyConfChangeToSnapshotState(c, l.partitionID, l.epoch, simSealed, simSealBarrier, idx, simVoters, simLearners, simAddrs, simConfOps)
+						if addedNew && addsNewMember(csAtIdx, c) {
+							if idx > pendingAddIdx {
+								pendingAddIdx = idx
+							}
+							if tf > pendingFloor {
+								pendingFloor = tf
+							}
+						}
+					}
+				case raftpb.EntryNormal:
+					if len(e.GetData()) > 0 {
+						if frame, err := decodeFrame(e.GetData()); err == nil && frame.kind == frameKindSeal && frame.epoch == l.epoch && !simSealed {
+							simSealed = true
+							simSealBarrier = idx
+						}
+					}
+				}
+			}
+			lastSeen := entries[len(entries)-1].GetIndex()
+			if lastSeen < cur {
+				break
+			}
+			cur = lastSeen + 1
+		}
+	}
+
+	if pendingAddIdx > upToIndex {
+		effectiveFloor := upToIndex
+		if pendingFloor > effectiveFloor {
+			effectiveFloor = pendingFloor
+		}
+		if effectiveFloor > pendingAddIdx {
+			effectiveFloor = pendingAddIdx
+		}
+		metaBytes, err := l.projectTransferSnapshotPayload(g, effectiveFloor, pendingAddIdx, nil, nil)
+		if err != nil {
+			return fmt.Errorf("safekeeper: preflight pending transfer snapshot at %d (compacted %d) on node %d: %w", pendingAddIdx, effectiveFloor, g.nodeID, err)
+		}
+		if len(metaBytes) > limit {
+			return fmt.Errorf("%w: compacting through %d before pending member addition at %d requires transfer snapshot %d bytes exceeding limit %d bytes; compact through at least %d",
+				ErrTransferSnapshotTooLarge, upToIndex, pendingAddIdx, len(metaBytes), limit, pendingAddIdx)
+		}
+		return nil
+	}
+
+	if hasMembersNotIn(g.confState, csAtIdx) {
+		targetIdx := g.lastMemberAddIndex
+		if targetIdx == 0 || targetIdx > g.appliedIndex {
+			targetIdx = g.appliedIndex
+		}
+		if targetIdx > upToIndex {
+			effectiveFloor := upToIndex
+			if g.lastMemberAddTransferFloor > effectiveFloor {
+				effectiveFloor = g.lastMemberAddTransferFloor
+			}
+			if effectiveFloor > targetIdx {
+				effectiveFloor = targetIdx
+			}
+			transferBytes, _, err := l.buildTransferSnapshotPayloadWithCompacted(g, effectiveFloor, targetIdx)
+			if err != nil {
+				return fmt.Errorf("safekeeper: preflight transfer snapshot at %d (compacted %d) on node %d: %w", targetIdx, effectiveFloor, g.nodeID, err)
+			}
+			if len(transferBytes) > limit {
+				return fmt.Errorf("%w: compacting through %d before member addition at %d requires transfer snapshot %d bytes exceeding limit %d bytes; compact through at least %d",
+					ErrTransferSnapshotTooLarge, upToIndex, targetIdx, len(transferBytes), limit, targetIdx)
+			}
+		}
+	}
+	return nil
+}
+
+func (l *Loglet) projectTransferSnapshotPayload(
+	g *skGroup,
+	compactedIdx uint64,
+	scanEnd uint64,
+	extraCC *raftpb.ConfChangeV2,
+	precedingEntries []*raftpb.Entry,
+) ([]byte, error) {
 	seenProps := clonePropOutcomeMap(g.seenProps)
 	seenConfOps := cloneConfOpIndexMap(g.seenConfOps)
 	memberAddrs := cloneMemberAddrs(g.memberAddrs)
@@ -3348,16 +3463,13 @@ func (l *Loglet) checkTransferSnapshotBudget(g *skGroup, cc *raftpb.ConfChangeV2
 	sealed := g.sealed
 	sealBarrierIndex := g.sealBarrierIndex
 	lastMemberAddIndex := g.lastMemberAddIndex
+	lastMemberAddTransferFloor := g.lastMemberAddTransferFloor
 
-	retained, err := l.collectRetainedCommandRecords(g, g.compactedIndex, g.appliedIndex)
+	retained, err := l.collectRetainedCommandRecords(g, compactedIdx, g.appliedIndex)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	scanEnd := g.appliedIndex
-	if lastIdx, err := g.storage.LastIndex(); err == nil && lastIdx > scanEnd {
-		scanEnd = lastIdx
-	}
 	currentTerm := g.rn.BasicStatus().GetTerm()
 	applyPendingEntry := func(e *raftpb.Entry, fallbackIdx uint64) {
 		idx := e.GetIndex()
@@ -3372,16 +3484,26 @@ func (l *Loglet) checkTransferSnapshotBudget(g *skGroup, cc *raftpb.ConfChangeV2
 		case raftpb.EntryConfChange:
 			c := &raftpb.ConfChange{}
 			if proto.Unmarshal(e.GetData(), c) == nil {
-				if applyConfChangeToSnapshotState(c.AsV2(), l.partitionID, l.epoch, sealed, sealBarrierIndex, idx, voters, learners, memberAddrs, seenConfOps) && idx > lastMemberAddIndex {
-					lastMemberAddIndex = idx
+				if addedNew, tf := applyConfChangeToSnapshotState(c.AsV2(), l.partitionID, l.epoch, sealed, sealBarrierIndex, idx, voters, learners, memberAddrs, seenConfOps); addedNew {
+					if idx > lastMemberAddIndex {
+						lastMemberAddIndex = idx
+					}
+					if tf > lastMemberAddTransferFloor {
+						lastMemberAddTransferFloor = tf
+					}
 				}
 			}
 			return
 		case raftpb.EntryConfChangeV2:
 			c := &raftpb.ConfChangeV2{}
 			if proto.Unmarshal(e.GetData(), c) == nil {
-				if applyConfChangeToSnapshotState(c, l.partitionID, l.epoch, sealed, sealBarrierIndex, idx, voters, learners, memberAddrs, seenConfOps) && idx > lastMemberAddIndex {
-					lastMemberAddIndex = idx
+				if addedNew, tf := applyConfChangeToSnapshotState(c, l.partitionID, l.epoch, sealed, sealBarrierIndex, idx, voters, learners, memberAddrs, seenConfOps); addedNew {
+					if idx > lastMemberAddIndex {
+						lastMemberAddIndex = idx
+					}
+					if tf > lastMemberAddTransferFloor {
+						lastMemberAddTransferFloor = tf
+					}
 				}
 			}
 			return
@@ -3423,21 +3545,23 @@ func (l *Loglet) checkTransferSnapshotBudget(g *skGroup, cc *raftpb.ConfChangeV2
 			}
 			seenProps[frame.propID] = wm
 			lastCmdWM = wm
-			var idempCopy []byte
-			if len(frame.env.IdempotencyKey) > 0 {
-				idempCopy = []byte(frame.env.IdempotencyKey)
+			if idx > compactedIdx {
+				var idempCopy []byte
+				if len(frame.env.IdempotencyKey) > 0 {
+					idempCopy = []byte(frame.env.IdempotencyKey)
+				}
+				var payloadCopy []byte
+				if len(frame.env.Payload) > 0 {
+					payloadCopy = append([]byte(nil), frame.env.Payload...)
+				}
+				retained = append(retained, snapshotRetainedRecord{
+					PropID:         frame.propID,
+					Term:           term,
+					Index:          idx,
+					IdempotencyKey: idempCopy,
+					Payload:        payloadCopy,
+				})
 			}
-			var payloadCopy []byte
-			if len(frame.env.Payload) > 0 {
-				payloadCopy = append([]byte(nil), frame.env.Payload...)
-			}
-			retained = append(retained, snapshotRetainedRecord{
-				PropID:         frame.propID,
-				Term:           term,
-				Index:          idx,
-				IdempotencyKey: idempCopy,
-				Payload:        payloadCopy,
-			})
 		}
 	}
 
@@ -3445,7 +3569,7 @@ func (l *Loglet) checkTransferSnapshotBudget(g *skGroup, cc *raftpb.ConfChangeV2
 		for cur := g.appliedIndex + 1; cur <= scanEnd; {
 			entries, err := g.storage.Entries(cur, scanEnd+1, storageScanBatchBytes)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if len(entries) == 0 {
 				break
@@ -3473,9 +3597,16 @@ func (l *Loglet) checkTransferSnapshotBudget(g *skGroup, cc *raftpb.ConfChangeV2
 		}
 	}
 
-	projectedCCIdx := nextIdx
-	if applyConfChangeToSnapshotState(cc, l.partitionID, l.epoch, sealed, sealBarrierIndex, projectedCCIdx, voters, learners, memberAddrs, seenConfOps) && projectedCCIdx > lastMemberAddIndex {
-		lastMemberAddIndex = projectedCCIdx
+	if extraCC != nil {
+		projectedCCIdx := nextIdx
+		if addedNew, tf := applyConfChangeToSnapshotState(extraCC, l.partitionID, l.epoch, sealed, sealBarrierIndex, projectedCCIdx, voters, learners, memberAddrs, seenConfOps); addedNew {
+			if projectedCCIdx > lastMemberAddIndex {
+				lastMemberAddIndex = projectedCCIdx
+			}
+			if tf > lastMemberAddTransferFloor {
+				lastMemberAddTransferFloor = tf
+			}
+		}
 	}
 
 	var pinnedProps map[uint64]struct{}
@@ -3493,36 +3624,60 @@ func (l *Loglet) checkTransferSnapshotBudget(g *skGroup, cc *raftpb.ConfChangeV2
 	seenLegacy, seenOutcomes := sortedPropOutcomes(seenProps, pinnedProps)
 	seenConfLegacy, seenConfEntries := encodeConfOpEntries(seenConfOps)
 	projectedMeta := safekeeperSnapshotMeta{
-		Version:            safekeeperSnapshotMetaVersion,
-		PartitionID:        l.partitionID,
-		Epoch:              l.epoch,
-		LastCmdWM:          lastCmdWM,
-		Sealed:             sealed,
-		SealBarrierIndex:   sealBarrierIndex,
-		CompactedIndex:     g.compactedIndex,
-		LastMemberAddIndex: lastMemberAddIndex,
-		RetainedRecords:    retained,
-		SeenProps:          seenLegacy,
-		SeenOutcomes:       seenOutcomes,
-		MemberAddrs:        memberAddrs,
-		SeenConfOps:        seenConfLegacy,
-		SeenConfOpEntries:  seenConfEntries,
+		Version:                    safekeeperSnapshotMetaVersion,
+		PartitionID:                l.partitionID,
+		Epoch:                      l.epoch,
+		LastCmdWM:                  lastCmdWM,
+		Sealed:                     sealed,
+		SealBarrierIndex:           sealBarrierIndex,
+		CompactedIndex:             compactedIdx,
+		LastMemberAddIndex:         lastMemberAddIndex,
+		LastMemberAddTransferFloor: lastMemberAddTransferFloor,
+		RetainedRecords:            retained,
+		SeenProps:                  seenLegacy,
+		SeenOutcomes:               seenOutcomes,
+		MemberAddrs:                memberAddrs,
+		SeenConfOps:                seenConfLegacy,
+		SeenConfOpEntries:          seenConfEntries,
 	}
-	metaBytes, err := encodeSnapshotMeta(projectedMeta)
+	return encodeSnapshotMeta(projectedMeta)
+}
+
+func (l *Loglet) checkTransferSnapshotBudget(g *skGroup, cc *raftpb.ConfChangeV2, precedingEntries []*raftpb.Entry) error {
+	limit := l.maxTransferSnapshotBytes
+	if limit <= 0 || g.compactedIndex == 0 {
+		return nil
+	}
+	scanEnd := g.appliedIndex
+	if lastIdx, err := g.storage.LastIndex(); err == nil && lastIdx > scanEnd {
+		scanEnd = lastIdx
+	}
+	effectiveFloor := g.compactedIndex
+	if g.lastMemberAddTransferFloor > effectiveFloor {
+		effectiveFloor = g.lastMemberAddTransferFloor
+	}
+	if cc != nil {
+		if meta, ok := decodeConfChangeContext(cc.GetContext()); ok && meta.TransferFloor > effectiveFloor {
+			effectiveFloor = meta.TransferFloor
+		}
+	}
+	metaBytes, err := l.projectTransferSnapshotPayload(g, effectiveFloor, scanEnd, cc, precedingEntries)
 	if err != nil {
 		return err
 	}
 	if len(metaBytes) > limit {
 		return fmt.Errorf("%w: projected transfer snapshot %d bytes exceeds limit %d bytes (compacted through %d, applied %d, last %d); call CompactBefore before AddVoter",
-			ErrTransferSnapshotTooLarge, len(metaBytes), limit, g.compactedIndex, g.appliedIndex, scanEnd)
+			ErrTransferSnapshotTooLarge, len(metaBytes), limit, effectiveFloor, g.appliedIndex, scanEnd)
 	}
 	return nil
 }
 
-func (l *Loglet) rejectOversizedForwardedConfChange(g *skGroup, msg *raftpb.Message) bool {
+func (l *Loglet) prepareOrRejectForwardedConfChange(g *skGroup, msg *raftpb.Message) (*raftpb.Message, bool) {
 	if msg == nil || g.compactedIndex == 0 {
-		return false
+		return msg, false
 	}
+	outMsg := msg
+	cloned := false
 	entries := msg.GetEntries()
 	for i, e := range entries {
 		var ccV2 *raftpb.ConfChangeV2
@@ -3545,8 +3700,9 @@ func (l *Loglet) rejectOversizedForwardedConfChange(g *skGroup, msg *raftpb.Mess
 		if !addsNewMember(g.confState, ccV2) {
 			continue
 		}
-		if err := l.checkTransferSnapshotBudget(g, ccV2, entries[:i]); err != nil {
-			if meta, ok := decodeConfChangeContext(ccV2.GetContext()); ok && meta.OpID != 0 {
+		ccStamped := stampConfChangeTransferFloor(ccV2, g.compactedIndex)
+		if err := l.checkTransferSnapshotBudget(g, ccStamped, entries[:i]); err != nil {
+			if meta, ok := decodeConfChangeContext(ccStamped.GetContext()); ok && meta.OpID != 0 {
 				l.notifyConfWaiter(meta.OpID, err)
 				if from := msg.GetFrom(); from != 0 && from != g.nodeID && g.binding != nil && g.binding.transport != nil {
 					rejMsg := &raftpb.Message{
@@ -3558,10 +3714,22 @@ func (l *Loglet) rejectOversizedForwardedConfChange(g *skGroup, msg *raftpb.Mess
 					_ = g.binding.transport.Send(context.Background(), rejMsg)
 				}
 			}
-			return true
+			return nil, true
+		}
+		if ccStamped != ccV2 {
+			if raw, err := proto.Marshal(ccStamped); err == nil {
+				if !cloned {
+					outMsg, _ = proto.Clone(msg).(*raftpb.Message)
+					cloned = true
+				}
+				if outMsg != nil && i < len(outMsg.Entries) {
+					outMsg.Entries[i].Type = raftpb.EntryConfChangeV2.Enum()
+					outMsg.Entries[i].Data = raw
+				}
+			}
 		}
 	}
-	return false
+	return outMsg, false
 }
 
 // refreshTransferSnapshot advances ONLY the in-memory Raft transfer snapshot
@@ -3601,7 +3769,14 @@ func (l *Loglet) refreshTransferSnapshot(g *skGroup) {
 	if err != nil || targetIdx > lastIdx {
 		return
 	}
-	metaBytes, csAtTarget, err := l.buildTransferSnapshotPayload(g, targetIdx)
+	transferCompactedIdx := g.compactedIndex
+	if g.lastMemberAddTransferFloor > transferCompactedIdx {
+		transferCompactedIdx = g.lastMemberAddTransferFloor
+	}
+	if transferCompactedIdx > targetIdx {
+		transferCompactedIdx = targetIdx
+	}
+	metaBytes, csAtTarget, err := l.buildTransferSnapshotPayloadWithCompacted(g, transferCompactedIdx, targetIdx)
 	if err != nil {
 		return
 	}
@@ -3682,18 +3857,19 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 		seenConfLegacy, seenConfEntries := encodeConfOpEntries(g.seenConfOps)
 		csCopy, _ := proto.Clone(g.confState).(*raftpb.ConfState)
 		return safekeeperSnapshotMeta{
-			Version:            safekeeperSnapshotMetaVersion,
-			PartitionID:        l.partitionID,
-			Epoch:              l.epoch,
-			LastCmdWM:          g.lastCmdWM,
-			Sealed:             g.sealed,
-			SealBarrierIndex:   g.sealBarrierIndex,
-			LastMemberAddIndex: g.lastMemberAddIndex,
-			SeenProps:          seenProps,
-			SeenOutcomes:       seenOutcomes,
-			MemberAddrs:        cloneMemberAddrs(g.memberAddrs),
-			SeenConfOps:        seenConfLegacy,
-			SeenConfOpEntries:  seenConfEntries,
+			Version:                    safekeeperSnapshotMetaVersion,
+			PartitionID:                l.partitionID,
+			Epoch:                      l.epoch,
+			LastCmdWM:                  g.lastCmdWM,
+			Sealed:                     g.sealed,
+			SealBarrierIndex:           g.sealBarrierIndex,
+			LastMemberAddIndex:         g.lastMemberAddIndex,
+			LastMemberAddTransferFloor: g.lastMemberAddTransferFloor,
+			SeenProps:                  seenProps,
+			SeenOutcomes:               seenOutcomes,
+			MemberAddrs:                cloneMemberAddrs(g.memberAddrs),
+			SeenConfOps:                seenConfLegacy,
+			SeenConfOpEntries:          seenConfEntries,
 		}, csCopy, nil
 	}
 	meta := g.snapMeta
@@ -3750,16 +3926,26 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 			case raftpb.EntryConfChange:
 				cc := &raftpb.ConfChange{}
 				if proto.Unmarshal(e.GetData(), cc) == nil {
-					if applyConfChangeToSnapshotState(cc.AsV2(), l.partitionID, l.epoch, meta.Sealed, meta.SealBarrierIndex, idx, voters, learners, memberAddrs, seenConfOps) && idx > meta.LastMemberAddIndex {
-						meta.LastMemberAddIndex = idx
+					if addedNew, tf := applyConfChangeToSnapshotState(cc.AsV2(), l.partitionID, l.epoch, meta.Sealed, meta.SealBarrierIndex, idx, voters, learners, memberAddrs, seenConfOps); addedNew {
+						if idx > meta.LastMemberAddIndex {
+							meta.LastMemberAddIndex = idx
+						}
+						if tf > meta.LastMemberAddTransferFloor {
+							meta.LastMemberAddTransferFloor = tf
+						}
 					}
 				}
 				continue
 			case raftpb.EntryConfChangeV2:
 				cc := &raftpb.ConfChangeV2{}
 				if proto.Unmarshal(e.GetData(), cc) == nil {
-					if applyConfChangeToSnapshotState(cc, l.partitionID, l.epoch, meta.Sealed, meta.SealBarrierIndex, idx, voters, learners, memberAddrs, seenConfOps) && idx > meta.LastMemberAddIndex {
-						meta.LastMemberAddIndex = idx
+					if addedNew, tf := applyConfChangeToSnapshotState(cc, l.partitionID, l.epoch, meta.Sealed, meta.SealBarrierIndex, idx, voters, learners, memberAddrs, seenConfOps); addedNew {
+						if idx > meta.LastMemberAddIndex {
+							meta.LastMemberAddIndex = idx
+						}
+						if tf > meta.LastMemberAddTransferFloor {
+							meta.LastMemberAddTransferFloor = tf
+						}
 					}
 				}
 				continue
@@ -3900,6 +4086,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			if hasSnapMeta {
 				g.snapMeta = snapMeta
 				g.lastMemberAddIndex = snapMeta.LastMemberAddIndex
+				g.lastMemberAddTransferFloor = snapMeta.LastMemberAddTransferFloor
 				g.snapshotRetainedRecords = filterRetainedRecords(snapMeta.RetainedRecords, effectiveCompactedIdx, snapIdx)
 				snapOutcomes = propOutcomeMap(snapMeta, l.partitionID, l.epoch)
 				g.compactedSeenProps = snapOutcomes
