@@ -30,6 +30,15 @@ jobs:
     outputs:
       ready: ${{ steps.prepare.outputs.ready }}
     steps:
+      - uses: actions/create-github-app-token@v2
+        id: reader
+        with:
+          app-id: ${{ vars.READER_APP_ID }}
+          private-key: ${{ secrets.READER_APP_PRIVATE_KEY }}
+          owner: tree-db
+          repositories: treedb,treedb-cluster,treedb-bench,treedb-repo-mcp
+          permission-actions: read
+          permission-contents: read
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -51,7 +60,7 @@ jobs:
         env:
           REVIEWED_AUTO_MERGE: ${{ vars.REVIEWED_AUTO_MERGE }}
           ENGINE_TAG: ${{ inputs.engine_tag || github.event.client_payload.engine_tag }}
-          QUALIFICATION_READ_TOKEN: ${{ secrets.QUALIFICATION_READ_TOKEN }}
+          QUALIFICATION_READ_TOKEN: ${{ steps.reader.outputs.token }}
           GH_TOKEN: ${{ steps.updater.outputs.token }}
         run: python3 -B .github/release/j/sync.py prepare
       - uses: actions/upload-artifact@v4
@@ -68,6 +77,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
+      - uses: actions/create-github-app-token@v2
+        id: reader
+        with:
+          app-id: ${{ vars.READER_APP_ID }}
+          private-key: ${{ secrets.READER_APP_PRIVATE_KEY }}
+          owner: tree-db
+          repositories: treedb,treedb-cluster,treedb-bench,treedb-repo-mcp
+          permission-actions: read
+          permission-contents: read
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -89,7 +107,7 @@ jobs:
           permission-actions-variables: read
           permission-administration: read
       - env:
-          QUALIFICATION_READ_TOKEN: ${{ secrets.QUALIFICATION_READ_TOKEN }}
+          QUALIFICATION_READ_TOKEN: ${{ steps.reader.outputs.token }}
           GH_TOKEN: ${{ steps.writer.outputs.token }}
           WRITER_ID: ${{ vars.WRITER_APP_ID }}
         run: python3 -B .github/release/j/sync.py publish
@@ -104,15 +122,24 @@ jobs:
     continue-on-error: true
     needs: cluster-release
     if: needs.cluster-release.result == 'success'
+    environment: release-callback
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/create-github-app-token@v2
+        id: callback
+        with:
+          app-id: ${{ vars.CALLBACK_APP_ID }}
+          private-key: ${{ secrets.CALLBACK_APP_PRIVATE_KEY }}
+          owner: tree-db
+          repositories: treedb
+          permission-actions: write
       - uses: actions/download-artifact@v4
         with:
           name: cluster-release
           path: result
       - env:
-          GH_TOKEN: ${{ secrets.TREEDB_RECONCILE_TOKEN }}
+          GH_TOKEN: ${{ steps.callback.outputs.token }}
         run: |
           tag=$(jq -er '.request.module_versions.engine' result/release-manifest.json)
           gh workflow run reconcile-release.yml --ref main -R tree-db/treedb -f engine_tag="$tag"

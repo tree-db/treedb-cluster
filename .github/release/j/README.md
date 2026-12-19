@@ -2,13 +2,13 @@
 
 Leave TREEDB_RELEASE_ENABLED unset until the repository owner has approved
 FIRST_STABLE (a stable v0 or v1 Go module tag), main review rules, the
-qualification workflows and the two main-only environments below. Later
+qualification workflows and the main-only environments below. Later
 versions increment the patch component. Set the switch to false to hold
 new work and publication. The job reads the live value before writes.
 
 * dependency-updates uses UPDATE_APP_ID and UPDATE_APP_PRIVATE_KEY for
   repository-local contents, PR and Actions writes and variables read.
-  Require approvals and CI on main with no bypass. The updater cannot
+  Require reviewed PRs and CI on main with no bypass. The updater cannot
   create stable tags. Set REVIEWED_AUTO_MERGE=true only if GitHub auto
   merge and mandatory approvals are configured.
 * release-publisher uses WRITER_APP_ID and WRITER_APP_PRIVATE_KEY with
@@ -17,10 +17,15 @@ new work and publication. The job reads the live value before writes.
   matching exactly refs/tags/v* without exclusions. Restrict creation
   with only the writer App allowed to bypass, and separately prohibit
   updates and deletion with no bypass.
-* Supply both environments with QUALIFICATION_READ_TOKEN for contents
-  and Actions read on engine, cluster, bench and MCP. The callback uses
-  TREEDB_RECONCILE_TOKEN for Actions dispatch on the engine only. Keep
-  credentials out of qualification runs. Review any upstream verifier
+* Configure READER_APP_ID and READER_APP_PRIVATE_KEY in dependency-updates
+  and release-publisher. Request contents and Actions read across all
+  four repositories. Use a separate main-only release-callback environment
+  with CALLBACK_APP_ID and CALLBACK_APP_PRIVATE_KEY for Actions write
+  on the engine only. Store IDs as variables and private keys as secrets.
+  For a sole maintainer, keep auto-merge off, require current CI and
+  resolved discussions, record independent agent review and merge manually.
+  Publisher approval remains required.
+  Keep credentials out of qualification runs. Review any upstream verifier
   change before updating its pinned digest.
 
 The daily run selects the oldest pending qualified release. Dispatch
