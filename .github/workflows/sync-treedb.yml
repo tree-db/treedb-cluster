@@ -1,0 +1,116 @@
+name: Reconcile TreeDB
+run-name: Sync TreeDB ${{ inputs.engine_tag }}
+on:
+  schedule:
+    - cron: '17 8 * * *'
+  repository_dispatch:
+    types: [treedb-released]
+  workflow_dispatch:
+    inputs:
+      engine_tag:
+        description: Qualified stable engine version or empty for the oldest outstanding release
+        type: string
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: sync-treedb
+  cancel-in-progress: false
+env:
+  GOWORK: 'off'
+  GOFLAGS: ''
+  GOPROXY: https://proxy.golang.org
+  FIRST_STABLE: ${{ vars.FIRST_STABLE }}
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main' && vars.TREEDB_RELEASE_ENABLED == 'true'
+    environment: dependency-updates
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    outputs:
+      ready: ${{ steps.prepare.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: python3 -B -m unittest discover -s .github/release/j
+      - uses: actions/create-github-app-token@v2
+        id: updater
+        with:
+          app-id: ${{ vars.UPDATE_APP_ID }}
+          private-key: ${{ secrets.UPDATE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-actions: write
+          permission-pull-requests: write
+          permission-variables: read
+      - id: prepare
+        env:
+          REVIEWED_AUTO_MERGE: ${{ vars.REVIEWED_AUTO_MERGE }}
+          ENGINE_TAG: ${{ inputs.engine_tag || github.event.client_payload.engine_tag }}
+          QUALIFICATION_READ_TOKEN: ${{ secrets.QUALIFICATION_READ_TOKEN }}
+          GH_TOKEN: ${{ steps.updater.outputs.token }}
+        run: python3 -B .github/release/j/sync.py prepare
+      - uses: actions/upload-artifact@v4
+        if: steps.prepare.outputs.ready == 'true'
+        with:
+          name: qualified-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ready.json
+          if-no-files-found: error
+  cluster-release:
+    needs: prepare
+    if: needs.prepare.outputs.ready == 'true'
+    environment: release-publisher
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: qualified-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+      - uses: actions/create-github-app-token@v2
+        id: writer
+        with:
+          app-id: ${{ vars.WRITER_APP_ID }}
+          private-key: ${{ secrets.WRITER_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-actions: read
+          permission-variables: read
+          permission-administration: read
+      - env:
+          QUALIFICATION_READ_TOKEN: ${{ secrets.QUALIFICATION_READ_TOKEN }}
+          GH_TOKEN: ${{ steps.writer.outputs.token }}
+          WRITER_ID: ${{ vars.WRITER_APP_ID }}
+        run: python3 -B .github/release/j/sync.py publish
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cluster-release
+          path: ${{ runner.temp }}/result/
+          if-no-files-found: error
+          overwrite: true
+
+  notify:
+    needs: cluster-release
+    if: needs.cluster-release.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cluster-release
+          path: result
+      - env:
+          GH_TOKEN: ${{ secrets.TREEDB_RECONCILE_TOKEN }}
+        run: |
+          tag=$(jq -er '.request.module_versions.engine' result/release-manifest.json)
+          gh workflow run reconcile-release.yml --ref main -R tree-db/treedb -f engine_tag="$tag"
