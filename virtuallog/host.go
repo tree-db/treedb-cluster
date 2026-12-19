@@ -123,6 +123,7 @@ type PartitionHost struct {
 	inFlightAppends int
 	nextAppendSeq   uint64
 	activeAppends   map[uint64]uint64
+	appendFinished  chan struct{} // allocated only while maintenance waits for local apply
 	readyApplies    map[uint64]*proposeApplyReq
 	recentEpoch     uint64
 	recentResults   map[uint64]AppendResult
@@ -643,6 +644,10 @@ func (h *PartitionHost) Propose(
 	defer func() {
 		h.opMu.Lock()
 		delete(h.activeAppends, callerSeq)
+		if h.appendFinished != nil {
+			close(h.appendFinished)
+			h.appendFinished = nil
+		}
 		h.pruneRecentResultsLocked()
 		h.opMu.Unlock()
 	}()
