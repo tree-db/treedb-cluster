@@ -13,7 +13,7 @@ ENGINE = "tree-db/treedb"
 REPO = "tree-db/treedb-cluster"
 KEY = "cluster"
 SLOTS = ("cluster-engine",)
-CONTRACT = "6d6056ca56e83a4207d586727388e1d58a9a1dc8b54ab3c804d2f82cb1d0bfe9"
+CONTRACT = "afbddbab883ac5c7a258291c63108cb00e93b21ec8a6bfc8955acdb671491147"
 TAG = r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 
 
