@@ -2420,42 +2420,57 @@ func TestSafekeeper_ConfChange_ScopedPeerRoutesCleanedUpOnTeardownAndEviction(t 
 		t.Fatalf("expected node 4 to have dynamically installed scoped routes before Close")
 	}
 
-	// 1. Self-eviction cleanup: remove node 3 and verify ALL scoped routes for
-	// groupKey are cleaned up on node 3 while its caller-owned default route
-	// (peer 99) remains intact!
-	if err := loglets[1].RemoveNode(ctx, 3); err != nil {
-		t.Fatalf("RemoveNode(3): %v", err)
+	// Remove the leader through its own Loglet. Its proposal waiter observes
+	// local application of the removal. A quorum can remove a follower
+	// without that follower ever receiving the final commit notification.
+	victim, err := loglets[1].WaitLeader(ctx)
+	if err != nil {
+		t.Fatalf("WaitLeader before self-removal: %v", err)
 	}
-	evictDeadline := time.Now().Add(5 * time.Second)
+	other := uint64(4)
+	if victim == other {
+		other = 3
+	}
+	if got := transports[victim].snapshotScoped(groupKey); len(got) == 0 {
+		t.Fatalf("node %d has no scoped routes before eviction", victim)
+	}
+	if err := loglets[victim].RemoveNode(ctx, victim); err != nil {
+		t.Fatalf("RemoveNode(%d): %v", victim, err)
+	}
+	evictCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
 	for {
-		_, err := loglets[3].Members(ctx)
+		probe, end := context.WithTimeout(evictCtx, 500*time.Millisecond)
+		_, err := loglets[victim].Members(probe)
+		end()
 		if errors.Is(err, safekeeper.ErrNodeEvicted) {
 			break
 		}
-		if time.Now().After(evictDeadline) {
-			t.Fatalf("node 3 did not reach ErrNodeEvicted: last err=%v", err)
+		if evictCtx.Err() != nil {
+			t.Fatalf("node %d did not reach ErrNodeEvicted: last err=%v", victim, err)
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if got := transports[3].snapshotScoped(groupKey); len(got) != 0 {
-		t.Fatalf("evicted node 3 leaked scoped routes for %s: %+v", groupKey, got)
+	checkClean := func(id uint64) {
+		t.Helper()
+		if got := transports[id].snapshotScoped(groupKey); len(got) != 0 {
+			t.Fatalf("node %d leaked scoped routes for %s: %+v", id, groupKey, got)
+		}
+		if addr, ok := transports[id].defaultPeerAddr(99); !ok || addr != "127.0.0.1:66999" {
+			t.Fatalf("node %d clobbered caller-owned default route 99: (%q, %v)", id, addr, ok)
+		}
 	}
-	if addr, ok := transports[3].defaultPeerAddr(99); !ok || addr != "127.0.0.1:66999" {
-		t.Fatalf("evicted node 3 clobbered caller-owned default route 99: (%q, %v)", addr, ok)
-	}
+	checkClean(victim)
 
-	// 2. Teardown cleanup: Close node 4's Loglet and verify ALL scoped routes
-	// for groupKey are cleaned up while caller-owned default route 99 survives!
-	if err := loglets[4].Close(); err != nil {
-		t.Fatalf("Close node 4: %v", err)
+	// Independently verify teardown of a surviving Loglet.
+	if got := transports[other].snapshotScoped(groupKey); len(got) == 0 {
+		t.Fatalf("node %d has no scoped routes before Close", other)
 	}
-	loglets[4] = nil
-	if got := transports[4].snapshotScoped(groupKey); len(got) != 0 {
-		t.Fatalf("closed node 4 leaked scoped routes for %s: %+v", groupKey, got)
+	if err := loglets[other].Close(); err != nil {
+		t.Fatalf("Close node %d: %v", other, err)
 	}
-	if addr, ok := transports[4].defaultPeerAddr(99); !ok || addr != "127.0.0.1:66999" {
-		t.Fatalf("closed node 4 clobbered caller-owned default route 99: (%q, %v)", addr, ok)
-	}
+	loglets[other] = nil
+	checkClean(other)
 }
 
 func TestSafekeeper_ConfChange_TransferSnapshotAtLastConfChangeIndexExcludesPostAdmissionCommands(t *testing.T) {
