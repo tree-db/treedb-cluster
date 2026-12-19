@@ -3206,6 +3206,12 @@ func TestSafekeeper_ConfChange_CompactBeforeFailsClosedWithPendingUncommittedAdd
 		snapCap = 2048
 	)
 	tr := safekeeper.NewMemoryTransport(818)
+	// Only node 1 has the budget for proposing the oversized change.
+	// Permit its election while all peers can still respond and replicate.
+	tr.SetDropPredicate(func(msg *raftpb.Message) bool {
+		return msg.GetFrom() != 1 && (msg.GetType() == raftpb.MsgVote || msg.GetType() == raftpb.MsgPreVote)
+	})
+	defer tr.Heal()
 	nodes := make(map[uint64]*safekeeper.Loglet, 4)
 	// Node 1 has a generous budget so it accepts proposing AddVoter(4) while
 	// nodes 2 and 3 enforce a tighter 2 KiB cap. When MsgAppResp is dropped,
@@ -3234,30 +3240,10 @@ func TestSafekeeper_ConfChange_CompactBeforeFailsClosedWithPendingUncommittedAdd
 		defer func(l *safekeeper.Loglet) { _ = l.Close() }(sk)
 	}
 
-	// Ensure node 1 (the generous-cap node) is the leader by checking or retrying
-	// if another node won first (node 1 campaigns immediately on startup).
-	leaderID, err := nodes[1].WaitLeader(ctx)
-	if err != nil {
-		t.Fatalf("WaitLeader: %v", err)
+	if leaderID, err := nodes[1].WaitLeader(ctx); err != nil || leaderID != 1 {
+		t.Fatalf("elect node 1: leader=%d err=%v", leaderID, err)
 	}
-	if leaderID != 1 {
-		// Isolate current leader briefly so node 1 wins leadership cleanly.
-		tr.SetDropPredicate(func(msg *raftpb.Message) bool {
-			return msg.GetFrom() == leaderID || msg.GetTo() == leaderID
-		})
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			if nodes[1].LeaderID() == 1 {
-				break
-			}
-			if time.Now().After(deadline) {
-				tr.Heal()
-				t.Fatalf("node 1 did not become leader")
-			}
-			time.Sleep(15 * time.Millisecond)
-		}
-		tr.Heal()
-	}
+	tr.Heal()
 
 	// 1. Append 2 small commands (compactC) + 6 large commands (> 2 KiB cap)
 	// while compactedIndex == 0.
@@ -3283,15 +3269,40 @@ func TestSafekeeper_ConfChange_CompactBeforeFailsClosedWithPendingUncommittedAdd
 
 	// 2. Drop MsgAppResp (while allowing MsgApp + heartbeats so leader 1 stays
 	// leader and delivers the uncommitted EntryConfChangeV2 to follower 2!).
+	// Wait for follower 2's acknowledgement of the actual configuration
+	// entry. The memory transport serializes predicate calls under its mutex.
+	replicated := make(chan struct{}, 1)
+	var pending uint64
 	tr.SetDropPredicate(func(msg *raftpb.Message) bool {
-		return msg.GetType() == raftpb.MsgAppResp
+		if msg.GetType() == raftpb.MsgApp && msg.GetFrom() == 1 && msg.GetTo() == 2 {
+			for _, entry := range msg.GetEntries() {
+				if entry.GetType() == raftpb.EntryConfChangeV2 {
+					pending = entry.GetIndex()
+				}
+			}
+		}
+		if msg.GetType() != raftpb.MsgAppResp {
+			return false
+		}
+		if pending != 0 && msg.GetFrom() == 2 && msg.GetTo() == 1 && !msg.GetReject() && msg.GetIndex() >= pending {
+			select {
+			case replicated <- struct{}{}:
+			default:
+			}
+		}
+		return true
 	})
 	addDone := make(chan error, 1)
 	go func() {
 		addDone <- nodes[1].AddVoter(ctx, 4, "127.0.0.1:72404")
 	}()
-	// Allow AddVoter's ReadIndex + ProposeConfChange + MsgApp to reach follower 2.
-	time.Sleep(120 * time.Millisecond)
+	select {
+	case <-replicated:
+	case err := <-addDone:
+		t.Fatalf("AddVoter returned before pending entry replicated: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("pending AddVoter did not reach follower 2: %v", ctx.Err())
+	}
 
 	// 3. CompactBefore(compactC) on follower 2 (cap=2048) MUST detect the
 	// pending uncommitted EntryConfChangeV2 in g.storage and fail closed with
