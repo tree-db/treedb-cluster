@@ -114,15 +114,21 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def guard():
+def guard(repair_tag=None):
     require(os.environ["GITHUB_REPOSITORY"] == REPO and os.environ["GITHUB_REF"] == "refs/heads/main"
-            and os.environ["GITHUB_WORKFLOW_SHA"] == os.environ["GITHUB_SHA"]
-            == api(REPO, "commits/main")["sha"], "stale workflow or wrong repository")
+            and os.environ["GITHUB_WORKFLOW_SHA"] == os.environ["GITHUB_SHA"], "stale workflow or wrong repository")
+    sha = os.environ["GITHUB_SHA"]
+    main = api(REPO, "commits/main")["sha"]
+    if main != sha:
+        require(repair_tag and int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")) > 1
+                and target(REPO, repair_tag) == sha
+                and api(REPO, f"compare/{sha}...{main}")["merge_base_commit"]["sha"] == sha,
+                "main advanced outside a pinned tag repair")
     require(api(REPO, "actions/variables/TREEDB_RELEASE_ENABLED")["value"] == "true", "release held")
 
 
-def protections():
-    guard()
+def protections(repair_tag):
+    guard(repair_tag)
     index = api(REPO, "rulesets?per_page=100")
     require(len(index) < 100, "truncated ruleset listing")
     protected([api(REPO, f"rulesets/{int(r['id'])}") for r in index
@@ -389,9 +395,9 @@ def prepare(folder):
 
 
 def publish(folder):
-    protections()
     ready = json.loads((folder / "ready.json").read_bytes())
     request = ready["request"]
+    protections(request["module_versions"][KEY])
     engine_tag = request["module_versions"]["engine"]
     engine, previous, completed = outstanding(engine_tag)
     require(engine, "this engine is already published")
@@ -426,17 +432,17 @@ def publish(folder):
     actual = {} if not existing else {f["name"]:sha256(asset(REPO, existing, f["name"]))
                                      for f in existing["assets"]}
     create, missing = plan(True, sha, target(REPO, tag), actual, outputs)
-    protections()
+    protections(tag)
     if create:
         api(REPO, "git/refs", {"ref":f"refs/tags/{tag}", "sha":sha})
     require(target(REPO, tag) == sha, "tag verification failed")
     if existing is None:
-        protections()
+        protections(tag)
         api(REPO, "releases", {"tag_name":tag, "target_commitish":sha, "name":tag,
                               "body":f"Qualified against TreeDB {engine_tag}."})
     verify_proxy(tag, sha)
     for name in sorted(missing, key=lambda n:n == metadata.name):
-        protections()
+        protections(tag)
         path = metadata if name == metadata.name else result / name
         command("gh", "release", "upload", tag, str(path), "-R", REPO)
     release = api(REPO, f"releases/tags/{tag}")

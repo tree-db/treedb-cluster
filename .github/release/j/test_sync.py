@@ -1,3 +1,4 @@
+from unittest.mock import patch
 import unittest
 import sync
 
@@ -6,6 +7,25 @@ B = "b" * 40
 
 
 class Reconcile(unittest.TestCase):
+    def test_repair_after_main_moves(self):
+        env = dict(GITHUB_REPOSITORY=sync.REPO, GITHUB_REF="refs/heads/main",
+                   GITHUB_SHA=A, GITHUB_WORKFLOW_SHA=A, GITHUB_RUN_ATTEMPT="2")
+        responses = {"commits/main": {"sha": B}, f"compare/{A}...{B}": {"merge_base_commit": {"sha": A}},
+                     "actions/variables/TREEDB_RELEASE_ENABLED": {"value": "true"}}
+        with patch.dict(sync.os.environ, env), patch.object(sync, "api", side_effect=lambda _, p: responses[p]), \
+                patch.object(sync, "target", return_value=A) as tag:
+            sync.guard("v0.1.0")
+            with self.assertRaises(ValueError):
+                sync.guard()
+            for wrong in (None, B):
+                tag.return_value = wrong
+                with self.assertRaises(ValueError):
+                    sync.guard("v0.1.0")
+            tag.return_value = A
+            sync.os.environ["GITHUB_RUN_ATTEMPT"] = "1"
+            with self.assertRaises(ValueError):
+                sync.guard("v0.1.0")
+
     def test_held_even_on_retry(self):
         for target in (None, A):
             with self.assertRaises(ValueError):

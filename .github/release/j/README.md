@@ -40,3 +40,9 @@ on the same commit. A failed final handoff can add an attempt-specific
 publication record. Conflicting tags, assets or branch content require
 maintainer investigation. A completed release is a no-op. Check the
 engine tracking issue for independent verification and the bench run.
+
+After main advances, use `gh run rerun "$ORIGINAL_RUN" --failed` in this
+repository to resume an interrupted publication. Keep the successful
+prepare artifact. A retry checks the original plan and requires an existing
+tag at the original commit, still an ancestor of main. If the artifact
+expired, stop for maintainer review. Never move a tag to recover.

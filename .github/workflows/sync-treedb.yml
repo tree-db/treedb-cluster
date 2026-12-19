@@ -57,7 +57,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: steps.prepare.outputs.ready == 'true'
         with:
-          name: qualified-${{ github.run_attempt }}
+          name: qualified-${{ github.run_id }}
+          overwrite: true
           path: ${{ runner.temp }}/ready.json
           if-no-files-found: error
   cluster-release:
@@ -76,7 +77,7 @@ jobs:
           cache: false
       - uses: actions/download-artifact@v4
         with:
-          name: qualified-${{ github.run_attempt }}
+          name: qualified-${{ github.run_id }}
           path: ${{ runner.temp }}
       - uses: actions/create-github-app-token@v2
         id: writer
