@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -123,6 +124,65 @@ func waitControlPlaneNodesHealthy(t *testing.T, cpClient *controlplane.Client, e
 	nodes, _ := cpClient.ListNodes(ctx)
 	cancel()
 	t.Fatalf("nodes %v did not all become healthy in controlplane within %s (current=%+v)", expectedIDs, timeout, nodes)
+}
+
+// The healthy-node snapshot is advisory. Reconciliation can mark a node
+// suspect before placement, and heartbeat writes can exhaust the metadata
+// CAS loop. Only these explicit pre-commit failures are safe to reissue.
+// A mount failure, for example, leaves the partition committed.
+func createInitialHotPartition(ctx context.Context, client *controlplane.Client, id string) (*controlplane.PartitionDescriptor, error) {
+	const maxAttempts = 3
+	for attempt := 1; ; attempt++ {
+		part, err := client.CreatePartition(ctx, id, controlplane.TierHot)
+		api, ok := err.(*controlplane.APIError)
+		if attempt == maxAttempts || !ok || api.StatusCode != http.StatusConflict ||
+			(api.Code != "no_capacity" && api.Code != "conflict") {
+			return part, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(200 * time.Millisecond): // allow another 150ms heartbeat
+		}
+	}
+}
+
+func TestCreateInitialHotPartition(t *testing.T) {
+	for _, tc := range []struct {
+		code                    string
+		status, failures, calls int
+		wantSuccess             bool
+	}{
+		{"no_capacity", 409, 1, 2, true},
+		{"conflict", 409, 1, 2, true},
+		{"conflict", 409, 3, 3, false},
+		{"already_exists", 409, 1, 1, false},
+		{"unknown", 409, 1, 1, false},
+		{"mount_failed", 502, 1, 1, false},
+		{"conflict", 500, 1, 1, false},
+	} {
+		t.Run(fmt.Sprintf("%s-%d-failures-%d", tc.code, tc.status, tc.failures), func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if int(calls.Add(1)) <= tc.failures {
+					w.WriteHeader(tc.status)
+					fmt.Fprintf(w, `{"code":%q,"error":"placement failed"}`, tc.code)
+					return
+				}
+				w.WriteHeader(http.StatusCreated)
+				io.WriteString(w, `{"partition_id":"p"}`)
+			}))
+			defer server.Close()
+			client, err := controlplane.NewClient(server.URL, controlplane.ClientConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			part, err := createInitialHotPartition(t.Context(), client, "p")
+			if int(calls.Load()) != tc.calls || (err == nil) != tc.wantSuccess || (tc.wantSuccess && (part == nil || part.PartitionID != "p")) {
+				t.Fatalf("calls=%d, partition=%+v, err=%v", calls.Load(), part, err)
+			}
+		})
+	}
 }
 
 func doJepsenJSON(t *testing.T, baseURL, path string, reqBody any, respOut any) (int, []byte) {
@@ -397,7 +457,7 @@ func TestMultiProcess_ControlPlane_SIGKILLPrimaryFailover(t *testing.T) {
 	// Create Hot partition "1" via Control Plane (which auto-mounts Safekeepers + Primary + 2 Warm Standbys).
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	part, err := cpClient.CreatePartition(ctx, "1", controlplane.TierHot)
+	part, err := createInitialHotPartition(ctx, cpClient, "1")
 	if err != nil {
 		t.Fatalf("CreatePartition(1, hot): %v", err)
 	}
@@ -730,7 +790,7 @@ func TestMultiProcess_Safekeeper_RollingConfChangeReplacement(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	const partID = "p-sk-cc"
-	part, err := cpClient.CreatePartition(ctx, partID, controlplane.TierHot)
+	part, err := createInitialHotPartition(ctx, cpClient, partID)
 	if err != nil {
 		t.Fatalf("CreatePartition(%s, hot): %v", partID, err)
 	}
@@ -969,7 +1029,7 @@ func TestMultiProcess_ControlPlane_LiveHotColdHotTierMigration(t *testing.T) {
 	const partID = "p-tier"
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	part, err := cpClient.CreatePartition(ctx, partID, controlplane.TierHot)
+	part, err := createInitialHotPartition(ctx, cpClient, partID)
 	if err != nil {
 		t.Fatalf("CreatePartition(%s, hot): %v", partID, err)
 	}
