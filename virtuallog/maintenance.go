@@ -285,6 +285,45 @@ func (w *MaintenanceWorker) RunOnce(ctx context.Context) (MaintenanceCycleResult
 	return res, nil
 }
 
+// A loglet can request a cut after committing a batch but before replying
+// to Propose. Wait for the local apply of that batch without blocking newer
+// appends. An old or failed proposal must not pin the worker on a future index.
+func (h *PartitionHost) awaitCutApply(ctx context.Context, target replication.Watermark) error {
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
+	last := h.nextAppendSeq
+	for !h.closed && h.role == RolePrimary && target.PartitionID == h.partitionID && h.vlog != nil && h.vlog.Epoch() == target.Epoch {
+		applied, err := h.applier.AppliedWatermark(h.partitionID)
+		if err != nil || (applied.Epoch == target.Epoch && applied.Index >= target.Index) {
+			return err
+		}
+		pending := false
+		for seq := range h.activeAppends {
+			if seq <= last {
+				pending = true
+				break
+			}
+		}
+		if !pending {
+			break
+		}
+		if h.appendFinished == nil {
+			h.appendFinished = make(chan struct{})
+		}
+		done := h.appendFinished
+		h.opMu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-done:
+		}
+		h.opMu.Lock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
 func (w *MaintenanceWorker) runLoop(ctx context.Context) {
 	defer w.wg.Done()
 
@@ -311,7 +350,7 @@ func (w *MaintenanceWorker) runLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case _, ok := <-trigCh:
+		case target, ok := <-trigCh:
 			if !ok {
 				trigCh = nil
 				continue
@@ -320,14 +359,25 @@ func (w *MaintenanceWorker) runLoop(ctx context.Context) {
 			drainClosed := false
 			for !drainClosed {
 				select {
-				case _, more := <-trigCh:
+				case next, more := <-trigCh:
 					if !more {
 						trigCh = nil
 						drainClosed = true
+					} else if next.Epoch > target.Epoch || (next.Epoch == target.Epoch && next.Index > target.Index) {
+						target = next
 					}
 				default:
 					drainClosed = true
 				}
+			}
+			if err := w.cfg.Host.awaitCutApply(ctx, target); err != nil {
+				if ctx.Err() != nil || errors.Is(err, ErrClosed) {
+					return
+				}
+				if w.cfg.OnError != nil {
+					w.cfg.OnError(err)
+				}
+				continue
 			}
 		case <-tickCh:
 		}

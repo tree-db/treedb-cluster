@@ -2260,3 +2260,88 @@ func TestReplica_StaleHybridRemountPreservesMonotonicWatermarkUnderConcurrentRea
 		t.Fatalf("final ReadSession(18) verification failed: %v", err)
 	}
 }
+
+// S3 publishes a cut request before it replies to the triggering Append.
+type cutBeforeReplyLoglet struct {
+	*stubLoglet
+	committed chan replication.Watermark
+	release   chan struct{}
+}
+
+func (l *cutBeforeReplyLoglet) Append(ctx context.Context, env replication.CommandEnvelope) (replication.Watermark, error) {
+	wm, err := l.stubLoglet.Append(ctx, env)
+	if err == nil {
+		l.committed <- wm
+		select {
+		case <-l.release:
+		case <-ctx.Done():
+			return replication.Watermark{}, ctx.Err()
+		}
+	}
+	return wm, err
+}
+
+func TestMaintenanceTriggerWaitsForLocalApply(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	l := &cutBeforeReplyLoglet{newStubLoglet(virtuallog.TierColdS3CAS, "cut", 1), make(chan replication.Watermark, 1), make(chan struct{})}
+	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: "cut", OwnerID: "owner", DBDir: t.TempDir(), Backend: objstore.NewMemoryBackend(), Prefix: "cluster/cut", Loglet: l, ApplyFunc: hybridKVApplyFunc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	trigger := make(chan replication.Watermark)
+	cycles := make(chan virtuallog.MaintenanceCycleResult, 1)
+	errs := make(chan error, 1)
+	w, err := virtuallog.NewMaintenanceWorker(virtuallog.MaintenanceConfig{
+		Host: host, TriggerCh: trigger, OnCycle: func(res virtuallog.MaintenanceCycleResult) { cycles <- res }, OnError: func(err error) { errs <- err },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Start(ctx)
+	defer w.Stop()
+	done := make(chan error, 1)
+	go func() {
+		_, err := host.Propose(ctx, "write", hybridKVPayload("k", []byte("value")), nil)
+		done <- err
+		close(done)
+	}()
+	defer func() { cancel(); <-done }()
+	var committed replication.Watermark
+	select {
+	case committed = <-l.committed:
+	case err := <-done:
+		t.Fatalf("proposal terminated before commit: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case trigger <- committed:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case c := <-cycles:
+		t.Fatalf("premature cycle before local apply: %+v", c)
+	case err := <-errs:
+		t.Fatal(err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(l.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case c := <-cycles:
+		if c.Skipped || c.Watermark != committed {
+			t.Fatalf("cycle=%+v want %v", c, committed)
+		}
+	case err := <-errs:
+		t.Fatal(err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
