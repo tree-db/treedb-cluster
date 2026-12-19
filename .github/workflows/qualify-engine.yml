@@ -1,0 +1,99 @@
+name: Qualify TreeDB Engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: Versioned release request JSON
+        required: true
+        type: string
+      mode:
+        description: Engine resolution mode
+        required: true
+        type: choice
+        options:
+          - candidate
+          - released
+  pull_request:
+    paths:
+      - .github/release/e/**
+      - .github/workflows/qualify-engine.yml
+
+permissions:
+  contents: read
+
+jobs:
+  cluster-qualification-fixtures:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s .github/release/e -p 'test_*.py'
+
+  cluster-engine:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout exact cluster source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: cluster
+          persist-credentials: false
+      - name: Validate immutable dispatch pins
+        id: pins
+        env:
+          QUALIFICATION_REQUEST: ${{ inputs.request }}
+          QUALIFICATION_READ_TOKEN: ${{ github.token }}
+        run: |
+          python3 cluster/.github/release/e/qualify.py prepare \
+            --cluster cluster --request "$RUNNER_TEMP/cluster-request.json"
+      - name: Checkout approved engine source
+        uses: actions/checkout@v4
+        with:
+          repository: tree-db/treedb
+          ref: ${{ steps.pins.outputs.engine_sha }}
+          path: engine
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cluster/go.mod
+          cache: false
+      - name: Run qualification fixtures
+        run: python3 -m unittest discover -s cluster/.github/release/e -p 'test_*.py'
+      - name: Qualify cluster and record evidence
+        env:
+          QUALIFICATION_MODE: ${{ inputs.mode }}
+          GOWORK: 'off'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          umask 0022
+          python3 cluster/.github/release/e/qualify.py run \
+            --cluster cluster --engine engine --request "$RUNNER_TEMP/cluster-request.json" \
+            --mode "$QUALIFICATION_MODE" --out "$RUNNER_TEMP/cluster-engine"
+      - name: Bind evidence to release request and workflow
+        run: |
+          evidence="$RUNNER_TEMP/cluster-engine"
+          artifacts=()
+          for file in "$evidence"/*; do
+            artifacts+=(--artifact "$file")
+          done
+          python3 engine/.github/release/a/contract.py receipt \
+            --request "$RUNNER_TEMP/cluster-request.json" --slot cluster-engine \
+            --tree-sha "$(git -C cluster rev-parse 'HEAD^{tree}')" \
+            "${artifacts[@]}" --out "$evidence/receipt.json"
+      - name: Upload evidence or failure diagnostics
+        if: always() && steps.pins.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cluster-engine
+          path: ${{ runner.temp }}/cluster-engine/
+          if-no-files-found: warn
+          overwrite: true
