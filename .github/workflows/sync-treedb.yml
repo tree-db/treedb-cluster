@@ -46,7 +46,7 @@ jobs:
           permission-contents: write
           permission-actions: write
           permission-pull-requests: write
-          permission-variables: read
+          permission-actions-variables: read
       - id: prepare
         env:
           REVIEWED_AUTO_MERGE: ${{ vars.REVIEWED_AUTO_MERGE }}
@@ -86,7 +86,7 @@ jobs:
           private-key: ${{ secrets.WRITER_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-actions: read
-          permission-variables: read
+          permission-actions-variables: read
           permission-administration: read
       - env:
           QUALIFICATION_READ_TOKEN: ${{ secrets.QUALIFICATION_READ_TOKEN }}
