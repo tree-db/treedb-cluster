@@ -74,37 +74,7 @@ func TestSafekeeperServer_AndRemoteLoglet_ErrorFidelityAndFailover(t *testing.T)
 	defer cancel()
 
 	// Spin up a 3-node SafekeeperServer cluster in-process to test under -race.
-	raftAddrs := []string{
-		reserveLoopbackAddr(t),
-		reserveLoopbackAddr(t),
-		reserveLoopbackAddr(t),
-	}
-	peers := map[uint64]string{
-		1: raftAddrs[0],
-		2: raftAddrs[1],
-		3: raftAddrs[2],
-	}
-
-	servers := make([]*SafekeeperServer, 3)
-	urls := make([]string, 3)
-	for i := 0; i < 3; i++ {
-		srv, err := NewSafekeeperServer(SafekeeperServerConfig{
-			NodeID:         uint64(i + 1),
-			HTTPAddr:       "127.0.0.1:0",
-			RaftAddr:       raftAddrs[i],
-			DataDir:        filepath.Join(t.TempDir(), fmt.Sprintf("sk%d", i+1)),
-			Peers:          peers,
-			DisableWALSync: true,
-		})
-		if err != nil {
-			t.Fatalf("NewSafekeeperServer %d: %v", i+1, err)
-		}
-		servers[i] = srv
-		urls[i] = srv.HTTPURL()
-		t.Cleanup(func() {
-			_ = srv.Close(context.Background())
-		})
-	}
+	servers, urls := startInProcessSafekeeperServers(t, 0)
 
 	// Verify HTTP path traversal is rejected with 400 Bad Request.
 	resp, err := http.Get(urls[0] + "/v1/safekeeper/..%2Fescape/1/status")
@@ -358,36 +328,51 @@ func TestNode_InProcess_KVAndAdminAPI(t *testing.T) {
 
 func startInProcessSafekeeperPool(t *testing.T, maxReadRespBytes int) []string {
 	t.Helper()
-	raftAddrs := []string{
-		reserveLoopbackAddr(t),
-		reserveLoopbackAddr(t),
-		reserveLoopbackAddr(t),
-	}
-	peers := map[uint64]string{
-		1: raftAddrs[0],
-		2: raftAddrs[1],
-		3: raftAddrs[2],
-	}
+	_, urls := startInProcessSafekeeperServers(t, maxReadRespBytes)
+	return urls
+}
+
+// Bind each server directly on port zero. Closing a probe listener before
+// startup lets another Raft or HTTP listener claim the same port. These
+// servers have fresh WAL directories and no control plane, so the first
+// group opens only after we return the URLs to the caller.
+func startInProcessSafekeeperServers(t *testing.T, maxReadRespBytes int) ([]*SafekeeperServer, []string) {
+	t.Helper()
+	servers := make([]*SafekeeperServer, 3)
 	urls := make([]string, 3)
 	for i := 0; i < 3; i++ {
 		srv, err := NewSafekeeperServer(SafekeeperServerConfig{
 			NodeID:               uint64(i + 1),
 			HTTPAddr:             "127.0.0.1:0",
-			RaftAddr:             raftAddrs[i],
+			RaftAddr:             "127.0.0.1:0",
 			DataDir:              filepath.Join(t.TempDir(), fmt.Sprintf("sk%d", i+1)),
-			Peers:                peers,
+			NodeIDs:              []uint64{1, 2, 3},
 			DisableWALSync:       true,
 			MaxReadResponseBytes: maxReadRespBytes,
 		})
 		if err != nil {
 			t.Fatalf("NewSafekeeperServer %d: %v", i+1, err)
 		}
+		servers[i] = srv
 		urls[i] = srv.HTTPURL()
 		t.Cleanup(func() {
 			_ = srv.Close(context.Background())
 		})
 	}
-	return urls
+	for _, srv := range servers {
+		// Match the static server configuration, including both default
+		// TCP routes and the metadata used to seed scoped group routes.
+		srv.metaMu.Lock()
+		for _, peer := range servers {
+			id, addr := peer.cfg.NodeID, peer.RaftAddr()
+			srv.cfg.Peers[id] = addr
+			if peer != srv {
+				srv.transport.AddPeer(id, addr)
+			}
+		}
+		srv.metaMu.Unlock()
+	}
+	return servers, urls
 }
 
 // Regression test for Codex P1 #4940237499:
