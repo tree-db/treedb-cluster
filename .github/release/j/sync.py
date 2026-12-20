@@ -60,8 +60,11 @@ def protected(rulesets, app):
             fixed |= {"deletion", "update"} <= types and actors == []
         else:
             # GitHub omits bypass_actors for administration:read tokens; keep
-            # strict target/enforcement/conditions/rule checks and verify
-            # bypass_actors via the owner/runbook gate.
+            # strict target/enforcement/conditions/rule checks, require separate
+            # creation and immutable rulesets, and verify bypass_actors via the
+            # owner/runbook gate.
+            require(not ("creation" in types and ({"deletion", "update"} & types)),
+                    "combined creation and immutable tag ruleset requires visible bypass_actors")
             redacted = True
             create |= "creation" in types
             fixed |= {"deletion", "update"} <= types
