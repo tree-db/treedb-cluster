@@ -64,6 +64,14 @@ class Reconcile(unittest.TestCase):
                     [fixed,rule(["creation"], writer * 2)], [fixed,dict(create,enforcement="evaluate")]):
             with self.assertRaises(ValueError):
                 sync.protected(bad, 10)
+        redacted_create = {k: v for k, v in create.items() if k != "bypass_actors"}
+        redacted_fixed = {k: v for k, v in fixed.items() if k != "bypass_actors"}
+        sync.protected([redacted_create, redacted_fixed], 10)
+        with self.assertRaises(ValueError):
+            sync.protected([redacted_create], 10)
+        redacted_combined = {k: v for k, v in rule(["creation", "update", "deletion"], []).items() if k != "bypass_actors"}
+        with self.assertRaises(ValueError):
+            sync.protected([redacted_combined], 10)
 
     def test_unfinished_release_reserves_version(self):
         release = {"tag_name":"v0.1.0", "body":"Qualified against TreeDB v0.1.2.", "assets":[]}
