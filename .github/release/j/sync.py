@@ -47,17 +47,27 @@ def plan(enabled, sha, target, actual, expected):
 
 
 def protected(rulesets, app):
-    create = fixed = False
+    create = fixed = redacted = False
+    expected = [{"actor_id":app, "actor_type":"Integration", "bypass_mode":"always"}]
     for rule in rulesets:
         if (rule.get("target") != "tag" or rule.get("enforcement") != "active" or
                 rule.get("conditions", {}).get("ref_name") != {"include":["refs/tags/v*"], "exclude":[]}):
             continue
         types = {r["type"] for r in rule["rules"]}
-        actors = rule["bypass_actors"]
-        create |= ("creation" in types and actors ==
-                   [{"actor_id":app, "actor_type":"Integration", "bypass_mode":"always"}])
-        fixed |= {"deletion", "update"} <= types and actors == []
+        if "bypass_actors" in rule:
+            actors = rule["bypass_actors"]
+            create |= ("creation" in types and actors == expected)
+            fixed |= {"deletion", "update"} <= types and actors == []
+        else:
+            # GitHub omits bypass_actors for administration:read tokens; keep
+            # strict target/enforcement/conditions/rule checks and verify
+            # bypass_actors via the owner/runbook gate.
+            redacted = True
+            create |= "creation" in types
+            fixed |= {"deletion", "update"} <= types
     require(app > 0 and create and fixed, "missing exclusive creation or immutable tag protections")
+    if redacted:
+        print("Note: ruleset bypass_actors omitted by administration:read token; verify via owner/runbook gate", flush=True)
 
 
 def command(*args, data=None, cwd=None):
