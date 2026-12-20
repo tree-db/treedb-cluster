@@ -37,24 +37,7 @@ func TestAdminPromoteReplica_UnmountedWithoutObjBackendFailsClosedBeforeSealing(
 	defer cancel()
 
 	// Spin up a live 3-node Safekeeper cluster with Epoch 1 data.
-	raftAddrs := []string{reserveLoopbackAddr(t), reserveLoopbackAddr(t), reserveLoopbackAddr(t)}
-	peers := map[uint64]string{1: raftAddrs[0], 2: raftAddrs[1], 3: raftAddrs[2]}
-	skURLs := make([]string, 3)
-	for i := 0; i < 3; i++ {
-		srv, err := NewSafekeeperServer(SafekeeperServerConfig{
-			NodeID:         uint64(i + 1),
-			HTTPAddr:       "127.0.0.1:0",
-			RaftAddr:       raftAddrs[i],
-			DataDir:        filepath.Join(t.TempDir(), fmt.Sprintf("sk%d", i+1)),
-			Peers:          peers,
-			DisableWALSync: true,
-		})
-		if err != nil {
-			t.Fatalf("NewSafekeeperServer %d: %v", i+1, err)
-		}
-		skURLs[i] = srv.HTTPURL()
-		t.Cleanup(func() { _ = srv.Close(context.Background()) })
-	}
+	skURLs := startInProcessSafekeeperPool(t, 0)
 
 	// Open a primary node with a snapshot backend and commit data in Epoch 1.
 	objDir := filepath.Join(t.TempDir(), "obj")
@@ -1611,7 +1594,7 @@ func TestTierMigration_PrimaryRestartWhileMigrating_ReconcileCompletesLosslessly
 		t.Cleanup(func() { _ = srv.Close(context.Background()) })
 	}
 
-	nodeHTTPAddr := reserveLoopbackAddr(t)
+	nodeHTTPAddr := "127.0.0.1:0"
 	startPrimary := func() *Node {
 		n, err := NewNode(ctx, NodeConfig{
 			ControlPlaneURL:    cpHTTP.URL,
@@ -1619,7 +1602,6 @@ func TestTierMigration_PrimaryRestartWhileMigrating_ReconcileCompletesLosslessly
 			AZ:                 "az-1",
 			DataDir:            nodeDir,
 			HTTPAddr:           nodeHTTPAddr,
-			AdvertiseHTTPAddr:  "http://" + nodeHTTPAddr,
 			S3:                 S3Config{FSDir: objDir},
 			HeartbeatInterval:  time.Hour,
 			DisableWALSync:     true,
@@ -1631,6 +1613,7 @@ func TestTierMigration_PrimaryRestartWhileMigrating_ReconcileCompletesLosslessly
 	}
 
 	n1 := startPrimary()
+	nodeHTTPAddr = n1.HTTPAddr() // Reuse the bound address across restarts.
 	const partID = "p-mig-rec"
 
 	part, err := ctrl.CreatePartition(ctx, partID, controlplane.TierHot)
@@ -1914,8 +1897,6 @@ func TestReplaceSafekeeper_PrimaryRestartWhileMigrating_RestoresAndCompletes(t *
 		})
 	}
 
-	node1Addr := reserveLoopbackAddr(t)
-	node2Addr := reserveLoopbackAddr(t)
 	startCompute := func(nodeID, az, dir, addr string) *Node {
 		n, err := NewNode(ctx, NodeConfig{
 			ControlPlaneURL:    cpHTTP.URL,
@@ -1923,7 +1904,6 @@ func TestReplaceSafekeeper_PrimaryRestartWhileMigrating_RestoresAndCompletes(t *
 			AZ:                 az,
 			DataDir:            dir,
 			HTTPAddr:           addr,
-			AdvertiseHTTPAddr:  "http://" + addr,
 			S3:                 S3Config{FSDir: objDir},
 			HeartbeatInterval:  time.Hour,
 			DisableWALSync:     true,
@@ -1934,8 +1914,9 @@ func TestReplaceSafekeeper_PrimaryRestartWhileMigrating_RestoresAndCompletes(t *
 		return n
 	}
 
-	n1 := startCompute("node-1", "az-1", node1Dir, node1Addr)
-	n2 := startCompute("node-2", "az-2", node2Dir, node2Addr)
+	n1 := startCompute("node-1", "az-1", node1Dir, "127.0.0.1:0")
+	n2 := startCompute("node-2", "az-2", node2Dir, "127.0.0.1:0")
+	node1Addr, node2Addr := n1.HTTPAddr(), n2.HTTPAddr()
 
 	const partID = "p-sk-mig"
 	part, err := ctrl.CreatePartition(ctx, partID, controlplane.TierHot)
@@ -2155,24 +2136,7 @@ func TestAdminPromoteReplica_SkipsPrevEpochRecoveryWhenSuccessorSnapshotExists(t
 	// 1. Hot tier: publish Epoch 2 snapshot, then call AdminPromoteReplica(PrevEpoch=1, NextEpoch=2)
 	// on a fresh unmounted node with intentionally unreachable PrevSafekeeperAddrs to prove
 	// PrevEpoch seal + recovery is completely skipped!
-	raftAddrs := []string{reserveLoopbackAddr(t), reserveLoopbackAddr(t), reserveLoopbackAddr(t)}
-	peers := map[uint64]string{1: raftAddrs[0], 2: raftAddrs[1], 3: raftAddrs[2]}
-	skURLs := make([]string, 3)
-	for i := 0; i < 3; i++ {
-		srv, err := NewSafekeeperServer(SafekeeperServerConfig{
-			NodeID:         uint64(i + 1),
-			HTTPAddr:       "127.0.0.1:0",
-			RaftAddr:       raftAddrs[i],
-			DataDir:        filepath.Join(baseDir, fmt.Sprintf("sk-%d", i+1)),
-			Peers:          peers,
-			DisableWALSync: true,
-		})
-		if err != nil {
-			t.Fatalf("NewSafekeeperServer %d: %v", i+1, err)
-		}
-		skURLs[i] = srv.HTTPURL()
-		t.Cleanup(func() { _ = srv.Close(context.Background()) })
-	}
+	skURLs := startInProcessSafekeeperPool(t, 0)
 
 	const hotPart = "p-succ-snap-hot"
 	const hotPrefix = "succ-snap/" + hotPart
