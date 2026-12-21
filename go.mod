@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	go.etcd.io/raft/v3 v3.7.0
 	google.golang.org/protobuf v1.36.12
-	treedb.dev v0.1.3-0.20261215200912-b0de88bb58d1
+	treedb.dev v0.1.24
 )
 
 require (
