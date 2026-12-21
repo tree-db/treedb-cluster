@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/prince776/go-dst-kit/dst"
 	treedb "treedb.dev"
 	"treedb.dev/objstore"
 	"treedb.dev/replication"
@@ -920,7 +921,7 @@ func (h *PartitionHost) catchUpFromSnapshot(
 
 	// Once committed to swapping h.dbDir, use a bounded non-canceled context so
 	// an expiring caller deadline cannot abort the swap or rollback mid-flight.
-	reopenCtx, cancelReopen := context.WithTimeout(context.WithoutCancel(ctx), defaultGCRefreshTimeout)
+	reopenCtx, cancelReopen := dst.WithTimeout(h.world, context.WithoutCancel(ctx), defaultGCRefreshTimeout)
 	defer cancelReopen()
 
 	rollbackAndReopen := func(restoreBackup bool, swapErr error) (replication.Watermark, error) {

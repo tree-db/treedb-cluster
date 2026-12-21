@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prince776/go-dst-kit/dst"
 	treedb "treedb.dev"
 	"treedb.dev/objstore"
 	"treedb.dev/replication"
@@ -94,13 +95,12 @@ func (h *PartitionHost) startTailingLocked() error {
 			return nil
 		}
 		prevDone := h.tailDone
-		if prevDone != nil {
-			select {
-			case <-prevDone:
-				h.tailDone = nil
-			default:
+		if prevDone != (dst.Chan[struct{}]{}) {
+			if _, _, got := prevDone.TryRecv(); got {
+				h.tailDone = dst.Chan[struct{}]{}
+			} else {
 				h.tailMu.Unlock()
-				<-prevDone
+				_, _ = prevDone.Recv()
 				continue
 			}
 		}
@@ -122,15 +122,15 @@ func (h *PartitionHost) startTailingLocked() error {
 		if interval <= 0 {
 			interval = defaultReplicaPollInterval
 		}
-		tailCtx, cancel := context.WithCancel(context.Background())
-		done := make(chan struct{})
+		tailCtx, cancel := dst.WithCancel(h.world, context.Background())
+		done := dst.MakeChan[struct{}](h.world, 0)
 		h.tailCancel = cancel
 		h.tailDone = done
 		h.tailRunning = true
 		gen := h.tailErrGen
 		h.tailMu.Unlock()
 
-		go h.runTailLoop(tailCtx, interval, gen, done)
+		h.world.Go(func() { h.runTailLoop(tailCtx, interval, gen, done) })
 		return nil
 	}
 }
@@ -156,23 +156,26 @@ func (h *PartitionHost) stopTailing() (wasRunning bool) {
 	if cancel != nil {
 		cancel()
 	}
-	if done != nil {
-		<-done
+	if done != (dst.Chan[struct{}]{}) {
+		_, _ = done.Recv()
 	}
 	return wasRunning
 }
 
-func (h *PartitionHost) runTailLoop(ctx context.Context, interval time.Duration, gen uint64, done chan struct{}) {
-	defer close(done)
+func (h *PartitionHost) runTailLoop(ctx context.Context, interval time.Duration, gen uint64, done dst.Chan[struct{}]) {
+	defer done.Close()
 
-	ticker := time.NewTicker(interval)
+	ticker := h.world.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
-		select {
-		case <-ctx.Done():
+		stopped := false
+		dst.Select2(h.world,
+			dst.OnDone(ctx, func() { stopped = true }),
+			dst.OnRecv(ticker.C, nil),
+		)
+		if stopped {
 			return
-		case <-ticker.C:
 		}
 
 		if _, err := h.SyncOnce(ctx); err != nil {
@@ -213,7 +216,7 @@ func (h *PartitionHost) dispatchTailError(gen uint64, cb func(error), err error)
 	h.tailErrActive = true
 	h.tailMu.Unlock()
 
-	go func() {
+	h.world.Go(func() {
 		for {
 			h.tailMu.Lock()
 			if len(h.tailErrQueue) == 0 {
@@ -233,7 +236,7 @@ func (h *PartitionHost) dispatchTailError(gen uint64, cb func(error), err error)
 			}
 			cb(next.err)
 		}
-	}()
+	})
 }
 
 // SyncOnce pulls committed records above the current local persisted watermark
@@ -413,13 +416,10 @@ func (h *PartitionHost) waitForWatermark(ctx context.Context, minEpoch, minIndex
 	}
 
 	pollWait := h.readWaitInterval()
-	timer := time.NewTimer(pollWait)
+	timer := h.world.NewTimer(pollWait)
 	defer timer.Stop()
 	if !timer.Stop() {
-		select {
-		case <-timer.C:
-		default:
-		}
+		_, _, _ = timer.C.TryRecv()
 	}
 
 	for {
@@ -435,16 +435,18 @@ func (h *PartitionHost) waitForWatermark(ctx context.Context, minEpoch, minIndex
 		}
 
 		timer.Reset(pollWait)
-		select {
-		case <-ctx.Done():
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
+		var canceled bool
+		dst.Select2(h.world,
+			dst.OnDone(ctx, func() {
+				canceled = true
+				if !timer.Stop() {
+					_, _, _ = timer.C.TryRecv()
 				}
-			}
+			}),
+			dst.OnRecv(timer.C, nil),
+		)
+		if canceled {
 			return ctx.Err()
-		case <-timer.C:
 		}
 	}
 }
