@@ -386,6 +386,7 @@ func TestS3CAS_DST_ConcurrentAppendSealFaults(t *testing.T) {
 								wm, aerr = l.Append(ctx, env)
 							}
 							if aerr == nil {
+								h.Mark("append_succeeded")
 								ackedMu.Lock()
 								if prev, exists := acked[wm.Index]; exists && prev != payload {
 									ackedMu.Unlock()
@@ -394,6 +395,12 @@ func TestS3CAS_DST_ConcurrentAppendSealFaults(t *testing.T) {
 								}
 								acked[wm.Index] = payload
 								ackedMu.Unlock()
+							} else if !errors.Is(aerr, errDSTTransient503) &&
+								!errors.Is(aerr, virtuallog.ErrFenced) &&
+								!errors.Is(aerr, virtuallog.ErrEpochSealed) &&
+								!errors.Is(aerr, virtuallog.ErrStaleEpoch) {
+								h.Failf("unexpected Append error: %v", aerr)
+								return
 							}
 							if w.Rand().IntN(5) == 0 {
 								w.Sleep(time.Millisecond)
@@ -415,7 +422,8 @@ func TestS3CAS_DST_ConcurrentAppendSealFaults(t *testing.T) {
 						}
 						ackedMu.Unlock()
 
-						recs, rerr := l.ReadRange(ctx, 1, 100)
+						const readLimit = 100
+						recs, rerr := l.ReadRange(ctx, 1, readLimit)
 						if rerr != nil {
 							if !errors.Is(rerr, errDSTTransient503) &&
 								!errors.Is(rerr, virtuallog.ErrFenced) &&
@@ -435,12 +443,12 @@ func TestS3CAS_DST_ConcurrentAppendSealFaults(t *testing.T) {
 								byIdx[wantIdx] = string(rec.Payload)
 							}
 							for idx, wantPayload := range snap {
-								if idx > uint64(len(recs)) {
-									continue // beyond page limit
+								if idx > readLimit {
+									continue // beyond requested page limit
 								}
 								got, ok := byIdx[idx]
 								if !ok || got != wantPayload {
-									h.Failf("concurrent ReadRange missing/corrupt acked idx %d: ok=%v got=%q want=%q", idx, ok, got, wantPayload)
+									h.Failf("concurrent ReadRange missing/corrupt acked idx %d: ok=%v got=%q want=%q (recs=%d)", idx, ok, got, wantPayload, len(recs))
 									return
 								}
 							}
@@ -654,6 +662,7 @@ func TestS3CAS_DST_CompetingWritersCAS(t *testing.T) {
 							Payload:        []byte(payload),
 						})
 						if aerr == nil {
+							h.Mark("competing_append_succeeded")
 							ackedMu.Lock()
 							if prev, exists := acked[wm.Index]; exists && prev != payload {
 								ackedMu.Unlock()
@@ -663,7 +672,11 @@ func TestS3CAS_DST_CompetingWritersCAS(t *testing.T) {
 							acked[wm.Index] = payload
 							ackedMu.Unlock()
 						} else if errors.Is(aerr, virtuallog.ErrFenced) || errors.Is(aerr, virtuallog.ErrEpochSealed) {
+							h.Mark("cas_conflict_or_fenced")
 							sawFencedOrConflict.Store(true)
+						} else if !errors.Is(aerr, errDSTTransient503) {
+							h.Failf("unexpected competing Append error: %v", aerr)
+							return
 						}
 						if op == 3 && w.Rand().IntN(3) == 0 {
 							_, _ = l.Seal(ctx)

@@ -488,3 +488,132 @@ func TestControlPlane_DST_ReconcileTierMigrationCAS(t *testing.T) {
 		})
 	})
 }
+
+type leaseAwareExecutor struct {
+	controlplane.NoopExecutor
+	world       *dst.World
+	holdFor     time.Duration
+	onStart     func()
+	canceled    atomic.Bool
+	completedOK atomic.Bool
+}
+
+func (e *leaseAwareExecutor) DemoteToCold(ctx context.Context, _ *controlplane.PartitionDescriptor, _ uint64) error {
+	if e.onStart != nil {
+		e.onStart()
+	}
+	t := e.world.NewTimer(e.holdFor)
+	defer t.Stop()
+	var gotCancel bool
+	dst.Select2(e.world,
+		dst.OnDone(ctx, func() { gotCancel = true }),
+		dst.OnRecv(t.C, nil),
+	)
+	if gotCancel {
+		e.canceled.Store(true)
+		return ctx.Err()
+	}
+	e.completedOK.Store(true)
+	return nil
+}
+
+func TestControlPlane_DST_LeaseRenewalAndExpiry(t *testing.T) {
+	opts := dsttest.Options{
+		Seeds: 100,
+	}
+
+	dsttest.Run(t, opts, func(h *dsttest.Harness) {
+		ctx := context.Background()
+
+		h.Host("lease", func(w *dst.World) {
+			const leaseTTL = 30 * time.Millisecond
+			const holdFor = 75 * time.Millisecond // > 2 * leaseTTL so renewals must fire
+
+			// Case 1: healthy store -> lease renewals keep ownership alive across >2x TTL.
+			healthyBackend := newFaultingCPStore(0, 0)
+			healthyStore, err := controlplane.NewObjStoreMetadataStore(healthyBackend, "cp-lease-ok")
+			if err != nil {
+				h.Failf("NewObjStoreMetadataStore: %v", err)
+				return
+			}
+			okExec := &leaseAwareExecutor{world: w, holdFor: holdFor}
+			ctrlOK, err := controlplane.NewController(controlplane.ControllerConfig{
+				Store:             healthyStore,
+				Executor:          okExec,
+				ControllerID:      "ctrl-renew-ok",
+				MigrationLeaseTTL: leaseTTL,
+				PlannerConfig:     controlplane.PlannerConfig{ReplicationFactor: 1, WarmStandbyCount: -1},
+				World:             w,
+			})
+			if err != nil {
+				h.Failf("NewController ok: %v", err)
+				return
+			}
+			if _, err := ctrlOK.RegisterNode(ctx, controlplane.NodeInfo{
+				NodeID: "n1", AZ: "az-a", Role: controlplane.NodeRoleCombined, Addr: "10.0.0.1:9000", CapacityPartitions: 10, DiskCapacityBytes: 100 << 30,
+			}); err != nil {
+				h.Failf("RegisterNode ok: %v", err)
+				return
+			}
+			if _, err := ctrlOK.CreatePartition(ctx, "p-lease", controlplane.TierHot); err != nil {
+				h.Failf("CreatePartition ok: %v", err)
+				return
+			}
+			if _, err := ctrlOK.MigrateTier(ctx, "p-lease", controlplane.TierCold); err != nil {
+				h.Failf("expected MigrateTier to succeed with live lease renewal, got %v", err)
+				return
+			}
+			if !okExec.completedOK.Load() || okExec.canceled.Load() {
+				h.Failf("expected renewal to preserve ownership: completed=%v canceled=%v", okExec.completedOK.Load(), okExec.canceled.Load())
+				return
+			}
+
+			// Case 2: store fails during migration -> renewal failure cancels execCtx before hold completes.
+			failBackend := newFaultingCPStore(0, 0)
+			failStore, err := controlplane.NewObjStoreMetadataStore(failBackend, "cp-lease-fail")
+			if err != nil {
+				h.Failf("NewObjStoreMetadataStore fail: %v", err)
+				return
+			}
+			failExec := &leaseAwareExecutor{
+				world:   w,
+				holdFor: holdFor,
+				onStart: func() {
+					// Inject 100% transient failures once executor starts so renewals cannot succeed.
+					failBackend.failBefore = 1.0
+					failBackend.setEnabled(true)
+				},
+			}
+			ctrlFail, err := controlplane.NewController(controlplane.ControllerConfig{
+				Store:             failStore,
+				Executor:          failExec,
+				ControllerID:      "ctrl-renew-fail",
+				MigrationLeaseTTL: leaseTTL,
+				PlannerConfig:     controlplane.PlannerConfig{ReplicationFactor: 1, WarmStandbyCount: -1},
+				World:             w,
+			})
+			if err != nil {
+				h.Failf("NewController fail: %v", err)
+				return
+			}
+			if _, err := ctrlFail.RegisterNode(ctx, controlplane.NodeInfo{
+				NodeID: "n1", AZ: "az-a", Role: controlplane.NodeRoleCombined, Addr: "10.0.0.1:9000", CapacityPartitions: 10, DiskCapacityBytes: 100 << 30,
+			}); err != nil {
+				h.Failf("RegisterNode fail: %v", err)
+				return
+			}
+			if _, err := ctrlFail.CreatePartition(ctx, "p-lease", controlplane.TierHot); err != nil {
+				h.Failf("CreatePartition fail: %v", err)
+				return
+			}
+			_, merr := ctrlFail.MigrateTier(ctx, "p-lease", controlplane.TierCold)
+			if merr == nil {
+				h.Failf("expected MigrateTier to fail when lease renewals fail")
+				return
+			}
+			if !failExec.canceled.Load() {
+				h.Failf("expected execCtx to be canceled on lease renewal failure")
+			}
+		})
+	})
+}
