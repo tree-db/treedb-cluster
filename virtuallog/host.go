@@ -9,10 +9,10 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/prince776/go-dst-kit/dst"
 	treedb "treedb.dev"
 	"treedb.dev/objstore"
 	"treedb.dev/replication"
@@ -85,6 +85,11 @@ type PartitionHostConfig struct {
 	// HybridOpenOpts configures objstore.OpenHybridSnapshot when HybridMount is
 	// true. When HybridOpenOpts.DBOptions is nil, DBOptions is used as a base.
 	HybridOpenOpts objstore.OpenOptions
+
+	// World optionally supplies a go-dst-kit simulation World for timers,
+	// timeouts, channels, goroutines, and mutexes. Nil defaults to dst.Or(nil)
+	// (standard library in production, active simulated World under dsttest).
+	World *dst.World
 }
 
 type readyApplyOutcome struct {
@@ -96,8 +101,8 @@ type proposeApplyReq struct {
 	ctx  context.Context
 	env  replication.CommandEnvelope
 	fn   replication.ApplyFunc
-	done chan readyApplyOutcome
-	poke chan struct{}
+	done dst.Chan[readyApplyOutcome]
+	poke dst.Chan[struct{}]
 }
 
 // PartitionHost mounts a single partition onto a local *treedb.DB, replays any
@@ -105,25 +110,27 @@ type proposeApplyReq struct {
 // linearizable proposals, exports CAS-fenced snapshot cuts, serves consistency-
 // controlled reads, and orchestrates Hot<->Cold and replica epoch transitions.
 type PartitionHost struct {
+	world *dst.World
+
 	// transitionMu serializes epoch/role lifecycle transitions
 	// (PromoteToPrimary, FollowEpoch, Promote, Demote, SwitchLoglet) strictly
 	// outside tailMu, appendMu, and opMu.
 	// Lock hierarchy: transitionMu -> tailMu -> appendMu -> opMu -> dbMu.
-	transitionMu sync.Mutex
+	transitionMu dst.Mutex
 
 	// appendMu allows concurrent Propose Loglet.Append RPCs (RLock) while
 	// ensuring epoch/role/close lifecycle transitions (Lock) drain all
 	// in-flight Propose appends before sealing, switching epochs, or closing.
 	// Lock hierarchy: transitionMu -> tailMu -> appendMu -> opMu -> dbMu.
-	appendMu sync.RWMutex
+	appendMu dst.RWMutex
 
-	opMu sync.Mutex
+	opMu dst.Mutex
 
 	// Pipelined Propose local-apply coordination (guarded by opMu).
 	inFlightAppends int
 	nextAppendSeq   uint64
 	activeAppends   map[uint64]uint64
-	appendFinished  chan struct{} // allocated only while maintenance waits for local apply
+	appendFinished  dst.Chan[struct{}] // allocated only while maintenance waits for local apply
 	readyApplies    map[uint64]*proposeApplyReq
 	recentEpoch     uint64
 	recentResults   map[uint64]AppendResult
@@ -159,20 +166,20 @@ type PartitionHost struct {
 	roleCode          atomic.Int32
 	partialTransition partialTransitionKind
 	closed            bool
-	closeDone         chan struct{}
+	closeDone         dst.Chan[struct{}]
 
 	// dbMu provides consistent point-in-time read views for Read callbacks
 	// (RLock) against StateApplier mutations (Lock) and Close/CloseLocalOnly
 	// (Lock). Strict global lock hierarchy: transitionMu -> tailMu -> appendMu -> opMu -> dbMu.
-	dbMu     sync.RWMutex
+	dbMu     dst.RWMutex
 	dbClosed bool
 
 	// tailMu guards background tailer lifecycle state and async tail error queue
 	// exclusively. Lock hierarchy: transitionMu -> tailMu -> appendMu -> opMu -> dbMu.
-	tailMu        sync.Mutex
+	tailMu        dst.Mutex
 	tailInterval  time.Duration
 	tailCancel    context.CancelFunc
-	tailDone      chan struct{}
+	tailDone      dst.Chan[struct{}]
 	tailRunning   bool
 	onTailError   func(error)
 	tailErrGen    uint64
@@ -390,7 +397,9 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		hybridOpenOptsCopy.DBOptions = &cp
 	}
 
+	world := dst.Or(cfg.World)
 	host := &PartitionHost{
+		world:             world,
 		partitionID:       cfg.PartitionID,
 		ownerID:           cfg.OwnerID,
 		dbDir:             cleanDir,
@@ -413,7 +422,7 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		vlog:              vlog,
 		expectedETag:      expectedETag,
 		role:              role,
-		closeDone:         make(chan struct{}),
+		closeDone:         dst.MakeChan[struct{}](world, 0),
 		tailInterval:      defaultReplicaPollInterval,
 		activeAppends:     make(map[uint64]uint64),
 		readyApplies:      make(map[uint64]*proposeApplyReq),
@@ -644,9 +653,9 @@ func (h *PartitionHost) Propose(
 	defer func() {
 		h.opMu.Lock()
 		delete(h.activeAppends, callerSeq)
-		if h.appendFinished != nil {
-			close(h.appendFinished)
-			h.appendFinished = nil
+		if h.appendFinished != (dst.Chan[struct{}]{}) {
+			h.appendFinished.Close()
+			h.appendFinished = dst.Chan[struct{}]{}
 		}
 		h.pruneRecentResultsLocked()
 		h.opMu.Unlock()
@@ -841,8 +850,8 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 		ctx:  ctx,
 		env:  env,
 		fn:   fn,
-		done: make(chan readyApplyOutcome, 1),
-		poke: make(chan struct{}, 1),
+		done: dst.MakeChan[readyApplyOutcome](h.world, 1),
+		poke: dst.MakeChan[struct{}](h.world, 1),
 	}
 	h.readyApplies[idx] = req
 	if h.inFlightAppends == 0 {
@@ -850,25 +859,39 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 	}
 	h.opMu.Unlock()
 
-	timer := time.NewTimer(proposeApplyFallbackTimeout)
+	timer := h.world.NewTimer(proposeApplyFallbackTimeout)
 	defer timer.Stop()
 
 	for {
-		var timedOut bool
-		select {
-		case out := <-req.done:
-			return out.res, out.err
-		case <-req.poke:
-			timedOut = false
-		case <-timer.C:
-			timedOut = true
-		case <-ctx.Done():
+		var (
+			timedOut bool
+			gotDone  bool
+			doneOut  readyApplyOutcome
+			canceled bool
+		)
+		dst.Select(h.world,
+			dst.OnRecv(req.done, func(out readyApplyOutcome, _ bool) {
+				gotDone = true
+				doneOut = out
+			}),
+			dst.OnRecv(req.poke, func(struct{}, bool) {
+				timedOut = false
+			}),
+			dst.OnRecv(timer.C, func(time.Time, bool) {
+				timedOut = true
+			}),
+			dst.OnDone(ctx, func() {
+				canceled = true
+			}),
+		)
+		if gotDone {
+			return doneOut.res, doneOut.err
+		}
+		if canceled {
 			h.opMu.Lock()
-			select {
-			case out := <-req.done:
+			if out, _, got := req.done.TryRecv(); got {
 				h.opMu.Unlock()
 				return out.res, out.err
-			default:
 			}
 			if cur, ok := h.readyApplies[idx]; ok && cur == req {
 				delete(h.readyApplies, idx)
@@ -881,11 +904,9 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 		}
 
 		h.opMu.Lock()
-		select {
-		case out := <-req.done:
+		if out, _, got := req.done.TryRecv(); got {
 			h.opMu.Unlock()
 			return out.res, out.err
-		default:
 		}
 		if h.closed {
 			if cur, ok := h.readyApplies[idx]; ok && cur == req {
@@ -1006,12 +1027,12 @@ func (h *PartitionHost) drainContiguousReadyAppliesLocked(epoch, lastAppliedIdx 
 		}
 		delete(h.readyApplies, nextIdx)
 		if req.ctx != nil && req.ctx.Err() != nil {
-			req.done <- readyApplyOutcome{err: req.ctx.Err()}
+			req.done.Send(readyApplyOutcome{err: req.ctx.Err()})
 			return
 		}
 		res, err := h.applyEnvelopeLocked(req.ctx, req.env, req.fn)
 		if err != nil {
-			req.done <- readyApplyOutcome{err: err}
+			req.done.Send(readyApplyOutcome{err: err})
 			return
 		}
 		out := AppendResult{
@@ -1019,7 +1040,7 @@ func (h *PartitionHost) drainContiguousReadyAppliesLocked(epoch, lastAppliedIdx 
 			Response:  res.Response,
 			Duplicate: res.Duplicate,
 		}
-		req.done <- readyApplyOutcome{res: out}
+		req.done.Send(readyApplyOutcome{res: out})
 		nextIdx++
 	}
 }
@@ -1036,10 +1057,7 @@ func (h *PartitionHost) minReadyApplyIndexLocked() uint64 {
 
 func (h *PartitionHost) pokeReadyApplyLocked(idx uint64) {
 	if req, ok := h.readyApplies[idx]; ok {
-		select {
-		case req.poke <- struct{}{}:
-		default:
-		}
+		req.poke.TrySend(struct{}{})
 	}
 }
 
@@ -1052,10 +1070,7 @@ func (h *PartitionHost) pokeLowestReadyApplyLocked() {
 func (h *PartitionHost) abortReadyAppliesLocked(err error) {
 	for idx, req := range h.readyApplies {
 		delete(h.readyApplies, idx)
-		select {
-		case req.done <- readyApplyOutcome{err: err}:
-		default:
-		}
+		req.done.TrySend(readyApplyOutcome{err: err})
 	}
 }
 
@@ -1292,7 +1307,7 @@ func (h *PartitionHost) reconcilePendingGCRefreshLocked(ctx context.Context) err
 			return fmt.Errorf("%w: post-GC manifest %q still holds active lease %q", ErrFenced, manifestKey, leaseID)
 		}
 		exp, perr := time.Parse(time.RFC3339Nano, rawExp)
-		if perr != nil || time.Now().UTC().Before(exp.UTC()) {
+		if perr != nil || h.world.Now().UTC().Before(exp.UTC()) {
 			return fmt.Errorf("%w: post-GC manifest %q still holds active lease %q until %s", ErrFenced, manifestKey, leaseID, rawExp)
 		}
 	}
@@ -1412,7 +1427,7 @@ func (h *PartitionHost) RunRemoteGC(ctx context.Context, opts objstore.GCOptions
 	stats, gcErr := objstore.GarbageCollectRemote(ctx, h.backend, h.prefix, gcOpts)
 
 	if supportsCond {
-		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultGCRefreshTimeout)
+		refreshCtx, cancel := dst.WithTimeout(h.world, context.WithoutCancel(ctx), defaultGCRefreshTimeout)
 		defer cancel()
 		refreshErr := h.reconcilePendingGCRefreshLocked(refreshCtx)
 		if gcErr != nil {
@@ -1648,8 +1663,8 @@ func (h *PartitionHost) closeHost(localOnly bool) error {
 		done := h.closeDone
 		h.opMu.Unlock()
 		h.tailMu.Unlock()
-		if done != nil {
-			<-done
+		if done != (dst.Chan[struct{}]{}) {
+			_, _ = done.Recv()
 		}
 		return nil
 	}
@@ -1667,8 +1682,8 @@ func (h *PartitionHost) closeHost(localOnly bool) error {
 	h.tailMu.Unlock()
 
 	defer func() {
-		if h.closeDone != nil {
-			close(h.closeDone)
+		if h.closeDone != (dst.Chan[struct{}]{}) {
+			h.closeDone.Close()
 		}
 	}()
 
@@ -1676,8 +1691,8 @@ func (h *PartitionHost) closeHost(localOnly bool) error {
 	if cancel != nil {
 		cancel()
 	}
-	if tailDone != nil {
-		<-tailDone
+	if tailDone != (dst.Chan[struct{}]{}) {
+		_, _ = tailDone.Recv()
 	}
 
 	// Barrier: wait for all in-flight pipelined Propose appends (appendMu) and

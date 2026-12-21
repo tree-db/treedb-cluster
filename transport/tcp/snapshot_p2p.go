@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prince776/go-dst-kit/dst"
 	"treedb.dev/objstore"
 )
 
@@ -39,12 +40,16 @@ type P2PSnapshotServerConfig struct {
 	// AllowWrites is enabled (defaults to 60s).
 	PutReadTimeout time.Duration
 	TLSConfig      *tls.Config
+	// World optionally supplies a go-dst-kit simulation World for networking
+	// and deadlines. Nil defaults to dst.Or(nil).
+	World *dst.World
 }
 
 // P2PSnapshotServer serves snapshot manifests and immutable objects over HTTP
 // directly from a local objstore.Backend so lagging peers can catch up without
 // requiring S3.
 type P2PSnapshotServer struct {
+	world          *dst.World
 	backend        objstore.Backend
 	allowWrites    bool
 	maxPutBytes    int64
@@ -82,22 +87,23 @@ func NewP2PSnapshotServer(cfg P2PSnapshotServerConfig) (*P2PSnapshotServer, erro
 		maxPutBytes = defaultMaxPutBytes
 	}
 
+	world := dst.Or(cfg.World)
 	var (
 		ln     net.Listener
 		err    error
 		scheme = "http"
 	)
-	if cfg.TLSConfig != nil {
+	ln, err = world.Net().Listen("tcp", listenAddr)
+	if err == nil && cfg.TLSConfig != nil {
 		scheme = "https"
-		ln, err = tls.Listen("tcp", listenAddr, cfg.TLSConfig.Clone())
-	} else {
-		ln, err = net.Listen("tcp", listenAddr)
+		ln = tls.NewListener(ln, cfg.TLSConfig.Clone())
 	}
 	if err != nil {
 		return nil, fmt.Errorf("p2p snapshot server: listen %q: %w", listenAddr, err)
 	}
 
 	s := &P2PSnapshotServer{
+		world:          world,
 		backend:        cfg.Backend,
 		allowWrites:    cfg.AllowWrites,
 		maxPutBytes:    maxPutBytes,
@@ -113,9 +119,9 @@ func NewP2PSnapshotServer(cfg P2PSnapshotServerConfig) (*P2PSnapshotServer, erro
 		ReadHeaderTimeout: readHeaderTimeout,
 	}
 
-	go func() {
+	world.Go(func() {
 		_ = s.srv.Serve(ln)
-	}()
+	})
 	return s, nil
 }
 
@@ -317,7 +323,7 @@ func (s *P2PSnapshotServer) handleObj(w http.ResponseWriter, r *http.Request) {
 		}
 		if s.putReadTimeout > 0 {
 			rc := http.NewResponseController(w)
-			_ = rc.SetReadDeadline(time.Now().Add(s.putReadTimeout))
+			_ = rc.SetReadDeadline(s.world.Now().Add(s.putReadTimeout))
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, s.maxPutBytes)
 		data, err := io.ReadAll(r.Body)

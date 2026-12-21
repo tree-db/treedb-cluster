@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
+	"github.com/prince776/go-dst-kit/dst"
 	"treedb.dev/objstore"
 	"treedb.dev/replication"
 )
@@ -91,21 +91,27 @@ type MaintenanceConfig struct {
 	// Callbacks MUST NOT call Stop() synchronously (cancel the Start context
 	// or spawn a goroutine instead).
 	OnCycle func(MaintenanceCycleResult)
+
+	// World optionally supplies a go-dst-kit simulation World for timers,
+	// goroutines, channels, and mutexes. Nil defaults to Host's World
+	// (which defaults to dst.Or(nil)).
+	World *dst.World
 }
 
 // MaintenanceWorker orchestrates background snapshot cuts, loglet WAL-depth
 // notification, obsolete WAL pruning, and serialized remote object-store GC
 // for a single PartitionHost without depending on any concrete Loglet package.
 type MaintenanceWorker struct {
-	cfg MaintenanceConfig
+	cfg   MaintenanceConfig
+	world *dst.World
 
-	cycleMu sync.Mutex
+	cycleMu dst.Mutex
 
-	mu      sync.Mutex
+	mu      dst.Mutex
 	started bool
 	stopped bool
 	cancel  context.CancelFunc
-	wg      sync.WaitGroup
+	wg      dst.WaitGroup
 }
 
 // NewMaintenanceWorker validates cfg and constructs a MaintenanceWorker.
@@ -116,7 +122,11 @@ func NewMaintenanceWorker(cfg MaintenanceConfig) (*MaintenanceWorker, error) {
 	if cfg.Interval < 0 {
 		return nil, fmt.Errorf("%w: MaintenanceConfig.Interval must be >= 0 (got %s)", ErrInvalidConfig, cfg.Interval)
 	}
-	return &MaintenanceWorker{cfg: cfg}, nil
+	w := cfg.World
+	if w == nil {
+		w = cfg.Host.world
+	}
+	return &MaintenanceWorker{cfg: cfg, world: dst.Or(w)}, nil
 }
 
 // Start launches the background maintenance goroutine bound to ctx. Calling
@@ -131,13 +141,13 @@ func (w *MaintenanceWorker) Start(ctx context.Context) {
 		w.mu.Unlock()
 		return
 	}
-	runCtx, cancel := context.WithCancel(ctx)
+	runCtx, cancel := dst.WithCancel(w.world, ctx)
 	w.started = true
 	w.cancel = cancel
 	w.wg.Add(1)
 	w.mu.Unlock()
 
-	go w.runLoop(runCtx)
+	w.world.Go(func() { w.runLoop(runCtx) })
 }
 
 // Stop cancels the background maintenance goroutine (if running) and waits for
@@ -307,15 +317,15 @@ func (h *PartitionHost) awaitCutApply(ctx context.Context, target replication.Wa
 		if !pending {
 			break
 		}
-		if h.appendFinished == nil {
-			h.appendFinished = make(chan struct{})
+		if h.appendFinished == (dst.Chan[struct{}]{}) {
+			h.appendFinished = dst.MakeChan[struct{}](h.world, 0)
 		}
 		done := h.appendFinished
 		h.opMu.Unlock()
-		select {
-		case <-ctx.Done():
-		case <-done:
-		}
+		dst.Select2(h.world,
+			dst.OnDone(ctx, nil),
+			dst.OnRecv(done, nil),
+		)
 		h.opMu.Lock()
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -328,12 +338,12 @@ func (w *MaintenanceWorker) runLoop(ctx context.Context) {
 	defer w.wg.Done()
 
 	var (
-		ticker *time.Ticker
-		tickCh <-chan time.Time
-		trigCh = w.cfg.TriggerCh
+		ticker *dst.Ticker
+		tickCh dst.Chan[time.Time]
+		trigCh = dst.RecvOnly(w.cfg.TriggerCh)
 	)
 	if w.cfg.Interval > 0 {
-		ticker = time.NewTicker(w.cfg.Interval)
+		ticker = w.world.NewTicker(w.cfg.Interval)
 		defer ticker.Stop()
 		tickCh = ticker.C
 	}
@@ -342,32 +352,45 @@ func (w *MaintenanceWorker) runLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if trigCh == nil && tickCh == nil {
-			<-ctx.Done()
+		if w.cfg.TriggerCh == nil && ticker == nil {
+			_, _ = dst.Done(ctx).Recv()
 			return
 		}
 
-		select {
-		case <-ctx.Done():
+		var (
+			stopped bool
+			gotTrig bool
+			target  replication.Watermark
+		)
+		dst.Select3(w.world,
+			dst.OnDone(ctx, func() { stopped = true }),
+			dst.OnRecv(trigCh, func(wm replication.Watermark, ok bool) {
+				if !ok {
+					trigCh = dst.Chan[replication.Watermark]{}
+					return
+				}
+				gotTrig = true
+				target = wm
+			}),
+			dst.OnRecv(tickCh, nil),
+		)
+		if stopped {
 			return
-		case target, ok := <-trigCh:
-			if !ok {
-				trigCh = nil
-				continue
-			}
+		}
+		if gotTrig {
 			// Coalesce any additional buffered triggers before running one cycle.
 			drainClosed := false
 			for !drainClosed {
-				select {
-				case next, more := <-trigCh:
-					if !more {
-						trigCh = nil
-						drainClosed = true
-					} else if next.Epoch > target.Epoch || (next.Epoch == target.Epoch && next.Index > target.Index) {
-						target = next
-					}
-				default:
+				next, more, got := trigCh.TryRecv()
+				if !got {
 					drainClosed = true
+					break
+				}
+				if !more {
+					trigCh = dst.Chan[replication.Watermark]{}
+					drainClosed = true
+				} else if next.Epoch > target.Epoch || (next.Epoch == target.Epoch && next.Index > target.Index) {
+					target = next
 				}
 			}
 			if err := w.cfg.Host.awaitCutApply(ctx, target); err != nil {
@@ -379,7 +402,8 @@ func (w *MaintenanceWorker) runLoop(ctx context.Context) {
 				}
 				continue
 			}
-		case <-tickCh:
+		} else if ticker == nil {
+			continue
 		}
 
 		res, err := w.RunOnce(ctx)
