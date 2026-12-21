@@ -4,15 +4,15 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 
+	"github.com/prince776/go-dst-kit/dst"
 	"treedb.dev/replication"
 )
 
 // EpochCoordinator enforces strictly monotonic epoch progression and records
 // epoch descriptors across tier promotions and demotions.
 type EpochCoordinator struct {
-	mu      sync.RWMutex
+	mu      dst.RWMutex
 	current EpochDescriptor
 	history []EpochDescriptor
 }
@@ -123,9 +123,9 @@ func (c *EpochCoordinator) AdvanceEpoch(nextTier Tier, ownerID, manifestETag str
 // VirtualLog coordinates epoch-fenced access to a partition's active Loglet and
 // executes atomic Hot<->Cold epoch handoffs (Promote / Demote).
 type VirtualLog struct {
-	handoffMu sync.Mutex
+	handoffMu dst.Mutex
 
-	mu          sync.RWMutex
+	mu          dst.RWMutex
 	partitionID string
 	ownerID     string
 	coord       *EpochCoordinator

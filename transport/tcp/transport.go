@@ -8,10 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"sync"
+	"sort"
 	"sync/atomic"
 	"time"
 
+	"github.com/prince776/go-dst-kit/dst"
 	"go.etcd.io/raft/v3/raftpb"
 
 	"github.com/tree-db/treedb-cluster/loglet/safekeeper"
@@ -73,6 +74,11 @@ type TCPConfig struct {
 	// PeerAuthorizer optionally validates each inbound Raft message (and its TLS
 	// peer state) before dispatching to a registered handler.
 	PeerAuthorizer PeerAuthorizer
+	// World optionally supplies a go-dst-kit simulation World for networking
+	// (simnet), goroutines, channels, timers, and mutexes. Nil defaults to
+	// dst.Or(nil) (standard library in production, active simulated World
+	// under dsttest).
+	World *dst.World
 }
 
 // TCPTransportStats snapshots transport delivery and fault counters.
@@ -92,12 +98,12 @@ type handlerKey struct {
 type peerSender struct {
 	key    handlerKey
 	addr   string
-	ch     chan []byte
+	ch     dst.Chan[[]byte]
 	ctx    context.Context
 	cancel context.CancelFunc
-	done   chan struct{}
+	done   dst.Chan[struct{}]
 
-	connMu     sync.Mutex
+	connMu     dst.Mutex
 	activeConn net.Conn
 	stopped    bool
 }
@@ -146,6 +152,7 @@ func (p *peerSender) closeConn() {
 // connections and supports multiplexing multiple Raft groups (partitions and
 // epochs) over one listener via ScopedTransport(groupKey).
 type TCPTransport struct {
+	world            *dst.World
 	ln               net.Listener
 	addr             string
 	clientTLSConfig  *tls.Config
@@ -156,20 +163,20 @@ type TCPTransport struct {
 	readTimeout      time.Duration
 	maxFrameBytes    int
 	authorizer       PeerAuthorizer
-	inboundSem       chan struct{}
+	inboundSem       dst.Chan[struct{}]
 
-	mu       sync.RWMutex
+	mu       dst.RWMutex
 	handlers map[handlerKey]safekeeper.MessageHandler
 	peers    map[handlerKey]*peerSender
 
-	connMu sync.Mutex
+	connMu dst.Mutex
 	conns  map[net.Conn]struct{}
 
 	ctx       context.Context
 	cancel    context.CancelFunc
-	doneCh    chan struct{}
-	closeOnce sync.Once
-	wg        sync.WaitGroup
+	doneCh    dst.Chan[struct{}]
+	closeOnce dst.Once
+	wg        dst.WaitGroup
 
 	sent         atomic.Uint64
 	delivered    atomic.Uint64
@@ -179,6 +186,16 @@ type TCPTransport struct {
 }
 
 var _ safekeeper.Transport = (*TCPTransport)(nil)
+
+func validateServerTLSConfig(cfg *tls.Config) error {
+	if cfg == nil {
+		return nil
+	}
+	if len(cfg.Certificates) == 0 && cfg.GetCertificate == nil && cfg.GetConfigForClient == nil {
+		return errors.New("tls: neither Certificates, GetCertificate, nor GetConfigForClient set in Config")
+	}
+	return nil
+}
 
 // NewTCPTransport binds a TCP/TLS listener and starts background inbound and
 // per-peer outbound loops.
@@ -216,21 +233,29 @@ func NewTCPTransport(cfg TCPConfig) (*TCPTransport, error) {
 		maxFrameBytes = DefaultMaxFrameBytes
 	}
 
+	if err := validateServerTLSConfig(cfg.TLSConfig); err != nil {
+		return nil, fmt.Errorf("tcp transport: %w", err)
+	}
+
+	world := dst.Or(cfg.World)
+	if dst.Simulated(world) && (cfg.TLSConfig != nil || cfg.ClientTLSConfig != nil) {
+		return nil, errors.New("tcp transport: TLS is not supported under a simulated dst.World (tls.Conn.HandshakeContext spawns untracked goroutines)")
+	}
 	var (
 		ln  net.Listener
 		err error
 	)
-	if cfg.TLSConfig != nil {
-		ln, err = tls.Listen("tcp", listenAddr, cfg.TLSConfig.Clone())
-	} else {
-		ln, err = net.Listen("tcp", listenAddr)
+	ln, err = world.Net().Listen("tcp", listenAddr)
+	if err == nil && cfg.TLSConfig != nil {
+		ln = tls.NewListener(ln, cfg.TLSConfig.Clone())
 	}
 	if err != nil {
 		return nil, fmt.Errorf("tcp transport: listen %q: %w", listenAddr, err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := dst.WithCancel(world, context.Background())
 	t := &TCPTransport{
+		world:            world,
 		ln:               ln,
 		addr:             ln.Addr().String(),
 		clientTLSConfig:  cfg.ClientTLSConfig,
@@ -241,24 +266,29 @@ func NewTCPTransport(cfg TCPConfig) (*TCPTransport, error) {
 		readTimeout:      readTimeout,
 		maxFrameBytes:    maxFrameBytes,
 		authorizer:       cfg.PeerAuthorizer,
-		inboundSem:       make(chan struct{}, maxInboundConns),
+		inboundSem:       dst.MakeChan[struct{}](world, maxInboundConns),
 		handlers:         make(map[handlerKey]safekeeper.MessageHandler),
 		peers:            make(map[handlerKey]*peerSender),
 		conns:            make(map[net.Conn]struct{}),
 		ctx:              ctx,
 		cancel:           cancel,
-		doneCh:           make(chan struct{}),
+		doneCh:           dst.MakeChan[struct{}](world, 0),
 	}
 
+	peerIDs := make([]uint64, 0, len(cfg.Peers))
 	for id, addr := range cfg.Peers {
 		if id == 0 || addr == "" {
 			continue
 		}
-		t.AddPeer(id, addr)
+		peerIDs = append(peerIDs, id)
+	}
+	sort.Slice(peerIDs, func(i, j int) bool { return peerIDs[i] < peerIDs[j] })
+	for _, id := range peerIDs {
+		t.AddPeer(id, cfg.Peers[id])
 	}
 
 	t.wg.Add(1)
-	go t.acceptLoop()
+	world.Go(t.acceptLoop)
 	return t, nil
 }
 
@@ -294,34 +324,35 @@ func (t *TCPTransport) AddPeer(nodeID uint64, addr string) {
 // When sending for a groupKey, scoped routes take precedence over unscoped
 // AddPeer routes. Any previous writer for the same (groupKey, nodeID) is
 // stopped and joined before AddScopedPeer returns.
+func (t *TCPTransport) isClosed() bool {
+	_, _, got := t.doneCh.TryRecv()
+	return got
+}
+
 func (t *TCPTransport) AddScopedPeer(groupKey string, nodeID uint64, addr string) {
 	if nodeID == 0 || addr == "" {
 		return
 	}
-	select {
-	case <-t.doneCh:
+	if t.isClosed() {
 		return
-	default:
 	}
 
 	key := handlerKey{groupKey: groupKey, nodeID: nodeID}
-	psCtx, psCancel := context.WithCancel(t.ctx)
+	psCtx, psCancel := dst.WithCancel(t.world, t.ctx)
 	ps := &peerSender{
 		key:    key,
 		addr:   addr,
-		ch:     make(chan []byte, t.sendQueueSize),
+		ch:     dst.MakeChan[[]byte](t.world, t.sendQueueSize),
 		ctx:    psCtx,
 		cancel: psCancel,
-		done:   make(chan struct{}),
+		done:   dst.MakeChan[struct{}](t.world, 0),
 	}
 
 	t.mu.Lock()
-	select {
-	case <-t.doneCh:
+	if t.isClosed() {
 		t.mu.Unlock()
 		psCancel()
 		return
-	default:
 	}
 	old := t.peers[key]
 	t.peers[key] = ps
@@ -330,9 +361,9 @@ func (t *TCPTransport) AddScopedPeer(groupKey string, nodeID uint64, addr string
 
 	if old != nil {
 		old.stop()
-		<-old.done
+		_, _ = old.done.Recv()
 	}
-	go t.peerWriteLoop(ps)
+	t.world.Go(func() { t.peerWriteLoop(ps) })
 }
 
 // RemovePeer disconnects and stops outbound delivery for the default (unscoped)
@@ -351,7 +382,7 @@ func (t *TCPTransport) RemoveScopedPeer(groupKey string, nodeID uint64) {
 	t.mu.Unlock()
 	if old != nil {
 		old.stop()
-		<-old.done
+		_, _ = old.done.Recv()
 	}
 }
 
@@ -415,11 +446,9 @@ func (t *TCPTransport) sendScoped(ctx context.Context, groupKey string, msg *raf
 	}
 	t.sent.Add(1)
 
-	select {
-	case <-t.doneCh:
+	if t.isClosed() {
 		t.dropped.Add(1)
 		return nil
-	default:
 	}
 
 	t.mu.RLock()
@@ -436,10 +465,10 @@ func (t *TCPTransport) sendScoped(ctx context.Context, groupKey string, msg *raf
 		// context so Close() cancels local handlers identically to inbound handlers.
 		if localHandler != nil {
 			t.delivered.Add(1)
-			localCtx, cancel := context.WithCancel(t.ctx)
+			localCtx, cancel := dst.WithCancel(t.world, t.ctx)
 			var stopAfter func() bool
 			if ctx != nil && ctx.Done() != nil {
-				stopAfter = context.AfterFunc(ctx, cancel)
+				stopAfter = dst.AfterDone(ctx, cancel)
 			}
 			err := localHandler(localCtx, msg)
 			if stopAfter != nil {
@@ -460,28 +489,14 @@ func (t *TCPTransport) sendScoped(ctx context.Context, groupKey string, msg *raf
 
 	// Strictly non-blocking enqueue; peer.ch is never closed so concurrent Sends
 	// never panic even racing with Close() or RemovePeer().
-	select {
-	case <-ps.ctx.Done():
-		t.dropped.Add(1)
-		return nil
-	case <-t.doneCh:
-		t.dropped.Add(1)
-		return nil
-	default:
-	}
-	select {
-	case ps.ch <- frame:
-		return nil
-	case <-ps.ctx.Done():
-		t.dropped.Add(1)
-		return nil
-	case <-t.doneCh:
-		t.dropped.Add(1)
-		return nil
-	default:
+	if ps.ctx.Err() != nil || t.isClosed() {
 		t.dropped.Add(1)
 		return nil
 	}
+	if !ps.ch.TrySend(frame) {
+		t.dropped.Add(1)
+	}
+	return nil
 }
 
 // Close shuts down the listener, cancels inbound handler contexts, closes all
@@ -494,19 +509,53 @@ func (t *TCPTransport) sendScoped(ctx context.Context, groupKey string, msg *raf
 func (t *TCPTransport) Close() error {
 	var closeErr error
 	t.closeOnce.Do(func() {
-		close(t.doneCh)
+		t.doneCh.Close()
 		t.cancel()
 		if t.ln != nil {
 			closeErr = t.ln.Close()
 		}
 		t.mu.Lock()
-		for _, ps := range t.peers {
-			ps.stop()
+		peerKeys := make([]handlerKey, 0, len(t.peers))
+		for k := range t.peers {
+			peerKeys = append(peerKeys, k)
+		}
+		sort.Slice(peerKeys, func(i, j int) bool {
+			if peerKeys[i].groupKey != peerKeys[j].groupKey {
+				return peerKeys[i].groupKey < peerKeys[j].groupKey
+			}
+			return peerKeys[i].nodeID < peerKeys[j].nodeID
+		})
+		for _, k := range peerKeys {
+			t.peers[k].stop()
 		}
 		t.mu.Unlock()
 
 		t.connMu.Lock()
+		conns := make([]net.Conn, 0, len(t.conns))
 		for c := range t.conns {
+			conns = append(conns, c)
+		}
+		sort.Slice(conns, func(i, j int) bool {
+			li, lj := "", ""
+			if a := conns[i].LocalAddr(); a != nil {
+				li = a.String()
+			}
+			if a := conns[j].LocalAddr(); a != nil {
+				lj = a.String()
+			}
+			if li != lj {
+				return li < lj
+			}
+			ri, rj := "", ""
+			if a := conns[i].RemoteAddr(); a != nil {
+				ri = a.String()
+			}
+			if a := conns[j].RemoteAddr(); a != nil {
+				rj = a.String()
+			}
+			return ri < rj
+		})
+		for _, c := range conns {
 			_ = c.Close()
 		}
 		t.connMu.Unlock()
@@ -519,13 +568,11 @@ func (t *TCPTransport) Close() error {
 func (t *TCPTransport) trackConn(c net.Conn) bool {
 	t.connMu.Lock()
 	defer t.connMu.Unlock()
-	select {
-	case <-t.doneCh:
+	if t.isClosed() {
 		return false
-	default:
-		t.conns[c] = struct{}{}
-		return true
 	}
+	t.conns[c] = struct{}{}
+	return true
 }
 
 func (t *TCPTransport) untrackConn(c net.Conn) {
@@ -539,31 +586,24 @@ func (t *TCPTransport) acceptLoop() {
 	for {
 		conn, err := t.ln.Accept()
 		if err != nil {
-			select {
-			case <-t.doneCh:
+			if t.isClosed() || errors.Is(err, net.ErrClosed) {
 				return
-			default:
-				if errors.Is(err, net.ErrClosed) {
-					return
-				}
-				time.Sleep(10 * time.Millisecond)
-				continue
 			}
+			t.world.Sleep(10 * time.Millisecond)
+			continue
 		}
-		select {
-		case t.inboundSem <- struct{}{}:
-		default:
+		if !t.inboundSem.TrySend(struct{}{}) {
 			t.dropped.Add(1)
 			_ = conn.Close()
 			continue
 		}
 		if !t.trackConn(conn) {
-			<-t.inboundSem
+			_, _ = t.inboundSem.Recv()
 			_ = conn.Close()
 			return
 		}
 		t.wg.Add(1)
-		go t.handleInboundConn(conn)
+		t.world.Go(func() { t.handleInboundConn(conn) })
 	}
 }
 
@@ -572,12 +612,12 @@ func (t *TCPTransport) handleInboundConn(conn net.Conn) {
 	defer func() {
 		t.untrackConn(conn)
 		_ = conn.Close()
-		<-t.inboundSem
+		_, _ = t.inboundSem.Recv()
 	}()
 
 	var tlsState *tls.ConnectionState
 	if tc, ok := conn.(*tls.Conn); ok {
-		hsCtx, hsCancel := context.WithTimeout(t.ctx, t.handshakeTimeout)
+		hsCtx, hsCancel := dst.WithTimeout(t.world, t.ctx, t.handshakeTimeout)
 		err := tc.HandshakeContext(hsCtx)
 		hsCancel()
 		if err != nil {
@@ -591,17 +631,12 @@ func (t *TCPTransport) handleInboundConn(conn net.Conn) {
 	br := bufio.NewReaderSize(conn, 64*1024)
 	for {
 		if t.readTimeout > 0 {
-			_ = conn.SetReadDeadline(time.Now().Add(t.readTimeout))
+			_ = conn.SetReadDeadline(t.world.Now().Add(t.readTimeout))
 		}
 		groupKey, msg, err := readFrame(br, t.maxFrameBytes)
 		if err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) || t.isClosed() {
 				return
-			}
-			select {
-			case <-t.doneCh:
-				return
-			default:
 			}
 			if errors.Is(err, ErrCorruptFrame) || errors.Is(err, ErrFrameTooLarge) {
 				t.decodeErrors.Add(1)
@@ -629,20 +664,32 @@ func (t *TCPTransport) handleInboundConn(conn net.Conn) {
 }
 
 func (t *TCPTransport) dialPeer(ctx context.Context, addr string) (net.Conn, error) {
-	dialer := &net.Dialer{Timeout: t.dialTimeout}
-	if t.clientTLSConfig != nil {
-		td := &tls.Dialer{
-			NetDialer: dialer,
-			Config:    t.clientTLSConfig.Clone(),
-		}
-		return td.DialContext(ctx, "tcp", addr)
+	dialCtx, cancel := dst.WithTimeout(t.world, ctx, t.dialTimeout)
+	defer cancel()
+	raw, err := t.world.Net().DialContext(dialCtx, "tcp", addr)
+	if err != nil {
+		return nil, err
 	}
-	return dialer.DialContext(ctx, "tcp", addr)
+	if t.clientTLSConfig != nil {
+		cfg := t.clientTLSConfig.Clone()
+		if cfg.ServerName == "" {
+			if host, _, herr := net.SplitHostPort(addr); herr == nil {
+				cfg.ServerName = host
+			}
+		}
+		tc := tls.Client(raw, cfg)
+		if err := tc.HandshakeContext(dialCtx); err != nil {
+			_ = raw.Close()
+			return nil, err
+		}
+		return tc, nil
+	}
+	return raw, nil
 }
 
 func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 	defer t.wg.Done()
-	defer close(ps.done)
+	defer ps.done.Close()
 	defer ps.closeConn()
 
 	var (
@@ -658,7 +705,7 @@ func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 
 	writeAll := func(c net.Conn, data []byte) error {
 		if t.writeTimeout > 0 {
-			_ = c.SetWriteDeadline(time.Now().Add(t.writeTimeout))
+			_ = c.SetWriteDeadline(t.world.Now().Add(t.writeTimeout))
 		}
 		for len(data) > 0 {
 			n, err := c.Write(data)
@@ -673,77 +720,89 @@ func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 	for {
 		// Check cancellation before consuming any queued frame so a stopped
 		// writer never starts another dial or write on the old route.
-		select {
-		case <-t.doneCh:
+		if t.isClosed() || ps.ctx.Err() != nil {
 			return
-		case <-ps.ctx.Done():
-			return
-		default:
 		}
 
-		select {
-		case <-t.doneCh:
-			return
-		case <-ps.ctx.Done():
-			return
-		case frame := <-ps.ch:
-			if ps.ctx.Err() != nil {
-				return
-			}
-			if conn == nil {
-				c, err := t.dialPeer(ps.ctx, ps.addr)
-				if err != nil {
-					if ps.ctx.Err() != nil {
-						return
-					}
-					t.dropped.Add(1)
-					t.reconnects.Add(1)
-					timer := time.NewTimer(backoff)
-					select {
-					case <-timer.C:
-					case <-ps.ctx.Done():
-						timer.Stop()
-						return
-					case <-t.doneCh:
-						timer.Stop()
-						return
-					}
-					backoff *= 2
-					if backoff > maxReconnectBackoff {
-						backoff = maxReconnectBackoff
-					}
-					continue
-				}
-				if !ps.setConn(c) {
+		var (
+			frame []byte
+			stop  bool
+		)
+		dst.Select3(t.world,
+			dst.OnRecv(t.doneCh, func(struct{}, bool) { stop = true }),
+			dst.OnDone(ps.ctx, func() { stop = true }),
+			dst.OnRecv(ps.ch, func(f []byte, ok bool) {
+				if !ok {
+					stop = true
 					return
 				}
-				conn = c
-				backoff = minReconnectBackoff
-			}
-
-			if err := writeAll(conn, frame); err != nil {
-				closeConn()
+				frame = f
+			}),
+		)
+		if stop {
+			return
+		}
+		if ps.ctx.Err() != nil {
+			return
+		}
+		if conn == nil {
+			c, err := t.dialPeer(ps.ctx, ps.addr)
+			if err != nil {
 				if ps.ctx.Err() != nil {
 					return
 				}
+				t.dropped.Add(1)
 				t.reconnects.Add(1)
-				// One immediate reconnect attempt for the current frame before dropping.
-				c, dialErr := t.dialPeer(ps.ctx, ps.addr)
-				if dialErr != nil {
-					if ps.ctx.Err() != nil {
-						return
-					}
-					t.dropped.Add(1)
-					continue
-				}
-				if !ps.setConn(c) {
+				timer := t.world.NewTimer(backoff)
+				dst.Select3(t.world,
+					dst.OnRecv(timer.C, nil),
+					dst.OnDone(ps.ctx, func() {
+						timer.Stop()
+						stop = true
+					}),
+					dst.OnRecv(t.doneCh, func(struct{}, bool) {
+						timer.Stop()
+						stop = true
+					}),
+				)
+				if stop {
 					return
 				}
-				conn = c
-				if retryErr := writeAll(conn, frame); retryErr != nil {
-					closeConn()
-					t.dropped.Add(1)
+				backoff *= 2
+				if backoff > maxReconnectBackoff {
+					backoff = maxReconnectBackoff
 				}
+				continue
+			}
+			if !ps.setConn(c) {
+				return
+			}
+			conn = c
+			backoff = minReconnectBackoff
+		}
+
+		if err := writeAll(conn, frame); err != nil {
+			closeConn()
+			if ps.ctx.Err() != nil {
+				return
+			}
+			t.reconnects.Add(1)
+			// One immediate reconnect attempt for the current frame before dropping.
+			c, dialErr := t.dialPeer(ps.ctx, ps.addr)
+			if dialErr != nil {
+				if ps.ctx.Err() != nil {
+					return
+				}
+				t.dropped.Add(1)
+				continue
+			}
+			if !ps.setConn(c) {
+				return
+			}
+			conn = c
+			if retryErr := writeAll(conn, frame); retryErr != nil {
+				closeConn()
+				t.dropped.Add(1)
 			}
 		}
 	}
