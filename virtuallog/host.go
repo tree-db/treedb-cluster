@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -1068,7 +1069,16 @@ func (h *PartitionHost) pokeLowestReadyApplyLocked() {
 }
 
 func (h *PartitionHost) abortReadyAppliesLocked(err error) {
-	for idx, req := range h.readyApplies {
+	if len(h.readyApplies) == 0 {
+		return
+	}
+	indices := make([]uint64, 0, len(h.readyApplies))
+	for idx := range h.readyApplies {
+		indices = append(indices, idx)
+	}
+	slices.Sort(indices)
+	for _, idx := range indices {
+		req := h.readyApplies[idx]
 		delete(h.readyApplies, idx)
 		req.done.TrySend(readyApplyOutcome{err: err})
 	}

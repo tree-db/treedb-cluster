@@ -145,11 +145,14 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 		const partID = "p-vl-dst"
 
 		var (
-			ackedMu  dst.Mutex
-			acked    = make(map[string]replication.Watermark)
-			snapMu   dst.Mutex
-			snapshot = make(map[string]replication.Watermark)
-			seq      atomic.Int64
+			ackedMu      dst.Mutex
+			acked        = make(map[string]replication.Watermark)
+			snapMu       dst.Mutex
+			snapshot     = make(map[string]replication.Watermark)
+			seq          atomic.Int64
+			sawAppendOK  atomic.Bool
+			sawDemoteOK  atomic.Bool
+			sawPromoteOK atomic.Bool
 		)
 
 		h.Host("vl", func(w *dst.World) {
@@ -181,6 +184,7 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 							Payload:        []byte(payload),
 						})
 						if aerr == nil {
+							sawAppendOK.Store(true)
 							h.Mark("append_succeeded")
 							ackedMu.Lock()
 							if prev, dup := acked[key]; dup && prev != wm {
@@ -263,8 +267,10 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 					}
 					if herr == nil {
 						if nextTier == virtuallog.TierColdS3CAS {
+							sawDemoteOK.Store(true)
 							h.Mark("demote_succeeded")
 						} else {
+							sawPromoteOK.Store(true)
 							h.Mark("promote_succeeded")
 						}
 						// Verify strictly monotonic epoch progression and ETag carryover.
@@ -293,6 +299,90 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 
 			for i := 0; i < 3; i++ {
 				done.Recv()
+			}
+
+			// Fault-free completion phase: guarantee every seed exercises at least
+			// one successful Append, Demote, Promote, and the stale-epoch fencing check.
+			if active, ok := vl.ActiveLoglet().(*simLoglet); ok && active != nil {
+				active.failProb = 0
+			}
+			doFaultFreeHandoff := func(targetTier virtuallog.Tier, etag string) error {
+				cur := vl.Descriptor()
+				wantEpoch := cur.Epoch + 1
+				factory := func(_ context.Context, e uint64) (virtuallog.Loglet, error) {
+					if e != wantEpoch {
+						return nil, fmt.Errorf("unexpected factory epoch %d != %d", e, wantEpoch)
+					}
+					return newSimLoglet(w, partID, e, targetTier, 1, 0), nil
+				}
+				cutFn := func(cutCtx context.Context, sealedLoglet virtuallog.Loglet, sealedWM replication.Watermark) (string, error) {
+					sl := sealedLoglet.(*simLoglet)
+					sl.failProb = 0
+					recs, rerr := sl.ReadRange(cutCtx, 1, 10000)
+					if rerr != nil {
+						return "", rerr
+					}
+					if uint64(len(recs)) != sealedWM.Index {
+						return "", fmt.Errorf("sealed snapshot len %d != sealedWM.Index %d", len(recs), sealedWM.Index)
+					}
+					snapMu.Lock()
+					for _, r := range recs {
+						if r.IdempotencyKey != "" {
+							snapshot[r.IdempotencyKey] = r.Watermark
+						}
+					}
+					snapMu.Unlock()
+					return etag, nil
+				}
+				if targetTier == virtuallog.TierColdS3CAS {
+					_, err := vl.Demote(ctx, factory, cutFn)
+					return err
+				}
+				_, err := vl.Promote(ctx, factory, cutFn)
+				return err
+			}
+			if !sawAppendOK.Load() {
+				key := "final-append"
+				wm, aerr := vl.Append(ctx, replication.CommandEnvelope{
+					Watermark:      replication.Watermark{PartitionID: partID},
+					IdempotencyKey: key,
+					Payload:        []byte("final-val"),
+				})
+				if aerr != nil {
+					h.Failf("fault-free completion Append failed: %v", aerr)
+					return
+				}
+				ackedMu.Lock()
+				acked[key] = wm
+				ackedMu.Unlock()
+				sawAppendOK.Store(true)
+			}
+			if !sawDemoteOK.Load() {
+				if vl.Descriptor().Tier != virtuallog.TierHotSafekeeper {
+					if err := doFaultFreeHandoff(virtuallog.TierHotSafekeeper, "etag-final-pre-demote"); err != nil {
+						h.Failf("fault-free pre-demote Promote failed: %v", err)
+						return
+					}
+					sawPromoteOK.Store(true)
+				}
+				if err := doFaultFreeHandoff(virtuallog.TierColdS3CAS, "etag-final-demote"); err != nil {
+					h.Failf("fault-free completion Demote failed: %v", err)
+					return
+				}
+				sawDemoteOK.Store(true)
+			}
+			if !sawPromoteOK.Load() {
+				if vl.Descriptor().Tier != virtuallog.TierColdS3CAS {
+					if err := doFaultFreeHandoff(virtuallog.TierColdS3CAS, "etag-final-pre-promote"); err != nil {
+						h.Failf("fault-free pre-promote Demote failed: %v", err)
+						return
+					}
+				}
+				if err := doFaultFreeHandoff(virtuallog.TierHotSafekeeper, "etag-final-promote"); err != nil {
+					h.Failf("fault-free completion Promote failed: %v", err)
+					return
+				}
+				sawPromoteOK.Store(true)
 			}
 
 			// Verify every acknowledged write exists at its exact (Epoch, Index)
@@ -355,15 +445,17 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 			}
 			ackedMu.Unlock()
 
-			// Stale append referencing an older epoch (when epoch > 1) MUST fail.
-			if curDesc.Epoch > 1 {
-				if _, err := vl.Append(ctx, replication.CommandEnvelope{
-					Watermark:      replication.Watermark{PartitionID: partID, Epoch: 1},
-					IdempotencyKey: "stale-write",
-					Payload:        []byte("nope"),
-				}); !errors.Is(err, virtuallog.ErrStaleEpoch) && !errors.Is(err, virtuallog.ErrEpochSealed) {
-					h.Failf("expected ErrStaleEpoch/ErrEpochSealed on stale epoch write, got %v", err)
-				}
+			// Stale append referencing epoch 1 MUST fail (guaranteed epoch > 1).
+			if curDesc.Epoch <= 1 {
+				h.Failf("expected curDesc.Epoch > 1 after handoffs, got %d", curDesc.Epoch)
+				return
+			}
+			if _, err := vl.Append(ctx, replication.CommandEnvelope{
+				Watermark:      replication.Watermark{PartitionID: partID, Epoch: 1},
+				IdempotencyKey: "stale-write",
+				Payload:        []byte("nope"),
+			}); !errors.Is(err, virtuallog.ErrStaleEpoch) && !errors.Is(err, virtuallog.ErrEpochSealed) {
+				h.Failf("expected ErrStaleEpoch/ErrEpochSealed on stale epoch write, got %v", err)
 			}
 		})
 	})
