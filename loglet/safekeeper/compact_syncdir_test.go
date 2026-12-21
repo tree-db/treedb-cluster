@@ -29,6 +29,22 @@ func listCompactTestSegs(t *testing.T, dir string) []string {
 	return segs
 }
 
+func countRemovedSegs(t *testing.T, dir string, initialSegs []string) int {
+	t.Helper()
+	cur := listCompactTestSegs(t, dir)
+	curSet := make(map[string]struct{}, len(cur))
+	for _, s := range cur {
+		curSet[s] = struct{}{}
+	}
+	removed := 0
+	for _, s := range initialSegs {
+		if _, ok := curSet[s]; !ok {
+			removed++
+		}
+	}
+	return removed
+}
+
 func makeCompactTestEntry(term, index uint64, data []byte) *raftpb.Entry {
 	typ := raftpb.EntryNormal
 	return &raftpb.Entry{
@@ -100,19 +116,7 @@ func TestDiskWALStoreCompactSyncsPerUnlinkAndRecovers(t *testing.T) {
 	syncCalls := 0
 	withSyncDirHook(t, func(d string) error {
 		syncCalls++
-		cur := listCompactTestSegs(t, d)
-		// Count how many initial segments are no longer on disk.
-		curSet := make(map[string]struct{}, len(cur))
-		for _, s := range cur {
-			curSet[s] = struct{}{}
-		}
-		removed := 0
-		for _, s := range initialSegs {
-			if _, ok := curSet[s]; !ok {
-				removed++
-			}
-		}
-		firstCallRemoved = removed
+		firstCallRemoved = countRemovedSegs(t, d, initialSegs)
 		return syscall.EIO
 	})
 
@@ -140,17 +144,7 @@ func TestDiskWALStoreCompactSyncsPerUnlinkAndRecovers(t *testing.T) {
 	var retryDeltas []int
 	withSyncDirHook(t, func(d string) error {
 		retryCalls++
-		cur := listCompactTestSegs(t, d)
-		curSet := make(map[string]struct{}, len(cur))
-		for _, s := range cur {
-			curSet[s] = struct{}{}
-		}
-		removed := 0
-		for _, s := range initialSegs {
-			if _, ok := curSet[s]; !ok {
-				removed++
-			}
-		}
+		removed := countRemovedSegs(t, d, initialSegs)
 		retryDeltas = append(retryDeltas, removed-prevRemoved)
 		prevRemoved = removed
 		return syncDir(d)
@@ -173,6 +167,9 @@ func TestDiskWALStoreCompactSyncsPerUnlinkAndRecovers(t *testing.T) {
 		if retryDeltas[i] > 1 {
 			t.Fatalf("retry syncDir call %d saw %d unlinks since previous sync (deltas=%v)", i, retryDeltas[i], retryDeltas)
 		}
+	}
+	if finalRemoved := countRemovedSegs(t, dir, initialSegs); finalRemoved != prevRemoved {
+		t.Fatalf("expected final unlink to be synced: removed=%d lastSynced=%d", finalRemoved, prevRemoved)
 	}
 
 	finalSegs := listCompactTestSegs(t, dir)
@@ -220,25 +217,26 @@ func TestDiskWALStoreCompactSyncsPerUnlinkNormal(t *testing.T) {
 		t.Fatalf("expected >= 4 segments before Compact, got %d: %v", len(initialSegs), initialSegs)
 	}
 
-	prevCount := len(initialSegs)
+	prevRemoved := 0
 	syncCalls := 0
 	withSyncDirHook(t, func(d string) error {
 		syncCalls++
-		cur := listCompactTestSegs(t, d)
-		// Account for the single rotated checkpoint segment that may have been created before unlinking.
-		if syncCalls == 1 {
-			prevCount = len(cur) + 1
-		}
-		delta := prevCount - len(cur)
+		// Measure removed segments from initialSegs directly so a newly rotated
+		// checkpoint segment never masks multiple unlinks before the first syncDir.
+		removed := countRemovedSegs(t, d, initialSegs)
+		delta := removed - prevRemoved
 		if delta != 1 {
-			t.Errorf("syncDir call %d: expected exactly 1 unlink since previous sync, got delta=%d (prev=%d cur=%d)", syncCalls, delta, prevCount, len(cur))
+			t.Errorf("syncDir call %d: expected exactly 1 unlink since previous sync, got delta=%d (prevRemoved=%d removed=%d)", syncCalls, delta, prevRemoved, removed)
 		}
-		prevCount = len(cur)
+		prevRemoved = removed
 		return syncDir(d)
 	})
 
 	if err := wal.Compact(6); err != nil {
 		t.Fatalf("Compact: %v", err)
+	}
+	if finalRemoved := countRemovedSegs(t, dir, initialSegs); finalRemoved != prevRemoved {
+		t.Fatalf("expected final unlink to be synced: removed=%d lastSynced=%d", finalRemoved, prevRemoved)
 	}
 	finalSegs := listCompactTestSegs(t, dir)
 	if len(finalSegs) != 1 {
@@ -298,18 +296,7 @@ func TestGroupWALStoreCompactSyncsPerUnlinkAndRecovers(t *testing.T) {
 	syncCalls := 0
 	withSyncDirHook(t, func(d string) error {
 		syncCalls++
-		cur := listCompactTestSegs(t, d)
-		curSet := make(map[string]struct{}, len(cur))
-		for _, s := range cur {
-			curSet[s] = struct{}{}
-		}
-		removed := 0
-		for _, s := range initialSegs {
-			if _, ok := curSet[s]; !ok {
-				removed++
-			}
-		}
-		firstCallRemoved = removed
+		firstCallRemoved = countRemovedSegs(t, d, initialSegs)
 		return syscall.EIO
 	})
 
@@ -337,17 +324,7 @@ func TestGroupWALStoreCompactSyncsPerUnlinkAndRecovers(t *testing.T) {
 	var retryDeltas []int
 	withSyncDirHook(t, func(d string) error {
 		retryCalls++
-		cur := listCompactTestSegs(t, d)
-		curSet := make(map[string]struct{}, len(cur))
-		for _, s := range cur {
-			curSet[s] = struct{}{}
-		}
-		removed := 0
-		for _, s := range initialSegs {
-			if _, ok := curSet[s]; !ok {
-				removed++
-			}
-		}
+		removed := countRemovedSegs(t, d, initialSegs)
 		retryDeltas = append(retryDeltas, removed-prevRemoved)
 		prevRemoved = removed
 		return syncDir(d)
@@ -370,6 +347,9 @@ func TestGroupWALStoreCompactSyncsPerUnlinkAndRecovers(t *testing.T) {
 		if retryDeltas[i] > 1 {
 			t.Fatalf("retry syncDir call %d saw %d unlinks since previous sync (deltas=%v)", i, retryDeltas[i], retryDeltas)
 		}
+	}
+	if finalRemoved := countRemovedSegs(t, dir, initialSegs); finalRemoved != prevRemoved {
+		t.Fatalf("expected final unlink to be synced: removed=%d lastSynced=%d", finalRemoved, prevRemoved)
 	}
 
 	finalSegs := listCompactTestSegs(t, dir)
