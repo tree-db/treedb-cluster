@@ -238,6 +238,9 @@ func NewTCPTransport(cfg TCPConfig) (*TCPTransport, error) {
 	}
 
 	world := dst.Or(cfg.World)
+	if dst.Simulated(world) && (cfg.TLSConfig != nil || cfg.ClientTLSConfig != nil) {
+		return nil, errors.New("tcp transport: TLS is not supported under a simulated dst.World (tls.Conn.HandshakeContext spawns untracked goroutines)")
+	}
 	var (
 		ln  net.Listener
 		err error

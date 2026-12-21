@@ -256,3 +256,24 @@ func TestTCPTransport_DST_ConcurrentClose(t *testing.T) {
 		})
 	})
 }
+
+func TestTCPTransport_DST_RejectsTLS(t *testing.T) {
+	dsttest.Run(t, dsttest.Options{Seeds: 1}, func(h *dsttest.Harness) {
+		h.Host("node", func(w *dst.World) {
+			if _, err := tcp.NewTCPTransport(tcp.TCPConfig{
+				ListenAddr: "node:7402",
+				TLSConfig:  &tls.Config{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return nil, nil }},
+				World:      w,
+			}); err == nil {
+				h.Failf("expected NewTCPTransport to reject server TLSConfig in simulated World")
+			}
+			if _, err := tcp.NewTCPTransport(tcp.TCPConfig{
+				ListenAddr:      "node:7403",
+				ClientTLSConfig: &tls.Config{},
+				World:           w,
+			}); err == nil {
+				h.Failf("expected NewTCPTransport to reject ClientTLSConfig in simulated World")
+			}
+		})
+	})
+}

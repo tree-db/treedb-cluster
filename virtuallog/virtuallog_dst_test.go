@@ -144,11 +144,15 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 	dsttest.Run(t, opts, func(h *dsttest.Harness) {
 		const partID = "p-vl-dst"
 
+		type ackedEntry struct {
+			wm      replication.Watermark
+			payload string
+		}
 		var (
 			ackedMu      dst.Mutex
-			acked        = make(map[string]replication.Watermark)
+			acked        = make(map[string]ackedEntry)
 			snapMu       dst.Mutex
-			snapshot     = make(map[string]replication.Watermark)
+			snapshot     = make(map[string]ackedEntry)
 			seq          atomic.Int64
 			sawAppendOK  atomic.Bool
 			sawDemoteOK  atomic.Bool
@@ -187,12 +191,12 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 							sawAppendOK.Store(true)
 							h.Mark("append_succeeded")
 							ackedMu.Lock()
-							if prev, dup := acked[key]; dup && prev != wm {
+							if prev, dup := acked[key]; dup && (prev.wm != wm || prev.payload != payload) {
 								ackedMu.Unlock()
-								h.Failf("duplicate ack mismatch for %q: %+v vs %+v", key, prev, wm)
+								h.Failf("duplicate ack mismatch for %q: %+v vs (%+v, %q)", key, prev, wm, payload)
 								return
 							}
-							acked[key] = wm
+							acked[key] = ackedEntry{wm: wm, payload: payload}
 							ackedMu.Unlock()
 						} else if !errors.Is(aerr, errVLDSTTransient) &&
 							!errors.Is(aerr, virtuallog.ErrEpochSealed) &&
@@ -252,7 +256,7 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 						snapMu.Lock()
 						for _, r := range recs {
 							if r.IdempotencyKey != "" {
-								snapshot[r.IdempotencyKey] = r.Watermark
+								snapshot[r.IdempotencyKey] = ackedEntry{wm: r.Watermark, payload: string(r.Payload)}
 							}
 						}
 						snapMu.Unlock()
@@ -328,7 +332,7 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 					snapMu.Lock()
 					for _, r := range recs {
 						if r.IdempotencyKey != "" {
-							snapshot[r.IdempotencyKey] = r.Watermark
+							snapshot[r.IdempotencyKey] = ackedEntry{wm: r.Watermark, payload: string(r.Payload)}
 						}
 					}
 					snapMu.Unlock()
@@ -353,7 +357,7 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 					return
 				}
 				ackedMu.Lock()
-				acked[key] = wm
+				acked[key] = ackedEntry{wm: wm, payload: "final-val"}
 				ackedMu.Unlock()
 				sawAppendOK.Store(true)
 			}
@@ -408,10 +412,10 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 
 			// Collect all records from the accumulated sealed snapshots plus the
 			// active current loglet (without directly reading retired loglets).
-			byKey := make(map[string]replication.Watermark)
+			byKey := make(map[string]ackedEntry)
 			snapMu.Lock()
-			for k, wm := range snapshot {
-				byKey[k] = wm
+			for k, ent := range snapshot {
+				byKey[k] = ent
 			}
 			snapMu.Unlock()
 
@@ -424,22 +428,27 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 				}
 				for _, r := range recs {
 					if r.IdempotencyKey != "" {
-						byKey[r.IdempotencyKey] = r.Watermark
+						byKey[r.IdempotencyKey] = ackedEntry{wm: r.Watermark, payload: string(r.Payload)}
 					}
 				}
 			}
 
 			ackedMu.Lock()
-			for key, wantWM := range acked {
-				gotWM, ok := byKey[key]
+			for key, want := range acked {
+				got, ok := byKey[key]
 				if !ok {
 					ackedMu.Unlock()
-					h.Failf("LOST acknowledged record %q (want %+v)", key, wantWM)
+					h.Failf("LOST acknowledged record %q (want %+v)", key, want)
 					return
 				}
-				if gotWM != wantWM {
+				if got.wm != want.wm {
 					ackedMu.Unlock()
-					h.Failf("record %q watermark mismatch: got %+v want %+v", key, gotWM, wantWM)
+					h.Failf("record %q watermark mismatch: got %+v want %+v", key, got.wm, want.wm)
+					return
+				}
+				if got.payload != want.payload {
+					ackedMu.Unlock()
+					h.Failf("record %q payload mismatch: got %q want %q", key, got.payload, want.payload)
 					return
 				}
 			}
