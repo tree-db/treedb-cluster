@@ -49,6 +49,12 @@ type MaintenanceConfig struct {
 	// watermarks (for example wired from s3cas.Config.SnapshotCutTrigger).
 	TriggerCh <-chan replication.Watermark
 
+	// TriggerDstCh optionally supplies a go-dst-kit simulated channel for
+	// deterministic snapshot-cut triggers when running under a simulated World
+	// (where dst.RecvOnly cannot wrap raw Go channels). When non-zero, it takes
+	// precedence over TriggerCh.
+	TriggerDstCh dst.Chan[replication.Watermark]
+
 	// Interval, when > 0, runs periodic maintenance cycles in addition to
 	// TriggerCh signals.
 	Interval time.Duration
@@ -340,8 +346,13 @@ func (w *MaintenanceWorker) runLoop(ctx context.Context) {
 	var (
 		ticker *dst.Ticker
 		tickCh dst.Chan[time.Time]
-		trigCh = dst.RecvOnly(w.cfg.TriggerCh)
+		trigCh = w.cfg.TriggerDstCh
 	)
+	hasTrigger := trigCh != (dst.Chan[replication.Watermark]{})
+	if !hasTrigger && w.cfg.TriggerCh != nil {
+		trigCh = dst.RecvOnly(w.cfg.TriggerCh)
+		hasTrigger = true
+	}
 	if w.cfg.Interval > 0 {
 		ticker = w.world.NewTicker(w.cfg.Interval)
 		defer ticker.Stop()
@@ -352,7 +363,7 @@ func (w *MaintenanceWorker) runLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if w.cfg.TriggerCh == nil && ticker == nil {
+		if !hasTrigger && ticker == nil {
 			_, _ = dst.Done(ctx).Recv()
 			return
 		}

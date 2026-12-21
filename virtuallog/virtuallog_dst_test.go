@@ -145,20 +145,17 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 		const partID = "p-vl-dst"
 
 		var (
-			ackedMu dst.Mutex
-			acked   = make(map[string]replication.Watermark)
-			allLogs dst.Mutex
-			logs    []*simLoglet
-			seq     atomic.Int64
+			ackedMu  dst.Mutex
+			acked    = make(map[string]replication.Watermark)
+			snapMu   dst.Mutex
+			snapshot = make(map[string]replication.Watermark)
+			seq      atomic.Int64
 		)
 
 		h.Host("vl", func(w *dst.World) {
 			ctx := dst.WithWorld(context.Background(), w)
 
 			initial := newSimLoglet(w, partID, 1, virtuallog.TierHotSafekeeper, 1, 0.08)
-			allLogs.Lock()
-			logs = append(logs, initial)
-			allLogs.Unlock()
 
 			vl, err := virtuallog.NewVirtualLog(partID, "owner-1", initial, "etag-0")
 			if err != nil {
@@ -222,13 +219,39 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 						if e != nextEpoch {
 							return nil, fmt.Errorf("unexpected factory epoch %d != %d", e, nextEpoch)
 						}
-						nl := newSimLoglet(w, partID, e, nextTier, 1, 0.05)
-						allLogs.Lock()
-						logs = append(logs, nl)
-						allLogs.Unlock()
-						return nl, nil
+						return newSimLoglet(w, partID, e, nextTier, 1, 0.05), nil
 					}
-					cutFn := func(_ context.Context, _ virtuallog.Loglet, _ replication.Watermark) (string, error) {
+					cutFn := func(cutCtx context.Context, sealedLoglet virtuallog.Loglet, sealedWM replication.Watermark) (string, error) {
+						if sealedLoglet == nil {
+							return "", errors.New("cutFn received nil sealedLoglet")
+						}
+						sl := sealedLoglet.(*simLoglet)
+						// Temporarily disable fault injection to capture the exact sealed cut.
+						prevFail := sl.failProb
+						sl.failProb = 0
+						defer func() { sl.failProb = prevFail }()
+
+						gotWM, werr := sl.Watermark(cutCtx)
+						if werr != nil {
+							return "", fmt.Errorf("sealedLoglet.Watermark: %w", werr)
+						}
+						if gotWM.Epoch != sealedWM.Epoch || gotWM.Index != sealedWM.Index {
+							return "", fmt.Errorf("sealed watermark mismatch: cutFn got %+v, loglet reports %+v", sealedWM, gotWM)
+						}
+						recs, rerr := sl.ReadRange(cutCtx, 1, 10000)
+						if rerr != nil {
+							return "", fmt.Errorf("sealedLoglet.ReadRange: %w", rerr)
+						}
+						if uint64(len(recs)) != sealedWM.Index {
+							return "", fmt.Errorf("sealed snapshot len %d != sealedWM.Index %d", len(recs), sealedWM.Index)
+						}
+						snapMu.Lock()
+						for _, r := range recs {
+							if r.IdempotencyKey != "" {
+								snapshot[r.IdempotencyKey] = r.Watermark
+							}
+						}
+						snapMu.Unlock()
 						return nextETag, nil
 					}
 
@@ -293,15 +316,20 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 				return
 			}
 
-			// Collect all records across all created loglets (faults off).
+			// Collect all records from the accumulated sealed snapshots plus the
+			// active current loglet (without directly reading retired loglets).
 			byKey := make(map[string]replication.Watermark)
-			allLogs.Lock()
-			for _, lg := range logs {
-				lg.failProb = 0
-				recs, rerr := lg.ReadRange(ctx, 1, 10000)
+			snapMu.Lock()
+			for k, wm := range snapshot {
+				byKey[k] = wm
+			}
+			snapMu.Unlock()
+
+			if active, ok := vl.ActiveLoglet().(*simLoglet); ok && active != nil {
+				active.failProb = 0
+				recs, rerr := active.ReadRange(ctx, 1, 10000)
 				if rerr != nil {
-					allLogs.Unlock()
-					h.Failf("ReadRange epoch %d: %v", lg.Epoch(), rerr)
+					h.Failf("ReadRange active epoch %d: %v", active.Epoch(), rerr)
 					return
 				}
 				for _, r := range recs {
@@ -310,7 +338,6 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 					}
 				}
 			}
-			allLogs.Unlock()
 
 			ackedMu.Lock()
 			for key, wantWM := range acked {
@@ -386,4 +413,63 @@ func TestMaintenanceWorkerClosedTriggerDoesNotTriggerCycle(t *testing.T) {
 	if got := cycles.Load(); got != 0 {
 		t.Fatalf("closed TriggerCh with long Interval triggered %d maintenance cycles, want 0", got)
 	}
+}
+
+func TestMaintenanceWorker_DST_TriggerDstCh(t *testing.T) {
+	dsttest.Run(t, dsttest.Options{Seeds: 10}, func(h *dsttest.Harness) {
+		dir := t.TempDir()
+		h.Host("maint", func(w *dst.World) {
+			ctx, cancel := dst.WithCancel(w, context.Background())
+			defer cancel()
+
+			lg := newSimLoglet(w, "p-maint-dst", 1, virtuallog.TierHotSafekeeper, 1, 0)
+			host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+				PartitionID: "p-maint-dst",
+				OwnerID:     "owner-1",
+				DBDir:       dir,
+				Backend:     objstore.NewMemoryBackend(),
+				Prefix:      "p-maint-dst",
+				Loglet:      lg,
+				ApplyFunc: func(_ treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+					return nil, nil
+				},
+				World: w,
+			})
+			if err != nil {
+				h.Failf("OpenPartitionHost: %v", err)
+				return
+			}
+			defer func() { _ = host.Close() }()
+
+			trigCh := dst.MakeChan[replication.Watermark](w, 2)
+			cycleDone := dst.MakeChan[struct{}](w, 1)
+			mw, err := virtuallog.NewMaintenanceWorker(virtuallog.MaintenanceConfig{
+				Host:         host,
+				TriggerDstCh: trigCh,
+				Interval:     0, // trigger-only mode
+				OnCycle: func(virtuallog.MaintenanceCycleResult) {
+					cycleDone.TrySend(struct{}{})
+				},
+				World: w,
+			})
+			if err != nil {
+				h.Failf("NewMaintenanceWorker: %v", err)
+				return
+			}
+			mw.Start(ctx)
+			defer mw.Stop()
+
+			trigCh.Send(replication.Watermark{PartitionID: "p-maint-dst", Epoch: 1, Index: 0})
+			t := w.NewTimer(time.Second)
+			defer t.Stop()
+			got := false
+			dst.Select2(w,
+				dst.OnRecv(cycleDone, func(struct{}, bool) { got = true }),
+				dst.OnRecv(t.C, nil),
+			)
+			if !got {
+				h.Failf("expected TriggerDstCh to run a maintenance cycle with Interval=0")
+			}
+		})
+	})
 }

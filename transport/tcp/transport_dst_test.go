@@ -218,3 +218,17 @@ func TestEmptyTLSConfigRejected(t *testing.T) {
 		t.Fatalf("expected NewP2PSnapshotServer to reject empty tls.Config")
 	}
 }
+
+func TestP2PSnapshotServerRejectsSimulatedWorld(t *testing.T) {
+	dsttest.Run(t, dsttest.Options{Seeds: 1}, func(h *dsttest.Harness) {
+		h.Host("srv", func(w *dst.World) {
+			if _, err := tcp.NewP2PSnapshotServer(tcp.P2PSnapshotServerConfig{
+				ListenAddr: "srv:0",
+				Backend:    objstore.NewMemoryBackend(),
+				World:      w,
+			}); err == nil {
+				h.Failf("expected NewP2PSnapshotServer to reject simulated dst.World")
+			}
+		})
+	})
+}

@@ -92,6 +92,9 @@ func NewP2PSnapshotServer(cfg P2PSnapshotServerConfig) (*P2PSnapshotServer, erro
 	}
 
 	world := dst.Or(cfg.World)
+	if dst.Simulated(world) {
+		return nil, errors.New("p2p snapshot server: simulated dst.World is not supported with net/http.Server (spawns untracked goroutines); use a real World or dsthttp")
+	}
 	var (
 		ln     net.Listener
 		err    error
