@@ -63,9 +63,11 @@ type dstGroupOracle struct {
 	snapData  []byte
 	compacted uint64
 
-	// allowedTermVotes records every (term, vote) pair ever attempted so even
-	// on disk.corrupt we can detect silent corruption of HardState fields.
-	allowedTerms map[uint64]uint64
+	// allowedTerms records every (term, vote) pair ever attempted and
+	// maxAttemptedCommit bounds valid HardState.Commit values so silent
+	// corruption of HardState fields is caught even on disk.corrupt sweeps.
+	allowedTerms       map[uint64]uint64
+	maxAttemptedCommit uint64
 }
 
 func newDSTGroupOracle(tag uint32) *dstGroupOracle {
@@ -79,10 +81,11 @@ func newDSTGroupOracle(tag uint32) *dstGroupOracle {
 }
 
 func (o *dstGroupOracle) checkLoaded(st WALState, checkDurability bool) error {
-	var hsTerm, hsVote uint64
+	var hsTerm, hsVote, hsCommit uint64
 	if st.HardState != nil && !raft.IsEmptyHardState(st.HardState) {
 		hsTerm = st.HardState.GetTerm()
 		hsVote = st.HardState.GetVote()
+		hsCommit = st.HardState.GetCommit()
 	}
 
 	var snapIdx uint64
@@ -110,15 +113,41 @@ func (o *dstGroupOracle) checkLoaded(st WALState, checkDurability bool) error {
 		loadedMap[idx] = dstEntryRec{term: term, data: e.Data}
 	}
 
+	if hsTerm > 0 {
+		wantVote, ok := o.allowedTerms[hsTerm]
+		if !ok {
+			return fmt.Errorf("corrupt HardState term=%d vote=%d not in attempted set", hsTerm, hsVote)
+		}
+		if hsVote != wantVote {
+			return fmt.Errorf("corrupt HardState vote=%d for term=%d (want %d)", hsVote, hsTerm, wantVote)
+		}
+		if hsCommit > o.maxAttemptedCommit {
+			return fmt.Errorf("corrupt HardState commit=%d exceeds max attempted commit %d", hsCommit, o.maxAttemptedCommit)
+		}
+	}
+
 	if !checkDurability {
-		// In disk.corrupt mode, verify no silent corruption of HardState fields.
-		if hsTerm > 0 {
-			wantVote, ok := o.allowedTerms[hsTerm]
-			if !ok {
-				return fmt.Errorf("corrupt HardState term=%d vote=%d not in attempted set", hsTerm, hsVote)
+		// Even in disk.corrupt mode, when Open/Load succeeds without returning
+		// ErrCorruptWAL, silently cleared/empty state after acked writes must fail.
+		if o.durableTerm > 0 && hsTerm == 0 {
+			return fmt.Errorf("silently cleared HardState after durable term %d", o.durableTerm)
+		}
+		if hsTerm < o.durableTerm {
+			return fmt.Errorf("lost durable HardState term under corrupt check: got %d, want >= %d", hsTerm, o.durableTerm)
+		}
+		if snapIdx < o.durableSnapIdx {
+			return fmt.Errorf("lost durable snapshot index under corrupt check: got %d, want >= %d", snapIdx, o.durableSnapIdx)
+		}
+		for idx, want := range o.durableEntries {
+			if idx <= snapIdx {
+				continue
 			}
-			if hsVote != 0 && hsVote != wantVote {
-				return fmt.Errorf("corrupt HardState vote=%d for term=%d (want %d)", hsVote, hsTerm, wantVote)
+			got, ok := loadedMap[idx]
+			if !ok {
+				return fmt.Errorf("lost durable entry idx=%d under corrupt check (loadedSnapIdx=%d, durableSnapIdx=%d)", idx, snapIdx, o.durableSnapIdx)
+			}
+			if got.term != want.term || !bytes.Equal(got.data, want.data) {
+				return fmt.Errorf("mismatched durable entry idx=%d under corrupt check", idx)
 			}
 		}
 		return nil
@@ -276,6 +305,9 @@ func runDiskWALDST(t *testing.T, opts dsttest.Options, disableSync bool, allowCo
 						recs[idx] = dstEntryRec{term: term, data: payload}
 					}
 					hs := makeCompactTestHS(term, vote, lastIdx)
+					if lastIdx > oracle.maxAttemptedCommit {
+						oracle.maxAttemptedCommit = lastIdx
+					}
 					mu.Unlock()
 
 					if err := wal.Save(hs, nil, entries); err != nil {
@@ -309,6 +341,9 @@ func runDiskWALDST(t *testing.T, opts dsttest.Options, disableSync bool, allowCo
 					oracle.allowedTerms[term] = vote
 					snapData := makeDSTPayload(oracle.tag, term, snapIdx, 64)
 					hs := makeCompactTestHS(term, vote, snapIdx)
+					if snapIdx > oracle.maxAttemptedCommit {
+						oracle.maxAttemptedCommit = snapIdx
+					}
 					snap := makeCompactTestSnap(term, snapIdx, snapData)
 					mu.Unlock()
 
@@ -366,6 +401,9 @@ func runDiskWALDST(t *testing.T, opts dsttest.Options, disableSync bool, allowCo
 						continue
 					}
 					commit := oracle.nextIndex - 1
+					if commit > oracle.maxAttemptedCommit {
+						oracle.maxAttemptedCommit = commit
+					}
 					hs := makeCompactTestHS(term, vote, commit)
 					mu.Unlock()
 					if err := wal.Save(hs, nil, nil); err != nil {
@@ -468,6 +506,9 @@ func runGroupWALDST(t *testing.T, opts dsttest.Options, disableSync bool, allowT
 						recs[idx] = dstEntryRec{term: term, data: payload}
 					}
 					hs := makeCompactTestHS(term, vote, lastIdx)
+					if lastIdx > o.maxAttemptedCommit {
+						o.maxAttemptedCommit = lastIdx
+					}
 					mu.Unlock()
 
 					if err := gs.Save(hs, nil, entries); err != nil {
@@ -500,6 +541,9 @@ func runGroupWALDST(t *testing.T, opts dsttest.Options, disableSync bool, allowT
 					o.allowedTerms[term] = vote
 					snapData := makeDSTPayload(o.tag, term, snapIdx, 64)
 					hs := makeCompactTestHS(term, vote, snapIdx)
+					if snapIdx > o.maxAttemptedCommit {
+						o.maxAttemptedCommit = snapIdx
+					}
 					snap := makeCompactTestSnap(term, snapIdx, snapData)
 					mu.Unlock()
 
@@ -661,4 +705,106 @@ func TestGroupWAL_DST_DiskErrors1000(t *testing.T) {
 		t.Fatalf("GroupWAL disk-errors DST failed: %d/%d seeds failed; first=%+v", len(rep.Failed), rep.Runs, rep.Failed[0])
 	}
 	t.Logf("GroupWAL disk-errors DST OK: %d seeds in %v", rep.Runs, rep.Wall)
+}
+
+func TestSimWALDirLockExclusive(t *testing.T) {
+	rep := dsttest.Sweep(t, dsttest.Options{
+		Seeds:         1,
+		FaultPhase:    time.Second,
+		RecoveryPhase: time.Second,
+	}, func(h *dsttest.Harness) {
+		h.Host("lock", func(w *dst.World) {
+			w1, err := OpenDiskWALStore("dwal", DiskWALOptions{World: w})
+			if err != nil {
+				h.Failf("OpenDiskWALStore #1: %v", err)
+				return
+			}
+			if w2, err := OpenDiskWALStore("dwal", DiskWALOptions{World: w}); !errors.Is(err, ErrWALLocked) {
+				if w2 != nil {
+					_ = w2.Close()
+				}
+				_ = w1.Close()
+				h.Failf("expected ErrWALLocked on concurrent DiskWALStore open, got %v", err)
+				return
+			}
+			if err := w1.Close(); err != nil {
+				h.Failf("Close DiskWALStore #1: %v", err)
+				return
+			}
+			w3, err := OpenDiskWALStore("dwal", DiskWALOptions{World: w})
+			if err != nil {
+				h.Failf("reopen DiskWALStore after Close: %v", err)
+				return
+			}
+			_ = w3.Close()
+
+			g1, err := OpenGroupWALStore("gwal", DiskWALOptions{World: w})
+			if err != nil {
+				h.Failf("OpenGroupWALStore #1: %v", err)
+				return
+			}
+			if g2, err := OpenGroupWALStore("gwal", DiskWALOptions{World: w}); !errors.Is(err, ErrWALLocked) {
+				if g2 != nil {
+					_ = g2.Close()
+				}
+				_ = g1.Close()
+				h.Failf("expected ErrWALLocked on concurrent GroupWALStore open, got %v", err)
+				return
+			}
+			if err := g1.Close(); err != nil {
+				h.Failf("Close GroupWALStore #1: %v", err)
+				return
+			}
+			g3, err := OpenGroupWALStore("gwal", DiskWALOptions{World: w})
+			if err != nil {
+				h.Failf("reopen GroupWALStore after Close: %v", err)
+				return
+			}
+			_ = g3.Close()
+		})
+	})
+	if !rep.OK() {
+		t.Fatalf("TestSimWALDirLockExclusive failed: %+v", rep.Failed)
+	}
+}
+
+func TestDSTGroupOracleRejectsCorruptStates(t *testing.T) {
+	newAckedOracle := func() *dstGroupOracle {
+		o := newDSTGroupOracle(0xD15C0001)
+		o.allowedTerms[2] = 1
+		o.durableTerm = 2
+		o.durableVote = 1
+		o.maxAttemptedCommit = 5
+		o.durableEntries[5] = dstEntryRec{term: 2, data: makeDSTPayload(o.tag, 2, 5, 32)}
+		return o
+	}
+
+	t.Run("empty_after_acked_save", func(t *testing.T) {
+		o := newAckedOracle()
+		if err := o.checkLoaded(WALState{}, false); err == nil {
+			t.Fatalf("expected error for silently cleared empty state after acked save")
+		}
+	})
+
+	t.Run("cleared_vote", func(t *testing.T) {
+		o := newAckedOracle()
+		st := WALState{
+			HardState: makeCompactTestHS(2, 0, 5),
+			Entries:   []*raftpb.Entry{makeCompactTestEntry(2, 5, makeDSTPayload(o.tag, 2, 5, 32))},
+		}
+		if err := o.checkLoaded(st, false); err == nil {
+			t.Fatalf("expected error for cleared vote in HardState")
+		}
+	})
+
+	t.Run("invalid_commit_index", func(t *testing.T) {
+		o := newAckedOracle()
+		st := WALState{
+			HardState: makeCompactTestHS(2, 1, 99),
+			Entries:   []*raftpb.Entry{makeCompactTestEntry(2, 5, makeDSTPayload(o.tag, 2, 5, 32))},
+		}
+		if err := o.checkLoaded(st, false); err == nil {
+			t.Fatalf("expected error for invalid commit index > maxAttemptedCommit")
+		}
+	})
 }
