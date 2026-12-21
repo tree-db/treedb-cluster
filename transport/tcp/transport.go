@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"sort"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -176,7 +175,7 @@ type TCPTransport struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	doneCh    dst.Chan[struct{}]
-	closeOnce sync.Once
+	closeOnce dst.Once
 	wg        dst.WaitGroup
 
 	sent         atomic.Uint64

@@ -132,7 +132,11 @@ func NewMaintenanceWorker(cfg MaintenanceConfig) (*MaintenanceWorker, error) {
 	if w == nil {
 		w = cfg.Host.world
 	}
-	return &MaintenanceWorker{cfg: cfg, world: dst.Or(w)}, nil
+	resolvedWorld := dst.Or(w)
+	if dst.Simulated(resolvedWorld) && cfg.TriggerCh != nil && cfg.TriggerDstCh == (dst.Chan[replication.Watermark]{}) {
+		return nil, fmt.Errorf("%w: MaintenanceConfig.TriggerCh is not supported in simulated dst.World; use TriggerDstCh", ErrInvalidConfig)
+	}
+	return &MaintenanceWorker{cfg: cfg, world: resolvedWorld}, nil
 }
 
 // Start launches the background maintenance goroutine bound to ctx. Calling

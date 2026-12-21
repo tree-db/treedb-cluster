@@ -232,3 +232,27 @@ func TestP2PSnapshotServerRejectsSimulatedWorld(t *testing.T) {
 		})
 	})
 }
+
+func TestTCPTransport_DST_ConcurrentClose(t *testing.T) {
+	dsttest.Run(t, dsttest.Options{Seeds: 20}, func(h *dsttest.Harness) {
+		h.Host("node", func(w *dst.World) {
+			tr, err := tcp.NewTCPTransport(tcp.TCPConfig{
+				ListenAddr: "node:7401",
+				World:      w,
+			})
+			if err != nil {
+				h.Failf("NewTCPTransport: %v", err)
+				return
+			}
+			done := dst.MakeChan[struct{}](w, 2)
+			for i := 0; i < 2; i++ {
+				w.Go(func() {
+					defer done.Send(struct{}{})
+					_ = tr.Close()
+				})
+			}
+			done.Recv()
+			done.Recv()
+		})
+	})
+}

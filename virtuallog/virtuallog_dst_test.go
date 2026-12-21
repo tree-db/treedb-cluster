@@ -473,3 +473,39 @@ func TestMaintenanceWorker_DST_TriggerDstCh(t *testing.T) {
 		})
 	})
 }
+
+func TestMaintenanceWorker_DST_RejectsRawTriggerCh(t *testing.T) {
+	dsttest.Run(t, dsttest.Options{Seeds: 1}, func(h *dsttest.Harness) {
+		dir := t.TempDir()
+		h.Host("maint", func(w *dst.World) {
+			ctx := dst.WithWorld(context.Background(), w)
+			lg := newSimLoglet(w, "p-maint-raw", 1, virtuallog.TierHotSafekeeper, 1, 0)
+			host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+				PartitionID: "p-maint-raw",
+				OwnerID:     "owner-1",
+				DBDir:       dir,
+				Backend:     objstore.NewMemoryBackend(),
+				Prefix:      "p-maint-raw",
+				Loglet:      lg,
+				ApplyFunc: func(_ treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+					return nil, nil
+				},
+				World: w,
+			})
+			if err != nil {
+				h.Failf("OpenPartitionHost: %v", err)
+				return
+			}
+			defer func() { _ = host.Close() }()
+
+			rawTrig := make(chan replication.Watermark, 1)
+			if _, err := virtuallog.NewMaintenanceWorker(virtuallog.MaintenanceConfig{
+				Host:      host,
+				TriggerCh: rawTrig,
+				World:     w,
+			}); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+				h.Failf("expected ErrInvalidConfig for raw TriggerCh in simulated World, got %v", err)
+			}
+		})
+	})
+}
