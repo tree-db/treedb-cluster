@@ -8,10 +8,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/prince776/go-dst-kit/dst"
 	treedb "treedb.dev"
 	"treedb.dev/objstore"
 	"treedb.dev/replication"
@@ -76,6 +76,10 @@ type LocalVirtualLogExecutorConfig struct {
 	OpenColdLoglet         ColdLogletOpener
 	SafekeeperChanger      SafekeeperMembershipChanger
 	SafekeeperAddrResolver func(nodeID string) string
+	// World optionally supplies a go-dst-kit simulation World for timers and
+	// probe timeouts. Nil defaults to dst.Or(nil) (standard library in
+	// production, active simulated World under dsttest).
+	World *dst.World
 }
 
 type localPartitionRuntime struct {
@@ -131,9 +135,10 @@ func checkAndRecordMigrationAttemptLocked(rt *localPartitionRuntime, part *Parti
 type LocalVirtualLogExecutor struct {
 	cfg      LocalVirtualLogExecutorConfig
 	baseDir  string
+	world    *dst.World
 	mountSeq atomic.Uint64
 
-	mu         sync.Mutex
+	mu         dst.Mutex
 	closed     bool
 	closeEpoch uint64
 	parts      map[string]*localPartitionRuntime
@@ -159,6 +164,7 @@ func NewLocalVirtualLogExecutor(cfg LocalVirtualLogExecutorConfig) (*LocalVirtua
 	return &LocalVirtualLogExecutor{
 		cfg:      cfg,
 		baseDir:  filepath.Clean(cfg.BaseDir),
+		world:    dst.Or(cfg.World),
 		parts:    make(map[string]*localPartitionRuntime),
 		mounting: make(map[string]bool),
 	}, nil
@@ -503,7 +509,7 @@ func (e *LocalVirtualLogExecutor) DemoteToCold(ctx context.Context, part *Partit
 			e.mu.Unlock()
 			return WrapIrreversible(err)
 		}
-		if (vl != nil && (vl.Descriptor().Sealed || vl.Epoch() >= nextEpoch)) || isLogletSealedOrFenced(ctx, oldLoglet) {
+		if (vl != nil && (vl.Descriptor().Sealed || vl.Epoch() >= nextEpoch)) || isLogletSealedOrFenced(ctx, e.world, oldLoglet) {
 			return WrapIrreversible(err)
 		}
 		// Pre-fence failure: old epoch is still active, restore standby tailing.
@@ -618,7 +624,7 @@ func (e *LocalVirtualLogExecutor) PromoteToHot(ctx context.Context, part *Partit
 			e.mu.Unlock()
 			return WrapIrreversible(err)
 		}
-		if (vl != nil && (vl.Descriptor().Sealed || vl.Epoch() >= nextEpoch)) || isLogletSealedOrFenced(ctx, oldLoglet) {
+		if (vl != nil && (vl.Descriptor().Sealed || vl.Epoch() >= nextEpoch)) || isLogletSealedOrFenced(ctx, e.world, oldLoglet) {
 			return WrapIrreversible(err)
 		}
 		return err
@@ -790,7 +796,7 @@ func (e *LocalVirtualLogExecutor) PromoteReplicaWithReport(
 				e.mu.Unlock()
 			}
 			_ = nextLoglet.Close()
-			if targetRep.Role() == virtuallog.RolePrimary || isLogletSealedOrFenced(ctx, oldLoglet) {
+			if targetRep.Role() == virtuallog.RolePrimary || isLogletSealedOrFenced(ctx, e.world, oldLoglet) {
 				return PromoteReplicaResult{}, WrapIrreversible(err)
 			}
 			return PromoteReplicaResult{}, err
@@ -870,7 +876,7 @@ func (e *LocalVirtualLogExecutor) PromoteReplicaWithReport(
 		sealedIdx, sealErr := oldLoglet.Seal(ctx)
 		if sealErr != nil && !errors.Is(sealErr, virtuallog.ErrEpochSealed) {
 			wrapped := fmt.Errorf("controlplane: seal predecessor epoch %d before cold-mount failover: %w", oldLoglet.Epoch(), sealErr)
-			if isLogletSealedOrFenced(ctx, oldLoglet) {
+			if isLogletSealedOrFenced(ctx, e.world, oldLoglet) {
 				return PromoteReplicaResult{}, WrapIrreversible(wrapped)
 			}
 			return PromoteReplicaResult{}, wrapped
@@ -1120,12 +1126,13 @@ func (e *LocalVirtualLogExecutor) transitionFollowers(
 				break
 			}
 			if attempt+1 < defaultFollowEpochRetries {
-				timer := time.NewTimer(defaultFollowRetryBackoff)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-				case <-timer.C:
-				}
+				timer := e.world.NewTimer(defaultFollowRetryBackoff)
+				dst.Select2(e.world,
+					dst.OnDone(ctx, func() {
+						timer.Stop()
+					}),
+					dst.OnRecv(timer.C, nil),
+				)
 			}
 		}
 		if followErr != nil {
@@ -1150,7 +1157,7 @@ func (e *LocalVirtualLogExecutor) transitionFollowers(
 	return dropped
 }
 
-func isLogletSealedOrFenced(ctx context.Context, l virtuallog.Loglet) bool {
+func isLogletSealedOrFenced(ctx context.Context, w *dst.World, l virtuallog.Loglet) bool {
 	if l == nil {
 		return false
 	}
@@ -1161,7 +1168,7 @@ func isLogletSealedOrFenced(ctx context.Context, l virtuallog.Loglet) bool {
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
-	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 2*time.Second)
+	checkCtx, cancel := dst.WithTimeout(dst.Or(w), context.WithoutCancel(baseCtx), 2*time.Second)
 	defer cancel()
 
 	if lwr, ok := l.(virtuallog.LinearizableWatermarkReader); ok {
