@@ -3,17 +3,17 @@ package s3cas
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/prince776/go-dst-kit/dst"
 	"treedb.dev/objstore"
 	"treedb.dev/replication"
 
@@ -98,12 +98,17 @@ type Config struct {
 	// Retry configuration for transient (non-412) object-store errors.
 	MaxRetries   int
 	RetryBackoff time.Duration
+
+	// World optionally supplies a go-dst-kit simulation World for timers,
+	// timeouts, channels, and random nonces. Nil defaults to dst.Or(nil)
+	// (standard library in production, active simulated World under dsttest).
+	World *dst.World
 }
 
 type pendingAppend struct {
 	ctx    context.Context
 	env    replication.CommandEnvelope
-	result chan appendOutcome
+	result dst.Chan[appendOutcome]
 }
 
 type appendOutcome struct {
@@ -123,6 +128,7 @@ type Loglet struct {
 	backend objstore.Backend
 	cond    objstore.ConditionalBackend
 	gwe     objstore.GetWithETagBackend
+	world   *dst.World
 
 	batchWindow              time.Duration
 	maxBatchRecords          int
@@ -138,20 +144,20 @@ type Loglet struct {
 	retryBackoff             time.Duration
 
 	// Micro-batch queue + flush serialization (zero background goroutines).
-	queueMu  sync.Mutex
+	queueMu  dst.Mutex
 	pending  []*pendingAppend
 	flushing bool
 
 	// Protected by flushMu for single-writer CAS mutations and incremental
 	// O(1) manifest JSON assembly.
-	flushMu         sync.Mutex
+	flushMu         dst.Mutex
 	cachedSegsJSON  []byte
 	cachedSegsCount int
 	cachedSegsGen   uint64
 	cachedSegsValid bool
 	nonceSeq        atomic.Uint64
 
-	stateMu               sync.RWMutex
+	stateMu               dst.RWMutex
 	manifest              EpochManifest
 	manifestETag          string
 	manifestGen           uint64
@@ -259,6 +265,7 @@ func Open(ctx context.Context, cfg Config) (*Loglet, error) {
 		backend:                  cfg.Backend,
 		cond:                     cond,
 		gwe:                      gwe,
+		world:                    dst.Or(cfg.World),
 		batchWindow:              cfg.BatchWindow,
 		maxBatchRecords:          maxBatchRecs,
 		maxBatchBytes:            maxBatchBytes,
@@ -272,7 +279,7 @@ func Open(ctx context.Context, cfg Config) (*Loglet, error) {
 		maxRetries:               maxRetries,
 		retryBackoff:             retryBackoff,
 	}
-	l.nonceSeq.Store(initRandomNonce())
+	l.nonceSeq.Store(initRandomNonce(l.world))
 
 	if err := l.claimOrLoadManifest(ctx); err != nil {
 		return nil, err
@@ -544,7 +551,7 @@ func (l *Loglet) Append(ctx context.Context, env replication.CommandEnvelope) (r
 	item := &pendingAppend{
 		ctx:    ctx,
 		env:    env,
-		result: make(chan appendOutcome, 1),
+		result: dst.MakeChan[appendOutcome](l.world, 1),
 	}
 
 	l.queueMu.Lock()
@@ -559,12 +566,19 @@ func (l *Loglet) Append(ctx context.Context, env replication.CommandEnvelope) (r
 		l.runMicroBatchFlush()
 	}
 
-	select {
-	case out := <-item.result:
-		return out.wm, out.err
-	case <-ctx.Done():
-		return replication.Watermark{}, ctx.Err()
-	}
+	var (
+		wm  replication.Watermark
+		err error
+	)
+	dst.Select2(l.world,
+		dst.OnRecv(item.result, func(out appendOutcome, _ bool) {
+			wm, err = out.wm, out.err
+		}),
+		dst.OnDone(ctx, func() {
+			err = ctx.Err()
+		}),
+	)
+	return wm, err
 }
 
 // AppendBatch atomically commits a slice of envelopes into one immutable WAL
@@ -588,13 +602,13 @@ func (l *Loglet) AppendBatch(ctx context.Context, envs []replication.CommandEnve
 		items[i] = &pendingAppend{
 			ctx:    ctx,
 			env:    env,
-			result: make(chan appendOutcome, 1),
+			result: dst.MakeChan[appendOutcome](l.world, 1),
 		}
 	}
 	l.commitBatch(ctx, items)
 	wms := make([]replication.Watermark, len(items))
 	for i, it := range items {
-		out := <-it.result
+		out, _ := it.result.Recv()
 		if out.err != nil {
 			return nil, out.err
 		}
@@ -656,15 +670,16 @@ func (l *Loglet) runMicroBatchFlush() {
 			}
 			l.queueMu.Unlock()
 			if needWait {
-				timer := time.NewTimer(l.batchWindow)
+				timer := l.world.NewTimer(l.batchWindow)
 				if waitCtx != nil {
-					select {
-					case <-timer.C:
-					case <-waitCtx.Done():
-						timer.Stop()
-					}
+					dst.Select2(l.world,
+						dst.OnRecv(timer.C, nil),
+						dst.OnDone(waitCtx, func() {
+							timer.Stop()
+						}),
+					)
 				} else {
-					<-timer.C
+					_, _ = timer.C.Recv()
 				}
 			}
 		}
@@ -683,7 +698,7 @@ func (l *Loglet) runMicroBatchFlush() {
 		active := make([]*pendingAppend, 0, len(batch))
 		for _, it := range batch {
 			if it.ctx != nil && it.ctx.Err() != nil {
-				it.result <- appendOutcome{err: it.ctx.Err()}
+				it.result.Send(appendOutcome{err: it.ctx.Err()})
 				continue
 			}
 			active = append(active, it)
@@ -692,7 +707,7 @@ func (l *Loglet) runMicroBatchFlush() {
 			continue
 		}
 
-		flushCtx := context.Background()
+		flushCtx := dst.WithWorld(context.Background(), l.world)
 		if len(active) == 1 && active[0].ctx != nil {
 			flushCtx = active[0].ctx
 		}
@@ -722,7 +737,7 @@ func (l *Loglet) takeBatchLocked() []*pendingAppend {
 func (l *Loglet) commitBatch(ctx context.Context, batch []*pendingAppend) {
 	failAll := func(err error) {
 		for _, it := range batch {
-			it.result <- appendOutcome{err: err}
+			it.result.Send(appendOutcome{err: err})
 		}
 	}
 
@@ -894,11 +909,11 @@ func (l *Loglet) commitBatch(ctx context.Context, batch []*pendingAppend) {
 	}
 
 	for i, it := range batch {
-		it.result <- appendOutcome{wm: envelopes[i].Watermark}
+		it.result.Send(appendOutcome{wm: envelopes[i].Watermark})
 	}
 
 	if shouldAutoCompact {
-		compactCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		compactCtx, cancel := dst.WithTimeout(l.world, context.WithoutCancel(ctx), 15*time.Second)
 		_, _ = l.compactSegmentsLocked(compactCtx)
 		cancel()
 	}
@@ -1794,7 +1809,7 @@ func (l *Loglet) getManifestWithRetry(ctx context.Context) ([]byte, string, erro
 		}
 		lastErr = err
 		if attempt < l.maxRetries {
-			if err := sleepCtx(ctx, l.retryBackoff); err != nil {
+			if err := sleepCtx(l.world, ctx, l.retryBackoff); err != nil {
 				return nil, "", err
 			}
 		}
@@ -1814,7 +1829,7 @@ func (l *Loglet) getObjectWithRetry(ctx context.Context, key string) ([]byte, er
 		}
 		lastErr = err
 		if attempt < l.maxRetries {
-			if err := sleepCtx(ctx, l.retryBackoff); err != nil {
+			if err := sleepCtx(l.world, ctx, l.retryBackoff); err != nil {
 				return nil, err
 			}
 		}
@@ -1834,7 +1849,7 @@ func (l *Loglet) statObjectWithRetry(ctx context.Context, key string) (objstore.
 		}
 		lastErr = err
 		if attempt < l.maxRetries {
-			if err := sleepCtx(ctx, l.retryBackoff); err != nil {
+			if err := sleepCtx(l.world, ctx, l.retryBackoff); err != nil {
 				return objstore.ObjectMeta{}, err
 			}
 		}
@@ -1854,7 +1869,7 @@ func (l *Loglet) putObjectWithRetry(ctx context.Context, key string, data []byte
 		}
 		lastErr = err
 		if attempt < l.maxRetries {
-			if err := sleepCtx(ctx, l.retryBackoff); err != nil {
+			if err := sleepCtx(l.world, ctx, l.retryBackoff); err != nil {
 				return err
 			}
 		}
@@ -1885,7 +1900,7 @@ func (l *Loglet) putIfAbsentWithRetry(ctx context.Context, key string, data []by
 		}
 		lastErr = err
 		if attempt < l.maxRetries {
-			if err := sleepCtx(ctx, l.retryBackoff); err != nil {
+			if err := sleepCtx(l.world, ctx, l.retryBackoff); err != nil {
 				return "", err
 			}
 		}
@@ -1927,7 +1942,7 @@ func (l *Loglet) putIfMatchManifestWithRetry(
 		}
 		lastErr = err
 		if attempt < l.maxRetries {
-			if err := sleepCtx(ctx, l.retryBackoff); err != nil {
+			if err := sleepCtx(l.world, ctx, l.retryBackoff); err != nil {
 				return "", err
 			}
 		}
@@ -1935,14 +1950,14 @@ func (l *Loglet) putIfMatchManifestWithRetry(
 	return "", lastErr
 }
 
-func initRandomNonce() uint64 {
+func initRandomNonce(w *dst.World) uint64 {
 	var buf [8]byte
-	if _, err := rand.Read(buf[:]); err == nil {
+	if _, err := io.ReadFull(dst.CryptoReader(w), buf[:]); err == nil {
 		if v := binary.BigEndian.Uint64(buf[:]); v != 0 {
 			return v
 		}
 	}
-	return uint64(time.Now().UnixNano()) | 1
+	return uint64(w.Now().UnixNano()) | 1
 }
 
 func (l *Loglet) nextNonce() uint64 {
@@ -1962,16 +1977,18 @@ func cloneManifest(m EpochManifest) EpochManifest {
 	return out
 }
 
-func sleepCtx(ctx context.Context, d time.Duration) error {
+func sleepCtx(w *dst.World, ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return ctx.Err()
 	}
-	t := time.NewTimer(d)
+	t := w.NewTimer(d)
 	defer t.Stop()
-	select {
-	case <-t.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	var err error
+	dst.Select2(w,
+		dst.OnRecv(t.C, nil),
+		dst.OnDone(ctx, func() {
+			err = ctx.Err()
+		}),
+	)
+	return err
 }
