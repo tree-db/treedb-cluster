@@ -1,0 +1,664 @@
+package safekeeper
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/dsttest"
+	"github.com/prince776/go-dst-kit/fault"
+	"github.com/prince776/go-dst-kit/fault/faults"
+	"go.etcd.io/raft/v3"
+	"go.etcd.io/raft/v3/raftpb"
+)
+
+type dstEntryRec struct {
+	term uint64
+	data []byte
+}
+
+func makeDSTPayload(groupTag uint32, term, index uint64, size int) []byte {
+	if size < 20 {
+		size = 20
+	}
+	b := make([]byte, size)
+	binary.BigEndian.PutUint32(b[0:4], groupTag)
+	binary.BigEndian.PutUint64(b[4:12], term)
+	binary.BigEndian.PutUint64(b[12:20], index)
+	for i := 20; i < size; i++ {
+		b[i] = byte(groupTag ^ uint32(term) ^ uint32(index) ^ uint32(i))
+	}
+	return b
+}
+
+func verifyDSTPayload(groupTag uint32, term, index uint64, data []byte) error {
+	if len(data) < 20 {
+		return fmt.Errorf("payload too short (%d bytes) for group=%d term=%d idx=%d", len(data), groupTag, term, index)
+	}
+	want := makeDSTPayload(groupTag, term, index, len(data))
+	if !bytes.Equal(data, want) {
+		return fmt.Errorf("silent payload corruption for group=%d term=%d idx=%d (len=%d)", groupTag, term, index, len(data))
+	}
+	return nil
+}
+
+type dstGroupOracle struct {
+	tag uint32
+
+	durableTerm    uint64
+	durableVote    uint64
+	durableSnapIdx uint64
+	durableEntries map[uint64]dstEntryRec
+
+	// nextIndex tracks the highest index ever attempted (committed or in-flight)
+	// so each new Save uses a fresh strictly increasing index (no ambiguous
+	// overwrite of an earlier durable entry on crash).
+	nextTerm  uint64
+	nextIndex uint64
+	snapData  []byte
+	compacted uint64
+
+	// allowedTermVotes records every (term, vote) pair ever attempted so even
+	// on disk.corrupt we can detect silent corruption of HardState fields.
+	allowedTerms map[uint64]uint64
+}
+
+func newDSTGroupOracle(tag uint32) *dstGroupOracle {
+	return &dstGroupOracle{
+		tag:            tag,
+		durableEntries: make(map[uint64]dstEntryRec),
+		allowedTerms:   make(map[uint64]uint64),
+		nextTerm:       1,
+		nextIndex:      1,
+	}
+}
+
+func (o *dstGroupOracle) checkLoaded(st WALState, checkDurability bool) error {
+	var hsTerm, hsVote uint64
+	if st.HardState != nil && !raft.IsEmptyHardState(st.HardState) {
+		hsTerm = st.HardState.GetTerm()
+		hsVote = st.HardState.GetVote()
+	}
+
+	var snapIdx uint64
+	if st.Snapshot != nil && st.Snapshot.Metadata != nil {
+		snapIdx = st.Snapshot.GetMetadata().GetIndex()
+		snapTerm := st.Snapshot.GetMetadata().GetTerm()
+		if err := verifyDSTPayload(o.tag, snapTerm, snapIdx, st.Snapshot.Data); err != nil {
+			return fmt.Errorf("snapshot: %w", err)
+		}
+	}
+
+	loadedMap := make(map[uint64]dstEntryRec, len(st.Entries))
+	for _, e := range st.Entries {
+		if e == nil {
+			return errors.New("nil entry in loaded WALState")
+		}
+		idx := e.GetIndex()
+		term := e.GetTerm()
+		if err := verifyDSTPayload(o.tag, term, idx, e.Data); err != nil {
+			return fmt.Errorf("entry idx=%d: %w", idx, err)
+		}
+		if _, dup := loadedMap[idx]; dup {
+			return fmt.Errorf("duplicate entry index %d in loaded WALState", idx)
+		}
+		loadedMap[idx] = dstEntryRec{term: term, data: e.Data}
+	}
+
+	if !checkDurability {
+		// In disk.corrupt mode, verify no silent corruption of HardState fields.
+		if hsTerm > 0 {
+			wantVote, ok := o.allowedTerms[hsTerm]
+			if !ok {
+				return fmt.Errorf("corrupt HardState term=%d vote=%d not in attempted set", hsTerm, hsVote)
+			}
+			if hsVote != 0 && hsVote != wantVote {
+				return fmt.Errorf("corrupt HardState vote=%d for term=%d (want %d)", hsVote, hsTerm, wantVote)
+			}
+		}
+		return nil
+	}
+
+	if hsTerm < o.durableTerm {
+		return fmt.Errorf("lost durable HardState term: got %d, want >= %d", hsTerm, o.durableTerm)
+	}
+	if hsTerm == o.durableTerm && o.durableVote != 0 && hsVote != o.durableVote {
+		return fmt.Errorf("lost durable HardState vote for term %d: got %d, want %d", hsTerm, hsVote, o.durableVote)
+	}
+	if snapIdx < o.durableSnapIdx {
+		return fmt.Errorf("lost durable snapshot index: got %d, want >= %d", snapIdx, o.durableSnapIdx)
+	}
+	for idx, want := range o.durableEntries {
+		if idx <= snapIdx {
+			continue
+		}
+		got, ok := loadedMap[idx]
+		if !ok {
+			return fmt.Errorf("lost durable entry idx=%d (term=%d, loadedSnapIdx=%d, durableSnapIdx=%d)", idx, want.term, snapIdx, o.durableSnapIdx)
+		}
+		if got.term != want.term || !bytes.Equal(got.data, want.data) {
+			return fmt.Errorf("mismatched durable entry idx=%d: got term=%d len=%d, want term=%d len=%d", idx, got.term, len(got.data), want.term, len(want.data))
+		}
+	}
+	return nil
+}
+
+// syncFromLoaded resets volatile in-memory Raft nextIndex/nextTerm cursors to
+// match the recovered WAL state on restart, preventing a killed in-flight Save
+// from leaving a Raft-illegal index gap on the next incarnation.
+func (o *dstGroupOracle) syncFromLoaded(st WALState) {
+	var lastIdx uint64
+	if st.Snapshot != nil && st.Snapshot.Metadata != nil {
+		lastIdx = st.Snapshot.GetMetadata().GetIndex()
+		if t := st.Snapshot.GetMetadata().GetTerm(); t > o.nextTerm {
+			o.nextTerm = t
+		}
+	}
+	for _, e := range st.Entries {
+		if idx := e.GetIndex(); idx > lastIdx {
+			lastIdx = idx
+		}
+		if t := e.GetTerm(); t > o.nextTerm {
+			o.nextTerm = t
+		}
+	}
+	if st.HardState != nil && st.HardState.GetTerm() > o.nextTerm {
+		o.nextTerm = st.HardState.GetTerm()
+	}
+	o.nextIndex = lastIdx + 1
+}
+
+func runDiskWALDST(t *testing.T, opts dsttest.Options, disableSync bool, allowCorrupt bool, allowTransientOpenErr bool) dsttest.Report {
+	t.Helper()
+	return dsttest.Sweep(t, opts, func(h *dsttest.Harness) {
+		const dir = "wal"
+		var mu sync.Mutex
+		oracle := newDSTGroupOracle(0xD15C0001)
+
+		checkRecovery := func(w *dst.World, inFinal bool) error {
+			wal, err := OpenDiskWALStore(dir, DiskWALOptions{
+				MaxSegmentBytes: 1024,
+				DisableSync:     disableSync,
+				World:           w,
+			})
+			if err != nil {
+				if allowCorrupt && errors.Is(err, ErrCorruptWAL) {
+					return nil
+				}
+				if allowTransientOpenErr && !inFinal {
+					return nil
+				}
+				return fmt.Errorf("OpenDiskWALStore failed: %w", err)
+			}
+			st, err := wal.Load()
+			_ = wal.Close()
+			if err != nil {
+				if allowCorrupt && errors.Is(err, ErrCorruptWAL) {
+					return nil
+				}
+				if allowTransientOpenErr && !inFinal {
+					return nil
+				}
+				return fmt.Errorf("Load failed: %w", err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			return oracle.checkLoaded(st, !allowCorrupt)
+		}
+
+		walHost := h.Host("wal", func(w *dst.World) {
+			wal, err := OpenDiskWALStore(dir, DiskWALOptions{
+				MaxSegmentBytes: 1024,
+				DisableSync:     disableSync,
+				World:           w,
+			})
+			if err != nil {
+				if allowCorrupt && errors.Is(err, ErrCorruptWAL) {
+					return
+				}
+				if allowTransientOpenErr {
+					return
+				}
+				h.Failf("OpenDiskWALStore on startup/restart: %v", err)
+				return
+			}
+			defer func() { _ = wal.Close() }()
+
+			st, err := wal.Load()
+			if err != nil {
+				if allowCorrupt && errors.Is(err, ErrCorruptWAL) {
+					return
+				}
+				if allowTransientOpenErr {
+					return
+				}
+				h.Failf("Load on startup/restart: %v", err)
+				return
+			}
+
+			mu.Lock()
+			if err := oracle.checkLoaded(st, !allowCorrupt); err != nil {
+				mu.Unlock()
+				h.Failf("invariant on reopen: %v", err)
+				return
+			}
+			oracle.syncFromLoaded(st)
+			mu.Unlock()
+
+			rng := w.Rand()
+			for step := 0; step < 24; step++ {
+				op := rng.IntN(10)
+				mu.Lock()
+				switch {
+				case op < 5:
+					// Save 1-2 new entries + optional term bump (MustSync).
+					if rng.IntN(4) == 0 {
+						oracle.nextTerm++
+					}
+					term := oracle.nextTerm
+					vote := uint64(1 + (term % 3))
+					oracle.allowedTerms[term] = vote
+					count := 1 + rng.IntN(2)
+					entries := make([]*raftpb.Entry, count)
+					recs := make(map[uint64]dstEntryRec, count)
+					var lastIdx uint64
+					for i := 0; i < count; i++ {
+						idx := oracle.nextIndex
+						oracle.nextIndex++
+						lastIdx = idx
+						payload := makeDSTPayload(oracle.tag, term, idx, 320+rng.IntN(300))
+						entries[i] = makeCompactTestEntry(term, idx, payload)
+						recs[idx] = dstEntryRec{term: term, data: payload}
+					}
+					hs := makeCompactTestHS(term, vote, lastIdx)
+					mu.Unlock()
+
+					if err := wal.Save(hs, nil, entries); err != nil {
+						if allowTransientOpenErr || allowCorrupt {
+							return
+						}
+						h.Failf("Save failed: %v", err)
+						return
+					}
+					mu.Lock()
+					if term > oracle.durableTerm {
+						oracle.durableTerm = term
+						oracle.durableVote = vote
+					} else if term == oracle.durableTerm && oracle.durableVote == 0 {
+						oracle.durableVote = vote
+					}
+					for idx, r := range recs {
+						oracle.durableEntries[idx] = r
+					}
+					mu.Unlock()
+
+				case op < 7:
+					// SaveCompactSnapshot at an already durable index (if any).
+					if oracle.nextIndex <= 1 {
+						mu.Unlock()
+						continue
+					}
+					snapIdx := oracle.nextIndex - 1
+					term := oracle.nextTerm
+					vote := uint64(1 + (term % 3))
+					oracle.allowedTerms[term] = vote
+					snapData := makeDSTPayload(oracle.tag, term, snapIdx, 64)
+					hs := makeCompactTestHS(term, vote, snapIdx)
+					snap := makeCompactTestSnap(term, snapIdx, snapData)
+					mu.Unlock()
+
+					if err := wal.SaveCompactSnapshot(hs, snap); err != nil {
+						if allowTransientOpenErr || allowCorrupt {
+							return
+						}
+						h.Failf("SaveCompactSnapshot failed: %v", err)
+						return
+					}
+					mu.Lock()
+					if snapIdx > oracle.durableSnapIdx {
+						oracle.durableSnapIdx = snapIdx
+						oracle.snapData = snapData
+						for idx := range oracle.durableEntries {
+							if idx <= snapIdx {
+								delete(oracle.durableEntries, idx)
+							}
+						}
+					}
+					if term > oracle.durableTerm {
+						oracle.durableTerm = term
+						oracle.durableVote = vote
+					}
+					mu.Unlock()
+
+				case op < 9:
+					// Compact up to durableSnapIdx.
+					compactUpTo := oracle.durableSnapIdx
+					if compactUpTo == 0 || compactUpTo <= oracle.compacted {
+						mu.Unlock()
+						continue
+					}
+					mu.Unlock()
+
+					if err := wal.Compact(compactUpTo); err != nil {
+						if allowTransientOpenErr || allowCorrupt {
+							return
+						}
+						h.Failf("Compact(%d) failed: %v", compactUpTo, err)
+						return
+					}
+					mu.Lock()
+					if compactUpTo > oracle.compacted {
+						oracle.compacted = compactUpTo
+					}
+					mu.Unlock()
+
+				default:
+					// Commit-only HardState update (no MustSync).
+					term := oracle.durableTerm
+					vote := oracle.durableVote
+					if term == 0 {
+						mu.Unlock()
+						continue
+					}
+					commit := oracle.nextIndex - 1
+					hs := makeCompactTestHS(term, vote, commit)
+					mu.Unlock()
+					if err := wal.Save(hs, nil, nil); err != nil {
+						if allowTransientOpenErr || allowCorrupt {
+							return
+						}
+						h.Failf("Save commit-only HS failed: %v", err)
+						return
+					}
+				}
+				w.Sleep(10 * time.Millisecond)
+			}
+		})
+
+		h.Final("durable_and_reopenable", func(_ *dst.World) error {
+			return checkRecovery(walHost.World(), true)
+		})
+	})
+}
+
+func runGroupWALDST(t *testing.T, opts dsttest.Options, disableSync bool, allowTransientOpenErr bool) dsttest.Report {
+	t.Helper()
+	return dsttest.Sweep(t, opts, func(h *dsttest.Harness) {
+		const dir = "gwal"
+		groupKeys := []string{"g1", "g2", "g3"}
+		var mu sync.Mutex
+		oracles := map[string]*dstGroupOracle{
+			"g1": newDSTGroupOracle(0x67000001),
+			"g2": newDSTGroupOracle(0x67000002),
+			"g3": newDSTGroupOracle(0x67000003),
+		}
+
+		checkAllGroups := func(gw *GroupWALStore, syncCursors bool) error {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, gk := range groupKeys {
+				st, err := gw.ForGroup(gk).Load()
+				if err != nil {
+					return fmt.Errorf("group %s Load: %w", gk, err)
+				}
+				if err := oracles[gk].checkLoaded(st, true); err != nil {
+					return fmt.Errorf("group %s: %w", gk, err)
+				}
+				if syncCursors {
+					oracles[gk].syncFromLoaded(st)
+				}
+			}
+			return nil
+		}
+
+		gwalHost := h.Host("gwal", func(w *dst.World) {
+			gw, err := OpenGroupWALStore(dir, DiskWALOptions{
+				MaxSegmentBytes: 1024,
+				DisableSync:     disableSync,
+				World:           w,
+			})
+			if err != nil {
+				if allowTransientOpenErr {
+					return
+				}
+				h.Failf("OpenGroupWALStore on startup/restart: %v", err)
+				return
+			}
+			defer func() { _ = gw.Close() }()
+
+			if err := checkAllGroups(gw, true); err != nil {
+				if allowTransientOpenErr {
+					return
+				}
+				h.Failf("invariant on reopen: %v", err)
+				return
+			}
+
+			rng := w.Rand()
+			for step := 0; step < 30; step++ {
+				gk := groupKeys[rng.IntN(len(groupKeys))]
+				gs := gw.ForGroup(gk)
+				o := oracles[gk]
+				op := rng.IntN(10)
+
+				mu.Lock()
+				switch {
+				case op < 5:
+					if rng.IntN(4) == 0 {
+						o.nextTerm++
+					}
+					term := o.nextTerm
+					vote := uint64(1 + (term % 3))
+					o.allowedTerms[term] = vote
+					count := 1 + rng.IntN(2)
+					entries := make([]*raftpb.Entry, count)
+					recs := make(map[uint64]dstEntryRec, count)
+					var lastIdx uint64
+					for i := 0; i < count; i++ {
+						idx := o.nextIndex
+						o.nextIndex++
+						lastIdx = idx
+						payload := makeDSTPayload(o.tag, term, idx, 256+rng.IntN(256))
+						entries[i] = makeCompactTestEntry(term, idx, payload)
+						recs[idx] = dstEntryRec{term: term, data: payload}
+					}
+					hs := makeCompactTestHS(term, vote, lastIdx)
+					mu.Unlock()
+
+					if err := gs.Save(hs, nil, entries); err != nil {
+						if allowTransientOpenErr {
+							return
+						}
+						h.Failf("group %s Save failed: %v", gk, err)
+						return
+					}
+					mu.Lock()
+					if term > o.durableTerm {
+						o.durableTerm = term
+						o.durableVote = vote
+					} else if term == o.durableTerm && o.durableVote == 0 {
+						o.durableVote = vote
+					}
+					for idx, r := range recs {
+						o.durableEntries[idx] = r
+					}
+					mu.Unlock()
+
+				case op < 8:
+					if o.nextIndex <= 1 {
+						mu.Unlock()
+						continue
+					}
+					snapIdx := o.nextIndex - 1
+					term := o.nextTerm
+					vote := uint64(1 + (term % 3))
+					o.allowedTerms[term] = vote
+					snapData := makeDSTPayload(o.tag, term, snapIdx, 64)
+					hs := makeCompactTestHS(term, vote, snapIdx)
+					snap := makeCompactTestSnap(term, snapIdx, snapData)
+					mu.Unlock()
+
+					if err := gs.SaveCompactSnapshot(hs, snap); err != nil {
+						if allowTransientOpenErr {
+							return
+						}
+						h.Failf("group %s SaveCompactSnapshot failed: %v", gk, err)
+						return
+					}
+					mu.Lock()
+					if snapIdx > o.durableSnapIdx {
+						o.durableSnapIdx = snapIdx
+						o.snapData = snapData
+						for idx := range o.durableEntries {
+							if idx <= snapIdx {
+								delete(o.durableEntries, idx)
+							}
+						}
+					}
+					if term > o.durableTerm {
+						o.durableTerm = term
+						o.durableVote = vote
+					}
+					mu.Unlock()
+
+				default:
+					compactUpTo := o.durableSnapIdx
+					if compactUpTo == 0 || compactUpTo <= o.compacted {
+						mu.Unlock()
+						continue
+					}
+					mu.Unlock()
+
+					if err := gs.Compact(compactUpTo); err != nil {
+						if allowTransientOpenErr {
+							return
+						}
+						h.Failf("group %s Compact(%d) failed: %v", gk, compactUpTo, err)
+						return
+					}
+					mu.Lock()
+					if compactUpTo > o.compacted {
+						o.compacted = compactUpTo
+					}
+					mu.Unlock()
+				}
+				w.Sleep(10 * time.Millisecond)
+			}
+		})
+
+		h.Final("all_groups_durable_and_reopenable", func(_ *dst.World) error {
+			gw, err := OpenGroupWALStore(dir, DiskWALOptions{
+				MaxSegmentBytes: 1024,
+				DisableSync:     disableSync,
+				World:           gwalHost.World(),
+			})
+			if err != nil {
+				return fmt.Errorf("OpenGroupWALStore final: %w", err)
+			}
+			defer func() { _ = gw.Close() }()
+			return checkAllGroups(gw, false)
+		})
+	})
+}
+
+func strictPowerLossMix() fault.Mix {
+	patterns := []string{"host.power-loss", "disk.fsync-strict", "disk.dirs-unordered"}
+	patterns = append(patterns, faults.PowerLossEffects()...)
+	patterns = append(patterns, faults.StrictPOSIX()...)
+	return fault.Enable(patterns...)
+}
+
+func diskErrorsMix() fault.Mix {
+	return fault.Enable(
+		"disk.errors.fsync",
+		"disk.errors.dir-fsync",
+		"disk.errors.write",
+		"disk.errors.read",
+		"disk.errors.meta",
+		"disk.errors.no-space",
+		"disk.errors.close",
+	)
+}
+
+func TestDiskWAL_DST_Strict2000(t *testing.T) {
+	rep := runDiskWALDST(t, dsttest.Options{
+		Seeds:         2000,
+		Faults:        strictPowerLossMix(),
+		FaultPhase:    4 * time.Second,
+		RecoveryPhase: 2 * time.Second,
+	}, false, false, false)
+	if !rep.OK() {
+		t.Fatalf("DiskWAL strict DST failed: %d/%d seeds failed; first=%+v", len(rep.Failed), rep.Runs, rep.Failed[0])
+	}
+	t.Logf("DiskWAL strict DST OK: %d seeds in %v", rep.Runs, rep.Wall)
+}
+
+func TestDiskWAL_DST_DiskErrors2000(t *testing.T) {
+	rep := runDiskWALDST(t, dsttest.Options{
+		Seeds:         2000,
+		Faults:        diskErrorsMix(),
+		FaultPhase:    4 * time.Second,
+		RecoveryPhase: 2 * time.Second,
+	}, false, false, true)
+	if !rep.OK() {
+		t.Fatalf("DiskWAL disk-errors DST failed: %d/%d seeds failed; first=%+v", len(rep.Failed), rep.Runs, rep.Failed[0])
+	}
+	t.Logf("DiskWAL disk-errors DST OK: %d seeds in %v", rep.Runs, rep.Wall)
+}
+
+func TestDiskWAL_DST_Corrupt500(t *testing.T) {
+	rep := runDiskWALDST(t, dsttest.Options{
+		Seeds:         500,
+		Faults:        fault.Enable("disk.corrupt"),
+		FaultPhase:    4 * time.Second,
+		RecoveryPhase: 2 * time.Second,
+	}, false, true, false)
+	if !rep.OK() {
+		t.Fatalf("DiskWAL corrupt DST detected silent corruption: %d/%d seeds failed; first=%+v", len(rep.Failed), rep.Runs, rep.Failed[0])
+	}
+	t.Logf("DiskWAL corrupt DST OK (0 silent corruptions): %d seeds in %v", rep.Runs, rep.Wall)
+}
+
+func TestDiskWAL_DST_DisableSyncPlant(t *testing.T) {
+	rep := runDiskWALDST(t, dsttest.Options{
+		Seeds:         20,
+		Faults:        strictPowerLossMix(),
+		FaultPhase:    4 * time.Second,
+		RecoveryPhase: 2 * time.Second,
+	}, true, false, false)
+	if rep.OK() || len(rep.Failed) == 0 {
+		t.Fatalf("expected DisableSync plant to fail under power loss + StrictPOSIX, but all %d seeds passed", rep.Runs)
+	}
+	t.Logf("DisableSync plant caught as expected: %d/%d seeds failed", len(rep.Failed), rep.Runs)
+}
+
+func TestGroupWAL_DST_Strict1000(t *testing.T) {
+	rep := runGroupWALDST(t, dsttest.Options{
+		Seeds:         1000,
+		Faults:        strictPowerLossMix(),
+		FaultPhase:    4 * time.Second,
+		RecoveryPhase: 2 * time.Second,
+	}, false, false)
+	if !rep.OK() {
+		t.Fatalf("GroupWAL strict DST failed: %d/%d seeds failed; first=%+v", len(rep.Failed), rep.Runs, rep.Failed[0])
+	}
+	t.Logf("GroupWAL strict DST OK: %d seeds in %v", rep.Runs, rep.Wall)
+}
+
+func TestGroupWAL_DST_DiskErrors1000(t *testing.T) {
+	rep := runGroupWALDST(t, dsttest.Options{
+		Seeds:         1000,
+		Faults:        diskErrorsMix(),
+		FaultPhase:    4 * time.Second,
+		RecoveryPhase: 2 * time.Second,
+	}, false, true)
+	if !rep.OK() {
+		t.Fatalf("GroupWAL disk-errors DST failed: %d/%d seeds failed; first=%+v", len(rep.Failed), rep.Runs, rep.Failed[0])
+	}
+	t.Logf("GroupWAL disk-errors DST OK: %d seeds in %v", rep.Runs, rep.Wall)
+}

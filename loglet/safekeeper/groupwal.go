@@ -11,9 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 
+	"github.com/prince776/go-dst-kit/dst"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -86,18 +86,20 @@ type GroupWALStore struct {
 	dir             string
 	maxSegmentBytes int64
 	disableSync     bool
+	world           *dst.World
+	fs              dst.FS
 
-	mu                    sync.Mutex
-	flushCond             *sync.Cond
+	mu                    dst.Mutex
+	flushCond             *dst.Cond
 	closed                bool
 	poisoned              error
-	lockFile              *os.File
+	lockFile              dst.File
 	flushing              bool
 	pending               []*groupWriteReq
 	segments              []*diskWALSegment
 	segBySeq              map[uint64]*diskWALSegment
 	lastSeq               uint64
-	activeFile            *os.File
+	activeFile            dst.File
 	activeSize            int64
 	unsynced              bool
 	pendingCompactDirSync bool
@@ -114,11 +116,13 @@ func OpenGroupWALStore(dir string, opts DiskWALOptions) (*GroupWALStore, error) 
 	if strings.TrimSpace(dir) == "" {
 		return nil, fmt.Errorf("%w: group WAL dir is empty", virtuallog.ErrInvalidConfig)
 	}
-	if err := ensureDirDurable(dir, opts.DisableSync); err != nil {
+	w := dst.Or(opts.World)
+	fsys := w.FS()
+	if err := ensureDirDurable(w, dir, opts.DisableSync); err != nil {
 		return nil, err
 	}
 
-	lockFile, err := lockWALDir(dir)
+	lockFile, err := lockWALDir(w, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -138,13 +142,15 @@ func OpenGroupWALStore(dir string, opts DiskWALOptions) (*GroupWALStore, error) 
 		dir:             dir,
 		maxSegmentBytes: maxSeg,
 		disableSync:     opts.DisableSync,
+		world:           w,
+		fs:              fsys,
 		lockFile:        lockFile,
 		segBySeq:        make(map[uint64]*diskWALSegment),
 		groups:          make(map[string]*groupWALState),
 	}
-	s.flushCond = sync.NewCond(&s.mu)
+	s.flushCond = dst.NewCond(&s.mu)
 
-	segs, err := discoverWALSegments(dir)
+	segs, err := discoverWALSegments(fsys, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +168,7 @@ func OpenGroupWALStore(dir string, opts DiskWALOptions) (*GroupWALStore, error) 
 	for i, seg := range segs {
 		isFirst := i == 0
 		isLast := i == len(segs)-1
-		validSize, maxIdx, err := scanGroupSegmentFile(seg.path, seg.seq, isFirst, isLast, isLast, s.disableSync, accs, s.groups)
+		validSize, maxIdx, err := scanGroupSegmentFile(fsys, seg.path, seg.seq, isFirst, isLast, isLast, s.disableSync, accs, s.groups)
 		if err != nil {
 			return nil, err
 		}
@@ -200,7 +206,7 @@ func OpenGroupWALStore(dir string, opts DiskWALOptions) (*GroupWALStore, error) 
 	}
 
 	lastSeg := segs[len(segs)-1]
-	f, err := os.OpenFile(lastSeg.path, os.O_WRONLY, 0o644)
+	f, err := fsys.OpenFile(lastSeg.path, os.O_WRONLY, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("safekeeper groupwal: open active segment %q: %w", lastSeg.path, err)
 	}
@@ -738,7 +744,7 @@ func (s *GroupWALStore) loadGroup(groupKey string) (WALState, error) {
 	}
 
 	acc := newWALReplayAcc()
-	var curFile *os.File
+	var curFile dst.File
 	var curSeq uint64
 	defer func() {
 		if curFile != nil {
@@ -756,7 +762,7 @@ func (s *GroupWALStore) loadGroup(groupKey string) (WALState, error) {
 				_ = curFile.Close()
 				curFile = nil
 			}
-			f, err := os.Open(seg.path)
+			f, err := dst.Open(s.fs, seg.path)
 			if err != nil {
 				return WALState{}, fmt.Errorf("safekeeper groupwal: open segment %q for load: %w", seg.path, err)
 			}
@@ -965,7 +971,7 @@ func (s *GroupWALStore) compactGroup(groupKey string, upToIndex uint64) error {
 	}
 
 	if s.pendingCompactDirSync && !s.disableSync {
-		if err := syncDirFn(s.dir); err != nil {
+		if err := compactSyncDirW(s.world, s.dir); err != nil {
 			return fmt.Errorf("safekeeper groupwal: sync dir after compact: %w", err)
 		}
 		s.pendingCompactDirSync = false
@@ -981,14 +987,14 @@ func (s *GroupWALStore) compactGroup(groupKey string, upToIndex uint64) error {
 		if s.segments[i].seq >= minLiveSegSeq {
 			break
 		}
-		if err := os.Remove(s.segments[i].path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := s.fs.Remove(s.segments[i].path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			s.segments = s.segments[removeCount:]
 			return fmt.Errorf("safekeeper groupwal: remove compacted segment %q: %w", s.segments[0].path, err)
 		}
 		delete(s.segBySeq, s.segments[i].seq)
 		removeCount++
 		if !s.disableSync {
-			if err := syncDirFn(s.dir); err != nil {
+			if err := compactSyncDirW(s.world, s.dir); err != nil {
 				s.segments = s.segments[removeCount:]
 				s.pendingCompactDirSync = true
 				return fmt.Errorf("safekeeper groupwal: sync dir after compact: %w", err)
@@ -1116,14 +1122,14 @@ func (s *GroupWALStore) rotateLocked() error {
 
 	nextSeq := s.lastSeq + 1
 	path := filepath.Join(s.dir, segmentFilename(nextSeq))
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	f, err := s.fs.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return fmt.Errorf("safekeeper groupwal: create segment %q: %w", path, err)
 	}
 	if !s.disableSync {
-		if err := syncDir(s.dir); err != nil {
+		if err := syncDirW(s.world, s.dir); err != nil {
 			_ = f.Close()
-			if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			if rmErr := s.fs.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 				s.poisoned = fmt.Errorf("safekeeper groupwal: poisoned after failed rotation cleanup %q: %v (dir sync: %v)", path, rmErr, err)
 			}
 			return fmt.Errorf("safekeeper groupwal: sync dir for segment %q: %w", path, err)
@@ -1217,6 +1223,7 @@ func decodeCompleteGroupFrame(raw []byte) (string, decodedWALFrame, error) {
 }
 
 func scanGroupSegmentFile(
+	fsys dst.FS,
 	path string,
 	seq uint64,
 	isFirst bool,
@@ -1226,7 +1233,7 @@ func scanGroupSegmentFile(
 	accs map[string]*walReplayAcc,
 	groups map[string]*groupWALState,
 ) (int64, uint64, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFileFS(fsys, path)
 	if err != nil {
 		return 0, 0, fmt.Errorf("safekeeper groupwal: read segment %q: %w", path, err)
 	}
@@ -1347,7 +1354,7 @@ func scanGroupSegmentFile(
 	}
 
 	if truncated && allowTruncate {
-		f, err := os.OpenFile(path, os.O_WRONLY, 0o644)
+		f, err := fsys.OpenFile(path, os.O_WRONLY, 0o644)
 		if err != nil {
 			return 0, 0, fmt.Errorf("safekeeper groupwal: open %q for torn-tail truncate: %w", path, err)
 		}

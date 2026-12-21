@@ -13,9 +13,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 
+	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -59,6 +60,11 @@ type DiskWALOptions struct {
 	// CompactCheckpoint calls file.Sync(), and segment creation, rotation,
 	// and deletion fsync the parent directory.
 	DisableSync bool
+
+	// World optionally selects the dst.World (filesystem, synchronization) used
+	// by the WAL store. When nil, dst.Or(nil) resolves to the real OS World in
+	// production and the active simulated World under dsttest.
+	World *dst.World
 }
 
 type diskWALSegment struct {
@@ -74,14 +80,16 @@ type DiskWALStore struct {
 	dir             string
 	maxSegmentBytes int64
 	disableSync     bool
+	world           *dst.World
+	fs              dst.FS
 
-	mu                    sync.Mutex
+	mu                    dst.Mutex
 	closed                bool
 	poisoned              error
-	lockFile              *os.File
+	lockFile              dst.File
 	segments              []*diskWALSegment
 	lastSeq               uint64
-	activeFile            *os.File
+	activeFile            dst.File
 	activeSize            int64
 	latestHS              []byte
 	hasHS                 bool
@@ -111,12 +119,13 @@ var (
 	_ CompactableWALStore = (*DiskWALStore)(nil)
 )
 
-func ensureDirDurable(dir string, disableSync bool) error {
+func ensureDirDurable(w *dst.World, dir string, disableSync bool) error {
+	fsys := w.FS()
 	cleanDir := filepath.Clean(dir)
 	var toSync []string
 	cur := cleanDir
 	for {
-		if _, err := os.Stat(cur); err == nil {
+		if _, err := fsys.Stat(cur); err == nil {
 			break
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("safekeeper diskwal: stat %q: %w", cur, err)
@@ -128,16 +137,16 @@ func ensureDirDurable(dir string, disableSync bool) error {
 		toSync = append(toSync, parent)
 		cur = parent
 	}
-	if err := os.MkdirAll(cleanDir, 0o755); err != nil {
+	if err := fsys.MkdirAll(cleanDir, 0o755); err != nil {
 		return fmt.Errorf("safekeeper diskwal: mkdir %q: %w", cleanDir, err)
 	}
 	if !disableSync {
-		if err := syncDir(cleanDir); err != nil {
+		if err := syncDirW(w, cleanDir); err != nil {
 			return fmt.Errorf("safekeeper diskwal: sync dir %q: %w", cleanDir, err)
 		}
 		parent := filepath.Dir(cleanDir)
 		if parent != cleanDir {
-			if err := syncDir(parent); err != nil {
+			if err := syncDirW(w, parent); err != nil {
 				return fmt.Errorf("safekeeper diskwal: sync parent dir %q: %w", parent, err)
 			}
 		}
@@ -145,7 +154,7 @@ func ensureDirDurable(dir string, disableSync bool) error {
 			if p == parent {
 				continue
 			}
-			if err := syncDir(p); err != nil {
+			if err := syncDirW(w, p); err != nil {
 				return fmt.Errorf("safekeeper diskwal: sync ancestor dir %q: %w", p, err)
 			}
 		}
@@ -162,11 +171,13 @@ func OpenDiskWALStore(dir string, opts DiskWALOptions) (*DiskWALStore, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, fmt.Errorf("%w: disk WAL dir is empty", virtuallog.ErrInvalidConfig)
 	}
-	if err := ensureDirDurable(dir, opts.DisableSync); err != nil {
+	w := dst.Or(opts.World)
+	fsys := w.FS()
+	if err := ensureDirDurable(w, dir, opts.DisableSync); err != nil {
 		return nil, err
 	}
 
-	lockFile, err := lockWALDir(dir)
+	lockFile, err := lockWALDir(w, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -186,10 +197,12 @@ func OpenDiskWALStore(dir string, opts DiskWALOptions) (*DiskWALStore, error) {
 		dir:             dir,
 		maxSegmentBytes: maxSeg,
 		disableSync:     opts.DisableSync,
+		world:           w,
+		fs:              fsys,
 		lockFile:        lockFile,
 	}
 
-	segs, err := discoverWALSegments(dir)
+	segs, err := discoverWALSegments(fsys, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +220,7 @@ func OpenDiskWALStore(dir string, opts DiskWALOptions) (*DiskWALStore, error) {
 	for i, seg := range segs {
 		isFirst := i == 0
 		isLast := i == len(segs)-1
-		validSize, maxIdx, err := scanSegmentFile(seg.path, seg.seq, isFirst, isLast, isLast, s.disableSync, acc)
+		validSize, maxIdx, err := scanSegmentFile(fsys, seg.path, seg.seq, isFirst, isLast, isLast, s.disableSync, acc)
 		if err != nil {
 			return nil, err
 		}
@@ -224,7 +237,7 @@ func OpenDiskWALStore(dir string, opts DiskWALOptions) (*DiskWALStore, error) {
 	}
 
 	lastSeg := segs[len(segs)-1]
-	f, err := os.OpenFile(lastSeg.path, os.O_WRONLY, 0o644)
+	f, err := fsys.OpenFile(lastSeg.path, os.O_WRONLY, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("safekeeper diskwal: open active segment %q: %w", lastSeg.path, err)
 	}
@@ -402,7 +415,7 @@ func (s *DiskWALStore) Load() (WALState, error) {
 		isLast := i == len(s.segments)-1
 		// Load on an already-open DiskWALStore is strictly read-only: never
 		// truncate or mutate the active segment behind activeFile/activeSize.
-		_, maxIdx, err := scanSegmentFile(seg.path, seg.seq, isFirst, isLast, false, s.disableSync, acc)
+		_, maxIdx, err := scanSegmentFile(s.fs, seg.path, seg.seq, isFirst, isLast, false, s.disableSync, acc)
 		if err != nil {
 			return WALState{}, err
 		}
@@ -563,7 +576,7 @@ func (s *DiskWALStore) Compact(upToIndex uint64) error {
 	}
 
 	if s.pendingCompactDirSync && !s.disableSync {
-		if err := syncDirFn(s.dir); err != nil {
+		if err := compactSyncDirW(s.world, s.dir); err != nil {
 			return fmt.Errorf("safekeeper diskwal: sync dir after compact: %w", err)
 		}
 		s.pendingCompactDirSync = false
@@ -580,13 +593,13 @@ func (s *DiskWALStore) Compact(upToIndex uint64) error {
 		if s.segments[i].maxEntryIndex > upToIndex {
 			break
 		}
-		if err := os.Remove(s.segments[i].path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := s.fs.Remove(s.segments[i].path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			s.segments = s.segments[removeCount:]
 			return fmt.Errorf("safekeeper diskwal: remove compacted segment %q: %w", s.segments[0].path, err)
 		}
 		removeCount++
 		if !s.disableSync {
-			if err := syncDirFn(s.dir); err != nil {
+			if err := compactSyncDirW(s.world, s.dir); err != nil {
 				s.segments = s.segments[removeCount:]
 				s.pendingCompactDirSync = true
 				return fmt.Errorf("safekeeper diskwal: sync dir after compact: %w", err)
@@ -682,14 +695,14 @@ func (s *DiskWALStore) rotateLocked() error {
 
 	nextSeq := s.lastSeq + 1
 	path := filepath.Join(s.dir, segmentFilename(nextSeq))
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	f, err := s.fs.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return fmt.Errorf("safekeeper diskwal: create segment %q: %w", path, err)
 	}
 	if !s.disableSync {
-		if err := syncDir(s.dir); err != nil {
+		if err := syncDirW(s.world, s.dir); err != nil {
 			_ = f.Close()
-			if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			if rmErr := s.fs.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 				s.poisoned = fmt.Errorf("safekeeper diskwal: poisoned after failed rotation cleanup %q: %v (dir sync: %v)", path, rmErr, err)
 			}
 			return fmt.Errorf("safekeeper diskwal: sync dir for segment %q: %w", path, err)
@@ -727,8 +740,8 @@ func parseSegmentFilename(name string) (uint64, bool) {
 	return seq, true
 }
 
-func discoverWALSegments(dir string) ([]*diskWALSegment, error) {
-	entries, err := os.ReadDir(dir)
+func discoverWALSegments(fsys dst.FS, dir string) ([]*diskWALSegment, error) {
+	entries, err := fsys.ReadDir(dir)
 	if err != nil {
 		return nil, fmt.Errorf("safekeeper diskwal: readdir %q: %w", dir, err)
 	}
@@ -1116,8 +1129,8 @@ func isAllZero(b []byte) bool {
 	return true
 }
 
-func scanSegmentFile(path string, seq uint64, isFirst bool, isLast bool, allowTruncate bool, disableSync bool, acc *walReplayAcc) (int64, uint64, error) {
-	data, err := os.ReadFile(path)
+func scanSegmentFile(fsys dst.FS, path string, seq uint64, isFirst bool, isLast bool, allowTruncate bool, disableSync bool, acc *walReplayAcc) (int64, uint64, error) {
+	data, err := readFileFS(fsys, path)
 	if err != nil {
 		return 0, 0, fmt.Errorf("safekeeper diskwal: read segment %q: %w", path, err)
 	}
@@ -1218,7 +1231,7 @@ func scanSegmentFile(path string, seq uint64, isFirst bool, isLast bool, allowTr
 	}
 
 	if truncated && allowTruncate {
-		f, err := os.OpenFile(path, os.O_WRONLY, 0o644)
+		f, err := fsys.OpenFile(path, os.O_WRONLY, 0o644)
 		if err != nil {
 			return 0, 0, fmt.Errorf("safekeeper diskwal: open %q for torn-tail truncate: %w", path, err)
 		}
@@ -1300,6 +1313,38 @@ func writeFull(w io.Writer, data []byte) error {
 }
 
 var syncDirFn = syncDir
+
+func compactSyncDirW(w *dst.World, dir string) error {
+	if w == nil || w == realworld.Default() {
+		return syncDirFn(dir)
+	}
+	return syncDirW(w, dir)
+}
+
+func syncDirW(w *dst.World, dir string) error {
+	if w == nil || w == realworld.Default() {
+		return syncDir(dir)
+	}
+	f, err := dst.Open(w.FS(), dir)
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
+func readFileFS(fsys dst.FS, path string) ([]byte, error) {
+	f, err := fsys.OpenFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(f)
+}
 
 func syncDir(dir string) error {
 	f, err := os.Open(dir)
