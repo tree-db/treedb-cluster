@@ -283,16 +283,17 @@ func TestControlPlane_DST_ReconcileTierMigrationCAS(t *testing.T) {
 			backend.setEnabled(false)
 			defer backend.setEnabled(true)
 
+			knownMu.Lock()
+			defer knownMu.Unlock()
+
 			st, _, err := store.Load(ctx)
 			if err != nil {
-				if errors.Is(err, controlplane.ErrNotFound) {
+				if errors.Is(err, controlplane.ErrNotFound) && len(knownParts) == 0 {
 					return nil
 				}
 				return fmt.Errorf("%s: store.Load: %w", label, err)
 			}
 
-			knownMu.Lock()
-			defer knownMu.Unlock()
 			for pid := range knownParts {
 				p, ok := st.Partitions[pid]
 				if !ok || p == nil {
@@ -306,6 +307,26 @@ func TestControlPlane_DST_ReconcileTierMigrationCAS(t *testing.T) {
 				}
 				if requireSettled && p.State == controlplane.PartitionMigrating {
 					return fmt.Errorf("%s: partition %q stuck in PartitionMigrating (action=%s irreversible=%v)", label, pid, p.PendingAction, p.MigrationIrreversible)
+				}
+				if requireSettled {
+					exec.mu.Lock()
+					es, hasExec := exec.parts[pid]
+					var execSnap fakePartExecState
+					if hasExec && es != nil {
+						execSnap = *es
+					}
+					exec.mu.Unlock()
+					if hasExec {
+						if p.Epoch < execSnap.epoch {
+							return fmt.Errorf("%s: partition %q metadata epoch %d < executor epoch %d", label, pid, p.Epoch, execSnap.epoch)
+						}
+						if p.Epoch == execSnap.epoch && execSnap.tier != "" && p.Tier != execSnap.tier {
+							return fmt.Errorf("%s: partition %q metadata tier %q != executor tier %q at epoch %d", label, pid, p.Tier, execSnap.tier, p.Epoch)
+						}
+						if p.Epoch == execSnap.epoch && execSnap.primary != "" && p.PrimaryNodeID != execSnap.primary {
+							return fmt.Errorf("%s: partition %q metadata primary %q != executor primary %q at epoch %d", label, pid, p.PrimaryNodeID, execSnap.primary, p.Epoch)
+						}
+					}
 				}
 			}
 

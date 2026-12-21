@@ -343,9 +343,20 @@ func TestS3CAS_DST_ConcurrentAppendSealFaults(t *testing.T) {
 					continue
 				}
 
-				// Run 3 concurrent goroutines: 2 appenders + 1 reader/compactor.
+				// Run 4 concurrent goroutines: 2 appenders + 1 reader/compactor + 1 concurrent sealer
+				// (all running while fault injection remains enabled).
 				const writers = 2
-				doneCh := dst.MakeChan[struct{}](w, writers+1)
+				workers := writers + 1
+				runSealWorker := r == restarts-1 || w.Rand().IntN(3) == 0
+				if runSealWorker {
+					workers++
+				}
+				doneCh := dst.MakeChan[struct{}](w, workers)
+				var (
+					sealMu     dst.Mutex
+					sealedIdx  uint64
+					sealResult bool
+				)
 
 				for g := 0; g < writers; g++ {
 					gID := g
@@ -403,17 +414,45 @@ func TestS3CAS_DST_ConcurrentAppendSealFaults(t *testing.T) {
 					}
 				})
 
-				for i := 0; i < writers+1; i++ {
+				if runSealWorker {
+					w.Go(func() {
+						defer doneCh.Send(struct{}{})
+						w.Sleep(time.Duration(w.Rand().IntN(3)) * time.Millisecond)
+						idx, serr := l.Seal(ctx)
+						if serr == nil {
+							sealMu.Lock()
+							sealResult = true
+							sealedIdx = idx
+							sealMu.Unlock()
+						} else if errors.Is(serr, virtuallog.ErrEpochSealed) {
+							sealMu.Lock()
+							sealResult = true
+							sealMu.Unlock()
+						}
+					})
+				}
+
+				for i := 0; i < workers; i++ {
 					doneCh.Recv()
 				}
 
-				// On final restart (or randomly), seal the epoch.
-				if r == restarts-1 || w.Rand().IntN(5) == 0 {
-					store.setEnabled(false)
-					_, serr := l.Seal(ctx)
-					store.setEnabled(true)
-					if serr == nil || errors.Is(serr, virtuallog.ErrEpochSealed) {
-						sealed = true
+				sealMu.Lock()
+				gotSeal := sealResult
+				gotSealedIdx := sealedIdx
+				sealMu.Unlock()
+				if gotSeal {
+					sealed = true
+					if gotSealedIdx > 0 {
+						ackedMu.Lock()
+						for idx := range acked {
+							if idx > gotSealedIdx {
+								ackedMu.Unlock()
+								h.Failf("acknowledged write idx %d exceeded concurrent Seal index %d", idx, gotSealedIdx)
+								_ = l.Close()
+								return
+							}
+						}
+						ackedMu.Unlock()
 					}
 				}
 				_ = l.Close()
@@ -490,29 +529,99 @@ func TestS3CAS_DST_CompetingWritersCAS(t *testing.T) {
 		h.Host("cluster", func(w *dst.World) {
 			ctx := dst.WithWorld(context.Background(), w)
 
-			// Open two competing writers on the same epoch (split-brain scenario).
-			openWriter := func(id string) (*s3cas.Loglet, error) {
-				return s3cas.Open(ctx, s3cas.Config{
-					PartitionID:  partID,
-					Epoch:        epoch,
-					OwnerID:      id,
-					Prefix:       prefix,
-					Backend:      store,
-					MaxRetries:   3,
-					RetryBackoff: time.Millisecond,
-					World:        w,
-				})
+			// 1. Distinct-owner fencing assertion: a rival owner MUST be fenced on Open.
+			ownerA, err := s3cas.Open(ctx, s3cas.Config{
+				PartitionID:  partID,
+				Epoch:        epoch,
+				OwnerID:      "owner-a",
+				Prefix:       prefix,
+				Backend:      store.inner,
+				MaxRetries:   1,
+				RetryBackoff: time.Millisecond,
+				World:        w,
+			})
+			if err != nil {
+				h.Failf("initial Open(owner-a) failed: %v", err)
+				return
+			}
+			if _, rivalErr := s3cas.Open(ctx, s3cas.Config{
+				PartitionID:  partID,
+				Epoch:        epoch,
+				OwnerID:      "owner-rival",
+				Prefix:       prefix,
+				Backend:      store.inner,
+				MaxRetries:   1,
+				RetryBackoff: time.Millisecond,
+				World:        w,
+			}); !errors.Is(rivalErr, virtuallog.ErrFenced) {
+				_ = ownerA.Close()
+				h.Failf("expected ErrFenced for rival owner, got %v", rivalErr)
+				return
 			}
 
+			// 2. Same-owner split-brain CAS contention: open a second handle with the
+			// same OwnerID against the same initial manifest, then race appends.
+			ownerB, err := s3cas.Open(ctx, s3cas.Config{
+				PartitionID:  partID,
+				Epoch:        epoch,
+				OwnerID:      "owner-a",
+				Prefix:       prefix,
+				Backend:      store,
+				MaxRetries:   3,
+				RetryBackoff: time.Millisecond,
+				World:        w,
+			})
+			if err != nil {
+				_ = ownerA.Close()
+				h.Failf("second Open(owner-a) failed: %v", err)
+				return
+			}
+			_ = ownerA.Close()
+
+			// Re-open two live handles against the same initial manifest ETag with faults off.
+			store.setEnabled(false)
+			h1, err1 := s3cas.Open(ctx, s3cas.Config{
+				PartitionID:  partID,
+				Epoch:        epoch,
+				OwnerID:      "owner-a",
+				Prefix:       prefix,
+				Backend:      store,
+				MaxRetries:   2,
+				RetryBackoff: time.Millisecond,
+				World:        w,
+			})
+			h2, err2 := s3cas.Open(ctx, s3cas.Config{
+				PartitionID:  partID,
+				Epoch:        epoch,
+				OwnerID:      "owner-a",
+				Prefix:       prefix,
+				Backend:      store,
+				MaxRetries:   2,
+				RetryBackoff: time.Millisecond,
+				World:        w,
+			})
+			_ = ownerB.Close()
+			if err1 != nil || err2 != nil {
+				if h1 != nil {
+					_ = h1.Close()
+				}
+				if h2 != nil {
+					_ = h2.Close()
+				}
+				h.Failf("Open same-owner handles failed: err1=%v err2=%v", err1, err2)
+				return
+			}
+			store.setEnabled(true)
+
+			handles := []*s3cas.Loglet{h1, h2}
+			var sawFencedOrConflict atomic.Bool
 			done := dst.MakeChan[struct{}](w, 2)
 			for wi := 0; wi < 2; wi++ {
-				writerID := fmt.Sprintf("competing-%d", wi)
+				handleIdx := wi
+				l := handles[wi]
+				writerID := fmt.Sprintf("handle-%d", handleIdx)
 				w.Go(func() {
 					defer done.Send(struct{}{})
-					l, err := openWriter(writerID)
-					if err != nil {
-						return
-					}
 					defer func() { _ = l.Close() }()
 
 					for op := 0; op < 6; op++ {
@@ -532,6 +641,8 @@ func TestS3CAS_DST_CompetingWritersCAS(t *testing.T) {
 							}
 							acked[wm.Index] = payload
 							ackedMu.Unlock()
+						} else if errors.Is(aerr, virtuallog.ErrFenced) || errors.Is(aerr, virtuallog.ErrEpochSealed) {
+							sawFencedOrConflict.Store(true)
 						}
 						if op == 3 && w.Rand().IntN(3) == 0 {
 							_, _ = l.Seal(ctx)
@@ -543,6 +654,14 @@ func TestS3CAS_DST_CompetingWritersCAS(t *testing.T) {
 
 			done.Recv()
 			done.Recv()
+
+			// Whenever both handles attempted writes against the same initial manifest,
+			// at least one HTTP 412 conflict or ErrFenced/ErrEpochSealed must occur
+			// (unless every write on one handle failed with transient 503).
+			if store.conflicts412.Load() == 0 && !sawFencedOrConflict.Load() && len(acked) >= 2 {
+				h.Failf("expected HTTP 412 CAS conflict or ErrFenced between same-owner handles (acked=%d)", len(acked))
+				return
+			}
 
 			// Heal faults and verify strict linearizable state.
 			store.setEnabled(false)
