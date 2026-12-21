@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -112,6 +114,11 @@ type Config struct {
 	// admits LocalNodeID via AddVoter, the joiner catches up via leader
 	// snapshot and/or WAL tail and becomes a full voting member.
 	Join bool
+
+	// World optionally selects the dst.World (goroutines, timers, channels,
+	// mutexes) used by this Loglet. When nil, dst.Or(nil) resolves to the real
+	// OS World in production and the active simulated World under dsttest.
+	World *dst.World
 }
 
 type discardRaftLogger struct{}
@@ -137,13 +144,13 @@ type propOutcome struct {
 
 type propWaiter struct {
 	once   sync.Once
-	ch     chan propOutcome
+	ch     dst.Chan[propOutcome]
 	isSeal bool
 }
 
 func (w *propWaiter) resolve(out propOutcome) {
 	w.once.Do(func() {
-		w.ch <- out
+		w.ch.Send(out)
 	})
 }
 
@@ -213,18 +220,18 @@ type skCmd struct {
 	limit        int
 	readCtx      readCtxKey
 	compactIndex uint64
-	propErrCh    chan error
-	readIdxCh    chan readIndexReply
-	rangeCh      chan readRangeReply
-	wmCh         chan wmReply
+	propErrCh    dst.Chan[error]
+	readIdxCh    dst.Chan[readIndexReply]
+	rangeCh      dst.Chan[readRangeReply]
+	wmCh         dst.Chan[wmReply]
 	membersCh    chan membersReply
-	compactErrCh chan error
+	compactErrCh dst.Chan[error]
 	addErrCh     chan error
 	removeDoneCh chan struct{}
 }
 
 type pendingRead struct {
-	ch        chan readIndexReply
+	ch        dst.Chan[readIndexReply]
 	leadID    uint64
 	readIndex uint64
 	ready     bool
@@ -584,23 +591,37 @@ type skGroup struct {
 type skWorker struct {
 	node     *skNode
 	shardIdx int
-	inbox    chan skCmd
-	tickCh   chan struct{}
+	inbox    dst.Chan[skCmd]
+	tickCh   dst.Chan[struct{}]
 	groups   map[string]*skGroup
-	stopCh   chan struct{}
-	doneCh   chan struct{}
+	stopCh   dst.Chan[struct{}]
+	doneCh   dst.Chan[struct{}]
 }
 
 type skNode struct {
 	id           uint64
 	tickInterval time.Duration
+	world        *dst.World
 
-	mu         sync.Mutex
+	mu         dst.Mutex
 	stopped    bool
+	doneClosed bool
 	workers    []*skWorker
-	stopTickCh chan struct{}
-	tickDoneCh chan struct{}
-	doneCh     chan struct{}
+	stopTickCh dst.Chan[struct{}]
+	tickDoneCh dst.Chan[struct{}]
+	doneCh     dst.Chan[struct{}]
+}
+
+func isSimWorld(w *dst.World) bool {
+	return w != nil && w != realworld.Default()
+}
+
+func worldGo(w *dst.World, fn func()) {
+	if !isSimWorld(w) {
+		go fn()
+		return
+	}
+	w.Go(fn)
 }
 
 type skNodeBinding struct {
@@ -610,7 +631,7 @@ type skNodeBinding struct {
 	id         uint64
 	groupKey   string
 	transport  Transport
-	doneCh     chan struct{}
+	doneCh     dst.Chan[struct{}]
 	detachOnce sync.Once
 	unregOnce  sync.Once
 
@@ -642,7 +663,7 @@ func (b *skNodeBinding) markDetached() {
 	b.leadID.Store(0)
 	b.quiescent.Store(false)
 	b.detachOnce.Do(func() {
-		close(b.doneCh)
+		b.doneCh.Close()
 	})
 }
 
@@ -679,28 +700,29 @@ type Loglet struct {
 	maxTransferSnapshotBytes int
 	transport                Transport
 	cfgTransport             Transport
+	world                    *dst.World
 	engines                  map[uint64]*Engine
 
-	nodesMu sync.RWMutex
+	nodesMu dst.RWMutex
 	nodes   map[uint64]*skNodeBinding
 	wals    map[uint64]WALStore
 
-	stateMu          sync.RWMutex
+	stateMu          dst.RWMutex
 	sealing          bool
 	sealed           bool
 	sealBarrierIndex uint64
 	sealedCmdIndex   uint64
 	closed           bool
-	closedCh         chan struct{}
+	closedCh         dst.Chan[struct{}]
 
 	evictedOnce sync.Once
-	evictedCh   chan struct{}
+	evictedCh   dst.Chan[struct{}]
 
 	confChangeSem chan struct{}
-	confWaitersMu sync.Mutex
+	confWaitersMu dst.Mutex
 	confWaiters   map[uint64]*confWaiter
 
-	peerRouteMu           sync.Mutex
+	peerRouteMu           dst.Mutex
 	committedRoutes       map[uint64]string
 	appliedRoutesByNode   map[uint64]map[uint64]string
 	pendingSeedRoutes     map[uint64]map[uint64]string
@@ -710,7 +732,7 @@ type Loglet struct {
 	provisionalRoutes     map[uint64]provisionalPeerRoute
 	peerRouteRetryPending atomic.Bool
 
-	waitersMu  sync.Mutex
+	waitersMu  dst.Mutex
 	waiters    map[uint64]*propWaiter
 	propIDMask uint64
 	nextPropID atomic.Uint64
@@ -724,6 +746,18 @@ var (
 )
 
 func newBootPropIDMask() (uint64, error) {
+	return newBootPropIDMaskForWorld(nil)
+}
+
+func newBootPropIDMaskForWorld(w *dst.World) (uint64, error) {
+	if isSimWorld(w) {
+		rng := w.Rand()
+		for {
+			if mask := rng.Uint64(); mask != 0 {
+				return mask, nil
+			}
+		}
+	}
 	var buf [8]byte
 	for {
 		if _, err := rand.Read(buf[:]); err != nil {
@@ -894,7 +928,8 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 		}
 	}
 
-	propIDMask, err := newBootPropIDMask()
+	w := dst.Or(cfg.World)
+	propIDMask, err := newBootPropIDMaskForWorld(w)
 	if err != nil {
 		return nil, err
 	}
@@ -923,6 +958,7 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 		maxTransferSnapshotBytes: maxTransferSnapBytes,
 		transport:                logletTransport,
 		cfgTransport:             cfg.Transport,
+		world:                    w,
 		engines:                  engines,
 		nodes:                    make(map[uint64]*skNodeBinding, len(startIDs)),
 		wals:                     make(map[uint64]WALStore, len(startIDs)),
@@ -937,8 +973,8 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 		provisionalRoutes:        make(map[uint64]provisionalPeerRoute),
 		waiters:                  make(map[uint64]*propWaiter),
 		propIDMask:               propIDMask,
-		closedCh:                 make(chan struct{}),
-		evictedCh:                make(chan struct{}),
+		closedCh:                 dst.MakeChan[struct{}](w, 0),
+		evictedCh:                dst.MakeChan[struct{}](w, 0),
 	}
 
 	for _, id := range startIDs {
@@ -980,7 +1016,7 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 
 	if l.allNodesEvicted() {
 		l.evictedOnce.Do(func() {
-			close(l.evictedCh)
+			l.evictedCh.Close()
 		})
 	}
 
@@ -1068,13 +1104,45 @@ func (l *Loglet) WaitLeader(ctx context.Context) (uint64, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if isSimWorld(l.world) {
+		ticker := l.world.NewTicker(l.tickInterval)
+		defer ticker.Stop()
+		doneCh := dst.Done(ctx)
+		closedCh := l.closedCh
+		evictedCh := l.evictedCh
+		for {
+			if _, _, closed := l.closedCh.TryRecv(); closed {
+				return 0, virtuallog.ErrClosed
+			}
+			if _, _, evicted := l.evictedCh.TryRecv(); evicted {
+				return 0, ErrNodeEvicted
+			}
+			if id := l.LeaderID(); id != 0 {
+				return id, nil
+			}
+			if l.allNodesEvicted() {
+				return 0, ErrNodeEvicted
+			}
+			l.WakeAll()
+			var retErr error
+			dst.Select(l.world,
+				dst.OnRecv(closedCh, func(_ struct{}, _ bool) { retErr = virtuallog.ErrClosed }),
+				dst.OnRecv(evictedCh, func(_ struct{}, _ bool) { retErr = ErrNodeEvicted }),
+				dst.OnRecv(doneCh, func(_ struct{}, _ bool) { retErr = ctx.Err() }),
+				dst.OnRecv(ticker.C, nil),
+			)
+			if retErr != nil {
+				return 0, retErr
+			}
+		}
+	}
 	ticker := time.NewTicker(l.tickInterval)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-l.closedCh:
+		case <-l.closedCh.Raw():
 			return 0, virtuallog.ErrClosed
-		case <-l.evictedCh:
+		case <-l.evictedCh.Raw():
 			return 0, ErrNodeEvicted
 		default:
 		}
@@ -1086,9 +1154,9 @@ func (l *Loglet) WaitLeader(ctx context.Context) (uint64, error) {
 		}
 		l.WakeAll()
 		select {
-		case <-l.closedCh:
+		case <-l.closedCh.Raw():
 			return 0, virtuallog.ErrClosed
-		case <-l.evictedCh:
+		case <-l.evictedCh.Raw():
 			return 0, ErrNodeEvicted
 		case <-ctx.Done():
 			return 0, ctx.Err()
@@ -1244,7 +1312,7 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 			return replication.Watermark{}, err
 		}
 		select {
-		case out := <-waiter.ch:
+		case out := <-waiter.ch.Raw():
 			return out.wm, out.err
 		case <-ctx.Done():
 			return replication.Watermark{}, ctx.Err()
@@ -1255,43 +1323,42 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 	if retryInterval < 50*time.Millisecond {
 		retryInterval = 50 * time.Millisecond
 	}
-	retryTimer := time.NewTimer(retryInterval)
-	defer retryTimer.Stop()
+	var retryTimer *time.Timer
+	var simRetryTimer *dst.Timer
+	if isSimWorld(l.world) {
+		simRetryTimer = l.world.NewTimer(retryInterval)
+		defer simRetryTimer.Stop()
+	} else {
+		retryTimer = time.NewTimer(retryInterval)
+		defer retryTimer.Stop()
+	}
 
 	for {
 		// Check waiter.ch BEFORE l.sealed/l.closed so an already-committed
 		// append whose outcome is buffered never falsely returns ErrEpochSealed.
-		select {
-		case out := <-waiter.ch:
+		if out, ok, received := waiter.ch.TryRecv(); received && ok {
 			return out.wm, out.err
-		default:
 		}
 
 		l.stateMu.RLock()
 		if l.sealed || l.sealing {
 			l.stateMu.RUnlock()
-			select {
-			case out := <-waiter.ch:
+			if out, ok, received := waiter.ch.TryRecv(); received && ok {
 				return out.wm, out.err
-			default:
 			}
 			return replication.Watermark{}, virtuallog.ErrEpochSealed
 		}
 		if l.closed {
 			l.stateMu.RUnlock()
-			select {
-			case out := <-waiter.ch:
+			if out, ok, received := waiter.ch.TryRecv(); received && ok {
 				return out.wm, out.err
-			default:
 			}
 			return replication.Watermark{}, virtuallog.ErrClosed
 		}
 		l.stateMu.RUnlock()
 		if l.allNodesEvicted() {
-			select {
-			case out := <-waiter.ch:
+			if out, ok, received := waiter.ch.TryRecv(); received && ok {
 				return out.wm, out.err
-			default:
 			}
 			return replication.Watermark{}, ErrNodeEvicted
 		}
@@ -1301,17 +1368,54 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 			_ = l.submitProposalToNode(ctx, node, rawFrame)
 		}
 
+		if isSimWorld(l.world) {
+			simRetryTimer.Reset(retryInterval)
+			var (
+				gotOut bool
+				outVal propOutcome
+				retErr error
+			)
+			dst.Select(l.world,
+				dst.OnRecv(waiter.ch, func(v propOutcome, _ bool) {
+					gotOut = true
+					outVal = v
+				}),
+				dst.OnRecv(l.closedCh, func(_ struct{}, _ bool) {
+					retErr = virtuallog.ErrClosed
+				}),
+				dst.OnRecv(l.evictedCh, func(_ struct{}, _ bool) {
+					if out, ok, received := waiter.ch.TryRecv(); received && ok {
+						gotOut = true
+						outVal = out
+					} else {
+						retErr = ErrNodeEvicted
+					}
+				}),
+				dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) {
+					retErr = ctx.Err()
+				}),
+				dst.OnRecv(simRetryTimer.C, func(_ time.Time, _ bool) {
+					l.WakeAll()
+				}),
+			)
+			if gotOut {
+				return outVal.wm, outVal.err
+			}
+			if retErr != nil {
+				return replication.Watermark{}, retErr
+			}
+			continue
+		}
+
 		retryTimer.Reset(retryInterval)
 		select {
-		case out := <-waiter.ch:
+		case out := <-waiter.ch.Raw():
 			return out.wm, out.err
-		case <-l.closedCh:
+		case <-l.closedCh.Raw():
 			return replication.Watermark{}, virtuallog.ErrClosed
-		case <-l.evictedCh:
-			select {
-			case out := <-waiter.ch:
+		case <-l.evictedCh.Raw():
+			if out, ok, received := waiter.ch.TryRecv(); received && ok {
 				return out.wm, out.err
-			default:
 			}
 			return replication.Watermark{}, ErrNodeEvicted
 		case <-ctx.Done():
@@ -1356,17 +1460,75 @@ func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
 	if retryInterval < 50*time.Millisecond {
 		retryInterval = 50 * time.Millisecond
 	}
-	retryTimer := time.NewTimer(retryInterval)
-	defer retryTimer.Stop()
+	var retryTimer *time.Timer
+	var simRetryTimer *dst.Timer
+	if isSimWorld(l.world) {
+		simRetryTimer = l.world.NewTimer(retryInterval)
+		defer simRetryTimer.Stop()
+	} else {
+		retryTimer = time.NewTimer(retryInterval)
+		defer retryTimer.Stop()
+	}
 
 	for {
 		node := l.pickProposalNode()
 		if node != nil {
 			_ = l.submitProposalToNode(ctx, node, rawFrame)
 		}
+		if isSimWorld(l.world) {
+			simRetryTimer.Reset(retryInterval)
+			var (
+				gotOut bool
+				outVal propOutcome
+				retErr error
+			)
+			dst.Select(l.world,
+				dst.OnRecv(waiter.ch, func(v propOutcome, _ bool) {
+					gotOut = true
+					outVal = v
+				}),
+				dst.OnRecv(l.closedCh, func(_ struct{}, _ bool) {
+					retErr = virtuallog.ErrClosed
+				}),
+				dst.OnRecv(l.evictedCh, func(_ struct{}, _ bool) {
+					retErr = ErrNodeEvicted
+				}),
+				dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) {
+					retErr = ctx.Err()
+				}),
+				dst.OnRecv(simRetryTimer.C, func(_ time.Time, _ bool) {
+					l.WakeAll()
+				}),
+			)
+			if gotOut {
+				if outVal.err != nil {
+					l.stateMu.Lock()
+					if !l.sealed {
+						l.sealing = false
+					}
+					l.stateMu.Unlock()
+					return 0, outVal.err
+				}
+				l.stateMu.Lock()
+				l.sealed = true
+				l.sealing = false
+				l.sealedCmdIndex = outVal.wm.Index
+				l.stateMu.Unlock()
+				return outVal.wm.Index, nil
+			}
+			if retErr != nil {
+				l.stateMu.Lock()
+				if !l.sealed {
+					l.sealing = false
+				}
+				l.stateMu.Unlock()
+				return 0, retErr
+			}
+			continue
+		}
 		retryTimer.Reset(retryInterval)
 		select {
-		case out := <-waiter.ch:
+		case out := <-waiter.ch.Raw():
 			if out.err != nil {
 				l.stateMu.Lock()
 				if !l.sealed {
@@ -1381,14 +1543,14 @@ func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
 			l.sealedCmdIndex = out.wm.Index
 			l.stateMu.Unlock()
 			return out.wm.Index, nil
-		case <-l.closedCh:
+		case <-l.closedCh.Raw():
 			l.stateMu.Lock()
 			if !l.sealed {
 				l.sealing = false
 			}
 			l.stateMu.Unlock()
 			return 0, virtuallog.ErrClosed
-		case <-l.evictedCh:
+		case <-l.evictedCh.Raw():
 			l.stateMu.Lock()
 			if !l.sealed {
 				l.sealing = false
@@ -1431,7 +1593,7 @@ func (l *Loglet) ReadRange(ctx context.Context, fromIndex uint64, limit int) ([]
 		return nil, err
 	}
 
-	replyCh := make(chan readRangeReply, 1)
+	replyCh := dst.MakeChan[readRangeReply](l.world, 1)
 	if err := node.enqueueContext(ctx, skCmd{
 		kind:      skCmdReadRange,
 		groupKey:  l.groupKey,
@@ -1442,14 +1604,23 @@ func (l *Loglet) ReadRange(ctx context.Context, fromIndex uint64, limit int) ([]
 	}); err != nil {
 		return nil, err
 	}
-	select {
-	case rep := <-replyCh:
-		return rep.records, rep.err
-	case <-node.doneCh:
+	var (
+		gotRep     readRangeReply
+		nodeClosed bool
+		ctxErr     error
+	)
+	dst.Select3(l.world,
+		dst.OnRecv(replyCh, func(v readRangeReply, _ bool) { gotRep = v }),
+		dst.OnRecv(node.doneCh, func(_ struct{}, _ bool) { nodeClosed = true }),
+		dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { ctxErr = ctx.Err() }),
+	)
+	if nodeClosed {
 		return nil, virtuallog.ErrClosed
-	case <-ctx.Done():
-		return nil, ctx.Err()
 	}
+	if ctxErr != nil {
+		return nil, ctxErr
+	}
+	return gotRep.records, gotRep.err
 }
 
 // Watermark returns the latest committed command watermark in this Safekeeper epoch.
@@ -1473,7 +1644,7 @@ func (l *Loglet) Watermark(ctx context.Context) (replication.Watermark, error) {
 		return replication.Watermark{}, err
 	}
 
-	replyCh := make(chan wmReply, 1)
+	replyCh := dst.MakeChan[wmReply](l.world, 1)
 	if err := node.enqueueContext(ctx, skCmd{
 		kind:     skCmdWatermark,
 		groupKey: l.groupKey,
@@ -1481,24 +1652,33 @@ func (l *Loglet) Watermark(ctx context.Context) (replication.Watermark, error) {
 	}); err != nil {
 		return replication.Watermark{}, err
 	}
-	select {
-	case rep := <-replyCh:
-		if rep.err != nil {
-			return replication.Watermark{}, rep.err
-		}
-		wm := rep.wm
-		if wm.PartitionID == "" {
-			wm.PartitionID = l.partitionID
-		}
-		if wm.Epoch == 0 {
-			wm.Epoch = l.epoch
-		}
-		return wm, nil
-	case <-node.doneCh:
+	var (
+		rep        wmReply
+		nodeClosed bool
+		ctxErr     error
+	)
+	dst.Select3(l.world,
+		dst.OnRecv(replyCh, func(v wmReply, _ bool) { rep = v }),
+		dst.OnRecv(node.doneCh, func(_ struct{}, _ bool) { nodeClosed = true }),
+		dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { ctxErr = ctx.Err() }),
+	)
+	if nodeClosed {
 		return replication.Watermark{}, virtuallog.ErrClosed
-	case <-ctx.Done():
-		return replication.Watermark{}, ctx.Err()
 	}
+	if ctxErr != nil {
+		return replication.Watermark{}, ctxErr
+	}
+	if rep.err != nil {
+		return replication.Watermark{}, rep.err
+	}
+	wm := rep.wm
+	if wm.PartitionID == "" {
+		wm.PartitionID = l.partitionID
+	}
+	if wm.Epoch == 0 {
+		wm.Epoch = l.epoch
+	}
+	return wm, nil
 }
 
 // LinearizableWatermark performs a live Raft ReadIndex quorum check (never
@@ -1532,7 +1712,7 @@ func (l *Loglet) LinearizableWatermark(ctx context.Context) (replication.Waterma
 		return replication.Watermark{}, err
 	}
 
-	replyCh := make(chan wmReply, 1)
+	replyCh := dst.MakeChan[wmReply](l.world, 1)
 	if err := node.enqueueContext(ctx, skCmd{
 		kind:     skCmdWatermark,
 		groupKey: l.groupKey,
@@ -1541,7 +1721,7 @@ func (l *Loglet) LinearizableWatermark(ctx context.Context) (replication.Waterma
 		return replication.Watermark{}, err
 	}
 	select {
-	case rep := <-replyCh:
+	case rep := <-replyCh.Raw():
 		if rep.err != nil {
 			return replication.Watermark{}, rep.err
 		}
@@ -1562,7 +1742,7 @@ func (l *Loglet) LinearizableWatermark(ctx context.Context) (replication.Waterma
 			wm.Epoch = l.epoch
 		}
 		return wm, nil
-	case <-node.doneCh:
+	case <-node.doneCh.Raw():
 		return replication.Watermark{}, virtuallog.ErrClosed
 	case <-ctx.Done():
 		return replication.Watermark{}, ctx.Err()
@@ -1612,7 +1792,7 @@ func (l *Loglet) CompactBefore(ctx context.Context, upToIndex uint64) error {
 	}
 
 	for _, node := range liveNodes {
-		errCh := make(chan error, 1)
+		errCh := dst.MakeChan[error](l.world, 1)
 		if err := node.enqueueContext(ctx, skCmd{
 			kind:         skCmdCompact,
 			groupKey:     l.groupKey,
@@ -1621,17 +1801,25 @@ func (l *Loglet) CompactBefore(ctx context.Context, upToIndex uint64) error {
 		}); err != nil {
 			return err
 		}
-		select {
-		case err := <-errCh:
-			if err != nil {
-				return err
-			}
-		case <-l.closedCh:
+		var (
+			gotErr error
+			closed bool
+			ctxErr error
+		)
+		dst.Select(l.world,
+			dst.OnRecv(errCh, func(v error, _ bool) { gotErr = v }),
+			dst.OnRecv(l.closedCh, func(_ struct{}, _ bool) { closed = true }),
+			dst.OnRecv(node.doneCh, func(_ struct{}, _ bool) { closed = true }),
+			dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { ctxErr = ctx.Err() }),
+		)
+		if closed {
 			return virtuallog.ErrClosed
-		case <-node.doneCh:
-			return virtuallog.ErrClosed
-		case <-ctx.Done():
-			return ctx.Err()
+		}
+		if ctxErr != nil {
+			return ctxErr
+		}
+		if gotErr != nil {
+			return gotErr
 		}
 	}
 	return nil
@@ -1645,7 +1833,7 @@ func (l *Loglet) Close() error {
 		return nil
 	}
 	l.closed = true
-	close(l.closedCh)
+	l.closedCh.Close()
 	l.stateMu.Unlock()
 
 	l.nodesMu.Lock()
@@ -1725,6 +1913,66 @@ func (l *Loglet) detachClosedEngine(nodeID uint64, binding *skNodeBinding) {
 }
 
 func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNodeBinding, error) {
+	if sealed && isSimWorld(l.world) {
+		ticker := l.world.NewTicker(l.tickInterval)
+		defer ticker.Stop()
+		doneCh := dst.Done(ctx)
+		closedCh := l.closedCh
+		for {
+			l.stateMu.RLock()
+			closed := l.closed
+			barrierIdx := l.sealBarrierIndex
+			l.stateMu.RUnlock()
+			if closed {
+				return nil, virtuallog.ErrClosed
+			}
+			l.nodesMu.RLock()
+			liveCount := 0
+			hasEvicted := false
+			var best *skNodeBinding
+			var bestCommit uint64
+			for _, id := range l.nodeIDs {
+				n := l.nodes[id]
+				if n == nil {
+					continue
+				}
+				if n.evicted.Load() {
+					hasEvicted = true
+					continue
+				}
+				liveCount++
+				ci := n.commitIndex.Load()
+				ai := n.appliedIndex.Load()
+				if ci < barrierIdx || ai < barrierIdx {
+					continue
+				}
+				if best == nil || ci > bestCommit {
+					best = n
+					bestCommit = ci
+				}
+			}
+			l.nodesMu.RUnlock()
+			if best != nil {
+				return best, nil
+			}
+			if liveCount == 0 {
+				if hasEvicted {
+					return nil, ErrNodeEvicted
+				}
+				return nil, virtuallog.ErrClosed
+			}
+			l.WakeAll()
+			var retErr error
+			dst.Select3(l.world,
+				dst.OnRecv(closedCh, func(_ struct{}, _ bool) { retErr = virtuallog.ErrClosed }),
+				dst.OnRecv(doneCh, func(_ struct{}, _ bool) { retErr = ctx.Err() }),
+				dst.OnRecv(ticker.C, nil),
+			)
+			if retErr != nil {
+				return nil, retErr
+			}
+		}
+	}
 	if sealed {
 		// Once sealed, NEVER return a lagging node whose commit/applied index
 		// is below sealBarrierIndex; wait until a caught-up live node exists or
@@ -1778,7 +2026,7 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 			}
 			l.WakeAll()
 			select {
-			case <-l.closedCh:
+			case <-l.closedCh.Raw():
 				return nil, virtuallog.ErrClosed
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -1787,6 +2035,108 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 		}
 	}
 
+	if isSimWorld(l.world) {
+		retryInterval := l.tickInterval * 4
+		if retryInterval < 20*time.Millisecond {
+			retryInterval = 20 * time.Millisecond
+		}
+		for {
+			leaderID, err := l.WaitLeader(ctx)
+			if err != nil {
+				return nil, err
+			}
+			node := l.getNode(leaderID)
+			if node == nil || node.evicted.Load() {
+				node = l.pickProposalNode()
+			}
+			if node == nil {
+				if l.allNodesEvicted() {
+					return nil, ErrNodeEvicted
+				}
+				var retErr error
+				dst.Select(l.world,
+					dst.OnRecv(l.closedCh, func(_ struct{}, _ bool) { retErr = virtuallog.ErrClosed }),
+					dst.OnRecv(l.evictedCh, func(_ struct{}, _ bool) { retErr = ErrNodeEvicted }),
+					dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { retErr = ctx.Err() }),
+					dst.OnRecv(l.world.After(l.tickInterval), nil),
+				)
+				if retErr != nil {
+					return nil, retErr
+				}
+				continue
+			}
+			var readCtx readCtxKey
+			binary.BigEndian.PutUint64(readCtx[0:8], l.propIDMask)
+			binary.BigEndian.PutUint64(readCtx[8:16], l.nextReadID.Add(1))
+			ch := dst.MakeChan[readIndexReply](l.world, 1)
+			if err := node.enqueueContext(ctx, skCmd{
+				kind:      skCmdReadIndex,
+				groupKey:  l.groupKey,
+				readCtx:   readCtx,
+				readIdxCh: ch,
+			}); err != nil {
+				if errors.Is(err, virtuallog.ErrClosed) {
+					select {
+					case <-l.closedCh.Raw():
+						return nil, virtuallog.ErrClosed
+					default:
+						continue
+					}
+				}
+				return nil, err
+			}
+			timer := l.world.NewTimer(retryInterval * 5)
+			var (
+				gotNode *skNodeBinding
+				retErr  error
+				retry   bool
+			)
+			dst.Select(l.world,
+				dst.OnRecv(ch, func(rep readIndexReply, _ bool) {
+					if rep.err == nil {
+						gotNode = node
+					} else {
+						retry = true
+					}
+				}),
+				dst.OnRecv(l.closedCh, func(_ struct{}, _ bool) { retErr = virtuallog.ErrClosed }),
+				dst.OnRecv(l.evictedCh, func(_ struct{}, _ bool) { retErr = ErrNodeEvicted }),
+				dst.OnRecv(node.doneCh, nil),
+				dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) {
+					node.tryEnqueue(skCmd{
+						kind:     skCmdCancelRead,
+						groupKey: l.groupKey,
+						readCtx:  readCtx,
+					})
+					retErr = ctx.Err()
+				}),
+				dst.OnRecv(timer.C, func(_ time.Time, _ bool) {
+					node.tryEnqueue(skCmd{
+						kind:     skCmdCancelRead,
+						groupKey: l.groupKey,
+						readCtx:  readCtx,
+					})
+				}),
+			)
+			timer.Stop()
+			if gotNode != nil {
+				return gotNode, nil
+			}
+			if retErr != nil {
+				return nil, retErr
+			}
+			if retry {
+				dst.Select(l.world,
+					dst.OnRecv(l.closedCh, func(_ struct{}, _ bool) { retErr = virtuallog.ErrClosed }),
+					dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { retErr = ctx.Err() }),
+					dst.OnRecv(l.world.After(l.tickInterval), nil),
+				)
+				if retErr != nil {
+					return nil, retErr
+				}
+			}
+		}
+	}
 	retryInterval := l.tickInterval * 4
 	if retryInterval < 20*time.Millisecond {
 		retryInterval = 20 * time.Millisecond
@@ -1808,9 +2158,9 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 				return nil, ErrNodeEvicted
 			}
 			select {
-			case <-l.closedCh:
+			case <-l.closedCh.Raw():
 				return nil, virtuallog.ErrClosed
-			case <-l.evictedCh:
+			case <-l.evictedCh.Raw():
 				return nil, ErrNodeEvicted
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -1821,7 +2171,7 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 		var readCtx readCtxKey
 		binary.BigEndian.PutUint64(readCtx[0:8], l.propIDMask)
 		binary.BigEndian.PutUint64(readCtx[8:16], l.nextReadID.Add(1))
-		ch := make(chan readIndexReply, 1)
+		ch := dst.MakeChan[readIndexReply](l.world, 1)
 		if err := node.enqueueContext(ctx, skCmd{
 			kind:      skCmdReadIndex,
 			groupKey:  l.groupKey,
@@ -1830,7 +2180,7 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 		}); err != nil {
 			if errors.Is(err, virtuallog.ErrClosed) {
 				select {
-				case <-l.closedCh:
+				case <-l.closedCh.Raw():
 					return nil, virtuallog.ErrClosed
 				default:
 					continue
@@ -1840,25 +2190,25 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 		}
 		timer := time.NewTimer(retryInterval * 5)
 		select {
-		case rep := <-ch:
+		case rep := <-ch.Raw():
 			timer.Stop()
 			if rep.err == nil {
 				return node, nil
 			}
 			select {
-			case <-l.closedCh:
+			case <-l.closedCh.Raw():
 				return nil, virtuallog.ErrClosed
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-time.After(l.tickInterval):
 			}
-		case <-l.closedCh:
+		case <-l.closedCh.Raw():
 			timer.Stop()
 			return nil, virtuallog.ErrClosed
-		case <-l.evictedCh:
+		case <-l.evictedCh.Raw():
 			timer.Stop()
 			return nil, ErrNodeEvicted
-		case <-node.doneCh:
+		case <-node.doneCh.Raw():
 			timer.Stop()
 		case <-ctx.Done():
 			timer.Stop()
@@ -1902,7 +2252,7 @@ func (l *Loglet) pickProposalNode() *skNodeBinding {
 }
 
 func (l *Loglet) submitProposalToNode(ctx context.Context, node *skNodeBinding, rawFrame []byte) error {
-	errCh := make(chan error, 1)
+	errCh := dst.MakeChan[error](l.world, 1)
 	if !node.enqueue(skCmd{
 		kind:      skCmdPropose,
 		groupKey:  l.groupKey,
@@ -1911,19 +2261,28 @@ func (l *Loglet) submitProposalToNode(ctx context.Context, node *skNodeBinding, 
 	}) {
 		return virtuallog.ErrClosed
 	}
-	select {
-	case err := <-errCh:
-		return err
-	case <-node.doneCh:
+	var (
+		gotErr error
+		closed bool
+		ctxErr error
+	)
+	dst.Select3(l.world,
+		dst.OnRecv(errCh, func(v error, _ bool) { gotErr = v }),
+		dst.OnRecv(node.doneCh, func(_ struct{}, _ bool) { closed = true }),
+		dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { ctxErr = ctx.Err() }),
+	)
+	if closed {
 		return virtuallog.ErrClosed
-	case <-ctx.Done():
-		return ctx.Err()
 	}
+	if ctxErr != nil {
+		return ctxErr
+	}
+	return gotErr
 }
 
 func (l *Loglet) registerWaiter(propID uint64, isSeal bool) *propWaiter {
 	w := &propWaiter{
-		ch:     make(chan propOutcome, 1),
+		ch:     dst.MakeChan[propOutcome](l.world, 1),
 		isSeal: isSeal,
 	}
 	l.waitersMu.Lock()
@@ -2298,7 +2657,7 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 		id:        nodeID,
 		groupKey:  l.groupKey,
 		transport: nodeTransport,
-		doneCh:    make(chan struct{}),
+		doneCh:    dst.MakeChan[struct{}](l.world, 0),
 	}
 	binding.commitIndex.Store(g.commitIndex)
 	binding.appliedIndex.Store(g.appliedIndex)
@@ -2340,7 +2699,7 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 			l.cleanupNodePeerRoutes(nodeID)
 			return nil, err
 		}
-		node := newSKNodeWithInitialGroup(nodeID, l.workerCount, 1024, l.tickInterval, g)
+		node := newSKNodeWithInitialGroup(l.world, nodeID, l.workerCount, 1024, l.tickInterval, g)
 		binding.node = node
 		registerTransport()
 	}
@@ -2348,11 +2707,14 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 	return binding, nil
 }
 
-func newSKNode(id uint64, workerCount int, inboxSize int, tickInterval time.Duration) *skNode {
-	return newSKNodeWithInitialGroup(id, workerCount, inboxSize, tickInterval, nil)
+func newSKNode(w *dst.World, id uint64, workerCount int, inboxSize int, tickInterval time.Duration) *skNode {
+	return newSKNodeWithInitialGroup(w, id, workerCount, inboxSize, tickInterval, nil)
 }
 
-func newSKNodeWithInitialGroup(id uint64, workerCount int, inboxSize int, tickInterval time.Duration, initial *skGroup) *skNode {
+func newSKNodeWithInitialGroup(w *dst.World, id uint64, workerCount int, inboxSize int, tickInterval time.Duration, initial *skGroup) *skNode {
+	if w == nil {
+		w = realworld.Default()
+	}
 	if workerCount <= 0 {
 		workerCount = 1
 	}
@@ -2365,50 +2727,54 @@ func newSKNodeWithInitialGroup(id uint64, workerCount int, inboxSize int, tickIn
 	node := &skNode{
 		id:           id,
 		tickInterval: tickInterval,
+		world:        w,
 		workers:      make([]*skWorker, workerCount),
-		stopTickCh:   make(chan struct{}),
-		tickDoneCh:   make(chan struct{}),
-		doneCh:       make(chan struct{}),
+		stopTickCh:   dst.MakeChan[struct{}](w, 0),
+		tickDoneCh:   dst.MakeChan[struct{}](w, 0),
+		doneCh:       dst.MakeChan[struct{}](w, 0),
 	}
 	targetShard := -1
 	if initial != nil {
 		targetShard = shardForKey(initial.key, workerCount)
 	}
 	for i := 0; i < workerCount; i++ {
-		w := &skWorker{
+		wk := &skWorker{
 			node:     node,
 			shardIdx: i,
-			inbox:    make(chan skCmd, inboxSize),
-			tickCh:   make(chan struct{}, 1),
+			inbox:    dst.MakeChan[skCmd](w, inboxSize),
+			tickCh:   dst.MakeChan[struct{}](w, 1),
 			groups:   make(map[string]*skGroup),
-			stopCh:   make(chan struct{}),
-			doneCh:   make(chan struct{}),
+			stopCh:   dst.MakeChan[struct{}](w, 0),
+			doneCh:   dst.MakeChan[struct{}](w, 0),
 		}
 		if i == targetShard && initial != nil {
-			w.groups[initial.key] = initial
+			wk.groups[initial.key] = initial
 		}
-		node.workers[i] = w
-		go w.run()
+		node.workers[i] = wk
+		worldGo(w, wk.run)
 	}
-	go node.runTicker()
+	worldGo(w, node.runTicker)
 	return node
 }
 
 func (n *skNode) runTicker() {
-	defer close(n.tickDoneCh)
-	ticker := time.NewTicker(n.tickInterval)
+	defer n.tickDoneCh.Close()
+	ticker := n.world.NewTicker(n.tickInterval)
 	defer ticker.Stop()
 	for {
-		select {
-		case <-n.stopTickCh:
-			return
-		case <-ticker.C:
-			for _, w := range n.workers {
-				select {
-				case w.tickCh <- struct{}{}:
-				default:
+		stopped := false
+		dst.Select2(n.world,
+			dst.OnRecv(n.stopTickCh, func(_ struct{}, _ bool) {
+				stopped = true
+			}),
+			dst.OnRecv(ticker.C, func(_ time.Time, _ bool) {
+				for _, wk := range n.workers {
+					wk.tickCh.TrySend(struct{}{})
 				}
-			}
+			}),
+		)
+		if stopped {
+			return
 		}
 	}
 }
@@ -2423,23 +2789,23 @@ func shardForKey(key string, shards int) int {
 }
 
 func failCmdClosed(cmd skCmd) {
-	if cmd.propErrCh != nil {
-		cmd.propErrCh <- virtuallog.ErrClosed
+	if cmd.propErrCh != (dst.Chan[error]{}) {
+		cmd.propErrCh.Send(virtuallog.ErrClosed)
 	}
-	if cmd.readIdxCh != nil {
-		cmd.readIdxCh <- readIndexReply{err: virtuallog.ErrClosed}
+	if cmd.readIdxCh != (dst.Chan[readIndexReply]{}) {
+		cmd.readIdxCh.Send(readIndexReply{err: virtuallog.ErrClosed})
 	}
-	if cmd.rangeCh != nil {
-		cmd.rangeCh <- readRangeReply{err: virtuallog.ErrClosed}
+	if cmd.rangeCh != (dst.Chan[readRangeReply]{}) {
+		cmd.rangeCh.Send(readRangeReply{err: virtuallog.ErrClosed})
 	}
-	if cmd.wmCh != nil {
-		cmd.wmCh <- wmReply{err: virtuallog.ErrClosed}
+	if cmd.wmCh != (dst.Chan[wmReply]{}) {
+		cmd.wmCh.Send(wmReply{err: virtuallog.ErrClosed})
 	}
 	if cmd.membersCh != nil {
 		cmd.membersCh <- membersReply{err: virtuallog.ErrClosed}
 	}
-	if cmd.compactErrCh != nil {
-		cmd.compactErrCh <- virtuallog.ErrClosed
+	if cmd.compactErrCh != (dst.Chan[error]{}) {
+		cmd.compactErrCh.Send(virtuallog.ErrClosed)
 	}
 	if cmd.addErrCh != nil {
 		cmd.addErrCh <- virtuallog.ErrClosed
@@ -2455,15 +2821,10 @@ func (n *skNode) tryEnqueue(cmd skCmd) bool {
 		n.mu.Unlock()
 		return false
 	}
-	w := n.workers[shardForKey(cmd.groupKey, len(n.workers))]
+	wk := n.workers[shardForKey(cmd.groupKey, len(n.workers))]
 	n.mu.Unlock()
 
-	select {
-	case w.inbox <- cmd:
-		return true
-	default:
-		return false
-	}
+	return wk.inbox.TrySend(cmd)
 }
 
 func (n *skNode) enqueueContext(ctx context.Context, cmd skCmd) error {
@@ -2472,18 +2833,17 @@ func (n *skNode) enqueueContext(ctx context.Context, cmd skCmd) error {
 		n.mu.Unlock()
 		return virtuallog.ErrClosed
 	}
-	w := n.workers[shardForKey(cmd.groupKey, len(n.workers))]
-	stopCh := w.stopCh
+	wk := n.workers[shardForKey(cmd.groupKey, len(n.workers))]
+	stopCh := wk.stopCh
 	n.mu.Unlock()
 
-	select {
-	case w.inbox <- cmd:
-		return nil
-	case <-stopCh:
-		return virtuallog.ErrClosed
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	var err error
+	dst.Select3(n.world,
+		dst.OnSend(wk.inbox, cmd, nil),
+		dst.OnRecv(stopCh, func(_ struct{}, _ bool) { err = virtuallog.ErrClosed }),
+		dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { err = ctx.Err() }),
+	)
+	return err
 }
 
 func (n *skNode) enqueue(cmd skCmd) bool {
@@ -2492,16 +2852,16 @@ func (n *skNode) enqueue(cmd skCmd) bool {
 		n.mu.Unlock()
 		return false
 	}
-	w := n.workers[shardForKey(cmd.groupKey, len(n.workers))]
-	stopCh := w.stopCh
+	wk := n.workers[shardForKey(cmd.groupKey, len(n.workers))]
+	stopCh := wk.stopCh
 	n.mu.Unlock()
 
-	select {
-	case w.inbox <- cmd:
-		return true
-	case <-stopCh:
-		return false
-	}
+	ok := false
+	dst.Select2(n.world,
+		dst.OnSend(wk.inbox, cmd, func() { ok = true }),
+		dst.OnRecv(stopCh, nil),
+	)
+	return ok
 }
 
 func (n *skNode) signalStop() []*skWorker {
@@ -2514,9 +2874,9 @@ func (n *skNode) signalStop() []*skWorker {
 	workers := n.workers
 	n.mu.Unlock()
 
-	close(n.stopTickCh)
-	for _, w := range workers {
-		close(w.stopCh)
+	n.stopTickCh.Close()
+	for _, wk := range workers {
+		wk.stopCh.Close()
 	}
 	return workers
 }
@@ -2526,23 +2886,23 @@ func (n *skNode) waitStop() {
 	workers := n.workers
 	n.mu.Unlock()
 
-	<-n.tickDoneCh
-	for _, w := range workers {
-		<-w.doneCh
+	n.tickDoneCh.Recv()
+	for _, wk := range workers {
+		wk.doneCh.Recv()
 		for {
-			select {
-			case cmd := <-w.inbox:
-				failCmdClosed(cmd)
-			default:
-				goto nextWorker
+			cmd, ok, received := wk.inbox.TryRecv()
+			if !received || !ok {
+				break
 			}
+			failCmdClosed(cmd)
 		}
-	nextWorker:
 	}
-	select {
-	case <-n.doneCh:
-	default:
-		close(n.doneCh)
+	n.mu.Lock()
+	shouldClose := !n.doneClosed
+	n.doneClosed = true
+	n.mu.Unlock()
+	if shouldClose {
+		n.doneCh.Close()
 	}
 }
 
@@ -2552,7 +2912,7 @@ func (n *skNode) stop() {
 }
 
 func (w *skWorker) run() {
-	defer close(w.doneCh)
+	defer w.doneCh.Close()
 
 	dirty := make(map[string]*skGroup, len(w.groups))
 	// Flush initial bootstrap Ready state immediately.
@@ -2562,60 +2922,64 @@ func (w *skWorker) run() {
 	w.flushDirty(dirty)
 
 	for {
-		select {
-		case <-w.stopCh:
+		stopped := false
+		dst.Select3(w.node.world,
+			dst.OnRecv(w.stopCh, func(_ struct{}, _ bool) {
+				stopped = true
+			}),
+			dst.OnRecv(w.inbox, func(cmd skCmd, _ bool) {
+				w.handleCmd(cmd, dirty)
+				// Drain additional queued commands before flushing Ready batches.
+				for i := 0; i < 64; i++ {
+					next, ok, received := w.inbox.TryRecv()
+					if !received || !ok {
+						break
+					}
+					w.handleCmd(next, dirty)
+				}
+				w.flushDirty(dirty)
+			}),
+			dst.OnRecv(w.tickCh, func(_ struct{}, _ bool) {
+				for k, g := range w.groups {
+					if g.walErr != nil || g.evicted {
+						continue
+					}
+					w.retryPendingWALCompact(g)
+					if g.peerUpdater != nil && g.loglet.peerRouteRetryPending.Load() {
+						g.loglet.reconcileCommittedPeerRoutes(g.nodeID, g.peerUpdater, g.peerUpdaterScoped)
+					}
+					if g.quiescent {
+						continue
+					}
+					g.rn.Tick()
+					dirty[k] = g
+				}
+				w.flushDirty(dirty)
+				for _, g := range w.groups {
+					if g.walErr != nil || g.evicted || g.quiescent {
+						continue
+					}
+					w.maybeQuiesce(g)
+				}
+			}),
+		)
+		if stopped {
 			for _, g := range w.groups {
 				if g.binding != nil {
 					g.binding.unregisterTransport()
 					g.binding.markDetached()
 				}
 				for id, pr := range g.pendingReads {
-					pr.ch <- readIndexReply{err: virtuallog.ErrClosed}
+					pr.ch.Send(readIndexReply{err: virtuallog.ErrClosed})
 					delete(g.pendingReads, id)
 				}
 			}
 			for {
-				select {
-				case cmd := <-w.inbox:
-					failCmdClosed(cmd)
-				default:
+				cmd, ok, received := w.inbox.TryRecv()
+				if !received || !ok {
 					return
 				}
-			}
-		case cmd := <-w.inbox:
-			w.handleCmd(cmd, dirty)
-			// Drain additional queued commands before flushing Ready batches.
-		drain:
-			for i := 0; i < 64; i++ {
-				select {
-				case next := <-w.inbox:
-					w.handleCmd(next, dirty)
-				default:
-					break drain
-				}
-			}
-			w.flushDirty(dirty)
-		case <-w.tickCh:
-			for k, g := range w.groups {
-				if g.walErr != nil || g.evicted {
-					continue
-				}
-				w.retryPendingWALCompact(g)
-				if g.peerUpdater != nil && g.loglet.peerRouteRetryPending.Load() {
-					g.loglet.reconcileCommittedPeerRoutes(g.nodeID, g.peerUpdater, g.peerUpdaterScoped)
-				}
-				if g.quiescent {
-					continue
-				}
-				g.rn.Tick()
-				dirty[k] = g
-			}
-			w.flushDirty(dirty)
-			for _, g := range w.groups {
-				if g.walErr != nil || g.evicted || g.quiescent {
-					continue
-				}
-				w.maybeQuiesce(g)
+				failCmdClosed(cmd)
 			}
 		}
 	}
@@ -2674,7 +3038,7 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 			delete(w.groups, cmd.groupKey)
 			delete(dirty, cmd.groupKey)
 			for id, pr := range g.pendingReads {
-				pr.ch <- readIndexReply{err: virtuallog.ErrClosed}
+				pr.ch.Send(readIndexReply{err: virtuallog.ErrClosed})
 				delete(g.pendingReads, id)
 			}
 			if g.binding != nil {
@@ -2691,17 +3055,17 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 	if !ok {
 		switch cmd.kind {
 		case skCmdPropose, skCmdProposeConfChange:
-			cmd.propErrCh <- virtuallog.ErrNoActiveLoglet
+			cmd.propErrCh.Send(virtuallog.ErrNoActiveLoglet)
 		case skCmdReadIndex:
-			cmd.readIdxCh <- readIndexReply{err: virtuallog.ErrNoActiveLoglet}
+			cmd.readIdxCh.Send(readIndexReply{err: virtuallog.ErrNoActiveLoglet})
 		case skCmdReadRange:
-			cmd.rangeCh <- readRangeReply{err: virtuallog.ErrNoActiveLoglet}
+			cmd.rangeCh.Send(readRangeReply{err: virtuallog.ErrNoActiveLoglet})
 		case skCmdWatermark:
-			cmd.wmCh <- wmReply{err: virtuallog.ErrNoActiveLoglet}
+			cmd.wmCh.Send(wmReply{err: virtuallog.ErrNoActiveLoglet})
 		case skCmdMembers:
 			cmd.membersCh <- membersReply{err: virtuallog.ErrNoActiveLoglet}
 		case skCmdCompact:
-			cmd.compactErrCh <- virtuallog.ErrNoActiveLoglet
+			cmd.compactErrCh.Send(virtuallog.ErrNoActiveLoglet)
 		}
 		return
 	}
@@ -2771,32 +3135,32 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		}
 	case skCmdPropose:
 		if g.evicted {
-			cmd.propErrCh <- ErrNodeEvicted
+			cmd.propErrCh.Send(ErrNodeEvicted)
 			return
 		}
 		if g.walErr != nil {
-			cmd.propErrCh <- g.walErr
+			cmd.propErrCh.Send(g.walErr)
 			return
 		}
 		w.wakeGroup(g)
 		err := g.rn.Propose(cmd.data)
 		dirty[g.key] = g
-		cmd.propErrCh <- err
+		cmd.propErrCh.Send(err)
 	case skCmdProposeConfChange:
 		if g.evicted {
-			cmd.propErrCh <- ErrNodeEvicted
+			cmd.propErrCh.Send(ErrNodeEvicted)
 			return
 		}
 		if g.walErr != nil {
-			cmd.propErrCh <- g.walErr
+			cmd.propErrCh.Send(g.walErr)
 			return
 		}
 		if g.sealed {
-			cmd.propErrCh <- virtuallog.ErrEpochSealed
+			cmd.propErrCh.Send(virtuallog.ErrEpochSealed)
 			return
 		}
 		if wouldRemoveAllVoters(g.confState, cmd.confChange) {
-			cmd.propErrCh <- fmt.Errorf("%w: %w", virtuallog.ErrInvalidConfig, ErrLastVoter)
+			cmd.propErrCh.Send(fmt.Errorf("%w: %w", virtuallog.ErrInvalidConfig, ErrLastVoter))
 			return
 		}
 		if addsNewMember(g.confState, cmd.confChange) && g.rn.BasicStatus().RaftState == raft.StateLeader {
@@ -2812,19 +3176,19 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 				w.flushDirty(dirty)
 			}
 			if g.evicted {
-				cmd.propErrCh <- ErrNodeEvicted
+				cmd.propErrCh.Send(ErrNodeEvicted)
 				return
 			}
 			if g.walErr != nil {
-				cmd.propErrCh <- g.walErr
+				cmd.propErrCh.Send(g.walErr)
 				return
 			}
 			if g.sealed {
-				cmd.propErrCh <- virtuallog.ErrEpochSealed
+				cmd.propErrCh.Send(virtuallog.ErrEpochSealed)
 				return
 			}
 			if wouldRemoveAllVoters(g.confState, cmd.confChange) {
-				cmd.propErrCh <- fmt.Errorf("%w: %w", virtuallog.ErrInvalidConfig, ErrLastVoter)
+				cmd.propErrCh.Send(fmt.Errorf("%w: %w", virtuallog.ErrInvalidConfig, ErrLastVoter))
 				return
 			}
 			if addsNewMember(g.confState, cmd.confChange) && g.rn.BasicStatus().RaftState == raft.StateLeader {
@@ -2832,7 +3196,7 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 					cmd.confChange = stampConfChangeTransferFloor(cmd.confChange, g.compactedIndex)
 				}
 				if err := g.loglet.checkTransferSnapshotBudget(g, cmd.confChange, nil); err != nil {
-					cmd.propErrCh <- err
+					cmd.propErrCh.Send(err)
 					return
 				}
 			}
@@ -2840,20 +3204,20 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		w.wakeGroup(g)
 		err := g.rn.ProposeConfChange(cmd.confChange)
 		dirty[g.key] = g
-		cmd.propErrCh <- err
+		cmd.propErrCh.Send(err)
 	case skCmdReadIndex:
 		if g.evicted {
-			cmd.readIdxCh <- readIndexReply{err: ErrNodeEvicted}
+			cmd.readIdxCh.Send(readIndexReply{err: ErrNodeEvicted})
 			return
 		}
 		if g.walErr != nil {
-			cmd.readIdxCh <- readIndexReply{err: g.walErr}
+			cmd.readIdxCh.Send(readIndexReply{err: g.walErr})
 			return
 		}
 		w.wakeGroup(g)
 		st := g.rn.BasicStatus()
 		if st.Lead == raft.None {
-			cmd.readIdxCh <- readIndexReply{err: errors.New("safekeeper: no leader")}
+			cmd.readIdxCh.Send(readIndexReply{err: errors.New("safekeeper: no leader")})
 			return
 		}
 		reqCtx := cmd.readCtx
@@ -2865,14 +3229,14 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		dirty[g.key] = g
 	case skCmdReadRange:
 		recs, err := g.loglet.readCommittedRecords(cmd.ctx, g, cmd.fromIndex, cmd.limit)
-		cmd.rangeCh <- readRangeReply{records: recs, err: err}
+		cmd.rangeCh.Send(readRangeReply{records: recs, err: err})
 	case skCmdWatermark:
-		cmd.wmCh <- wmReply{
+		cmd.wmCh.Send(wmReply{
 			wm:               g.lastCmdWM,
 			commitIndex:      g.commitIndex,
 			sealed:           g.sealed,
 			sealBarrierIndex: g.sealBarrierIndex,
-		}
+		})
 	case skCmdMembers:
 		if g.evicted {
 			cmd.membersCh <- membersReply{err: ErrNodeEvicted}
@@ -2884,7 +3248,7 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		}
 	case skCmdCompact:
 		if g.evicted {
-			cmd.compactErrCh <- ErrNodeEvicted
+			cmd.compactErrCh.Send(ErrNodeEvicted)
 			return
 		}
 		// Flush any pending Raft Ready state (including unstable entries from
@@ -2896,7 +3260,7 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		if len(dirty) > 0 {
 			w.flushDirty(dirty)
 		}
-		cmd.compactErrCh <- w.handleCompact(g, cmd.compactIndex)
+		cmd.compactErrCh.Send(w.handleCompact(g, cmd.compactIndex))
 	case skCmdCancelRead:
 		delete(g.pendingReads, cmd.readCtx)
 	}
@@ -4040,7 +4404,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			if err != nil {
 				g.walErr = err
 				for id, pr := range g.pendingReads {
-					pr.ch <- readIndexReply{err: err}
+					pr.ch.Send(readIndexReply{err: err})
 					delete(g.pendingReads, id)
 				}
 				continue
@@ -4048,7 +4412,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			if err := l.validateSnapshotMeta(meta); err != nil {
 				g.walErr = err
 				for id, pr := range g.pendingReads {
-					pr.ch <- readIndexReply{err: err}
+					pr.ch.Send(readIndexReply{err: err})
 					delete(g.pendingReads, id)
 				}
 				continue
@@ -4061,7 +4425,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			if err := g.wal.Save(rd.HardState, rd.Snapshot, rd.Entries); err != nil {
 				g.walErr = err
 				for id, pr := range g.pendingReads {
-					pr.ch <- readIndexReply{err: err}
+					pr.ch.Send(readIndexReply{err: err})
 					delete(g.pendingReads, id)
 				}
 				continue
@@ -4189,7 +4553,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 		}
 		for id, pr := range g.pendingReads {
 			if pr.ready && g.appliedIndex >= pr.readIndex {
-				pr.ch <- readIndexReply{index: pr.readIndex}
+				pr.ch.Send(readIndexReply{index: pr.readIndex})
 				delete(g.pendingReads, id)
 			}
 		}
@@ -4283,7 +4647,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			l.cleanupNodePeerRoutes(g.nodeID)
 			g.binding.markEvicted()
 			for id, pr := range g.pendingReads {
-				pr.ch <- readIndexReply{err: ErrNodeEvicted}
+				pr.ch.Send(readIndexReply{err: ErrNodeEvicted})
 				delete(g.pendingReads, id)
 			}
 			l.onNodeEvicted(g.nodeID)
@@ -4294,7 +4658,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			curLead := g.binding.leadID.Load()
 			for id, pr := range g.pendingReads {
 				if curLead == raft.None || (pr.leadID != 0 && curLead != pr.leadID) {
-					pr.ch <- readIndexReply{err: errors.New("safekeeper: leader lost or changed during read index")}
+					pr.ch.Send(readIndexReply{err: errors.New("safekeeper: leader lost or changed during read index")})
 					delete(g.pendingReads, id)
 				}
 			}

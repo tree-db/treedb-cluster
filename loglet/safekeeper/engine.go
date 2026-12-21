@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 	"runtime"
-	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/tree-db/treedb-cluster/virtuallog"
 )
 
@@ -38,6 +38,11 @@ type EngineConfig struct {
 	// Transport optionally provides a shared Transport (typically a
 	// ScopedTransportProvider such as *MemoryTransport or *tcp.TCPTransport).
 	Transport Transport
+
+	// World optionally selects the dst.World (goroutines, timers, channels,
+	// mutexes) used by this Engine. When nil, dst.Or(nil) resolves to the real
+	// OS World in production and the active simulated World under dsttest.
+	World *dst.World
 }
 
 type engineAttachment struct {
@@ -56,10 +61,11 @@ type Engine struct {
 	tickInterval time.Duration
 	walStore     *GroupWALStore
 	transport    Transport
+	world        *dst.World
 
 	node *skNode
 
-	mu       sync.Mutex
+	mu       dst.Mutex
 	attached map[string]engineAttachment
 	closed   atomic.Bool
 }
@@ -89,13 +95,15 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		tickInterval = 10 * time.Millisecond
 	}
 
-	node := newSKNode(cfg.LocalNodeID, workers, defaultEngineInboxSize, tickInterval)
+	w := dst.Or(cfg.World)
+	node := newSKNode(w, cfg.LocalNodeID, workers, defaultEngineInboxSize, tickInterval)
 	return &Engine{
 		localNodeID:  cfg.LocalNodeID,
 		workers:      workers,
 		tickInterval: tickInterval,
 		walStore:     cfg.WALStore,
 		transport:    cfg.Transport,
+		world:        w,
 		node:         node,
 		attached:     make(map[string]engineAttachment),
 	}, nil
@@ -200,22 +208,31 @@ func (e *Engine) attachGroup(ctx context.Context, g *skGroup, registerTransport 
 		return virtuallog.ErrClosed
 	}
 
-	var addErr error
-	select {
-	case addErr = <-errCh:
-	case <-e.node.doneCh:
+	var (
+		addErr error
+		closed bool
+		ctxErr error
+	)
+	dst.Select3(e.world,
+		dst.OnRecv(dst.RecvOnly(errCh), func(v error, _ bool) { addErr = v }),
+		dst.OnRecv(e.node.doneCh, func(_ struct{}, _ bool) { closed = true }),
+		dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { ctxErr = ctx.Err() }),
+	)
+	if closed {
 		return virtuallog.ErrClosed
-	case <-ctx.Done():
+	}
+	if ctxErr != nil {
 		// Wait for the enqueued add command to settle so we never leave an
 		// orphaned group inside the worker if it succeeded concurrently.
-		select {
-		case settledErr := <-errCh:
-			if settledErr == nil {
-				e.detachGroup(g.key)
-			}
-		case <-e.node.doneCh:
-		}
-		return ctx.Err()
+		dst.Select2(e.world,
+			dst.OnRecv(dst.RecvOnly(errCh), func(settledErr error, _ bool) {
+				if settledErr == nil {
+					e.detachGroup(g.key)
+				}
+			}),
+			dst.OnRecv(e.node.doneCh, nil),
+		)
+		return ctxErr
 	}
 	if addErr != nil {
 		return addErr
@@ -256,8 +273,8 @@ func (e *Engine) detachGroup(groupKey string) {
 	}) {
 		return
 	}
-	select {
-	case <-doneCh:
-	case <-e.node.doneCh:
-	}
+	dst.Select2(e.world,
+		dst.OnRecv(dst.RecvOnly(doneCh), nil),
+		dst.OnRecv(e.node.doneCh, nil),
+	)
 }
