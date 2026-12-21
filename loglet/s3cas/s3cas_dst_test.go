@@ -406,7 +406,45 @@ func TestS3CAS_DST_ConcurrentAppendSealFaults(t *testing.T) {
 				w.Go(func() {
 					defer doneCh.Send(struct{}{})
 					for i := 0; i < 4; i++ {
-						_, _ = l.ReadRange(ctx, 1, 100)
+						// Snapshot acknowledged records before ReadRange so every
+						// successful read is verified against durable prior acks.
+						ackedMu.Lock()
+						snap := make(map[uint64]string, len(acked))
+						for k, v := range acked {
+							snap[k] = v
+						}
+						ackedMu.Unlock()
+
+						recs, rerr := l.ReadRange(ctx, 1, 100)
+						if rerr != nil {
+							if !errors.Is(rerr, errDSTTransient503) &&
+								!errors.Is(rerr, virtuallog.ErrFenced) &&
+								!errors.Is(rerr, virtuallog.ErrEpochSealed) &&
+								!errors.Is(rerr, objstore.ErrNotFound) {
+								h.Failf("unexpected ReadRange error: %v", rerr)
+								return
+							}
+						} else {
+							byIdx := make(map[uint64]string, len(recs))
+							for j, rec := range recs {
+								wantIdx := uint64(j + 1)
+								if rec.Watermark.Index != wantIdx {
+									h.Failf("concurrent ReadRange non-contiguous index at pos %d: got %d want %d", j, rec.Watermark.Index, wantIdx)
+									return
+								}
+								byIdx[wantIdx] = string(rec.Payload)
+							}
+							for idx, wantPayload := range snap {
+								if idx > uint64(len(recs)) {
+									continue // beyond page limit
+								}
+								got, ok := byIdx[idx]
+								if !ok || got != wantPayload {
+									h.Failf("concurrent ReadRange missing/corrupt acked idx %d: ok=%v got=%q want=%q", idx, ok, got, wantPayload)
+									return
+								}
+							}
+						}
 						if w.Rand().IntN(2) == 0 {
 							_, _ = l.CompactSegments(ctx)
 						}
@@ -559,26 +597,10 @@ func TestS3CAS_DST_CompetingWritersCAS(t *testing.T) {
 				return
 			}
 
-			// 2. Same-owner split-brain CAS contention: open a second handle with the
-			// same OwnerID against the same initial manifest, then race appends.
-			ownerB, err := s3cas.Open(ctx, s3cas.Config{
-				PartitionID:  partID,
-				Epoch:        epoch,
-				OwnerID:      "owner-a",
-				Prefix:       prefix,
-				Backend:      store,
-				MaxRetries:   3,
-				RetryBackoff: time.Millisecond,
-				World:        w,
-			})
-			if err != nil {
-				_ = ownerA.Close()
-				h.Failf("second Open(owner-a) failed: %v", err)
-				return
-			}
+			// 2. Same-owner split-brain CAS contention: close ownerA, then open two
+			// live handles with the same OwnerID against the same initial manifest
+			// ETag (fault-free setup) and race appends under fault injection.
 			_ = ownerA.Close()
-
-			// Re-open two live handles against the same initial manifest ETag with faults off.
 			store.setEnabled(false)
 			h1, err1 := s3cas.Open(ctx, s3cas.Config{
 				PartitionID:  partID,
@@ -600,7 +622,6 @@ func TestS3CAS_DST_CompetingWritersCAS(t *testing.T) {
 				RetryBackoff: time.Millisecond,
 				World:        w,
 			})
-			_ = ownerB.Close()
 			if err1 != nil || err2 != nil {
 				if h1 != nil {
 					_ = h1.Close()

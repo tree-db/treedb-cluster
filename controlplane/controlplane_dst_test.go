@@ -210,6 +210,17 @@ func (e *faultingExecutor) recordTransition(partID string, epoch uint64, tier co
 		e.failErr = fmt.Errorf("epoch regressed on %q: %d < %d", partID, epoch, st.epoch)
 		return
 	}
+	if epoch == st.epoch {
+		if tier != "" && st.tier != "" && tier != st.tier {
+			e.failErr = fmt.Errorf("conflicting tier at epoch %d on %q: %q != %q", epoch, partID, tier, st.tier)
+			return
+		}
+		if primary != "" && st.primary != "" && primary != st.primary {
+			e.failErr = fmt.Errorf("conflicting primary at epoch %d on %q: %q != %q", epoch, partID, primary, st.primary)
+			return
+		}
+		return
+	}
 	st.epoch = epoch
 	st.tier = tier
 	if primary != "" {
