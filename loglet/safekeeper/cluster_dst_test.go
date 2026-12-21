@@ -305,6 +305,20 @@ func runSafekeeperClusterDST(
 			return lg, nil
 		}
 
+		recordAcked := func(idx, term uint64, payload []byte) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if prev, ok := acked[idx]; ok {
+				if prev.term != term || !bytes.Equal(prev.payload, payload) {
+					return fmt.Errorf("duplicate conflicting acked entry at index %d: got (term=%d, len=%d), prev (term=%d, len=%d)",
+						idx, term, len(payload), prev.term, len(prev.payload))
+				}
+				return nil
+			}
+			acked[idx] = clusterAckedRec{term: term, payload: payload}
+			return nil
+		}
+
 		verifyEntries := func(nodeID uint64, recs []virtuallog.Record) error {
 			mu.Lock()
 			defer mu.Unlock()
@@ -400,9 +414,10 @@ func runSafekeeperClusterDST(
 					})
 					cancel()
 					if err == nil {
-						mu.Lock()
-						acked[wm.Index] = clusterAckedRec{term: wm.Term, payload: payload}
-						mu.Unlock()
+						if err := recordAcked(wm.Index, wm.Term, payload); err != nil {
+							h.Fail(err)
+							return
+						}
 					}
 				}
 
@@ -491,8 +506,10 @@ func runSafekeeperClusterDST(
 				return fmt.Errorf("post-recovery Append failed: %w (leader=%d sent=%d deliv=%d drop=%d dup=%d acked=%d wm1=%+v/%v wm2=%+v/%v wm3=%+v/%v)",
 					err, reopened[1].LeaderID(), tr.sent.Load(), tr.delivered.Load(), tr.dropped.Load(), tr.duplicated.Load(), len(acked), wm1, e1, wm2, e2, wm3, e3)
 			}
+			if err := recordAcked(postWM.Index, postWM.Term, postPayload); err != nil {
+				return err
+			}
 			mu.Lock()
-			acked[postWM.Index] = clusterAckedRec{term: postWM.Term, payload: postPayload}
 			ackedCopy := make(map[uint64]clusterAckedRec, len(acked))
 			for k, v := range acked {
 				ackedCopy[k] = v

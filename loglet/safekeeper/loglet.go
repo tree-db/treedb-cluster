@@ -224,7 +224,7 @@ type skCmd struct {
 	readIdxCh    dst.Chan[readIndexReply]
 	rangeCh      dst.Chan[readRangeReply]
 	wmCh         dst.Chan[wmReply]
-	membersCh    chan membersReply
+	membersCh    dst.Chan[membersReply]
 	compactErrCh dst.Chan[error]
 	addErrCh     chan error
 	removeDoneCh chan struct{}
@@ -1311,12 +1311,18 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 		if err := l.submitProposalToNode(ctx, node, rawFrame); err != nil {
 			return replication.Watermark{}, err
 		}
-		select {
-		case out := <-waiter.ch.Raw():
-			return out.wm, out.err
-		case <-ctx.Done():
-			return replication.Watermark{}, ctx.Err()
+		var (
+			out    propOutcome
+			ctxErr error
+		)
+		dst.Select2(l.world,
+			dst.OnRecv(waiter.ch, func(v propOutcome, _ bool) { out = v }),
+			dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { ctxErr = ctx.Err() }),
+		)
+		if ctxErr != nil {
+			return replication.Watermark{}, ctxErr
 		}
+		return out.wm, out.err
 	}
 
 	retryInterval := l.tickInterval * time.Duration(l.electionTick)
@@ -1720,33 +1726,42 @@ func (l *Loglet) LinearizableWatermark(ctx context.Context) (replication.Waterma
 	}); err != nil {
 		return replication.Watermark{}, err
 	}
-	select {
-	case rep := <-replyCh.Raw():
-		if rep.err != nil {
-			return replication.Watermark{}, rep.err
-		}
-		if rep.sealed {
-			return replication.Watermark{}, virtuallog.ErrEpochSealed
-		}
-		l.stateMu.RLock()
-		sealed := l.sealed
-		l.stateMu.RUnlock()
-		if sealed {
-			return replication.Watermark{}, virtuallog.ErrEpochSealed
-		}
-		wm := rep.wm
-		if wm.PartitionID == "" {
-			wm.PartitionID = l.partitionID
-		}
-		if wm.Epoch == 0 {
-			wm.Epoch = l.epoch
-		}
-		return wm, nil
-	case <-node.doneCh.Raw():
+	var (
+		rep        wmReply
+		nodeClosed bool
+		ctxErr     error
+	)
+	dst.Select3(l.world,
+		dst.OnRecv(replyCh, func(v wmReply, _ bool) { rep = v }),
+		dst.OnRecv(node.doneCh, func(_ struct{}, _ bool) { nodeClosed = true }),
+		dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { ctxErr = ctx.Err() }),
+	)
+	if nodeClosed {
 		return replication.Watermark{}, virtuallog.ErrClosed
-	case <-ctx.Done():
-		return replication.Watermark{}, ctx.Err()
 	}
+	if ctxErr != nil {
+		return replication.Watermark{}, ctxErr
+	}
+	if rep.err != nil {
+		return replication.Watermark{}, rep.err
+	}
+	if rep.sealed {
+		return replication.Watermark{}, virtuallog.ErrEpochSealed
+	}
+	l.stateMu.RLock()
+	sealed := l.sealed
+	l.stateMu.RUnlock()
+	if sealed {
+		return replication.Watermark{}, virtuallog.ErrEpochSealed
+	}
+	wm := rep.wm
+	if wm.PartitionID == "" {
+		wm.PartitionID = l.partitionID
+	}
+	if wm.Epoch == 0 {
+		wm.Epoch = l.epoch
+	}
+	return wm, nil
 }
 
 // CompactBefore persists a Raft snapshot carrying safekeeper metadata at
@@ -2801,8 +2816,8 @@ func failCmdClosed(cmd skCmd) {
 	if cmd.wmCh != (dst.Chan[wmReply]{}) {
 		cmd.wmCh.Send(wmReply{err: virtuallog.ErrClosed})
 	}
-	if cmd.membersCh != nil {
-		cmd.membersCh <- membersReply{err: virtuallog.ErrClosed}
+	if cmd.membersCh != (dst.Chan[membersReply]{}) {
+		cmd.membersCh.Send(membersReply{err: virtuallog.ErrClosed})
 	}
 	if cmd.compactErrCh != (dst.Chan[error]{}) {
 		cmd.compactErrCh.Send(virtuallog.ErrClosed)
@@ -3063,7 +3078,7 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		case skCmdWatermark:
 			cmd.wmCh.Send(wmReply{err: virtuallog.ErrNoActiveLoglet})
 		case skCmdMembers:
-			cmd.membersCh <- membersReply{err: virtuallog.ErrNoActiveLoglet}
+			cmd.membersCh.Send(membersReply{err: virtuallog.ErrNoActiveLoglet})
 		case skCmdCompact:
 			cmd.compactErrCh.Send(virtuallog.ErrNoActiveLoglet)
 		}
@@ -3239,13 +3254,13 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		})
 	case skCmdMembers:
 		if g.evicted {
-			cmd.membersCh <- membersReply{err: ErrNodeEvicted}
+			cmd.membersCh.Send(membersReply{err: ErrNodeEvicted})
 			return
 		}
-		cmd.membersCh <- membersReply{
+		cmd.membersCh.Send(membersReply{
 			members:        membersFromConfState(g.confState, g.memberAddrs, g.loglet.seedPeerAddrs),
 			consensusAddrs: cloneMemberAddrs(g.memberAddrs),
-		}
+		})
 	case skCmdCompact:
 		if g.evicted {
 			cmd.compactErrCh.Send(ErrNodeEvicted)

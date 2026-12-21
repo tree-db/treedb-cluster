@@ -1091,7 +1091,8 @@ func (l *Loglet) linearizableMembersReply(ctx context.Context) (membersReply, er
 		return membersReply{}, err
 	}
 
-	replyCh := make(chan membersReply, 1)
+	w := dst.Or(l.world)
+	replyCh := dst.MakeChan[membersReply](w, 1)
 	if err := node.enqueueContext(ctx, skCmd{
 		kind:      skCmdMembers,
 		groupKey:  l.groupKey,
@@ -1099,16 +1100,23 @@ func (l *Loglet) linearizableMembersReply(ctx context.Context) (membersReply, er
 	}); err != nil {
 		return membersReply{}, err
 	}
-	select {
-	case rep := <-replyCh:
-		return rep, rep.err
-	case <-node.doneCh.Raw():
-		return membersReply{}, virtuallog.ErrClosed
-	case <-l.evictedCh.Raw():
-		return membersReply{}, ErrNodeEvicted
-	case <-ctx.Done():
-		return membersReply{}, ctx.Err()
+	var (
+		rep    membersReply
+		retErr error
+	)
+	dst.Select(w,
+		dst.OnRecv(replyCh, func(v membersReply, _ bool) {
+			rep = v
+			retErr = v.err
+		}),
+		dst.OnRecv(node.doneCh, func(_ struct{}, _ bool) { retErr = virtuallog.ErrClosed }),
+		dst.OnRecv(l.evictedCh, func(_ struct{}, _ bool) { retErr = ErrNodeEvicted }),
+		dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { retErr = ctx.Err() }),
+	)
+	if retErr != nil {
+		return rep, retErr
 	}
+	return rep, nil
 }
 
 // AddVoter durably adds nodeID (at optional network address addr) as a voting
