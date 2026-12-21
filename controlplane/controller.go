@@ -6,9 +6,10 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 const (
@@ -83,6 +84,11 @@ type ControllerConfig struct {
 	DeadTimeout       time.Duration
 	MaxCASRetries     int
 	Clock             func() time.Time
+	// World optionally supplies a go-dst-kit simulation World for timers,
+	// tickers, goroutines, timeouts, and default Clock. Nil defaults to
+	// dst.Or(nil) (standard library in production, active simulated World
+	// under dsttest).
+	World *dst.World
 }
 
 // Controller manages cluster node membership, liveness evaluation, partition
@@ -98,6 +104,7 @@ type Controller struct {
 	deadTimeout       time.Duration
 	maxCASRetries     int
 	clock             func() time.Time
+	world             *dst.World
 	migSeq            atomic.Uint64
 }
 
@@ -137,9 +144,10 @@ func NewController(cfg ControllerConfig) (*Controller, error) {
 	if executor == nil {
 		executor = NoopExecutor{}
 	}
+	world := dst.Or(cfg.World)
 	clock := cfg.Clock
 	if clock == nil {
-		clock = func() time.Time { return time.Now().UTC() }
+		clock = func() time.Time { return world.Now().UTC() }
 	}
 
 	return &Controller{
@@ -152,6 +160,7 @@ func NewController(cfg ControllerConfig) (*Controller, error) {
 		deadTimeout:       deadTimeout,
 		maxCASRetries:     maxRetries,
 		clock:             clock,
+		world:             world,
 	}, nil
 }
 
@@ -1143,11 +1152,11 @@ func (c *Controller) resumeInterruptedMigration(ctx context.Context, partID stri
 func (c *Controller) completePreparedMigration(ctx context.Context, prepared *PartitionDescriptor) (*PartitionDescriptor, error) {
 	// Keep the migration execution lease alive while ClusterExecutor runs outside
 	// store locks; stop and join the renewer cleanly before Step 3 CAS commit/rollback.
-	execCtx, cancelExec := context.WithCancel(ctx)
-	renewCtx, stopRenew := context.WithCancel(ctx)
+	execCtx, cancelExec := dst.WithCancel(c.world, ctx)
+	renewCtx, stopRenew := dst.WithCancel(c.world, ctx)
 	var (
-		renewWG             sync.WaitGroup
-		leaseMu             sync.Mutex
+		renewWG             dst.WaitGroup
+		leaseMu             dst.Mutex
 		leaseStopped        bool
 		confirmedLeaseUntil = prepared.MigrationLeaseUntil
 	)
@@ -1167,67 +1176,75 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 	if initialWait < 0 {
 		initialWait = 0
 	}
-	expiryTimer := time.AfterFunc(initialWait, func() {
+	expiryTimer := c.world.AfterFunc(initialWait, func() {
 		cancelExec()
 		stopRenew()
 	})
 
 	renewWG.Add(1)
-	go func() {
+	c.world.Go(func() {
 		defer renewWG.Done()
-		ticker := time.NewTicker(renewInterval)
+		ticker := c.world.NewTicker(renewInterval)
 		defer ticker.Stop()
 		for {
-			select {
-			case <-renewCtx.Done():
-				return
-			case <-ticker.C:
-				leaseMu.Lock()
-				deadline := confirmedLeaseUntil
-				leaseMu.Unlock()
+			done := false
+			dst.Select2(c.world,
+				dst.OnDone(renewCtx, func() {
+					done = true
+				}),
+				dst.OnRecv(ticker.C, func(time.Time, bool) {
+					leaseMu.Lock()
+					deadline := confirmedLeaseUntil
+					leaseMu.Unlock()
 
-				// Bound each renewal call by the remaining lease duration so a
-				// hung store cannot block renewal indefinitely.
-				attemptWait := deadline.Sub(c.now())
-				if attemptWait <= safetyMargin {
-					cancelExec()
-					return
-				}
-				attemptCtx, cancelAttempt := context.WithTimeout(renewCtx, attemptWait)
-				stillOwned, newLeaseUntil, rerr := c.renewMigrationLease(attemptCtx, prepared)
-				cancelAttempt()
-
-				if rerr == nil {
-					if !stillOwned {
+					// Bound each renewal call by the remaining lease duration so a
+					// hung store cannot block renewal indefinitely.
+					attemptWait := deadline.Sub(c.now())
+					if attemptWait <= safetyMargin {
 						cancelExec()
+						done = true
 						return
 					}
-					if !newLeaseUntil.IsZero() {
-						leaseMu.Lock()
-						if !leaseStopped {
-							confirmedLeaseUntil = newLeaseUntil
-							nextWait := confirmedLeaseUntil.Sub(c.now()) - safetyMargin
-							if nextWait < 0 {
-								nextWait = 0
-							}
-							expiryTimer.Reset(nextWait)
+					attemptCtx, cancelAttempt := dst.WithTimeout(c.world, renewCtx, attemptWait)
+					stillOwned, newLeaseUntil, rerr := c.renewMigrationLease(attemptCtx, prepared)
+					cancelAttempt()
+
+					if rerr == nil {
+						if !stillOwned {
+							cancelExec()
+							done = true
+							return
 						}
-						leaseMu.Unlock()
+						if !newLeaseUntil.IsZero() {
+							leaseMu.Lock()
+							if !leaseStopped {
+								confirmedLeaseUntil = newLeaseUntil
+								nextWait := confirmedLeaseUntil.Sub(c.now()) - safetyMargin
+								if nextWait < 0 {
+									nextWait = 0
+								}
+								expiryTimer.Reset(nextWait)
+							}
+							leaseMu.Unlock()
+						}
+						return
 					}
-					continue
-				}
-				// If lease renewal fails and our last confirmed lease is expired or
-				// within the safety margin of expiring, abort execution immediately.
-				leaseMu.Lock()
-				curDeadline := confirmedLeaseUntil
-				leaseMu.Unlock()
-				if !c.now().Add(safetyMargin).Before(curDeadline) {
-					cancelExec()
-					return
-				}
+					// If lease renewal fails and our last confirmed lease is expired or
+					// within the safety margin of expiring, abort execution immediately.
+					leaseMu.Lock()
+					curDeadline := confirmedLeaseUntil
+					leaseMu.Unlock()
+					if !c.now().Add(safetyMargin).Before(curDeadline) {
+						cancelExec()
+						done = true
+					}
+				}),
+			)
+			if done {
+				return
 			}
 		}
-	}()
+	})
 	stopLeaseRenewer := func() {
 		leaseMu.Lock()
 		leaseStopped = true
@@ -1344,7 +1361,7 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 		if baseCleanupCtx == nil {
 			baseCleanupCtx = context.Background()
 		}
-		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(baseCleanupCtx), defaultCleanupTimeout)
+		cleanupCtx, cancelCleanup := dst.WithTimeout(c.world, context.WithoutCancel(baseCleanupCtx), defaultCleanupTimeout)
 		defer cancelCleanup()
 
 		var cleanupErr error
