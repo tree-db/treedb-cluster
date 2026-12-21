@@ -718,7 +718,7 @@ type Loglet struct {
 	evictedOnce sync.Once
 	evictedCh   dst.Chan[struct{}]
 
-	confChangeSem chan struct{}
+	confChangeSem dst.Chan[struct{}]
 	confWaitersMu dst.Mutex
 	confWaiters   map[uint64]*confWaiter
 
@@ -962,7 +962,7 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 		engines:                  engines,
 		nodes:                    make(map[uint64]*skNodeBinding, len(startIDs)),
 		wals:                     make(map[uint64]WALStore, len(startIDs)),
-		confChangeSem:            make(chan struct{}, 1),
+		confChangeSem:            dst.MakeChan[struct{}](w, 1),
 		confWaiters:              make(map[uint64]*confWaiter),
 		committedRoutes:          make(map[uint64]string),
 		appliedRoutesByNode:      make(map[uint64]map[uint64]string),

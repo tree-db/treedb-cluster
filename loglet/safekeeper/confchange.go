@@ -1154,16 +1154,18 @@ func (l *Loglet) AddVoter(ctx context.Context, nodeID uint64, addr string) error
 	}
 
 	// Serialize pending membership changes (one in-flight per Loglet).
-	select {
-	case l.confChangeSem <- struct{}{}:
-		defer func() { <-l.confChangeSem }()
-	case <-l.closedCh.Raw():
-		return virtuallog.ErrClosed
-	case <-l.evictedCh.Raw():
-		return ErrNodeEvicted
-	case <-ctx.Done():
-		return ctx.Err()
+	var semErr error
+	acquired := false
+	dst.Select(dst.Or(l.world),
+		dst.OnSend(l.confChangeSem, struct{}{}, func() { acquired = true }),
+		dst.OnRecv(l.closedCh, func(_ struct{}, _ bool) { semErr = virtuallog.ErrClosed }),
+		dst.OnRecv(l.evictedCh, func(_ struct{}, _ bool) { semErr = ErrNodeEvicted }),
+		dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { semErr = ctx.Err() }),
+	)
+	if !acquired {
+		return semErr
 	}
+	defer func() { l.confChangeSem.Recv() }()
 
 	rep, err := l.linearizableMembersReply(ctx)
 	if err != nil {
@@ -1268,16 +1270,18 @@ func (l *Loglet) RemoveNode(ctx context.Context, nodeID uint64) error {
 	}
 
 	// Serialize pending membership changes (one in-flight per Loglet).
-	select {
-	case l.confChangeSem <- struct{}{}:
-		defer func() { <-l.confChangeSem }()
-	case <-l.closedCh.Raw():
-		return virtuallog.ErrClosed
-	case <-l.evictedCh.Raw():
-		return ErrNodeEvicted
-	case <-ctx.Done():
-		return ctx.Err()
+	var semErr error
+	acquired := false
+	dst.Select(dst.Or(l.world),
+		dst.OnSend(l.confChangeSem, struct{}{}, func() { acquired = true }),
+		dst.OnRecv(l.closedCh, func(_ struct{}, _ bool) { semErr = virtuallog.ErrClosed }),
+		dst.OnRecv(l.evictedCh, func(_ struct{}, _ bool) { semErr = ErrNodeEvicted }),
+		dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { semErr = ctx.Err() }),
+	)
+	if !acquired {
+		return semErr
 	}
+	defer func() { l.confChangeSem.Recv() }()
 
 	members, err := l.Members(ctx)
 	if err != nil {
