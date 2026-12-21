@@ -562,9 +562,19 @@ func (s *DiskWALStore) Compact(upToIndex uint64) error {
 		s.lastCheckpointSnap = append([]byte(nil), s.latestSnap...)
 	}
 
+	if s.pendingCompactDirSync && !s.disableSync {
+		if err := syncDirFn(s.dir); err != nil {
+			return fmt.Errorf("safekeeper diskwal: sync dir after compact: %w", err)
+		}
+		s.pendingCompactDirSync = false
+	}
+
 	// Only unlink a contiguous oldest prefix of superseded segments so a later
 	// segment carrying a Raft term-conflict suffix truncation is never removed
 	// while an earlier segment containing overwritten entries still exists.
+	// Sync the directory after each unlink when !disableSync so an out-of-order
+	// directory writeback or crash cannot persist a later unlink without an
+	// earlier one, which would leave a gap and fail reopen with ErrCorruptWAL.
 	removeCount := 0
 	for i := 0; i < len(s.segments)-1; i++ {
 		if s.segments[i].maxEntryIndex > upToIndex {
@@ -572,22 +582,22 @@ func (s *DiskWALStore) Compact(upToIndex uint64) error {
 		}
 		if err := os.Remove(s.segments[i].path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			s.segments = s.segments[removeCount:]
-			if removeCount > 0 {
-				s.pendingCompactDirSync = true
-			}
 			return fmt.Errorf("safekeeper diskwal: remove compacted segment %q: %w", s.segments[0].path, err)
 		}
 		removeCount++
+		if !s.disableSync {
+			if err := syncDirFn(s.dir); err != nil {
+				s.segments = s.segments[removeCount:]
+				s.pendingCompactDirSync = true
+				return fmt.Errorf("safekeeper diskwal: sync dir after compact: %w", err)
+			}
+		}
 	}
 	if removeCount > 0 {
 		s.segments = s.segments[removeCount:]
-		s.pendingCompactDirSync = true
-	}
-	if s.pendingCompactDirSync && !s.disableSync {
-		if err := syncDir(s.dir); err != nil {
-			return fmt.Errorf("safekeeper diskwal: sync dir after compact: %w", err)
+		if s.disableSync {
+			s.pendingCompactDirSync = true
 		}
-		s.pendingCompactDirSync = false
 	}
 	return nil
 }
@@ -1288,6 +1298,8 @@ func writeFull(w io.Writer, data []byte) error {
 	}
 	return nil
 }
+
+var syncDirFn = syncDir
 
 func syncDir(dir string) error {
 	f, err := os.Open(dir)
