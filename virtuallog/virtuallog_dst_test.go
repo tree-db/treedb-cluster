@@ -10,6 +10,8 @@ import (
 
 	"github.com/prince776/go-dst-kit/dst"
 	"github.com/prince776/go-dst-kit/dsttest"
+	treedb "treedb.dev"
+	"treedb.dev/objstore"
 	"treedb.dev/replication"
 
 	"github.com/tree-db/treedb-cluster/virtuallog"
@@ -182,6 +184,7 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 							Payload:        []byte(payload),
 						})
 						if aerr == nil {
+							h.Mark("append_succeeded")
 							ackedMu.Lock()
 							if prev, dup := acked[key]; dup && prev != wm {
 								ackedMu.Unlock()
@@ -190,6 +193,12 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 							}
 							acked[key] = wm
 							ackedMu.Unlock()
+						} else if !errors.Is(aerr, errVLDSTTransient) &&
+							!errors.Is(aerr, virtuallog.ErrEpochSealed) &&
+							!errors.Is(aerr, virtuallog.ErrStaleEpoch) &&
+							!errors.Is(aerr, virtuallog.ErrFenced) {
+							h.Failf("unexpected Append error: %v", aerr)
+							return
 						}
 						w.Sleep(time.Duration(1+w.Rand().IntN(3)) * time.Millisecond)
 					}
@@ -230,6 +239,11 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 						_, herr = vl.Promote(ctx, factory, cutFn)
 					}
 					if herr == nil {
+						if nextTier == virtuallog.TierColdS3CAS {
+							h.Mark("demote_succeeded")
+						} else {
+							h.Mark("promote_succeeded")
+						}
 						// Verify strictly monotonic epoch progression and ETag carryover.
 						after := vl.Descriptor()
 						if after.Epoch != nextEpoch {
@@ -244,6 +258,12 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 							h.Failf("manifest ETag mismatch: got %q want %q", after.ManifestETag, nextETag)
 							return
 						}
+					} else if !errors.Is(herr, errVLDSTTransient) &&
+						!errors.Is(herr, virtuallog.ErrEpochSealed) &&
+						!errors.Is(herr, virtuallog.ErrStaleEpoch) &&
+						!errors.Is(herr, virtuallog.ErrFenced) {
+						h.Failf("unexpected handoff error (target=%s): %v", nextTier, herr)
+						return
 					}
 				}
 			})
@@ -320,4 +340,50 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestMaintenanceWorkerClosedTriggerDoesNotTriggerCycle(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := t.TempDir()
+	lg := newSimLoglet(nil, "p-maint-closed", 1, virtuallog.TierHotSafekeeper, 1, 0)
+	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: "p-maint-closed",
+		OwnerID:     "owner-1",
+		DBDir:       dir,
+		Backend:     objstore.NewMemoryBackend(),
+		Prefix:      "p-maint-closed",
+		Loglet:      lg,
+		ApplyFunc: func(_ treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost: %v", err)
+	}
+	defer func() { _ = host.Close() }()
+
+	trigCh := make(chan replication.Watermark)
+	close(trigCh)
+
+	var cycles atomic.Int64
+	mw, err := virtuallog.NewMaintenanceWorker(virtuallog.MaintenanceConfig{
+		Host:      host,
+		TriggerCh: trigCh,
+		Interval:  time.Hour,
+		OnCycle: func(virtuallog.MaintenanceCycleResult) {
+			cycles.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMaintenanceWorker: %v", err)
+	}
+	mw.Start(ctx)
+	time.Sleep(50 * time.Millisecond)
+	mw.Stop()
+
+	if got := cycles.Load(); got != 0 {
+		t.Fatalf("closed TriggerCh with long Interval triggered %d maintenance cycles, want 0", got)
+	}
 }

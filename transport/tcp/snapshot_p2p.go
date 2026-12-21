@@ -87,6 +87,10 @@ func NewP2PSnapshotServer(cfg P2PSnapshotServerConfig) (*P2PSnapshotServer, erro
 		maxPutBytes = defaultMaxPutBytes
 	}
 
+	if err := validateServerTLSConfig(cfg.TLSConfig); err != nil {
+		return nil, fmt.Errorf("p2p snapshot server: %w", err)
+	}
+
 	world := dst.Or(cfg.World)
 	var (
 		ln     net.Listener

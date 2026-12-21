@@ -2,6 +2,7 @@ package tcp_test
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/prince776/go-dst-kit/dsttest"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
+	"treedb.dev/objstore"
 
 	"github.com/tree-db/treedb-cluster/transport/tcp"
 )
@@ -46,8 +48,15 @@ func TestTCPTransport_DST_SimNetFaultsAndHeal(t *testing.T) {
 			h.Host(hostName, func(w *dst.World) {
 				ctx := dst.WithWorld(context.Background(), w)
 
+				initPeers := make(map[uint64]string, numNodes-1)
+				for rid := uint64(1); rid <= numNodes; rid++ {
+					if rid != nodeID {
+						initPeers[rid] = addrs[rid]
+					}
+				}
 				tr, err := tcp.NewTCPTransport(tcp.TCPConfig{
 					ListenAddr:       addrs[nodeID],
+					Peers:            initPeers,
 					DialTimeout:      150 * time.Millisecond,
 					WriteTimeout:     150 * time.Millisecond,
 					HandshakeTimeout: 150 * time.Millisecond,
@@ -192,4 +201,20 @@ func TestTCPTransport_DST_SimNetFaultsAndHeal(t *testing.T) {
 			return nil
 		})
 	})
+}
+
+func TestEmptyTLSConfigRejected(t *testing.T) {
+	if _, err := tcp.NewTCPTransport(tcp.TCPConfig{
+		ListenAddr: "127.0.0.1:0",
+		TLSConfig:  &tls.Config{},
+	}); err == nil {
+		t.Fatalf("expected NewTCPTransport to reject empty tls.Config")
+	}
+	if _, err := tcp.NewP2PSnapshotServer(tcp.P2PSnapshotServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Backend:    objstore.NewMemoryBackend(),
+		TLSConfig:  &tls.Config{},
+	}); err == nil {
+		t.Fatalf("expected NewP2PSnapshotServer to reject empty tls.Config")
+	}
 }

@@ -360,6 +360,7 @@ func (w *MaintenanceWorker) runLoop(ctx context.Context) {
 		var (
 			stopped bool
 			gotTrig bool
+			gotTick bool
 			target  replication.Watermark
 		)
 		dst.Select3(w.world,
@@ -372,7 +373,7 @@ func (w *MaintenanceWorker) runLoop(ctx context.Context) {
 				gotTrig = true
 				target = wm
 			}),
-			dst.OnRecv(tickCh, nil),
+			dst.OnRecv(tickCh, func(time.Time, bool) { gotTick = true }),
 		)
 		if stopped {
 			return
@@ -402,7 +403,7 @@ func (w *MaintenanceWorker) runLoop(ctx context.Context) {
 				}
 				continue
 			}
-		} else if ticker == nil {
+		} else if !gotTick {
 			continue
 		}
 

@@ -188,6 +188,16 @@ type TCPTransport struct {
 
 var _ safekeeper.Transport = (*TCPTransport)(nil)
 
+func validateServerTLSConfig(cfg *tls.Config) error {
+	if cfg == nil {
+		return nil
+	}
+	if len(cfg.Certificates) == 0 && cfg.GetCertificate == nil && cfg.GetConfigForClient == nil {
+		return errors.New("tls: neither Certificates, GetCertificate, nor GetConfigForClient set in Config")
+	}
+	return nil
+}
+
 // NewTCPTransport binds a TCP/TLS listener and starts background inbound and
 // per-peer outbound loops.
 func NewTCPTransport(cfg TCPConfig) (*TCPTransport, error) {
@@ -222,6 +232,10 @@ func NewTCPTransport(cfg TCPConfig) (*TCPTransport, error) {
 	maxFrameBytes := cfg.MaxFrameBytes
 	if maxFrameBytes <= 0 {
 		maxFrameBytes = DefaultMaxFrameBytes
+	}
+
+	if err := validateServerTLSConfig(cfg.TLSConfig); err != nil {
+		return nil, fmt.Errorf("tcp transport: %w", err)
 	}
 
 	world := dst.Or(cfg.World)
@@ -259,11 +273,16 @@ func NewTCPTransport(cfg TCPConfig) (*TCPTransport, error) {
 		doneCh:           dst.MakeChan[struct{}](world, 0),
 	}
 
+	peerIDs := make([]uint64, 0, len(cfg.Peers))
 	for id, addr := range cfg.Peers {
 		if id == 0 || addr == "" {
 			continue
 		}
-		t.AddPeer(id, addr)
+		peerIDs = append(peerIDs, id)
+	}
+	sort.Slice(peerIDs, func(i, j int) bool { return peerIDs[i] < peerIDs[j] })
+	for _, id := range peerIDs {
+		t.AddPeer(id, cfg.Peers[id])
 	}
 
 	t.wg.Add(1)
