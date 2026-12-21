@@ -964,37 +964,42 @@ func (s *GroupWALStore) compactGroup(groupKey string, upToIndex uint64) error {
 		}
 	}
 
+	if s.pendingCompactDirSync && !s.disableSync {
+		if err := syncDirFn(s.dir); err != nil {
+			return fmt.Errorf("safekeeper groupwal: sync dir after compact: %w", err)
+		}
+		s.pendingCompactDirSync = false
+	}
+
 	// Unlink contiguous oldest segments strictly below minLiveSegSeq (never
 	// deleting the active segment or any segment still needed by any group).
+	// Sync the directory after each unlink when !disableSync so an out-of-order
+	// directory writeback or crash cannot persist a later unlink without an
+	// earlier one, which would leave a gap and fail reopen with ErrCorruptWAL.
 	removeCount := 0
 	for i := 0; i < len(s.segments)-1; i++ {
 		if s.segments[i].seq >= minLiveSegSeq {
 			break
 		}
 		if err := os.Remove(s.segments[i].path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			for j := 0; j < removeCount; j++ {
-				delete(s.segBySeq, s.segments[j].seq)
-			}
 			s.segments = s.segments[removeCount:]
-			if removeCount > 0 {
-				s.pendingCompactDirSync = true
-			}
 			return fmt.Errorf("safekeeper groupwal: remove compacted segment %q: %w", s.segments[0].path, err)
 		}
+		delete(s.segBySeq, s.segments[i].seq)
 		removeCount++
+		if !s.disableSync {
+			if err := syncDirFn(s.dir); err != nil {
+				s.segments = s.segments[removeCount:]
+				s.pendingCompactDirSync = true
+				return fmt.Errorf("safekeeper groupwal: sync dir after compact: %w", err)
+			}
+		}
 	}
 	if removeCount > 0 {
-		for j := 0; j < removeCount; j++ {
-			delete(s.segBySeq, s.segments[j].seq)
-		}
 		s.segments = s.segments[removeCount:]
-		s.pendingCompactDirSync = true
-	}
-	if s.pendingCompactDirSync && !s.disableSync {
-		if err := syncDir(s.dir); err != nil {
-			return fmt.Errorf("safekeeper groupwal: sync dir after compact: %w", err)
+		if s.disableSync {
+			s.pendingCompactDirSync = true
 		}
-		s.pendingCompactDirSync = false
 	}
 	return nil
 }
