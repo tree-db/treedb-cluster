@@ -448,6 +448,56 @@ func runSafekeeperClusterDST(
 
 		h.Final("cluster_safety_durability_and_recovery", func(w *dst.World) error {
 			tr.healAll(true)
+
+			// Verify live recovery on the EXISTING Loglets after faults heal
+			// (before shutting down and reopening for the durability check).
+			// In disk-errors sweeps, an individual host may have failed startup
+			// on EIO and stayed unattached, so require live recovery when all
+			// nodes are currently healthy under strict power-loss sweeps.
+			mu.Lock()
+			var liveLG *Loglet
+			liveID := uint64(0)
+			for _, id := range nodeIDs {
+				if lg := nodes[id]; lg != nil && !hosts[id].Dead() {
+					liveLG = lg
+					liveID = id
+					break
+				}
+			}
+			preRestartAcked := len(acked)
+			mu.Unlock()
+
+			if !allowDiskErrors {
+				if liveLG == nil {
+					return fmt.Errorf("no live Loglet available after faults healed")
+				}
+				liveCtx, liveCancel := dst.WithTimeout(w, context.Background(), 2*time.Second)
+				livePayload := makeClusterPayload(888888)
+				liveWM, err := liveLG.Append(liveCtx, replication.CommandEnvelope{
+					Watermark: replication.Watermark{PartitionID: partID, Epoch: epoch},
+					Payload:   livePayload,
+				})
+				if err != nil {
+					liveCancel()
+					return fmt.Errorf("live recovery Append on existing node %d failed: %w", liveID, err)
+				}
+				if err := recordAcked(liveWM.Index, liveWM.Term, livePayload); err != nil {
+					liveCancel()
+					return err
+				}
+				recs, err := liveLG.ReadRange(liveCtx, liveWM.Index, 1)
+				liveCancel()
+				if err != nil {
+					return fmt.Errorf("live recovery ReadRange on existing node %d failed: %w", liveID, err)
+				}
+				if len(recs) != 1 || recs[0].Watermark.Index != liveWM.Index || !bytes.Equal(recs[0].Payload, livePayload) {
+					return fmt.Errorf("live recovery ReadRange mismatch on existing node %d at index %d (got %d records)", liveID, liveWM.Index, len(recs))
+				}
+				if preRestartAcked == 0 {
+					return fmt.Errorf("expected at least one pre-restart acknowledged write before durability check")
+				}
+			}
+
 			// Signal all currently live host incarnations to shut down cleanly.
 			// Dead/killed incarnations already had their goroutines terminated
 			// and their simulated WAL dir locks released by host.power-loss.

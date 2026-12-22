@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/prince776/go-dst-kit/dst"
@@ -188,7 +187,7 @@ func decodeConfChangeContext(data []byte) (confChangeContext, bool) {
 }
 
 type confWaiter struct {
-	once sync.Once
+	once dst.Once
 	ch   dst.Chan[error]
 }
 

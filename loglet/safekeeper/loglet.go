@@ -10,7 +10,6 @@ import (
 	"hash/fnv"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -143,7 +142,7 @@ type propOutcome struct {
 }
 
 type propWaiter struct {
-	once   sync.Once
+	once   dst.Once
 	ch     dst.Chan[propOutcome]
 	isSeal bool
 }
@@ -632,8 +631,8 @@ type skNodeBinding struct {
 	groupKey   string
 	transport  Transport
 	doneCh     dst.Chan[struct{}]
-	detachOnce sync.Once
-	unregOnce  sync.Once
+	detachOnce dst.Once
+	unregOnce  dst.Once
 
 	isLeader     atomic.Bool
 	leadID       atomic.Uint64
@@ -715,7 +714,7 @@ type Loglet struct {
 	closed           bool
 	closedCh         dst.Chan[struct{}]
 
-	evictedOnce sync.Once
+	evictedOnce dst.Once
 	evictedCh   dst.Chan[struct{}]
 
 	confChangeSem dst.Chan[struct{}]
