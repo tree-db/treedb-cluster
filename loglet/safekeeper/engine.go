@@ -198,7 +198,7 @@ func (e *Engine) attachGroup(ctx context.Context, g *skGroup, registerTransport 
 	}
 	e.mu.Unlock()
 
-	errCh := make(chan error, 1)
+	errCh := dst.MakeChan[error](e.world, 1)
 	if !e.node.enqueue(skCmd{
 		kind:     skCmdAddGroup,
 		groupKey: g.key,
@@ -214,7 +214,7 @@ func (e *Engine) attachGroup(ctx context.Context, g *skGroup, registerTransport 
 		ctxErr error
 	)
 	dst.Select3(e.world,
-		dst.OnRecv(dst.RecvOnly(errCh), func(v error, _ bool) { addErr = v }),
+		dst.OnRecv(errCh, func(v error, _ bool) { addErr = v }),
 		dst.OnRecv(e.node.doneCh, func(_ struct{}, _ bool) { closed = true }),
 		dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { ctxErr = ctx.Err() }),
 	)
@@ -225,7 +225,7 @@ func (e *Engine) attachGroup(ctx context.Context, g *skGroup, registerTransport 
 		// Wait for the enqueued add command to settle so we never leave an
 		// orphaned group inside the worker if it succeeded concurrently.
 		dst.Select2(e.world,
-			dst.OnRecv(dst.RecvOnly(errCh), func(settledErr error, _ bool) {
+			dst.OnRecv(errCh, func(settledErr error, _ bool) {
 				if settledErr == nil {
 					e.detachGroup(g.key)
 				}
@@ -265,7 +265,7 @@ func (e *Engine) detachGroup(groupKey string) {
 	delete(e.attached, groupKey)
 	e.mu.Unlock()
 
-	doneCh := make(chan struct{})
+	doneCh := dst.MakeChan[struct{}](e.world, 0)
 	if !e.node.enqueue(skCmd{
 		kind:         skCmdRemoveGroup,
 		groupKey:     groupKey,
@@ -274,7 +274,7 @@ func (e *Engine) detachGroup(groupKey string) {
 		return
 	}
 	dst.Select2(e.world,
-		dst.OnRecv(dst.RecvOnly(doneCh), nil),
+		dst.OnRecv(doneCh, nil),
 		dst.OnRecv(e.node.doneCh, nil),
 	)
 }

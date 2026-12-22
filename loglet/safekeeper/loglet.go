@@ -226,8 +226,8 @@ type skCmd struct {
 	wmCh         dst.Chan[wmReply]
 	membersCh    dst.Chan[membersReply]
 	compactErrCh dst.Chan[error]
-	addErrCh     chan error
-	removeDoneCh chan struct{}
+	addErrCh     dst.Chan[error]
+	removeDoneCh dst.Chan[struct{}]
 }
 
 type pendingRead struct {
@@ -2822,11 +2822,11 @@ func failCmdClosed(cmd skCmd) {
 	if cmd.compactErrCh != (dst.Chan[error]{}) {
 		cmd.compactErrCh.Send(virtuallog.ErrClosed)
 	}
-	if cmd.addErrCh != nil {
-		cmd.addErrCh <- virtuallog.ErrClosed
+	if cmd.addErrCh != (dst.Chan[error]{}) {
+		cmd.addErrCh.Send(virtuallog.ErrClosed)
 	}
-	if cmd.removeDoneCh != nil {
-		close(cmd.removeDoneCh)
+	if cmd.removeDoneCh != (dst.Chan[struct{}]{}) {
+		cmd.removeDoneCh.Close()
 	}
 }
 
@@ -3037,16 +3037,16 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 	switch cmd.kind {
 	case skCmdAddGroup:
 		if cmd.group == nil {
-			cmd.addErrCh <- fmt.Errorf("%w: nil group", virtuallog.ErrInvalidConfig)
+			cmd.addErrCh.Send(fmt.Errorf("%w: nil group", virtuallog.ErrInvalidConfig))
 			return
 		}
 		if _, dup := w.groups[cmd.groupKey]; dup {
-			cmd.addErrCh <- fmt.Errorf("%w: group %q already registered on node %d", virtuallog.ErrInvalidConfig, cmd.groupKey, w.node.id)
+			cmd.addErrCh.Send(fmt.Errorf("%w: group %q already registered on node %d", virtuallog.ErrInvalidConfig, cmd.groupKey, w.node.id))
 			return
 		}
 		w.groups[cmd.groupKey] = cmd.group
 		dirty[cmd.groupKey] = cmd.group
-		cmd.addErrCh <- nil
+		cmd.addErrCh.Send(nil)
 		return
 	case skCmdRemoveGroup:
 		if g, ok := w.groups[cmd.groupKey]; ok {
@@ -3060,8 +3060,8 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 				g.binding.markDetached()
 			}
 		}
-		if cmd.removeDoneCh != nil {
-			close(cmd.removeDoneCh)
+		if cmd.removeDoneCh != (dst.Chan[struct{}]{}) {
+			cmd.removeDoneCh.Close()
 		}
 		return
 	}

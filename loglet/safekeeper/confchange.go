@@ -189,12 +189,12 @@ func decodeConfChangeContext(data []byte) (confChangeContext, bool) {
 
 type confWaiter struct {
 	once sync.Once
-	ch   chan error
+	ch   dst.Chan[error]
 }
 
 func (w *confWaiter) resolve(err error) {
 	w.once.Do(func() {
-		w.ch <- err
+		w.ch.Send(err)
 	})
 }
 
@@ -966,7 +966,7 @@ func (l *Loglet) reconcileCommittedRouteForNode(nodeID uint64) {
 
 func (l *Loglet) registerConfWaiter(opID uint64) *confWaiter {
 	w := &confWaiter{
-		ch: make(chan error, 1),
+		ch: dst.MakeChan[error](dst.Or(l.world), 1),
 	}
 	l.confWaitersMu.Lock()
 	l.confWaiters[opID] = w
@@ -1345,38 +1345,30 @@ func (l *Loglet) proposeAndWaitConfChange(ctx context.Context, opID uint64, cc *
 	}
 
 	for {
-		select {
-		case err := <-waiter.ch:
+		if err, ok, received := waiter.ch.TryRecv(); received && ok {
 			return err
-		default:
 		}
 
 		l.stateMu.RLock()
 		if l.sealed || l.sealing {
 			l.stateMu.RUnlock()
-			select {
-			case err := <-waiter.ch:
+			if err, ok, received := waiter.ch.TryRecv(); received && ok {
 				return err
-			default:
 			}
 			return virtuallog.ErrEpochSealed
 		}
 		if l.closed {
 			l.stateMu.RUnlock()
-			select {
-			case err := <-waiter.ch:
+			if err, ok, received := waiter.ch.TryRecv(); received && ok {
 				return err
-			default:
 			}
 			return virtuallog.ErrClosed
 		}
 		l.stateMu.RUnlock()
 
 		if l.allNodesEvicted() {
-			select {
-			case err := <-waiter.ch:
+			if err, ok, received := waiter.ch.TryRecv(); received && ok {
 				return err
-			default:
 			}
 			return ErrNodeEvicted
 		}
@@ -1386,10 +1378,8 @@ func (l *Loglet) proposeAndWaitConfChange(ctx context.Context, opID uint64, cc *
 			ccClone, _ := proto.Clone(cc).(*raftpb.ConfChangeV2)
 			if err := l.submitConfChangeToNode(ctx, node, ccClone); err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					select {
-					case werr := <-waiter.ch:
+					if werr, ok, received := waiter.ch.TryRecv(); received && ok {
 						return werr
-					default:
 					}
 					return err
 				}
@@ -1397,10 +1387,8 @@ func (l *Loglet) proposeAndWaitConfChange(ctx context.Context, opID uint64, cc *
 					return err
 				}
 				if errors.Is(err, ErrNodeEvicted) && l.allNodesEvicted() {
-					select {
-					case werr := <-waiter.ch:
+					if werr, ok, received := waiter.ch.TryRecv(); received && ok {
 						return werr
-					default:
 					}
 					return ErrNodeEvicted
 				}
@@ -1414,34 +1402,31 @@ func (l *Loglet) proposeAndWaitConfChange(ctx context.Context, opID uint64, cc *
 				resErr error
 			)
 			dst.Select(l.world,
-				dst.OnRecv(dst.RecvOnly(waiter.ch), func(v error, _ bool) {
+				dst.OnRecv(waiter.ch, func(v error, _ bool) {
 					gotErr = true
 					resErr = v
 				}),
 				dst.OnRecv(l.closedCh, func(_ struct{}, _ bool) {
 					gotErr = true
-					select {
-					case err := <-waiter.ch:
+					if err, ok, received := waiter.ch.TryRecv(); received && ok {
 						resErr = err
-					default:
+					} else {
 						resErr = virtuallog.ErrClosed
 					}
 				}),
 				dst.OnRecv(l.evictedCh, func(_ struct{}, _ bool) {
 					gotErr = true
-					select {
-					case err := <-waiter.ch:
+					if err, ok, received := waiter.ch.TryRecv(); received && ok {
 						resErr = err
-					default:
+					} else {
 						resErr = ErrNodeEvicted
 					}
 				}),
 				dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) {
 					gotErr = true
-					select {
-					case err := <-waiter.ch:
+					if err, ok, received := waiter.ch.TryRecv(); received && ok {
 						resErr = err
-					default:
+					} else {
 						resErr = ctx.Err()
 					}
 				}),
@@ -1457,27 +1442,21 @@ func (l *Loglet) proposeAndWaitConfChange(ctx context.Context, opID uint64, cc *
 
 		retryTimer.Reset(retryInterval)
 		select {
-		case err := <-waiter.ch:
+		case err := <-waiter.ch.Raw():
 			return err
 		case <-l.closedCh.Raw():
-			select {
-			case err := <-waiter.ch:
+			if err, ok, received := waiter.ch.TryRecv(); received && ok {
 				return err
-			default:
 			}
 			return virtuallog.ErrClosed
 		case <-l.evictedCh.Raw():
-			select {
-			case err := <-waiter.ch:
+			if err, ok, received := waiter.ch.TryRecv(); received && ok {
 				return err
-			default:
 			}
 			return ErrNodeEvicted
 		case <-ctx.Done():
-			select {
-			case err := <-waiter.ch:
+			if err, ok, received := waiter.ch.TryRecv(); received && ok {
 				return err
-			default:
 			}
 			return ctx.Err()
 		case <-retryTimer.C:
