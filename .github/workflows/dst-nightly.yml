@@ -25,7 +25,7 @@ jobs:
   dst-soak:
     name: go-dst-kit Nightly Soak
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -38,45 +38,58 @@ jobs:
 
       - name: Compute soak seed parameters
         id: seed
+        env:
+          INPUT_FIRST_SEED: ${{ github.event.inputs.first_seed }}
+          INPUT_SEEDS: ${{ github.event.inputs.seeds }}
         run: |
-          FIRST="${{ github.event.inputs.first_seed }}"
-          if [ -z "$FIRST" ]; then
+          set -euo pipefail
+          FIRST="${INPUT_FIRST_SEED}"
+          if [ -z "${FIRST}" ]; then
             FIRST="$(date -u +%Y%m%d)0000"
           fi
-          SEEDS="${{ github.event.inputs.seeds }}"
-          if [ -z "$SEEDS" ]; then
+          SEEDS="${INPUT_SEEDS}"
+          if [ -z "${SEEDS}" ]; then
             SEEDS="2000"
           fi
-          echo "first=${FIRST}" >> "$GITHUB_OUTPUT"
-          echo "seeds=${SEEDS}" >> "$GITHUB_OUTPUT"
+          echo "first=${FIRST}" >> "${GITHUB_OUTPUT}"
+          echo "seeds=${SEEDS}" >> "${GITHUB_OUTPUT}"
           echo "DST soak base seed=${FIRST} seeds=${SEEDS}"
 
       - name: Run dsttest.Run high-seed DST sweeps (rotating base seed)
+        timeout-minutes: 20
+        env:
+          DST_FIRST: ${{ steps.seed.outputs.first }}
+          DST_SEEDS: ${{ steps.seed.outputs.seeds }}
         run: |
           set -euo pipefail
           BUNDLE_DIR="${RUNNER_TEMP}/dst-bundles"
           mkdir -p "${BUNDLE_DIR}"
-          ARGS=(-dst.first="${{ steps.seed.outputs.first }}" -dst.keepgoing -dst.bundle="${BUNDLE_DIR}")
-          if [ "${{ steps.seed.outputs.seeds }}" != "0" ]; then
-            ARGS+=(-dst.seeds="${{ steps.seed.outputs.seeds }}")
+          ARGS=(-dst.first="${DST_FIRST}" -dst.keepgoing -dst.bundle="${BUNDLE_DIR}")
+          if [ "${DST_SEEDS}" != "0" ]; then
+            ARGS+=(-dst.seeds="${DST_SEEDS}")
           fi
-          go test -trimpath -count=1 -timeout 20m -v \
+          go test -trimpath -count=1 -timeout 18m -v \
             ./controlplane ./loglet/s3cas ./transport/tcp ./virtuallog \
             -run '_DST_' \
             "${ARGS[@]}"
 
+      # Note: TestSafekeeperCluster_DST_Strict200 currently runs with
+      # DeterminismChecks: -1 because go.etcd.io/raft/v3 uses package-global
+      # math/rand for election timeouts; its seed alone may not replay identically.
       - name: Run safekeeper DST suites (WAL + 3-node Raft cluster)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
         run: |
           set -euo pipefail
           BUNDLE_DIR="${RUNNER_TEMP}/dst-bundles"
           mkdir -p "${BUNDLE_DIR}"
-          go test -trimpath -count=1 -timeout 15m -v \
+          go test -trimpath -count=1 -timeout 13m -v \
             ./loglet/safekeeper \
             -run '_DST_' \
             -dst.bundle="${BUNDLE_DIR}"
 
       - name: Upload DST failure bundles
-        if: failure()
+        if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: treedb-cluster-dst-bundles-${{ github.run_id }}
