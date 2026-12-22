@@ -51,6 +51,12 @@ jobs:
           if [ -z "${SEEDS}" ]; then
             SEEDS="2000"
           fi
+          case "${FIRST}" in
+            *[!0-9]*) echo "first_seed must be an unsigned integer" >&2; exit 1 ;;
+          esac
+          case "${SEEDS}" in
+            *[!0-9]*) echo "seeds must be an unsigned integer" >&2; exit 1 ;;
+          esac
           echo "first=${FIRST}" >> "${GITHUB_OUTPUT}"
           echo "seeds=${SEEDS}" >> "${GITHUB_OUTPUT}"
           echo "DST soak base seed=${FIRST} seeds=${SEEDS}"
