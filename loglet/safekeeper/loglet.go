@@ -2091,12 +2091,10 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 				readIdxCh: ch,
 			}); err != nil {
 				if errors.Is(err, virtuallog.ErrClosed) {
-					select {
-					case <-l.closedCh.Raw():
+					if _, _, closed := l.closedCh.TryRecv(); closed {
 						return nil, virtuallog.ErrClosed
-					default:
-						continue
 					}
+					continue
 				}
 				return nil, err
 			}
