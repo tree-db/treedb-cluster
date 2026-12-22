@@ -1,0 +1,84 @@
+name: DST Nightly Soak
+
+on:
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+    inputs:
+      first_seed:
+        description: 'Base seed for -dst.first (leave empty for UTC YYYYMMDD0000)'
+        required: false
+        default: ""
+      seeds:
+        description: 'Override seed count (-dst.seeds) for dsttest.Run packages (0 = test default)'
+        required: false
+        default: "2000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dst-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  dst-soak:
+    name: go-dst-kit Nightly Soak
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: true
+
+      - name: Compute soak seed parameters
+        id: seed
+        run: |
+          FIRST="${{ github.event.inputs.first_seed }}"
+          if [ -z "$FIRST" ]; then
+            FIRST="$(date -u +%Y%m%d)0000"
+          fi
+          SEEDS="${{ github.event.inputs.seeds }}"
+          if [ -z "$SEEDS" ]; then
+            SEEDS="2000"
+          fi
+          echo "first=${FIRST}" >> "$GITHUB_OUTPUT"
+          echo "seeds=${SEEDS}" >> "$GITHUB_OUTPUT"
+          echo "DST soak base seed=${FIRST} seeds=${SEEDS}"
+
+      - name: Run dsttest.Run high-seed DST sweeps (rotating base seed)
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="${RUNNER_TEMP}/dst-bundles"
+          mkdir -p "${BUNDLE_DIR}"
+          ARGS=(-dst.first="${{ steps.seed.outputs.first }}" -dst.keepgoing -dst.bundle="${BUNDLE_DIR}")
+          if [ "${{ steps.seed.outputs.seeds }}" != "0" ]; then
+            ARGS+=(-dst.seeds="${{ steps.seed.outputs.seeds }}")
+          fi
+          go test -trimpath -count=1 -timeout 20m -v \
+            ./controlplane ./loglet/s3cas ./transport/tcp ./virtuallog \
+            -run '_DST_' \
+            "${ARGS[@]}"
+
+      - name: Run safekeeper DST suites (WAL + 3-node Raft cluster)
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="${RUNNER_TEMP}/dst-bundles"
+          mkdir -p "${BUNDLE_DIR}"
+          go test -trimpath -count=1 -timeout 15m -v \
+            ./loglet/safekeeper \
+            -run '_DST_' \
+            -dst.bundle="${BUNDLE_DIR}"
+
+      - name: Upload DST failure bundles
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: treedb-cluster-dst-bundles-${{ github.run_id }}
+          path: ${{ runner.temp }}/dst-bundles
+          if-no-files-found: ignore
