@@ -8,9 +8,9 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
-	"sync"
 	"time"
 
+	"github.com/prince776/go-dst-kit/dst"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 
@@ -187,13 +187,13 @@ func decodeConfChangeContext(data []byte) (confChangeContext, bool) {
 }
 
 type confWaiter struct {
-	once sync.Once
-	ch   chan error
+	once dst.Once
+	ch   dst.Chan[error]
 }
 
 func (w *confWaiter) resolve(err error) {
 	w.once.Do(func() {
-		w.ch <- err
+		w.ch.Send(err)
 	})
 }
 
@@ -965,7 +965,7 @@ func (l *Loglet) reconcileCommittedRouteForNode(nodeID uint64) {
 
 func (l *Loglet) registerConfWaiter(opID uint64) *confWaiter {
 	w := &confWaiter{
-		ch: make(chan error, 1),
+		ch: dst.MakeChan[error](dst.Or(l.world), 1),
 	}
 	l.confWaitersMu.Lock()
 	l.confWaiters[opID] = w
@@ -1036,7 +1036,7 @@ func (l *Loglet) allNodesEvicted() bool {
 func (l *Loglet) onNodeEvicted(nodeID uint64) {
 	if l.allNodesEvicted() {
 		l.evictedOnce.Do(func() {
-			close(l.evictedCh)
+			l.evictedCh.Close()
 		})
 		l.waitersMu.Lock()
 		for id, w := range l.waiters {
@@ -1090,7 +1090,8 @@ func (l *Loglet) linearizableMembersReply(ctx context.Context) (membersReply, er
 		return membersReply{}, err
 	}
 
-	replyCh := make(chan membersReply, 1)
+	w := dst.Or(l.world)
+	replyCh := dst.MakeChan[membersReply](w, 1)
 	if err := node.enqueueContext(ctx, skCmd{
 		kind:      skCmdMembers,
 		groupKey:  l.groupKey,
@@ -1098,16 +1099,23 @@ func (l *Loglet) linearizableMembersReply(ctx context.Context) (membersReply, er
 	}); err != nil {
 		return membersReply{}, err
 	}
-	select {
-	case rep := <-replyCh:
-		return rep, rep.err
-	case <-node.doneCh:
-		return membersReply{}, virtuallog.ErrClosed
-	case <-l.evictedCh:
-		return membersReply{}, ErrNodeEvicted
-	case <-ctx.Done():
-		return membersReply{}, ctx.Err()
+	var (
+		rep    membersReply
+		retErr error
+	)
+	dst.Select(w,
+		dst.OnRecv(replyCh, func(v membersReply, _ bool) {
+			rep = v
+			retErr = v.err
+		}),
+		dst.OnRecv(node.doneCh, func(_ struct{}, _ bool) { retErr = virtuallog.ErrClosed }),
+		dst.OnRecv(l.evictedCh, func(_ struct{}, _ bool) { retErr = ErrNodeEvicted }),
+		dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { retErr = ctx.Err() }),
+	)
+	if retErr != nil {
+		return rep, retErr
 	}
+	return rep, nil
 }
 
 // AddVoter durably adds nodeID (at optional network address addr) as a voting
@@ -1145,16 +1153,18 @@ func (l *Loglet) AddVoter(ctx context.Context, nodeID uint64, addr string) error
 	}
 
 	// Serialize pending membership changes (one in-flight per Loglet).
-	select {
-	case l.confChangeSem <- struct{}{}:
-		defer func() { <-l.confChangeSem }()
-	case <-l.closedCh:
-		return virtuallog.ErrClosed
-	case <-l.evictedCh:
-		return ErrNodeEvicted
-	case <-ctx.Done():
-		return ctx.Err()
+	var semErr error
+	acquired := false
+	dst.Select(dst.Or(l.world),
+		dst.OnSend(l.confChangeSem, struct{}{}, func() { acquired = true }),
+		dst.OnRecv(l.closedCh, func(_ struct{}, _ bool) { semErr = virtuallog.ErrClosed }),
+		dst.OnRecv(l.evictedCh, func(_ struct{}, _ bool) { semErr = ErrNodeEvicted }),
+		dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { semErr = ctx.Err() }),
+	)
+	if !acquired {
+		return semErr
 	}
+	defer func() { l.confChangeSem.Recv() }()
 
 	rep, err := l.linearizableMembersReply(ctx)
 	if err != nil {
@@ -1259,16 +1269,18 @@ func (l *Loglet) RemoveNode(ctx context.Context, nodeID uint64) error {
 	}
 
 	// Serialize pending membership changes (one in-flight per Loglet).
-	select {
-	case l.confChangeSem <- struct{}{}:
-		defer func() { <-l.confChangeSem }()
-	case <-l.closedCh:
-		return virtuallog.ErrClosed
-	case <-l.evictedCh:
-		return ErrNodeEvicted
-	case <-ctx.Done():
-		return ctx.Err()
+	var semErr error
+	acquired := false
+	dst.Select(dst.Or(l.world),
+		dst.OnSend(l.confChangeSem, struct{}{}, func() { acquired = true }),
+		dst.OnRecv(l.closedCh, func(_ struct{}, _ bool) { semErr = virtuallog.ErrClosed }),
+		dst.OnRecv(l.evictedCh, func(_ struct{}, _ bool) { semErr = ErrNodeEvicted }),
+		dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { semErr = ctx.Err() }),
+	)
+	if !acquired {
+		return semErr
 	}
+	defer func() { l.confChangeSem.Recv() }()
 
 	members, err := l.Members(ctx)
 	if err != nil {
@@ -1321,42 +1333,41 @@ func (l *Loglet) proposeAndWaitConfChange(ctx context.Context, opID uint64, cc *
 	if retryInterval < 50*time.Millisecond {
 		retryInterval = 50 * time.Millisecond
 	}
-	retryTimer := time.NewTimer(retryInterval)
-	defer retryTimer.Stop()
+	var retryTimer *time.Timer
+	var simRetryTimer *dst.Timer
+	if isSimWorld(l.world) {
+		simRetryTimer = l.world.NewTimer(retryInterval)
+		defer simRetryTimer.Stop()
+	} else {
+		retryTimer = time.NewTimer(retryInterval)
+		defer retryTimer.Stop()
+	}
 
 	for {
-		select {
-		case err := <-waiter.ch:
+		if err, ok, received := waiter.ch.TryRecv(); received && ok {
 			return err
-		default:
 		}
 
 		l.stateMu.RLock()
 		if l.sealed || l.sealing {
 			l.stateMu.RUnlock()
-			select {
-			case err := <-waiter.ch:
+			if err, ok, received := waiter.ch.TryRecv(); received && ok {
 				return err
-			default:
 			}
 			return virtuallog.ErrEpochSealed
 		}
 		if l.closed {
 			l.stateMu.RUnlock()
-			select {
-			case err := <-waiter.ch:
+			if err, ok, received := waiter.ch.TryRecv(); received && ok {
 				return err
-			default:
 			}
 			return virtuallog.ErrClosed
 		}
 		l.stateMu.RUnlock()
 
 		if l.allNodesEvicted() {
-			select {
-			case err := <-waiter.ch:
+			if err, ok, received := waiter.ch.TryRecv(); received && ok {
 				return err
-			default:
 			}
 			return ErrNodeEvicted
 		}
@@ -1366,10 +1377,8 @@ func (l *Loglet) proposeAndWaitConfChange(ctx context.Context, opID uint64, cc *
 			ccClone, _ := proto.Clone(cc).(*raftpb.ConfChangeV2)
 			if err := l.submitConfChangeToNode(ctx, node, ccClone); err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					select {
-					case werr := <-waiter.ch:
+					if werr, ok, received := waiter.ch.TryRecv(); received && ok {
 						return werr
-					default:
 					}
 					return err
 				}
@@ -1377,39 +1386,76 @@ func (l *Loglet) proposeAndWaitConfChange(ctx context.Context, opID uint64, cc *
 					return err
 				}
 				if errors.Is(err, ErrNodeEvicted) && l.allNodesEvicted() {
-					select {
-					case werr := <-waiter.ch:
+					if werr, ok, received := waiter.ch.TryRecv(); received && ok {
 						return werr
-					default:
 					}
 					return ErrNodeEvicted
 				}
 			}
 		}
 
+		if isSimWorld(l.world) {
+			simRetryTimer.Reset(retryInterval)
+			var (
+				gotErr bool
+				resErr error
+			)
+			dst.Select(l.world,
+				dst.OnRecv(waiter.ch, func(v error, _ bool) {
+					gotErr = true
+					resErr = v
+				}),
+				dst.OnRecv(l.closedCh, func(_ struct{}, _ bool) {
+					gotErr = true
+					if err, ok, received := waiter.ch.TryRecv(); received && ok {
+						resErr = err
+					} else {
+						resErr = virtuallog.ErrClosed
+					}
+				}),
+				dst.OnRecv(l.evictedCh, func(_ struct{}, _ bool) {
+					gotErr = true
+					if err, ok, received := waiter.ch.TryRecv(); received && ok {
+						resErr = err
+					} else {
+						resErr = ErrNodeEvicted
+					}
+				}),
+				dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) {
+					gotErr = true
+					if err, ok, received := waiter.ch.TryRecv(); received && ok {
+						resErr = err
+					} else {
+						resErr = ctx.Err()
+					}
+				}),
+				dst.OnRecv(simRetryTimer.C, func(_ time.Time, _ bool) {
+					l.WakeAll()
+				}),
+			)
+			if gotErr {
+				return resErr
+			}
+			continue
+		}
+
 		retryTimer.Reset(retryInterval)
 		select {
-		case err := <-waiter.ch:
+		case err := <-waiter.ch.Raw():
 			return err
-		case <-l.closedCh:
-			select {
-			case err := <-waiter.ch:
+		case <-l.closedCh.Raw():
+			if err, ok, received := waiter.ch.TryRecv(); received && ok {
 				return err
-			default:
 			}
 			return virtuallog.ErrClosed
-		case <-l.evictedCh:
-			select {
-			case err := <-waiter.ch:
+		case <-l.evictedCh.Raw():
+			if err, ok, received := waiter.ch.TryRecv(); received && ok {
 				return err
-			default:
 			}
 			return ErrNodeEvicted
 		case <-ctx.Done():
-			select {
-			case err := <-waiter.ch:
+			if err, ok, received := waiter.ch.TryRecv(); received && ok {
 				return err
-			default:
 			}
 			return ctx.Err()
 		case <-retryTimer.C:
@@ -1419,7 +1465,8 @@ func (l *Loglet) proposeAndWaitConfChange(ctx context.Context, opID uint64, cc *
 }
 
 func (l *Loglet) submitConfChangeToNode(ctx context.Context, node *skNodeBinding, cc *raftpb.ConfChangeV2) error {
-	errCh := make(chan error, 1)
+	w := dst.Or(l.world)
+	errCh := dst.MakeChan[error](w, 1)
 	if err := node.enqueueContext(ctx, skCmd{
 		kind:       skCmdProposeConfChange,
 		groupKey:   l.groupKey,
@@ -1428,14 +1475,23 @@ func (l *Loglet) submitConfChangeToNode(ctx context.Context, node *skNodeBinding
 	}); err != nil {
 		return err
 	}
-	select {
-	case err := <-errCh:
-		return err
-	case <-node.doneCh:
+	var (
+		gotErr error
+		closed bool
+		ctxErr error
+	)
+	dst.Select3(w,
+		dst.OnRecv(errCh, func(v error, _ bool) { gotErr = v }),
+		dst.OnRecv(node.doneCh, func(_ struct{}, _ bool) { closed = true }),
+		dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { ctxErr = ctx.Err() }),
+	)
+	if closed {
 		return virtuallog.ErrClosed
-	case <-ctx.Done():
-		return ctx.Err()
 	}
+	if ctxErr != nil {
+		return ctxErr
+	}
+	return gotErr
 }
 
 func (l *Loglet) applyConfChangeEntry(g *skGroup, idx uint64, cc *raftpb.ConfChangeV2, notify bool, summary *applySummary) {
