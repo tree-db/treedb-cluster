@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -518,22 +520,24 @@ func TestSafekeeper_ConfChange_PerUpdaterRouteRetryConvergence(t *testing.T) {
 func TestSafekeeper_ConfChange_SubmitHonorsContextCancellation(t *testing.T) {
 	// Create a dummy skNode whose single worker inbox is full and never drained
 	// to prove submitConfChangeToNode respects ctx.Done() instead of hanging.
+	rw := realworld.Default()
 	w := &skWorker{
-		inbox:  make(chan skCmd, 1),
-		stopCh: make(chan struct{}),
-		doneCh: make(chan struct{}),
+		inbox:  dst.MakeChan[skCmd](rw, 1),
+		stopCh: dst.MakeChan[struct{}](rw, 0),
+		doneCh: dst.MakeChan[struct{}](rw, 0),
 	}
-	w.inbox <- skCmd{kind: skCmdWake} // Fill inbox completely.
+	w.inbox.Send(skCmd{kind: skCmdWake}) // Fill inbox completely.
 
 	node := &skNode{
 		id:      1,
+		world:   rw,
 		workers: []*skWorker{w},
 	}
 	binding := &skNodeBinding{
 		node:     node,
 		id:       1,
 		groupKey: "p1#1",
-		doneCh:   make(chan struct{}),
+		doneCh:   dst.MakeChan[struct{}](rw, 0),
 	}
 	l := &Loglet{
 		groupKey: "p1#1",
