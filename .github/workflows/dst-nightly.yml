@@ -1,0 +1,103 @@
+name: DST Nightly Soak
+
+on:
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+    inputs:
+      first_seed:
+        description: 'Base seed for -dst.first (leave empty for UTC YYYYMMDD0000)'
+        required: false
+        default: ""
+      seeds:
+        description: 'Override seed count (-dst.seeds) for dsttest.Run packages (0 = test default)'
+        required: false
+        default: "2000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dst-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  dst-soak:
+    name: go-dst-kit Nightly Soak
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: true
+
+      - name: Compute soak seed parameters
+        id: seed
+        env:
+          INPUT_FIRST_SEED: ${{ github.event.inputs.first_seed }}
+          INPUT_SEEDS: ${{ github.event.inputs.seeds }}
+        run: |
+          set -euo pipefail
+          FIRST="${INPUT_FIRST_SEED}"
+          if [ -z "${FIRST}" ]; then
+            FIRST="$(date -u +%Y%m%d)0000"
+          fi
+          SEEDS="${INPUT_SEEDS}"
+          if [ -z "${SEEDS}" ]; then
+            SEEDS="2000"
+          fi
+          case "${FIRST}" in
+            *[!0-9]*) echo "first_seed must be an unsigned integer" >&2; exit 1 ;;
+          esac
+          case "${SEEDS}" in
+            *[!0-9]*) echo "seeds must be an unsigned integer" >&2; exit 1 ;;
+          esac
+          echo "first=${FIRST}" >> "${GITHUB_OUTPUT}"
+          echo "seeds=${SEEDS}" >> "${GITHUB_OUTPUT}"
+          echo "DST soak base seed=${FIRST} seeds=${SEEDS}"
+
+      - name: Run dsttest.Run high-seed DST sweeps (rotating base seed)
+        timeout-minutes: 20
+        env:
+          DST_FIRST: ${{ steps.seed.outputs.first }}
+          DST_SEEDS: ${{ steps.seed.outputs.seeds }}
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="${RUNNER_TEMP}/dst-bundles"
+          mkdir -p "${BUNDLE_DIR}"
+          ARGS=(-dst.first="${DST_FIRST}" -dst.keepgoing -dst.bundle="${BUNDLE_DIR}")
+          if [ "${DST_SEEDS}" != "0" ]; then
+            ARGS+=(-dst.seeds="${DST_SEEDS}")
+          fi
+          go test -trimpath -count=1 -timeout 18m -v \
+            ./controlplane ./loglet/s3cas ./transport/tcp ./virtuallog \
+            -run '_DST_' \
+            "${ARGS[@]}"
+
+      # Note: TestSafekeeperCluster_DST_Strict200 currently runs with
+      # DeterminismChecks: -1 because go.etcd.io/raft/v3 uses package-global
+      # math/rand for election timeouts; its seed alone may not replay identically.
+      - name: Run safekeeper DST suites (WAL + 3-node Raft cluster)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="${RUNNER_TEMP}/dst-bundles"
+          mkdir -p "${BUNDLE_DIR}"
+          go test -trimpath -count=1 -timeout 13m -v \
+            ./loglet/safekeeper \
+            -run '_DST_' \
+            -dst.bundle="${BUNDLE_DIR}"
+
+      - name: Upload DST failure bundles
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: treedb-cluster-dst-bundles-${{ github.run_id }}
+          path: ${{ runner.temp }}/dst-bundles
+          if-no-files-found: ignore
