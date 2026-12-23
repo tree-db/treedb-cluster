@@ -10,7 +10,6 @@ import (
 	"syscall"
 
 	"github.com/prince776/go-dst-kit/dst"
-	"github.com/prince776/go-dst-kit/realworld"
 )
 
 type simLockedFile struct {
@@ -28,8 +27,9 @@ func (f *simLockedFile) Close() error {
 }
 
 func lockWALDir(w *dst.World, dir string) (dst.File, error) {
+	w = dst.Or(w)
 	lockPath := filepath.Join(dir, "LOCK")
-	if w != nil && w != realworld.Default() {
+	if dst.Simulated(w) {
 		unlock, err := dst.LockFile(w.FS(), lockPath)
 		if err != nil {
 			if errors.Is(err, dst.ErrLocked) {

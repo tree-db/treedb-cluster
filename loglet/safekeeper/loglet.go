@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/prince776/go-dst-kit/dst"
-	"github.com/prince776/go-dst-kit/realworld"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -614,7 +613,8 @@ type skNode struct {
 }
 
 func isSimWorld(w *dst.World) bool {
-	return w != nil && w != realworld.Default()
+	w = dst.Or(w)
+	return dst.Simulated(w)
 }
 
 func worldGo(w *dst.World, fn func()) {
@@ -2727,9 +2727,7 @@ func newSKNode(w *dst.World, id uint64, workerCount int, inboxSize int, tickInte
 }
 
 func newSKNodeWithInitialGroup(w *dst.World, id uint64, workerCount int, inboxSize int, tickInterval time.Duration, initial *skGroup) *skNode {
-	if w == nil {
-		w = realworld.Default()
-	}
+	w = dst.Or(w)
 	if workerCount <= 0 {
 		workerCount = 1
 	}
