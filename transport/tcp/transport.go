@@ -238,16 +238,32 @@ func NewTCPTransport(cfg TCPConfig) (*TCPTransport, error) {
 	}
 
 	world := dst.Or(cfg.World)
-	if dst.Simulated(world) && (cfg.TLSConfig != nil || cfg.ClientTLSConfig != nil) {
-		return nil, errors.New("tcp transport: TLS is not supported under a simulated dst.World (tls.Conn.HandshakeContext spawns untracked goroutines)")
-	}
 	var (
 		ln  net.Listener
 		err error
 	)
 	ln, err = world.Net().Listen("tcp", listenAddr)
 	if err == nil && cfg.TLSConfig != nil {
-		ln = tls.NewListener(ln, cfg.TLSConfig.Clone())
+		srvCfg := cfg.TLSConfig.Clone()
+		if dst.Simulated(world) {
+			if srvCfg.Time == nil {
+				srvCfg.Time = world.Now
+			}
+			if origGetConfig := srvCfg.GetConfigForClient; origGetConfig != nil {
+				srvCfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+					selected, err := origGetConfig(hello)
+					if err != nil || selected == nil {
+						return selected, err
+					}
+					cloned := selected.Clone()
+					if cloned.Time == nil {
+						cloned.Time = world.Now
+					}
+					return cloned, nil
+				}
+			}
+		}
+		ln = tls.NewListener(ln, srvCfg)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("tcp transport: listen %q: %w", listenAddr, err)
@@ -607,6 +623,23 @@ func (t *TCPTransport) acceptLoop() {
 	}
 }
 
+// handshakeWithWorld runs tc.HandshakeContext without spawning an untracked
+// stdlib context.AfterFunc goroutine when running under a simulated dst.World.
+func handshakeWithWorld(w *dst.World, ctx context.Context, tc *tls.Conn) error {
+	if !dst.Simulated(w) {
+		return tc.HandshakeContext(ctx)
+	}
+	if ctx.Done() != nil {
+		stop := dst.AfterDone(ctx, func() { _ = tc.NetConn().Close() })
+		defer stop()
+	}
+	err := tc.HandshakeContext(context.WithoutCancel(ctx))
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return err
+}
+
 func (t *TCPTransport) handleInboundConn(conn net.Conn) {
 	defer t.wg.Done()
 	defer func() {
@@ -618,7 +651,7 @@ func (t *TCPTransport) handleInboundConn(conn net.Conn) {
 	var tlsState *tls.ConnectionState
 	if tc, ok := conn.(*tls.Conn); ok {
 		hsCtx, hsCancel := dst.WithTimeout(t.world, t.ctx, t.handshakeTimeout)
-		err := tc.HandshakeContext(hsCtx)
+		err := handshakeWithWorld(t.world, hsCtx, tc)
 		hsCancel()
 		if err != nil {
 			t.dropped.Add(1)
@@ -672,13 +705,16 @@ func (t *TCPTransport) dialPeer(ctx context.Context, addr string) (net.Conn, err
 	}
 	if t.clientTLSConfig != nil {
 		cfg := t.clientTLSConfig.Clone()
+		if dst.Simulated(t.world) && cfg.Time == nil {
+			cfg.Time = t.world.Now
+		}
 		if cfg.ServerName == "" {
 			if host, _, herr := net.SplitHostPort(addr); herr == nil {
 				cfg.ServerName = host
 			}
 		}
 		tc := tls.Client(raw, cfg)
-		if err := tc.HandshakeContext(dialCtx); err != nil {
+		if err := handshakeWithWorld(t.world, dialCtx, tc); err != nil {
 			_ = raw.Close()
 			return nil, err
 		}
