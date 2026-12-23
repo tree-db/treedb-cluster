@@ -161,15 +161,35 @@ func (p *managedProcess) Stop() {
 	}
 }
 
+// reserveLoopbackAddrs binds count distinct ephemeral loopback TCP listeners
+// simultaneously and closes them right before returning, preventing sibling
+// reservations in the same batch from receiving the same port.
+func reserveLoopbackAddrs(t *testing.T, count int) []string {
+	t.Helper()
+	if count <= 0 {
+		t.Fatalf("reserve loopback ports: invalid count %d", count)
+	}
+	listeners := make([]net.Listener, 0, count)
+	addrs := make([]string, 0, count)
+	defer func() {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+	}()
+	for i := 0; i < count; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("reserve loopback port %d/%d: %v", i+1, count, err)
+		}
+		listeners = append(listeners, ln)
+		addrs = append(addrs, ln.Addr().String())
+	}
+	return addrs
+}
+
 func reserveLoopbackAddr(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve loopback port: %v", err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
+	return reserveLoopbackAddrs(t, 1)[0]
 }
 
 func waitHealthy(t *testing.T, baseURL string, proc *managedProcess, timeout time.Duration) {
@@ -506,12 +526,9 @@ func (s *testS3HTTPServer) handleListV2(w http.ResponseWriter, r *http.Request) 
 //     all 100 keys peer-to-peer with ZERO S3!
 func TestMultiProcess_ModeA_SelfHostedNoS3_FailoverAndP2PRestore(t *testing.T) {
 	baseDir := t.TempDir()
-	raft1 := reserveLoopbackAddr(t)
-	raft2 := reserveLoopbackAddr(t)
-	raft3 := reserveLoopbackAddr(t)
-	http1 := reserveLoopbackAddr(t)
-	http2 := reserveLoopbackAddr(t)
-	http3 := reserveLoopbackAddr(t)
+	addrs := reserveLoopbackAddrs(t, 6)
+	raft1, raft2, raft3 := addrs[0], addrs[1], addrs[2]
+	http1, http2, http3 := addrs[3], addrs[4], addrs[5]
 	peersFlag := fmt.Sprintf("1=%s,2=%s,3=%s", raft1, raft2, raft3)
 
 	dir1 := filepath.Join(baseDir, "node1")
@@ -726,8 +743,9 @@ func TestMultiProcess_ModeB_CloudHot_DisaggregatedSafekeeperFailover(t *testing.
 	s3Srv := newTestS3HTTPServer()
 	defer s3Srv.Close()
 
-	skRaft := []string{reserveLoopbackAddr(t), reserveLoopbackAddr(t), reserveLoopbackAddr(t)}
-	skHTTP := []string{reserveLoopbackAddr(t), reserveLoopbackAddr(t), reserveLoopbackAddr(t)}
+	skAddrs := reserveLoopbackAddrs(t, 6)
+	skRaft := skAddrs[:3]
+	skHTTP := skAddrs[3:6]
 	peersFlag := fmt.Sprintf("1=%s,2=%s,3=%s", skRaft[0], skRaft[1], skRaft[2])
 
 	skProcs := make([]*managedProcess, 3)
