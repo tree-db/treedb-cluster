@@ -16,6 +16,8 @@ const (
 	defaultSuspectTimeout    = 15 * time.Second
 	defaultDeadTimeout       = 45 * time.Second
 	defaultMaxCASRetries     = 16
+	defaultCASBackoffBase    = 2 * time.Millisecond
+	defaultCASBackoffMax     = 50 * time.Millisecond
 	defaultMigrationLeaseTTL = 30 * time.Second
 	minLeaseRenewInterval    = 5 * time.Millisecond
 	defaultCleanupTimeout    = 5 * time.Second
@@ -1583,6 +1585,11 @@ func (c *Controller) mutateState(ctx context.Context, fn func(st *ClusterState) 
 
 		if _, casErr := c.store.CompareAndSwap(ctx, token, st); casErr != nil {
 			if errors.Is(casErr, ErrConflict) {
+				if attempt+1 < c.maxCASRetries {
+					if err := c.waitCASRetryBackoff(ctx, attempt); err != nil {
+						return err
+					}
+				}
 				continue
 			}
 			return casErr
@@ -1590,6 +1597,46 @@ func (c *Controller) mutateState(ctx context.Context, fn func(st *ClusterState) 
 		return nil
 	}
 	return fmt.Errorf("%w: exceeded %d cas retry attempts", ErrConflict, c.maxCASRetries)
+}
+
+func casRetryBackoff(w *dst.World, attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	delay := defaultCASBackoffBase
+	for i := 0; i < attempt && delay < defaultCASBackoffMax; i++ {
+		delay *= 2
+		if delay > defaultCASBackoffMax {
+			delay = defaultCASBackoffMax
+		}
+	}
+	// Half-jitter [delay/2, delay] prevents tight zero-delay spin storms while
+	// desynchronizing contending writers deterministically under dst.World.
+	half := delay / 2
+	if half <= 0 {
+		return delay
+	}
+	jitterRange := int(delay-half) + 1
+	return half + time.Duration(w.Rand().IntN(jitterRange))
+}
+
+func (c *Controller) waitCASRetryBackoff(ctx context.Context, attempt int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	w := dst.Or(c.world)
+	delay := casRetryBackoff(w, attempt)
+	timer := w.NewTimer(delay)
+	defer timer.Stop()
+	var waitErr error
+	dst.Select2(w,
+		dst.OnRecv(timer.C, nil),
+		dst.OnDone(ctx, func() {
+			timer.Stop()
+			waitErr = ctx.Err()
+		}),
+	)
+	return waitErr
 }
 
 func recomputeActivePartitions(st *ClusterState) {
