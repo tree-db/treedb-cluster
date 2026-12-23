@@ -142,6 +142,10 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 	}
 
 	dsttest.Run(t, opts, func(h *dsttest.Harness) {
+		appendSucceeded := h.Sometimes("append_succeeded")
+		demoteSucceeded := h.Sometimes("demote_succeeded")
+		promoteSucceeded := h.Sometimes("promote_succeeded")
+
 		const partID = "p-vl-dst"
 
 		type ackedEntry struct {
@@ -189,7 +193,7 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 						})
 						if aerr == nil {
 							sawAppendOK.Store(true)
-							h.Mark("append_succeeded")
+							appendSucceeded()
 							ackedMu.Lock()
 							if prev, dup := acked[key]; dup && (prev.wm != wm || prev.payload != payload) {
 								ackedMu.Unlock()
@@ -272,10 +276,10 @@ func TestVirtualLog_DST_EpochHandoffAndFencing(t *testing.T) {
 					if herr == nil {
 						if nextTier == virtuallog.TierColdS3CAS {
 							sawDemoteOK.Store(true)
-							h.Mark("demote_succeeded")
+							demoteSucceeded()
 						} else {
 							sawPromoteOK.Store(true)
-							h.Mark("promote_succeeded")
+							promoteSucceeded()
 						}
 						// Verify strictly monotonic epoch progression and ETag carryover.
 						after := vl.Descriptor()
