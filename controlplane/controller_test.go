@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/dsttest"
 	treedb "treedb.dev"
 	"treedb.dev/objstore"
 	"treedb.dev/replication"
@@ -609,5 +612,85 @@ func TestController_LiveEndToEnd_WarmStandbyFailover(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatalf("linearizable read verification after failover failed: %v", err)
+	}
+}
+
+type migrationOwnerCaptureExecutor struct {
+	controlplane.NoopExecutor
+	owner string
+}
+
+func (e *migrationOwnerCaptureExecutor) DemoteToCold(_ context.Context, part *controlplane.PartitionDescriptor, _ uint64) error {
+	e.owner = part.MigrationOwner
+	return nil
+}
+
+func TestController_DefaultControllerIDDeterministic(t *testing.T) {
+	run := func(seed uint64) string {
+		t.Helper()
+		var got string
+		var runErr error
+		res := dsttest.RunSeed(seed, dsttest.Options{}, func(h *dsttest.Harness) {
+			h.Host("ctrl", func(w *dst.World) {
+				ctx := context.Background()
+				store, err := controlplane.NewObjStoreMetadataStore(objstore.NewMemoryBackend(), "ctrl-id-test")
+				if err != nil {
+					runErr = fmt.Errorf("NewObjStoreMetadataStore: %w", err)
+					return
+				}
+				exec := &migrationOwnerCaptureExecutor{}
+				ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+					Store:    store,
+					Executor: exec,
+					World:    w,
+				})
+				if err != nil {
+					runErr = fmt.Errorf("NewController: %w", err)
+					return
+				}
+				for _, n := range []controlplane.NodeInfo{
+					{NodeID: "node-a", AZ: "az-a", Addr: "10.0.1.1:7000", SafekeeperAddr: "10.0.1.1:7100", Role: controlplane.NodeRoleCombined, CapacityPartitions: 64, DiskCapacityBytes: 1000},
+					{NodeID: "node-b", AZ: "az-b", Addr: "10.0.2.1:7000", SafekeeperAddr: "10.0.2.1:7100", Role: controlplane.NodeRoleCombined, CapacityPartitions: 64, DiskCapacityBytes: 1000},
+					{NodeID: "node-c", AZ: "az-c", Addr: "10.0.3.1:7000", SafekeeperAddr: "10.0.3.1:7100", Role: controlplane.NodeRoleCombined, CapacityPartitions: 64, DiskCapacityBytes: 1000},
+				} {
+					if _, err := ctrl.RegisterNode(ctx, n); err != nil {
+						runErr = fmt.Errorf("RegisterNode(%s): %w", n.NodeID, err)
+						return
+					}
+				}
+				if _, err := ctrl.CreatePartition(ctx, "p-id", controlplane.TierHot); err != nil {
+					runErr = fmt.Errorf("CreatePartition: %w", err)
+					return
+				}
+				if _, err := ctrl.MigrateTier(ctx, "p-id", controlplane.TierCold); err != nil {
+					runErr = fmt.Errorf("MigrateTier: %w", err)
+					return
+				}
+				got = exec.owner
+			})
+		}, nil)
+		if res.Err != nil {
+			t.Fatalf("RunSeed(%d): %v", seed, res.Err)
+		}
+		if runErr != nil {
+			t.Fatalf("seed %d: %v", seed, runErr)
+		}
+		if !strings.HasPrefix(got, "ctrl-") || len(got) != len("ctrl-")+16 {
+			t.Fatalf("seed %d: unexpected default ControllerID %q", seed, got)
+		}
+		if _, err := strconv.ParseUint(strings.TrimPrefix(got, "ctrl-"), 16, 64); err != nil {
+			t.Fatalf("seed %d: default ControllerID %q is not 16 hex digits: %v", seed, got, err)
+		}
+		return got
+	}
+
+	id1 := run(42)
+	id2 := run(42)
+	id3 := run(43)
+	if id1 != id2 {
+		t.Fatalf("same seed produced different default ControllerIDs: %q vs %q", id1, id2)
+	}
+	if id1 == id3 {
+		t.Fatalf("different seeds produced identical default ControllerID %q", id1)
 	}
 }
