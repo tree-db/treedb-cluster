@@ -931,6 +931,11 @@ func (s *GroupWALStore) compactGroup(groupKey string, upToIndex uint64) error {
 			totalCarryBytes += len(frame)
 		}
 		if len(carries) > 0 {
+			if s.activeFile == nil {
+				if err := s.rotateLocked(); err != nil {
+					return err
+				}
+			}
 			buf := make([]byte, totalCarryBytes)
 			pos := 0
 			for _, c := range carries {
