@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -789,4 +790,257 @@ func TestDSTGroupOracleRejectsCorruptStates(t *testing.T) {
 			t.Fatalf("expected error for invalid commit index > maxAttemptedCommit")
 		}
 	})
+}
+
+type failFirstCloseFile struct {
+	dst.File
+	closeErr   error
+	closeCalls atomic.Int64
+}
+
+func (f *failFirstCloseFile) Close() error {
+	n := f.closeCalls.Add(1)
+	if n == 1 {
+		_ = f.File.Close()
+		return f.closeErr
+	}
+	return f.File.Close()
+}
+
+func TestGroupWAL_RotateCloseErrorDoesNotDoubleClose(t *testing.T) {
+	store, err := OpenGroupWALStore(t.TempDir(), DiskWALOptions{})
+	if err != nil {
+		t.Fatalf("OpenGroupWALStore: %v", err)
+	}
+	injected := errors.New("injected rotate close error")
+	store.mu.Lock()
+	prevSeq := store.lastSeq
+	wrapped := &failFirstCloseFile{
+		File:     store.activeFile,
+		closeErr: injected,
+	}
+	store.activeFile = wrapped
+	rotErr := store.rotateLocked()
+	activeAfter := store.activeFile
+	sizeAfter := store.activeSize
+	unsyncedAfter := store.unsynced
+	store.mu.Unlock()
+
+	if !errors.Is(rotErr, injected) {
+		_ = store.Close()
+		t.Fatalf("rotateLocked err = %v, want wrapped %v", rotErr, injected)
+	}
+	if activeAfter != nil || sizeAfter != 0 || unsyncedAfter {
+		_ = store.Close()
+		t.Fatalf("state after failed rotateLocked close: activeFile=%v activeSize=%d unsynced=%v, want nil/0/false", activeAfter, sizeAfter, unsyncedAfter)
+	}
+
+	hs := makeCompactTestHS(1, 1, 1)
+	entry := makeCompactTestEntry(1, 1, []byte("after-rotate-close-err"))
+	if err := store.ForGroup("g1").Save(hs, nil, []*raftpb.Entry{entry}); err != nil {
+		_ = store.Close()
+		t.Fatalf("post-error Save failed: %v", err)
+	}
+	store.mu.Lock()
+	seqAfterSave := store.lastSeq
+	store.mu.Unlock()
+	if seqAfterSave != prevSeq+1 {
+		_ = store.Close()
+		t.Fatalf("lastSeq after post-error Save = %d, want %d", seqAfterSave, prevSeq+1)
+	}
+	if got := wrapped.closeCalls.Load(); got != 1 {
+		_ = store.Close()
+		t.Fatalf("rotated activeFile Close() called %d times after post-error Save, want 1", got)
+	}
+	closeErr := store.Close()
+	if got := wrapped.closeCalls.Load(); got != 1 {
+		t.Fatalf("rotated activeFile Close() called %d times, want 1 (store.Close err=%v)", got, closeErr)
+	}
+	if closeErr != nil {
+		t.Fatalf("Close after failed rotate: %v", closeErr)
+	}
+}
+
+func TestDiskWAL_RotateCloseErrorDoesNotDoubleClose(t *testing.T) {
+	store, err := OpenDiskWALStore(t.TempDir(), DiskWALOptions{})
+	if err != nil {
+		t.Fatalf("OpenDiskWALStore: %v", err)
+	}
+	injected := errors.New("injected rotate close error")
+	store.mu.Lock()
+	prevSeq := store.lastSeq
+	wrapped := &failFirstCloseFile{
+		File:     store.activeFile,
+		closeErr: injected,
+	}
+	store.activeFile = wrapped
+	rotErr := store.rotateLocked()
+	activeAfter := store.activeFile
+	sizeAfter := store.activeSize
+	unsyncedAfter := store.unsynced
+	store.mu.Unlock()
+
+	if !errors.Is(rotErr, injected) {
+		_ = store.Close()
+		t.Fatalf("rotateLocked err = %v, want wrapped %v", rotErr, injected)
+	}
+	if activeAfter != nil || sizeAfter != 0 || unsyncedAfter {
+		_ = store.Close()
+		t.Fatalf("state after failed rotateLocked close: activeFile=%v activeSize=%d unsynced=%v, want nil/0/false", activeAfter, sizeAfter, unsyncedAfter)
+	}
+
+	hs := makeCompactTestHS(1, 1, 1)
+	entry := makeCompactTestEntry(1, 1, []byte("after-rotate-close-err"))
+	if err := store.Save(hs, nil, []*raftpb.Entry{entry}); err != nil {
+		_ = store.Close()
+		t.Fatalf("post-error Save failed: %v", err)
+	}
+	store.mu.Lock()
+	seqAfterSave := store.lastSeq
+	store.mu.Unlock()
+	if seqAfterSave != prevSeq+1 {
+		_ = store.Close()
+		t.Fatalf("lastSeq after post-error Save = %d, want %d", seqAfterSave, prevSeq+1)
+	}
+	if got := wrapped.closeCalls.Load(); got != 1 {
+		_ = store.Close()
+		t.Fatalf("rotated activeFile Close() called %d times after post-error Save, want 1", got)
+	}
+	closeErr := store.Close()
+	if got := wrapped.closeCalls.Load(); got != 1 {
+		t.Fatalf("rotated activeFile Close() called %d times, want 1 (store.Close err=%v)", got, closeErr)
+	}
+	if closeErr != nil {
+		t.Fatalf("Close after failed rotate: %v", closeErr)
+	}
+}
+
+func TestGroupWAL_RotateCloseErrorCompactCarryForward(t *testing.T) {
+	dir := t.TempDir()
+	opts := DiskWALOptions{MaxSegmentBytes: 1024}
+	store, err := OpenGroupWALStore(dir, opts)
+	if err != nil {
+		t.Fatalf("OpenGroupWALStore: %v", err)
+	}
+	g1 := store.ForGroup("g1")
+	g2 := store.ForGroup("g2")
+
+	// Step 1: g2 writes an entry in seg 1; g1 writes entry + snapshot at idx 10.
+	if err := g2.Save(makeCompactTestHS(1, 1, 5), nil, []*raftpb.Entry{
+		makeCompactTestEntry(1, 5, []byte("g2-entry-5")),
+	}); err != nil {
+		_ = store.Close()
+		t.Fatalf("g2.Save in seg 1: %v", err)
+	}
+	if err := g1.Save(makeCompactTestHS(1, 1, 10), nil, []*raftpb.Entry{
+		makeCompactTestEntry(1, 10, []byte("g1-entry-10")),
+	}); err != nil {
+		_ = store.Close()
+		t.Fatalf("g1.Save in seg 1: %v", err)
+	}
+	if err := g1.SaveCompactSnapshot(makeCompactTestHS(1, 1, 10), makeCompactTestSnap(1, 10, []byte("g1-snap-10"))); err != nil {
+		_ = store.Close()
+		t.Fatalf("g1.SaveCompactSnapshot in seg 1: %v", err)
+	}
+
+	// Step 2: g1.Compact(10) rotates to seg 2 and leaves g1's checkpoint valid.
+	if err := g1.Compact(10); err != nil {
+		_ = store.Close()
+		t.Fatalf("g1.Compact(10) initial: %v", err)
+	}
+
+	// Step 3: g2 raises compactedUpTo to 5 in seg 2 while retaining frameLoc in seg 1.
+	if err := g2.SaveCompactSnapshot(makeCompactTestHS(1, 1, 5), makeCompactTestSnap(1, 5, []byte("g2-snap-5"))); err != nil {
+		_ = store.Close()
+		t.Fatalf("g2.SaveCompactSnapshot in seg 2: %v", err)
+	}
+
+	// Step 4: rotateLocked() fails Close() on seg 2, leaving activeFile == nil.
+	injected := errors.New("injected seg2 rotate close error")
+	store.mu.Lock()
+	prevSeq := store.lastSeq
+	segCountBefore := len(store.segments)
+	g1Valid := store.groups["g1"].lastCheckpointValid
+	g2FirstSeq := store.groups["g2"].frameLocs[0].segSeq
+	g2Compacted := store.groups["g2"].compactedUpTo
+	wrapped := &failFirstCloseFile{
+		File:     store.activeFile,
+		closeErr: injected,
+	}
+	store.activeFile = wrapped
+	rotErr := store.rotateLocked()
+	activeAfter := store.activeFile
+	sizeAfter := store.activeSize
+	unsyncedAfter := store.unsynced
+	store.mu.Unlock()
+
+	if !errors.Is(rotErr, injected) {
+		_ = store.Close()
+		t.Fatalf("rotateLocked err = %v, want wrapped %v", rotErr, injected)
+	}
+	if activeAfter != nil || sizeAfter != 0 || unsyncedAfter {
+		_ = store.Close()
+		t.Fatalf("state after failed rotateLocked close: activeFile=%v activeSize=%d unsynced=%v, want nil/0/false", activeAfter, sizeAfter, unsyncedAfter)
+	}
+	if segCountBefore < 2 || !g1Valid || g2FirstSeq != 1 || g2Compacted != 5 {
+		_ = store.Close()
+		t.Fatalf("precondition mismatch: segs=%d g1Valid=%v g2FirstSeq=%d g2Compacted=%d", segCountBefore, g1Valid, g2FirstSeq, g2Compacted)
+	}
+
+	// Step 5: g1.Compact(10) hits alreadyCheckpointed==true with len(carries)>0.
+	if err := g1.Compact(10); err != nil {
+		_ = store.Close()
+		t.Fatalf("g1.Compact(10) carry-forward after failed rotate: %v", err)
+	}
+
+	store.mu.Lock()
+	seqAfterCompact := store.lastSeq
+	g2CarrySeq := store.groups["g2"].frameLocs[0].segSeq
+	store.mu.Unlock()
+	if seqAfterCompact != prevSeq+1 {
+		_ = store.Close()
+		t.Fatalf("lastSeq after carry-forward compact = %d, want %d", seqAfterCompact, prevSeq+1)
+	}
+	if g2CarrySeq != seqAfterCompact {
+		_ = store.Close()
+		t.Fatalf("g2 carried frame segSeq = %d, want %d", g2CarrySeq, seqAfterCompact)
+	}
+	if got := wrapped.closeCalls.Load(); got != 1 {
+		_ = store.Close()
+		t.Fatalf("rotated seg2 Close() called %d times after compact, want 1", got)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
+	if got := wrapped.closeCalls.Load(); got != 1 {
+		t.Fatalf("rotated seg2 Close() called %d times after store.Close, want 1", got)
+	}
+
+	reopened, err := OpenGroupWALStore(dir, opts)
+	if err != nil {
+		t.Fatalf("reopen OpenGroupWALStore: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	st1, err := reopened.ForGroup("g1").Load()
+	if err != nil {
+		t.Fatalf("reopened g1.Load: %v", err)
+	}
+	if st1.Snapshot == nil || st1.Snapshot.GetMetadata().GetIndex() != 10 || !bytes.Equal(st1.Snapshot.Data, []byte("g1-snap-10")) {
+		t.Fatalf("reopened g1 snapshot mismatch: %+v", st1.Snapshot)
+	}
+	if st1.HardState == nil || st1.HardState.GetCommit() != 10 {
+		t.Fatalf("reopened g1 hardstate mismatch: %+v", st1.HardState)
+	}
+
+	st2, err := reopened.ForGroup("g2").Load()
+	if err != nil {
+		t.Fatalf("reopened g2.Load: %v", err)
+	}
+	if st2.Snapshot == nil || st2.Snapshot.GetMetadata().GetIndex() != 5 || !bytes.Equal(st2.Snapshot.Data, []byte("g2-snap-5")) {
+		t.Fatalf("reopened g2 snapshot mismatch: %+v", st2.Snapshot)
+	}
+	if st2.HardState == nil || st2.HardState.GetCommit() != 5 {
+		t.Fatalf("reopened g2 hardstate mismatch: %+v", st2.HardState)
+	}
 }
