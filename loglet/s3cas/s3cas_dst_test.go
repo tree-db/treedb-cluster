@@ -210,6 +210,8 @@ func TestS3CAS_DST_ConcurrentAppendSealFaults(t *testing.T) {
 	}
 
 	dsttest.Run(t, opts, func(h *dsttest.Harness) {
+		appendSucceeded := h.Sometimes("append_succeeded")
+
 		const (
 			partID = "p-dst"
 			epoch  = uint64(1)
@@ -386,7 +388,7 @@ func TestS3CAS_DST_ConcurrentAppendSealFaults(t *testing.T) {
 								wm, aerr = l.Append(ctx, env)
 							}
 							if aerr == nil {
-								h.Mark("append_succeeded")
+								appendSucceeded()
 								ackedMu.Lock()
 								if prev, exists := acked[wm.Index]; exists && prev != payload {
 									ackedMu.Unlock()
@@ -559,6 +561,9 @@ func TestS3CAS_DST_CompetingWritersCAS(t *testing.T) {
 	}
 
 	dsttest.Run(t, opts, func(h *dsttest.Harness) {
+		competingAppendSucceeded := h.Sometimes("competing_append_succeeded")
+		casConflictOrFenced := h.Sometimes("cas_conflict_or_fenced")
+
 		const (
 			partID = "p-race"
 			epoch  = uint64(2)
@@ -662,7 +667,7 @@ func TestS3CAS_DST_CompetingWritersCAS(t *testing.T) {
 							Payload:        []byte(payload),
 						})
 						if aerr == nil {
-							h.Mark("competing_append_succeeded")
+							competingAppendSucceeded()
 							ackedMu.Lock()
 							if prev, exists := acked[wm.Index]; exists && prev != payload {
 								ackedMu.Unlock()
@@ -672,7 +677,7 @@ func TestS3CAS_DST_CompetingWritersCAS(t *testing.T) {
 							acked[wm.Index] = payload
 							ackedMu.Unlock()
 						} else if errors.Is(aerr, virtuallog.ErrFenced) || errors.Is(aerr, virtuallog.ErrEpochSealed) {
-							h.Mark("cas_conflict_or_fenced")
+							casConflictOrFenced()
 							sawFencedOrConflict.Store(true)
 						} else if !errors.Is(aerr, errDSTTransient503) {
 							h.Failf("unexpected competing Append error: %v", aerr)
