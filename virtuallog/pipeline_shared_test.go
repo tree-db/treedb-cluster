@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/dsttest"
 	treedb "treedb.dev"
 	"treedb.dev/objstore"
 	"treedb.dev/replication"
@@ -180,6 +182,9 @@ type outOfOrderLoglet struct {
 	*stubLoglet
 	holdIdx1       chan struct{}
 	idx1Committed  chan struct{}
+	dstHoldIdx1    dst.Chan[struct{}]
+	dstIdx1Commit  dst.Chan[struct{}]
+	world          *dst.World
 	readRangeCalls atomic.Int64
 	appendDelay    time.Duration
 }
@@ -196,17 +201,31 @@ func (l *outOfOrderLoglet) Append(ctx context.Context, env replication.CommandEn
 	if err != nil {
 		return wm, err
 	}
-	if wm.Index == 1 && l.holdIdx1 != nil {
-		if l.idx1Committed != nil {
-			select {
-			case l.idx1Committed <- struct{}{}:
-			default:
+	if wm.Index == 1 {
+		if l.dstHoldIdx1 != (dst.Chan[struct{}]{}) {
+			if l.dstIdx1Commit != (dst.Chan[struct{}]{}) {
+				l.dstIdx1Commit.TrySend(struct{}{})
 			}
-		}
-		select {
-		case <-l.holdIdx1:
-		case <-ctx.Done():
-			return replication.Watermark{}, ctx.Err()
+			var canceled bool
+			dst.Select2(dst.Or(l.world),
+				dst.OnRecv(l.dstHoldIdx1, nil),
+				dst.OnDone(ctx, func() { canceled = true }),
+			)
+			if canceled {
+				return replication.Watermark{}, ctx.Err()
+			}
+		} else if l.holdIdx1 != nil {
+			if l.idx1Committed != nil {
+				select {
+				case l.idx1Committed <- struct{}{}:
+				default:
+				}
+			}
+			select {
+			case <-l.holdIdx1:
+			case <-ctx.Done():
+				return replication.Watermark{}, ctx.Err()
+			}
 		}
 	}
 	return wm, nil
@@ -218,125 +237,155 @@ func (l *outOfOrderLoglet) ReadRange(ctx context.Context, fromIndex uint64, limi
 }
 
 func TestPartitionHost_PipelinedProposeOutOfOrderWakeupZeroReadRangeAndGapReplay(t *testing.T) {
-	ctx := context.Background()
-	l := &outOfOrderLoglet{
-		stubLoglet:    newStubLoglet(virtuallog.TierHotSafekeeper, "p-ooo", 1),
-		holdIdx1:      make(chan struct{}),
-		idx1Committed: make(chan struct{}, 1),
-	}
+	dbDir := filepath.Join(t.TempDir(), "db")
+	res := dsttest.RunSeed(1, dsttest.Options{
+		ExactTime:         true,
+		DeterminismChecks: -1,
+	}, func(h *dsttest.Harness) {
+		h.Host("ooo", func(w *dst.World) {
+			ctx := dst.WithWorld(context.Background(), w)
+			l := &outOfOrderLoglet{
+				stubLoglet:    newStubLoglet(virtuallog.TierHotSafekeeper, "p-ooo", 1),
+				dstHoldIdx1:   dst.MakeChan[struct{}](w, 0),
+				dstIdx1Commit: dst.MakeChan[struct{}](w, 1),
+				world:         w,
+			}
 
-	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
-		PartitionID:            "p-ooo",
-		OwnerID:                "owner-1",
-		DBDir:                  filepath.Join(t.TempDir(), "db"),
-		Loglet:                 l,
-		AllowNoSnapshotBackend: true,
-		ApplyFunc:              testKVApplyFn("kv/"),
-	})
-	if err != nil {
-		t.Fatalf("OpenPartitionHost: %v", err)
-	}
-	defer func() { _ = host.Close() }()
-
-	// Reset ReadRange count after initial mount replay.
-	l.readRangeCalls.Store(0)
-
-	// Start index 1 first; it commits to the loglet and pauses before returning.
-	type outcome struct {
-		res virtuallog.AppendResult
-		err error
-	}
-	ch1 := make(chan outcome, 1)
-	go func() {
-		res, perr := host.Propose(ctx, "i1", encodeTestKV("k1", "v1"), nil)
-		ch1 <- outcome{res: res, err: perr}
-	}()
-	<-l.idx1Committed
-
-	// Launch indices 2, 3, 4 while index 1 is still returning from Append.
-	chs := make([]chan outcome, 3)
-	for i := 0; i < 3; i++ {
-		chs[i] = make(chan outcome, 1)
-		k := fmt.Sprintf("k%d", i+2)
-		v := fmt.Sprintf("v%d", i+2)
-		go func(idx int, k, v string) {
-			res, perr := host.Propose(ctx, "i"+k, encodeTestKV(k, v), nil)
-			chs[idx] <- outcome{res: res, err: perr}
-		}(i, k, v)
-	}
-
-	// Give 2, 3, 4 a moment to finish Append and park in readyApplies, then release 1.
-	time.Sleep(500 * time.Microsecond)
-	close(l.holdIdx1)
-
-	o1 := <-ch1
-	if o1.err != nil || o1.res.Watermark.Index != 1 || o1.res.Duplicate || string(o1.res.Response) != "resp:k1=v1" {
-		t.Fatalf("idx 1 unexpected outcome: %+v", o1)
-	}
-	for i, ch := range chs {
-		o := <-ch
-		if o.err != nil {
-			t.Fatalf("peer %d error: %v", i, o.err)
-		}
-		if o.res.Duplicate {
-			t.Fatalf("peer %d unexpectedly Duplicate=true: %+v", i, o.res)
-		}
-		wantResp := fmt.Sprintf("resp:k%d=v%d", i+2, i+2)
-		if string(o.res.Response) != wantResp {
-			t.Fatalf("peer %d resp=%q want %q", i, string(o.res.Response), wantResp)
-		}
-	}
-
-	// Zero ReadRange calls should have been needed when index 1 returned promptly.
-	if calls := l.readRangeCalls.Load(); calls != 0 {
-		t.Fatalf("expected 0 ReadRange calls during ordered local apply, got %d", calls)
-	}
-
-	// Now inject a committed gap directly into the loglet (simulating a previously
-	// timed-out caller whose command committed at index 5) and propose index 6 & 7
-	// concurrently. Fallback gap replay MUST replay index 5 and apply 6 & 7 cleanly.
-	if _, err := l.stubLoglet.Append(ctx, replication.CommandEnvelope{
-		Version:        replication.EnvelopeVersionV1,
-		Watermark:      replication.Watermark{PartitionID: "p-ooo", Epoch: 1},
-		IdempotencyKey: "gap-5",
-		Payload:        encodeTestKV("k5", "v5"),
-	}); err != nil {
-		t.Fatalf("direct gap Append: %v", err)
-	}
-
-	var wg sync.WaitGroup
-	errs := make(chan error, 2)
-	for i := 6; i <= 7; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			k := fmt.Sprintf("k%d", i)
-			v := fmt.Sprintf("v%d", i)
-			res, perr := host.Propose(ctx, "i"+k, encodeTestKV(k, v), nil)
-			if perr != nil {
-				errs <- perr
+			host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+				PartitionID:            "p-ooo",
+				OwnerID:                "owner-1",
+				DBDir:                  dbDir,
+				Loglet:                 l,
+				AllowNoSnapshotBackend: true,
+				ApplyFunc:              testKVApplyFn("kv/"),
+				World:                  w,
+			})
+			if err != nil {
+				h.Failf("OpenPartitionHost: %v", err)
 				return
 			}
-			wantResp := fmt.Sprintf("resp:%s=%s", k, v)
-			if string(res.Response) != wantResp || res.Duplicate {
-				errs <- fmt.Errorf("k%d unexpected res=%+v", i, res)
-			}
-		}(i)
-	}
-	wg.Wait()
-	close(errs)
-	for e := range errs {
-		t.Fatalf("post-gap Propose failed: %v", e)
-	}
+			defer func() { _ = host.Close() }()
 
-	if err := host.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(db *treedb.DB) error {
-		v5, gerr := db.Get([]byte("kv/k5"))
-		if gerr != nil || string(v5) != "v5" {
-			return fmt.Errorf("expected replayed gap k5=v5, got %q err=%v", string(v5), gerr)
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("gap verify: %v", err)
+			// Reset ReadRange count after initial mount replay.
+			l.readRangeCalls.Store(0)
+
+			// Start index 1 first; it commits to the loglet and pauses before returning.
+			type outcome struct {
+				res virtuallog.AppendResult
+				err error
+			}
+			ch1 := dst.MakeChan[outcome](w, 1)
+			w.Go(func() {
+				res, perr := host.Propose(ctx, "i1", encodeTestKV("k1", "v1"), nil)
+				ch1.Send(outcome{res: res, err: perr})
+			})
+			_, _ = l.dstIdx1Commit.Recv()
+
+			// Launch indices 2, 3, 4 while index 1 is still returning from Append.
+			chs := make([]dst.Chan[outcome], 3)
+			for i := 0; i < 3; i++ {
+				chs[i] = dst.MakeChan[outcome](w, 1)
+				idx := i
+				k := fmt.Sprintf("k%d", i+2)
+				v := fmt.Sprintf("v%d", i+2)
+				w.Go(func() {
+					res, perr := host.Propose(ctx, "i"+k, encodeTestKV(k, v), nil)
+					chs[idx].Send(outcome{res: res, err: perr})
+				})
+			}
+
+			// Advance simulated time strictly below proposeApplyFallbackTimeout (2ms)
+			// so peers 2, 3, 4 finish Append and park in readyApplies without any
+			// wall-clock sleep or real-time 2ms fallback timer race.
+			w.Sleep(1 * time.Millisecond)
+			if wm, werr := l.Watermark(ctx); werr != nil || wm.Index != 4 {
+				l.dstHoldIdx1.Close()
+				h.Failf("expected indices 1..4 appended before releasing idx 1, got wm=%+v err=%v", wm, werr)
+				return
+			}
+			l.dstHoldIdx1.Close()
+
+			o1, _ := ch1.Recv()
+			if o1.err != nil || o1.res.Watermark.Index != 1 || o1.res.Duplicate || string(o1.res.Response) != "resp:k1=v1" {
+				h.Failf("idx 1 unexpected outcome: %+v", o1)
+				return
+			}
+			for i, ch := range chs {
+				o, _ := ch.Recv()
+				if o.err != nil {
+					h.Failf("peer %d error: %v", i, o.err)
+					return
+				}
+				if o.res.Duplicate {
+					h.Failf("peer %d unexpectedly Duplicate=true: %+v", i, o.res)
+					return
+				}
+				wantResp := fmt.Sprintf("resp:k%d=v%d", i+2, i+2)
+				if string(o.res.Response) != wantResp {
+					h.Failf("peer %d resp=%q want %q", i, string(o.res.Response), wantResp)
+					return
+				}
+			}
+
+			// Zero ReadRange calls should have been needed when index 1 returned promptly.
+			if calls := l.readRangeCalls.Load(); calls != 0 {
+				h.Failf("expected 0 ReadRange calls during ordered local apply, got %d", calls)
+				return
+			}
+
+			// Now inject a committed gap directly into the loglet (simulating a previously
+			// timed-out caller whose command committed at index 5) and propose index 6 & 7
+			// concurrently. Fallback gap replay MUST replay index 5 and apply 6 & 7 cleanly.
+			if _, err := l.stubLoglet.Append(ctx, replication.CommandEnvelope{
+				Version:        replication.EnvelopeVersionV1,
+				Watermark:      replication.Watermark{PartitionID: "p-ooo", Epoch: 1},
+				IdempotencyKey: "gap-5",
+				Payload:        encodeTestKV("k5", "v5"),
+			}); err != nil {
+				h.Failf("direct gap Append: %v", err)
+				return
+			}
+
+			errs := dst.MakeChan[error](w, 2)
+			for i := 6; i <= 7; i++ {
+				i := i
+				w.Go(func() {
+					k := fmt.Sprintf("k%d", i)
+					v := fmt.Sprintf("v%d", i)
+					res, perr := host.Propose(ctx, "i"+k, encodeTestKV(k, v), nil)
+					if perr != nil {
+						errs.Send(perr)
+						return
+					}
+					wantResp := fmt.Sprintf("resp:%s=%s", k, v)
+					if string(res.Response) != wantResp || res.Duplicate {
+						errs.Send(fmt.Errorf("k%d unexpected res=%+v", i, res))
+						return
+					}
+					errs.Send(nil)
+				})
+			}
+			for i := 0; i < 2; i++ {
+				if e, _ := errs.Recv(); e != nil {
+					h.Failf("post-gap Propose failed: %v", e)
+					return
+				}
+			}
+
+			if err := host.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(db *treedb.DB) error {
+				v5, gerr := db.Get([]byte("kv/k5"))
+				if gerr != nil || string(v5) != "v5" {
+					return fmt.Errorf("expected replayed gap k5=v5, got %q err=%v", string(v5), gerr)
+				}
+				return nil
+			}); err != nil {
+				h.Failf("gap verify: %v", err)
+				return
+			}
+		})
+	}, nil)
+	if res.Err != nil {
+		t.Fatalf("dsttest.RunSeed failed (kind=%s): %v", res.Kind, res.Err)
 	}
 }
 
