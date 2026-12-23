@@ -25,6 +25,9 @@ jobs:
       - name: go vet
         run: go vet -trimpath ./...
 
+      - name: dstlint (map-order)
+        run: go run github.com/prince776/go-dst-kit/dstlint/cmd/dstlint@v0.4.0 -only map-order ./controlplane ./loglet/... ./transport/... ./virtuallog
+
       - name: go test -race
         run: go test -trimpath -race -count=1 ./...
 

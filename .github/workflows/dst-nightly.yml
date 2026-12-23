@@ -13,6 +13,10 @@ on:
         description: 'Override seed count (-dst.seeds) for dsttest.Run packages (0 = test default)'
         required: false
         default: "2000"
+      detector_seeds:
+        description: 'Override seed count (-dst.seeds) for v0.4.0 detector sweep (0 = test default)'
+        required: false
+        default: "100"
 
 permissions:
   contents: read
@@ -25,7 +29,7 @@ jobs:
   dst-soak:
     name: go-dst-kit Nightly Soak
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -41,6 +45,7 @@ jobs:
         env:
           INPUT_FIRST_SEED: ${{ github.event.inputs.first_seed }}
           INPUT_SEEDS: ${{ github.event.inputs.seeds }}
+          INPUT_DETECTOR_SEEDS: ${{ github.event.inputs.detector_seeds }}
         run: |
           set -euo pipefail
           FIRST="${INPUT_FIRST_SEED}"
@@ -51,48 +56,72 @@ jobs:
           if [ -z "${SEEDS}" ]; then
             SEEDS="2000"
           fi
+          DETECTOR_SEEDS="${INPUT_DETECTOR_SEEDS}"
+          if [ -z "${DETECTOR_SEEDS}" ]; then
+            DETECTOR_SEEDS="100"
+          fi
           case "${FIRST}" in
             *[!0-9]*) echo "first_seed must be an unsigned integer" >&2; exit 1 ;;
           esac
           case "${SEEDS}" in
             *[!0-9]*) echo "seeds must be an unsigned integer" >&2; exit 1 ;;
           esac
+          case "${DETECTOR_SEEDS}" in
+            *[!0-9]*) echo "detector_seeds must be an unsigned integer" >&2; exit 1 ;;
+          esac
           echo "first=${FIRST}" >> "${GITHUB_OUTPUT}"
           echo "seeds=${SEEDS}" >> "${GITHUB_OUTPUT}"
-          echo "DST soak base seed=${FIRST} seeds=${SEEDS}"
+          echo "detector_seeds=${DETECTOR_SEEDS}" >> "${GITHUB_OUTPUT}"
+          echo "DST soak base seed=${FIRST} seeds=${SEEDS} detector_seeds=${DETECTOR_SEEDS}"
 
-      - name: Run dsttest.Run high-seed DST sweeps (rotating base seed)
-        timeout-minutes: 20
+      - name: Run DST plant controls (default seeds)
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          go test -trimpath -count=1 -timeout 4m -v \
+            ./loglet/safekeeper \
+            -run '^TestDiskWAL_DST_DisableSyncPlant$'
+
+      - name: Run high-seed DST sweeps (rotating base seed)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 25
         env:
           DST_FIRST: ${{ steps.seed.outputs.first }}
           DST_SEEDS: ${{ steps.seed.outputs.seeds }}
         run: |
           set -euo pipefail
-          BUNDLE_DIR="${RUNNER_TEMP}/dst-bundles"
+          BUNDLE_DIR="${RUNNER_TEMP}/dst-bundles/sweep"
           mkdir -p "${BUNDLE_DIR}"
           ARGS=(-dst.first="${DST_FIRST}" -dst.keepgoing -dst.bundle="${BUNDLE_DIR}")
           if [ "${DST_SEEDS}" != "0" ]; then
             ARGS+=(-dst.seeds="${DST_SEEDS}")
           fi
-          go test -trimpath -count=1 -timeout 18m -v \
-            ./controlplane ./loglet/s3cas ./transport/tcp ./virtuallog \
+          go test -trimpath -count=1 -timeout 22m -v \
+            ./controlplane ./loglet/s3cas ./loglet/safekeeper ./transport/tcp ./virtuallog \
             -run '_DST_' \
+            -skip 'DisableSyncPlant' \
             "${ARGS[@]}"
 
-      # Note: TestSafekeeperCluster_DST_Strict200 currently runs with
-      # DeterminismChecks: -1 because go.etcd.io/raft/v3 uses package-global
-      # math/rand for election timeouts; its seed alone may not replay identically.
-      - name: Run safekeeper DST suites (WAL + 3-node Raft cluster)
+      - name: Run v0.4.0 DST detectors (race, lockdep, leaks, useafterclose)
         if: ${{ !cancelled() }}
-        timeout-minutes: 15
+        timeout-minutes: 20
+        env:
+          DST_FIRST: ${{ steps.seed.outputs.first }}
+          DST_DETECTOR_SEEDS: ${{ steps.seed.outputs.detector_seeds }}
         run: |
           set -euo pipefail
-          BUNDLE_DIR="${RUNNER_TEMP}/dst-bundles"
+          BUNDLE_DIR="${RUNNER_TEMP}/dst-bundles/detectors"
           mkdir -p "${BUNDLE_DIR}"
-          go test -trimpath -count=1 -timeout 13m -v \
-            ./loglet/safekeeper \
+          ARGS=(-dst.first="${DST_FIRST}")
+          if [ "${DST_DETECTOR_SEEDS}" != "0" ]; then
+            ARGS+=(-dst.seeds="${DST_DETECTOR_SEEDS}")
+          fi
+          ARGS+=(-dst.keepgoing -dst.race -dst.lockdep -dst.leaks -dst.useafterclose -dst.bundle="${BUNDLE_DIR}")
+          go test -trimpath -race -count=1 -timeout 18m -v \
+            ./controlplane ./loglet/s3cas ./loglet/safekeeper ./transport/tcp ./virtuallog \
             -run '_DST_' \
-            -dst.bundle="${BUNDLE_DIR}"
+            -skip 'DisableSyncPlant' \
+            "${ARGS[@]}"
 
       - name: Upload DST failure bundles
         if: ${{ failure() || cancelled() }}
