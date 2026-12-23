@@ -298,6 +298,7 @@ func (e *LocalVirtualLogExecutor) MountPartition(ctx context.Context, part *Part
 		ApplyFuncFactory: e.cfg.ApplyFuncFactory,
 		ApplierOpts:      e.cfg.ApplierOpts,
 		DBOptions:        e.cfg.DBOptions,
+		World:            e.world,
 	})
 	if err != nil {
 		_ = loglet.Close()
@@ -332,6 +333,7 @@ func (e *LocalVirtualLogExecutor) MountPartition(ctx context.Context, part *Part
 			ApplyFuncFactory: e.cfg.ApplyFuncFactory,
 			ApplierOpts:      e.cfg.ApplierOpts,
 			DBOptions:        e.cfg.DBOptions,
+			World:            e.world,
 		}, virtuallog.ReplicaOptions{
 			PollInterval:     e.cfg.ReplicaPoll,
 			AutoStartTailing: true,
@@ -920,6 +922,7 @@ func (e *LocalVirtualLogExecutor) PromoteReplicaWithReport(
 		ApplyFuncFactory: e.cfg.ApplyFuncFactory,
 		ApplierOpts:      e.cfg.ApplierOpts,
 		DBOptions:        e.cfg.DBOptions,
+		World:            e.world,
 	})
 	if err != nil {
 		_ = nextLoglet.Close()
@@ -1067,6 +1070,7 @@ func (e *LocalVirtualLogExecutor) captureSealedPredecessorSnapshot(
 		ApplyFuncFactory: e.cfg.ApplyFuncFactory,
 		ApplierOpts:      e.cfg.ApplierOpts,
 		DBOptions:        e.cfg.DBOptions,
+		World:            e.world,
 	})
 	if err != nil {
 		e.reclaimMountDir(recoveryDir)
@@ -1232,6 +1236,7 @@ func (e *LocalVirtualLogExecutor) AddReplica(ctx context.Context, part *Partitio
 		ApplyFuncFactory: e.cfg.ApplyFuncFactory,
 		ApplierOpts:      e.cfg.ApplierOpts,
 		DBOptions:        e.cfg.DBOptions,
+		World:            e.world,
 	}, virtuallog.ReplicaOptions{
 		PollInterval:     e.cfg.ReplicaPoll,
 		AutoStartTailing: true,

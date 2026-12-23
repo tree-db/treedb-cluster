@@ -21,10 +21,7 @@ const (
 	defaultCleanupTimeout    = 5 * time.Second
 )
 
-var (
-	nextControllerSeq atomic.Uint64
-	errStaleAction    = errors.New("controlplane: planned action stale")
-)
+var errStaleAction = errors.New("controlplane: planned action stale")
 
 // ClusterExecutor executes data-plane lifecycle operations orchestrated by the
 // Controller. Implementations MUST be safe to invoke strictly outside any
@@ -132,9 +129,10 @@ func NewController(cfg ControllerConfig) (*Controller, error) {
 	if leaseTTL <= 0 {
 		leaseTTL = defaultMigrationLeaseTTL
 	}
+	world := dst.Or(cfg.World)
 	ctrlID := strings.TrimSpace(cfg.ControllerID)
 	if ctrlID == "" {
-		ctrlID = fmt.Sprintf("ctrl-%d", nextControllerSeq.Add(1))
+		ctrlID = fmt.Sprintf("ctrl-%016x", world.Rand().Uint64())
 	}
 	planner := cfg.Planner
 	if planner == nil {
@@ -144,7 +142,6 @@ func NewController(cfg ControllerConfig) (*Controller, error) {
 	if executor == nil {
 		executor = NoopExecutor{}
 	}
-	world := dst.Or(cfg.World)
 	clock := cfg.Clock
 	if clock == nil {
 		clock = func() time.Time { return world.Now().UTC() }
