@@ -1334,10 +1334,12 @@ func (l *Loglet) proposeAndWaitConfChange(ctx context.Context, opID uint64, cc *
 	if retryInterval < 50*time.Millisecond {
 		retryInterval = 50 * time.Millisecond
 	}
+	w := dst.Or(l.world)
+	simWorld := dst.Simulated(w)
 	var retryTimer *time.Timer
 	var simRetryTimer *dst.Timer
-	if isSimWorld(l.world) {
-		simRetryTimer = l.world.NewTimer(retryInterval)
+	if simWorld {
+		simRetryTimer = w.NewTimer(retryInterval)
 		defer simRetryTimer.Stop()
 	} else {
 		retryTimer = time.NewTimer(retryInterval)
@@ -1395,13 +1397,13 @@ func (l *Loglet) proposeAndWaitConfChange(ctx context.Context, opID uint64, cc *
 			}
 		}
 
-		if isSimWorld(l.world) {
+		if simWorld {
 			simRetryTimer.Reset(retryInterval)
 			var (
 				gotErr bool
 				resErr error
 			)
-			dst.Select(l.world,
+			dst.Select(w,
 				dst.OnRecv(waiter.ch, func(v error, _ bool) {
 					gotErr = true
 					resErr = v

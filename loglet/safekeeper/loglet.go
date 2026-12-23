@@ -612,13 +612,9 @@ type skNode struct {
 	doneCh     dst.Chan[struct{}]
 }
 
-func isSimWorld(w *dst.World) bool {
-	w = dst.Or(w)
-	return dst.Simulated(w)
-}
-
 func worldGo(w *dst.World, fn func()) {
-	if !isSimWorld(w) {
+	w = dst.Or(w)
+	if !dst.Simulated(w) {
 		go fn()
 		return
 	}
@@ -751,7 +747,8 @@ func newBootPropIDMask() (uint64, error) {
 }
 
 func newBootPropIDMaskForWorld(w *dst.World) (uint64, error) {
-	if isSimWorld(w) {
+	w = dst.Or(w)
+	if dst.Simulated(w) {
 		rng := w.Rand()
 		for {
 			if mask := rng.Uint64(); mask != 0 {
@@ -1105,8 +1102,9 @@ func (l *Loglet) WaitLeader(ctx context.Context) (uint64, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if isSimWorld(l.world) {
-		ticker := l.world.NewTicker(l.tickInterval)
+	w := dst.Or(l.world)
+	if dst.Simulated(w) {
+		ticker := w.NewTicker(l.tickInterval)
 		defer ticker.Stop()
 		doneCh := dst.Done(ctx)
 		closedCh := l.closedCh
@@ -1126,7 +1124,7 @@ func (l *Loglet) WaitLeader(ctx context.Context) (uint64, error) {
 			}
 			l.WakeAll()
 			var retErr error
-			dst.Select(l.world,
+			dst.Select(w,
 				dst.OnRecv(closedCh, func(_ struct{}, _ bool) { retErr = virtuallog.ErrClosed }),
 				dst.OnRecv(evictedCh, func(_ struct{}, _ bool) { retErr = ErrNodeEvicted }),
 				dst.OnRecv(doneCh, func(_ struct{}, _ bool) { retErr = ctx.Err() }),
@@ -1304,6 +1302,7 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 	waiter := l.registerWaiter(propID, false)
 	defer l.deleteWaiter(propID)
 
+	w := dst.Or(l.world)
 	if targetNodeID != 0 {
 		node := l.getNode(targetNodeID)
 		if node == nil {
@@ -1316,7 +1315,7 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 			out    propOutcome
 			ctxErr error
 		)
-		dst.Select2(l.world,
+		dst.Select2(w,
 			dst.OnRecv(waiter.ch, func(v propOutcome, _ bool) { out = v }),
 			dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { ctxErr = ctx.Err() }),
 		)
@@ -1330,10 +1329,11 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 	if retryInterval < 50*time.Millisecond {
 		retryInterval = 50 * time.Millisecond
 	}
+	simWorld := dst.Simulated(w)
 	var retryTimer *time.Timer
 	var simRetryTimer *dst.Timer
-	if isSimWorld(l.world) {
-		simRetryTimer = l.world.NewTimer(retryInterval)
+	if simWorld {
+		simRetryTimer = w.NewTimer(retryInterval)
 		defer simRetryTimer.Stop()
 	} else {
 		retryTimer = time.NewTimer(retryInterval)
@@ -1375,14 +1375,14 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 			_ = l.submitProposalToNode(ctx, node, rawFrame)
 		}
 
-		if isSimWorld(l.world) {
+		if simWorld {
 			simRetryTimer.Reset(retryInterval)
 			var (
 				gotOut bool
 				outVal propOutcome
 				retErr error
 			)
-			dst.Select(l.world,
+			dst.Select(w,
 				dst.OnRecv(waiter.ch, func(v propOutcome, _ bool) {
 					gotOut = true
 					outVal = v
@@ -1467,10 +1467,12 @@ func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
 	if retryInterval < 50*time.Millisecond {
 		retryInterval = 50 * time.Millisecond
 	}
+	w := dst.Or(l.world)
+	simWorld := dst.Simulated(w)
 	var retryTimer *time.Timer
 	var simRetryTimer *dst.Timer
-	if isSimWorld(l.world) {
-		simRetryTimer = l.world.NewTimer(retryInterval)
+	if simWorld {
+		simRetryTimer = w.NewTimer(retryInterval)
 		defer simRetryTimer.Stop()
 	} else {
 		retryTimer = time.NewTimer(retryInterval)
@@ -1482,14 +1484,14 @@ func (l *Loglet) Seal(ctx context.Context) (uint64, error) {
 		if node != nil {
 			_ = l.submitProposalToNode(ctx, node, rawFrame)
 		}
-		if isSimWorld(l.world) {
+		if simWorld {
 			simRetryTimer.Reset(retryInterval)
 			var (
 				gotOut bool
 				outVal propOutcome
 				retErr error
 			)
-			dst.Select(l.world,
+			dst.Select(w,
 				dst.OnRecv(waiter.ch, func(v propOutcome, _ bool) {
 					gotOut = true
 					outVal = v
@@ -1929,8 +1931,10 @@ func (l *Loglet) detachClosedEngine(nodeID uint64, binding *skNodeBinding) {
 }
 
 func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNodeBinding, error) {
-	if sealed && isSimWorld(l.world) {
-		ticker := l.world.NewTicker(l.tickInterval)
+	w := dst.Or(l.world)
+	simWorld := dst.Simulated(w)
+	if sealed && simWorld {
+		ticker := w.NewTicker(l.tickInterval)
 		defer ticker.Stop()
 		doneCh := dst.Done(ctx)
 		closedCh := l.closedCh
@@ -1979,7 +1983,7 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 			}
 			l.WakeAll()
 			var retErr error
-			dst.Select3(l.world,
+			dst.Select3(w,
 				dst.OnRecv(closedCh, func(_ struct{}, _ bool) { retErr = virtuallog.ErrClosed }),
 				dst.OnRecv(doneCh, func(_ struct{}, _ bool) { retErr = ctx.Err() }),
 				dst.OnRecv(ticker.C, nil),
@@ -2051,7 +2055,7 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 		}
 	}
 
-	if isSimWorld(l.world) {
+	if simWorld {
 		retryInterval := l.tickInterval * 4
 		if retryInterval < 20*time.Millisecond {
 			retryInterval = 20 * time.Millisecond
@@ -2070,11 +2074,11 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 					return nil, ErrNodeEvicted
 				}
 				var retErr error
-				dst.Select(l.world,
+				dst.Select(w,
 					dst.OnRecv(l.closedCh, func(_ struct{}, _ bool) { retErr = virtuallog.ErrClosed }),
 					dst.OnRecv(l.evictedCh, func(_ struct{}, _ bool) { retErr = ErrNodeEvicted }),
 					dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { retErr = ctx.Err() }),
-					dst.OnRecv(l.world.After(l.tickInterval), nil),
+					dst.OnRecv(w.After(l.tickInterval), nil),
 				)
 				if retErr != nil {
 					return nil, retErr
@@ -2084,7 +2088,7 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 			var readCtx readCtxKey
 			binary.BigEndian.PutUint64(readCtx[0:8], l.propIDMask)
 			binary.BigEndian.PutUint64(readCtx[8:16], l.nextReadID.Add(1))
-			ch := dst.MakeChan[readIndexReply](l.world, 1)
+			ch := dst.MakeChan[readIndexReply](w, 1)
 			if err := node.enqueueContext(ctx, skCmd{
 				kind:      skCmdReadIndex,
 				groupKey:  l.groupKey,
@@ -2099,13 +2103,13 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 				}
 				return nil, err
 			}
-			timer := l.world.NewTimer(retryInterval * 5)
+			timer := w.NewTimer(retryInterval * 5)
 			var (
 				gotNode *skNodeBinding
 				retErr  error
 				retry   bool
 			)
-			dst.Select(l.world,
+			dst.Select(w,
 				dst.OnRecv(ch, func(rep readIndexReply, _ bool) {
 					if rep.err == nil {
 						gotNode = node
@@ -2140,10 +2144,10 @@ func (l *Loglet) linearizableReadNode(ctx context.Context, sealed bool) (*skNode
 				return nil, retErr
 			}
 			if retry {
-				dst.Select(l.world,
+				dst.Select(w,
 					dst.OnRecv(l.closedCh, func(_ struct{}, _ bool) { retErr = virtuallog.ErrClosed }),
 					dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { retErr = ctx.Err() }),
-					dst.OnRecv(l.world.After(l.tickInterval), nil),
+					dst.OnRecv(w.After(l.tickInterval), nil),
 				)
 				if retErr != nil {
 					return nil, retErr
