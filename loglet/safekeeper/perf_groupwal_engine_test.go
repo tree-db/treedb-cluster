@@ -186,39 +186,119 @@ func TestSafekeeper_DiskWAL_MustSyncFsyncBudget(t *testing.T) {
 	}
 	defer func() { _ = sk.Close() }()
 
+	waitWALSettled := func(label string, minIndex, minTerm uint64) map[uint64]int64 {
+		t.Helper()
+		const (
+			pollInterval = 10 * time.Millisecond
+			quietChecks  = 3 // 3 consecutive unchanged 10ms intervals (30ms quiet)
+			timeout      = 2 * time.Second
+		)
+		deadline := time.Now().Add(timeout)
+		reached := make(map[uint64]bool, len(wals))
+		prev := make(map[uint64]int64, len(wals))
+		stableIntervals := 0
+		ticker := time.NewTicker(pollInterval)
+		defer ticker.Stop()
+
+		for {
+			allReached := true
+			for id, w := range wals {
+				if reached[id] {
+					continue
+				}
+				st, err := w.Load()
+				if err != nil {
+					t.Fatalf("%s: node %d WAL Load: %v", label, id, err)
+				}
+				var lastIdx uint64
+				if n := len(st.Entries); n > 0 {
+					lastIdx = st.Entries[n-1].GetIndex()
+				}
+				if lastIdx >= minIndex && st.HardState.GetCommit() >= minIndex && st.HardState.GetTerm() >= minTerm {
+					reached[id] = true
+				} else {
+					allReached = false
+				}
+			}
+
+			if allReached {
+				if len(prev) == 0 {
+					for id, w := range wals {
+						prev[id] = w.FsyncCount()
+					}
+					stableIntervals = 0
+				} else {
+					changed := false
+					for id, w := range wals {
+						cur := w.FsyncCount()
+						if cur != prev[id] {
+							prev[id] = cur
+							changed = true
+						}
+					}
+					if changed {
+						stableIntervals = 0
+					} else {
+						stableIntervals++
+						if stableIntervals >= quietChecks {
+							return prev
+						}
+					}
+				}
+			} else {
+				clear(prev)
+				stableIntervals = 0
+			}
+
+			if time.Now().After(deadline) {
+				counts := make(map[uint64]int64, len(wals))
+				for id, w := range wals {
+					counts[id] = w.FsyncCount()
+				}
+				t.Fatalf("%s: timed out waiting for WAL quiescence (minIndex=%d minTerm=%d reached=%v fsyncs=%v)",
+					label, minIndex, minTerm, reached, counts)
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("%s: context done waiting for WAL quiescence: %v", label, ctx.Err())
+			case <-ticker.C:
+			}
+		}
+	}
+
 	if _, err := sk.WaitLeader(ctx); err != nil {
 		t.Fatalf("WaitLeader: %v", err)
 	}
 	// Warm up one write so initial election & no-op commit fsyncs settle.
-	if _, err := sk.Append(ctx, replication.CommandEnvelope{
+	warmupWM, err := sk.Append(ctx, replication.CommandEnvelope{
 		Watermark: replication.Watermark{PartitionID: "mustsync-budget", Epoch: 1},
 		Payload:   []byte("warmup"),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("warmup Append: %v", err)
 	}
-	// Allow followers to apply warmup commit update before snapshotting baseline.
-	time.Sleep(30 * time.Millisecond)
-
-	before := make(map[uint64]int64, 3)
-	for id, w := range wals {
-		before[id] = w.FsyncCount()
-	}
+	// Wait until all 3 nodes have persisted/committed the warmup entry and
+	// fsync counts remain quiescent before snapshotting the baseline.
+	before := waitWALSettled("warmup", warmupWM.Index, warmupWM.Term)
 
 	const numWrites = 40
 	payload := bytes.Repeat([]byte("m"), 256)
+	var lastWM replication.Watermark
 	for i := 0; i < numWrites; i++ {
-		if _, err := sk.Append(ctx, replication.CommandEnvelope{
+		wm, err := sk.Append(ctx, replication.CommandEnvelope{
 			Watermark:      replication.Watermark{PartitionID: "mustsync-budget", Epoch: 1},
 			IdempotencyKey: fmt.Sprintf("k-%d", i),
 			Payload:        payload,
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("Append %d: %v", i, err)
 		}
+		lastWM = wm
 	}
-	time.Sleep(30 * time.Millisecond)
+	after := waitWALSettled("post-writes", lastWM.Index, lastWM.Term)
 
-	for id, w := range wals {
-		delta := w.FsyncCount() - before[id]
+	for id := range wals {
+		delta := after[id] - before[id]
 		if delta <= 0 {
 			t.Fatalf("node %d fsync delta = %d, want > 0", id, delta)
 		}
