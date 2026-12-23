@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -789,4 +790,87 @@ func TestDSTGroupOracleRejectsCorruptStates(t *testing.T) {
 			t.Fatalf("expected error for invalid commit index > maxAttemptedCommit")
 		}
 	})
+}
+
+type failFirstCloseFile struct {
+	dst.File
+	closeErr   error
+	closeCalls atomic.Int64
+}
+
+func (f *failFirstCloseFile) Close() error {
+	n := f.closeCalls.Add(1)
+	if n == 1 {
+		_ = f.File.Close()
+		return f.closeErr
+	}
+	return f.File.Close()
+}
+
+func TestGroupWAL_RotateCloseErrorDoesNotDoubleClose(t *testing.T) {
+	store, err := OpenGroupWALStore(t.TempDir(), DiskWALOptions{})
+	if err != nil {
+		t.Fatalf("OpenGroupWALStore: %v", err)
+	}
+	injected := errors.New("injected rotate close error")
+	store.mu.Lock()
+	wrapped := &failFirstCloseFile{
+		File:     store.activeFile,
+		closeErr: injected,
+	}
+	store.activeFile = wrapped
+	rotErr := store.rotateLocked()
+	activeAfter := store.activeFile
+	sizeAfter := store.activeSize
+	unsyncedAfter := store.unsynced
+	store.mu.Unlock()
+
+	if !errors.Is(rotErr, injected) {
+		_ = store.Close()
+		t.Fatalf("rotateLocked err = %v, want wrapped %v", rotErr, injected)
+	}
+	closeErr := store.Close()
+	if got := wrapped.closeCalls.Load(); got != 1 {
+		t.Fatalf("rotated activeFile Close() called %d times, want 1 (store.Close err=%v)", got, closeErr)
+	}
+	if closeErr != nil {
+		t.Fatalf("Close after failed rotate: %v", closeErr)
+	}
+	if activeAfter != nil || sizeAfter != 0 || unsyncedAfter {
+		t.Fatalf("state after failed rotateLocked close: activeFile=%v activeSize=%d unsynced=%v, want nil/0/false", activeAfter, sizeAfter, unsyncedAfter)
+	}
+}
+
+func TestDiskWAL_RotateCloseErrorDoesNotDoubleClose(t *testing.T) {
+	store, err := OpenDiskWALStore(t.TempDir(), DiskWALOptions{})
+	if err != nil {
+		t.Fatalf("OpenDiskWALStore: %v", err)
+	}
+	injected := errors.New("injected rotate close error")
+	store.mu.Lock()
+	wrapped := &failFirstCloseFile{
+		File:     store.activeFile,
+		closeErr: injected,
+	}
+	store.activeFile = wrapped
+	rotErr := store.rotateLocked()
+	activeAfter := store.activeFile
+	sizeAfter := store.activeSize
+	unsyncedAfter := store.unsynced
+	store.mu.Unlock()
+
+	if !errors.Is(rotErr, injected) {
+		_ = store.Close()
+		t.Fatalf("rotateLocked err = %v, want wrapped %v", rotErr, injected)
+	}
+	closeErr := store.Close()
+	if got := wrapped.closeCalls.Load(); got != 1 {
+		t.Fatalf("rotated activeFile Close() called %d times, want 1 (store.Close err=%v)", got, closeErr)
+	}
+	if closeErr != nil {
+		t.Fatalf("Close after failed rotate: %v", closeErr)
+	}
+	if activeAfter != nil || sizeAfter != 0 || unsyncedAfter {
+		t.Fatalf("state after failed rotateLocked close: activeFile=%v activeSize=%d unsynced=%v, want nil/0/false", activeAfter, sizeAfter, unsyncedAfter)
+	}
 }

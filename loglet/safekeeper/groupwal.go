@@ -1114,10 +1114,13 @@ func (s *GroupWALStore) rotateLocked() error {
 			s.fsyncCount.Add(1)
 			s.unsynced = false
 		}
-		if err := s.activeFile.Close(); err != nil {
+		f := s.activeFile
+		s.activeFile = nil
+		s.activeSize = 0
+		s.unsynced = false
+		if err := f.Close(); err != nil {
 			return fmt.Errorf("safekeeper groupwal: close rotating segment: %w", err)
 		}
-		s.activeFile = nil
 	}
 
 	nextSeq := s.lastSeq + 1
