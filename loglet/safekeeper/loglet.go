@@ -575,6 +575,8 @@ type skGroup struct {
 	snapMeta                   safekeeperSnapshotMeta
 	appliedIndex               uint64
 	commitIndex                uint64
+	lastSavedTerm              uint64
+	lastSavedVote              uint64
 	sealed                     bool
 	sealBarrierIndex           uint64
 	lastCmdWM                  replication.Watermark
@@ -2541,12 +2543,30 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 	if st.HardState != nil && st.HardState.GetCommit() > g.commitIndex {
 		g.commitIndex = st.HardState.GetCommit()
 	}
-	if _, cs, err := storage.InitialState(); err == nil && cs != nil && (len(cs.Voters) > 0 || len(cs.VotersOutgoing) > 0 || len(cs.Learners) > 0) {
-		csClone, _ := proto.Clone(cs).(*raftpb.ConfState)
-		g.confState = csClone
-		if snapIndex > 0 {
-			csCompactClone, _ := proto.Clone(cs).(*raftpb.ConfState)
-			g.compactedConfState = csCompactClone
+	if !raft.IsEmptyHardState(st.HardState) {
+		g.lastSavedTerm = st.HardState.GetTerm()
+		g.lastSavedVote = st.HardState.GetVote()
+	}
+	if initHS, cs, err := storage.InitialState(); err == nil {
+		if g.lastSavedTerm == 0 && g.lastSavedVote == 0 && !raft.IsEmptyHardState(initHS) {
+			g.lastSavedTerm = initHS.GetTerm()
+			g.lastSavedVote = initHS.GetVote()
+		}
+		if cs != nil && (len(cs.Voters) > 0 || len(cs.VotersOutgoing) > 0 || len(cs.Learners) > 0) {
+			csClone, _ := proto.Clone(cs).(*raftpb.ConfState)
+			g.confState = csClone
+			if snapIndex > 0 {
+				csCompactClone, _ := proto.Clone(cs).(*raftpb.ConfState)
+				g.compactedConfState = csCompactClone
+			}
+		} else if needBootstrap {
+			voters := make([]uint64, len(l.peers))
+			for i, p := range l.peers {
+				voters[i] = p.ID
+			}
+			g.confState = &raftpb.ConfState{Voters: voters}
+		} else {
+			g.confState = &raftpb.ConfState{}
 		}
 	} else if needBootstrap {
 		voters := make([]uint64, len(l.peers))
@@ -2947,7 +2967,7 @@ func (w *skWorker) run() {
 			dst.OnRecv(w.inbox, func(cmd skCmd, _ bool) {
 				w.handleCmd(cmd, dirty)
 				// Drain additional queued commands before flushing Ready batches.
-				for i := 0; i < 64; i++ {
+				for i := 0; i < 256; i++ {
 					next, ok, received := w.inbox.TryRecv()
 					if !received || !ok {
 						break
@@ -4415,294 +4435,363 @@ func failPendingReads(pending map[readCtxKey]*pendingRead, err error) {
 	}
 }
 
+const maxReadyIters = 16
+
+func isLeaderPreSendMsg(m *raftpb.Message) bool {
+	if m == nil {
+		return false
+	}
+	switch m.GetType() {
+	case raftpb.MsgApp, raftpb.MsgHeartbeat:
+		return true
+	default:
+		return false
+	}
+}
+
 func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
-	for _, k := range slices.Sorted(maps.Keys(dirty)) {
-		g := dirty[k]
-		delete(dirty, k)
-		if g.walErr != nil || g.evictionHandled {
-			continue
-		}
-		if !g.rn.HasReady() {
-			w.updateStatus(g)
-			continue
-		}
-		rd := g.rn.Ready()
-		l := g.loglet
-
-		var snapMeta safekeeperSnapshotMeta
-		var hasSnapMeta bool
-		if !raft.IsEmptySnap(rd.Snapshot) {
-			meta, err := decodeSnapshotMeta(rd.Snapshot.GetData())
-			if err != nil {
-				g.walErr = err
-				failPendingReads(g.pendingReads, err)
+	for len(dirty) > 0 {
+		for _, k := range slices.Sorted(maps.Keys(dirty)) {
+			g := dirty[k]
+			delete(dirty, k)
+			if g.walErr != nil || g.evictionHandled {
 				continue
 			}
-			if err := l.validateSnapshotMeta(meta); err != nil {
-				g.walErr = err
-				failPendingReads(g.pendingReads, err)
-				continue
-			}
-			snapMeta = meta
-			hasSnapMeta = meta.Version != 0
-		}
+			for iter := 0; iter < maxReadyIters; iter++ {
+				if g.walErr != nil || g.evictionHandled {
+					break
+				}
+				if !g.rn.HasReady() {
+					if iter == 0 {
+						w.updateStatus(g)
+					}
+					break
+				}
+				rd := g.rn.Ready()
+				l := g.loglet
 
-		if !raft.IsEmptyHardState(rd.HardState) || !raft.IsEmptySnap(rd.Snapshot) || len(rd.Entries) > 0 {
-			if err := g.wal.Save(rd.HardState, rd.Snapshot, rd.Entries); err != nil {
-				g.walErr = err
-				failPendingReads(g.pendingReads, err)
-				continue
-			}
-		}
+				var snapMeta safekeeperSnapshotMeta
+				var hasSnapMeta bool
+				if !raft.IsEmptySnap(rd.Snapshot) {
+					meta, err := decodeSnapshotMeta(rd.Snapshot.GetData())
+					if err != nil {
+						g.walErr = err
+						failPendingReads(g.pendingReads, err)
+						break
+					}
+					if err := l.validateSnapshotMeta(meta); err != nil {
+						g.walErr = err
+						failPendingReads(g.pendingReads, err)
+						break
+					}
+					snapMeta = meta
+					hasSnapMeta = meta.Version != 0
+				}
 
-		var snapSealed bool
-		var snapSealBarrier uint64
-		var snapSealedCmdIdx uint64
-		var snapOutcomes map[uint64]replication.Watermark
-		var snapPeerUpdates []peerUpdate
-		if !raft.IsEmptySnap(rd.Snapshot) {
-			prevConfState := g.confState
-			prevMemberAddrs := g.memberAddrs
-			_ = g.storage.ApplySnapshot(rd.Snapshot)
-			clear(g.seenPropFirstIdx)
-			snapIdx := rd.Snapshot.GetMetadata().GetIndex()
-			effectiveCompactedIdx := snapIdx
-			if hasSnapMeta && snapMeta.CompactedIndex > 0 && snapMeta.CompactedIndex < snapIdx {
-				effectiveCompactedIdx = snapMeta.CompactedIndex
-			}
-			g.compactedIndex = effectiveCompactedIdx
-			if cs := rd.Snapshot.GetMetadata().GetConfState(); cs != nil {
-				csClone, _ := proto.Clone(cs).(*raftpb.ConfState)
-				g.confState = csClone
-				csCompactClone, _ := proto.Clone(cs).(*raftpb.ConfState)
-				g.compactedConfState = csCompactClone
-			}
-			// Remove obsolete peer routes for any remote member present prior to
-			// snapshot install that is absent from the newly installed ConfState.
-			for _, depID := range departedRemoteMembers(g.nodeID, prevConfState, g.confState, prevMemberAddrs) {
-				snapPeerUpdates = append(snapPeerUpdates, peerUpdate{
-					nodeID: depID,
-					remove: true,
-				})
-			}
-			if hasSnapMeta {
-				g.snapMeta = snapMeta
-				g.lastMemberAddIndex = snapMeta.LastMemberAddIndex
-				g.lastMemberAddTransferFloor = snapMeta.LastMemberAddTransferFloor
-				g.snapshotRetainedRecords = filterRetainedRecords(snapMeta.RetainedRecords, effectiveCompactedIdx, snapIdx)
-				snapOutcomes = propOutcomeMap(snapMeta, l.partitionID, l.epoch)
-				g.compactedSeenProps = snapOutcomes
-				for id, wm := range snapOutcomes {
-					if existing, ok := g.seenProps[id]; !ok || (existing.Index == 0 && wm.Index > 0) {
-						g.seenProps[id] = wm
+				needWALSave := !raft.IsEmptyHardState(rd.HardState) || !raft.IsEmptySnap(rd.Snapshot) || len(rd.Entries) > 0
+				canPreSendLeader := needWALSave &&
+					len(rd.Messages) > 0 &&
+					g.rn.BasicStatus().RaftState == raft.StateLeader &&
+					raft.IsEmptySnap(rd.Snapshot) &&
+					(raft.IsEmptyHardState(rd.HardState) ||
+						(rd.HardState.GetTerm() == g.lastSavedTerm && rd.HardState.GetVote() == g.lastSavedVote))
+
+				var preSent []bool
+				var preSentAll bool
+				if canPreSendLeader {
+					preSentAll = true
+					for i, m := range rd.Messages {
+						if m.GetTo() == 0 || m.GetTo() == g.nodeID {
+							continue
+						}
+						if isLeaderPreSendMsg(m) {
+							_ = g.binding.transport.Send(context.Background(), m)
+							if preSent != nil {
+								preSent[i] = true
+							}
+						} else if preSentAll {
+							preSentAll = false
+							preSent = make([]bool, len(rd.Messages))
+							for j := 0; j < i; j++ {
+								mj := rd.Messages[j]
+								if mj.GetTo() != 0 && mj.GetTo() != g.nodeID && isLeaderPreSendMsg(mj) {
+									preSent[j] = true
+								}
+							}
+						}
 					}
 				}
-				g.memberAddrs = cloneMemberAddrs(snapMeta.MemberAddrs)
-				g.compactedSeenConfOps = confOpIndexMap(snapMeta)
-				// Adopt the exact deterministic seenConfOps state from the snapshot.
-				g.seenConfOps = cloneConfOpIndexMap(g.compactedSeenConfOps)
-				for _, id := range slices.Sorted(maps.Keys(g.memberAddrs)) {
-					addr := g.memberAddrs[id]
-					if id != g.nodeID && addr != "" && isMemberInConfState(g.confState, id) {
+
+				if needWALSave {
+					if err := g.wal.Save(rd.HardState, rd.Snapshot, rd.Entries); err != nil {
+						g.walErr = err
+						failPendingReads(g.pendingReads, err)
+						break
+					}
+					if !raft.IsEmptyHardState(rd.HardState) {
+						g.lastSavedTerm = rd.HardState.GetTerm()
+						g.lastSavedVote = rd.HardState.GetVote()
+					}
+				}
+
+				var snapSealed bool
+				var snapSealBarrier uint64
+				var snapSealedCmdIdx uint64
+				var snapOutcomes map[uint64]replication.Watermark
+				var snapPeerUpdates []peerUpdate
+				if !raft.IsEmptySnap(rd.Snapshot) {
+					prevConfState := g.confState
+					prevMemberAddrs := g.memberAddrs
+					_ = g.storage.ApplySnapshot(rd.Snapshot)
+					clear(g.seenPropFirstIdx)
+					snapIdx := rd.Snapshot.GetMetadata().GetIndex()
+					effectiveCompactedIdx := snapIdx
+					if hasSnapMeta && snapMeta.CompactedIndex > 0 && snapMeta.CompactedIndex < snapIdx {
+						effectiveCompactedIdx = snapMeta.CompactedIndex
+					}
+					g.compactedIndex = effectiveCompactedIdx
+					if cs := rd.Snapshot.GetMetadata().GetConfState(); cs != nil {
+						csClone, _ := proto.Clone(cs).(*raftpb.ConfState)
+						g.confState = csClone
+						csCompactClone, _ := proto.Clone(cs).(*raftpb.ConfState)
+						g.compactedConfState = csCompactClone
+					}
+					// Remove obsolete peer routes for any remote member present prior to
+					// snapshot install that is absent from the newly installed ConfState.
+					for _, depID := range departedRemoteMembers(g.nodeID, prevConfState, g.confState, prevMemberAddrs) {
 						snapPeerUpdates = append(snapPeerUpdates, peerUpdate{
-							nodeID: id,
-							addr:   addr,
-							remove: false,
+							nodeID: depID,
+							remove: true,
 						})
 					}
-				}
-				if snapMeta.LastCmdWM.Index >= g.lastCmdWM.Index {
-					g.lastCmdWM = snapMeta.LastCmdWM
-				}
-				if snapMeta.Sealed && !g.sealed {
-					g.sealed = true
-					g.sealBarrierIndex = snapMeta.SealBarrierIndex
-					snapSealed = true
-					snapSealBarrier = snapMeta.SealBarrierIndex
-					snapSealedCmdIdx = g.lastCmdWM.Index
-				}
-			} else {
-				g.snapshotRetainedRecords = nil
-			}
-			if snapIdx > g.appliedIndex {
-				g.appliedIndex = snapIdx
-			}
-			if snapIdx > g.commitIndex {
-				g.commitIndex = snapIdx
-			}
-		}
-		if len(rd.Entries) > 0 {
-			_ = g.storage.Append(rd.Entries)
-		}
-		if !raft.IsEmptyHardState(rd.HardState) {
-			_ = g.storage.SetHardState(rd.HardState)
-			if c := rd.HardState.GetCommit(); c > g.commitIndex {
-				g.commitIndex = c
-			}
-		}
-
-		type snapReport struct {
-			to     uint64
-			status raft.SnapshotStatus
-		}
-		var snapReports []snapReport
-		for _, m := range rd.Messages {
-			if m.GetTo() == 0 || m.GetTo() == g.nodeID {
-				continue
-			}
-			sendErr := g.binding.transport.Send(context.Background(), m)
-			if m.GetType() == raftpb.MsgSnap {
-				status := raft.SnapshotFinish
-				if sendErr != nil {
-					status = raft.SnapshotFailure
-				}
-				snapReports = append(snapReports, snapReport{to: m.GetTo(), status: status})
-			}
-		}
-
-		var summary applySummary
-		if len(rd.CommittedEntries) > 0 {
-			summary = l.applyCommittedEntries(g, rd.CommittedEntries, true)
-		}
-
-		for _, rs := range rd.ReadStates {
-			if len(rs.RequestCtx) == len(readCtxKey{}) {
-				var rid readCtxKey
-				copy(rid[:], rs.RequestCtx)
-				if pr, ok := g.pendingReads[rid]; ok {
-					pr.readIndex = rs.Index
-					pr.ready = true
-				}
-			}
-		}
-		if len(g.pendingReads) > 0 {
-			for _, id := range sortedPendingReadKeys(g.pendingReads) {
-				pr := g.pendingReads[id]
-				if pr.ready && g.appliedIndex >= pr.readIndex {
-					pr.ch.Send(readIndexReply{index: pr.readIndex})
-					delete(g.pendingReads, id)
-				}
-			}
-		}
-
-		g.rn.Advance(rd)
-		for _, sr := range snapReports {
-			g.rn.ReportSnapshot(sr.to, sr.status)
-		}
-		w.updateStatus(g)
-
-		// If the log prefix was previously compacted (g.compactedIndex > 0) and
-		// membership just changed, refresh ONLY the in-memory Raft transfer
-		// snapshot to g.appliedIndex (NEVER compacting retained memory entries
-		// or WAL segments) so go.etcd.io/raft/v3 joiners catching up via MsgSnap
-		// always receive a Snapshot.Metadata.ConfState containing them while
-		// ReadRange and crash recovery retain all uncompacted command payloads.
-		if summary.confChanged && g.compactedIndex > 0 {
-			l.refreshTransferSnapshot(g)
-		}
-
-		// Apply transport PeerUpdater hooks BEFORE resolving conf-change waiters
-		// so callers returning from AddVoter/RemoveNode observe updated peer routes.
-		// Route transitions are serialized under l.peerRouteMu with provisional
-		// rollbacks so a timed-out AddVoter never clobbers a committed route.
-		for _, pu := range snapPeerUpdates {
-			if pu.remove {
-				l.commitPeerRouteRemove(g.nodeID, pu.nodeID, g.peerUpdater, g.peerUpdaterScoped)
-			} else {
-				l.commitPeerRouteAdd(g.nodeID, pu.nodeID, pu.addr, g.peerUpdater, g.peerUpdaterScoped)
-			}
-		}
-		for _, pu := range summary.peerUpdates {
-			if pu.remove {
-				l.commitPeerRouteRemove(g.nodeID, pu.nodeID, g.peerUpdater, g.peerUpdaterScoped)
-			} else {
-				l.commitPeerRouteAdd(g.nodeID, pu.nodeID, pu.addr, g.peerUpdater, g.peerUpdaterScoped)
-			}
-		}
-
-		// Resolve conf-change waiters BEFORE local self-eviction fails unrelated
-		// waiters so a leader removing itself resolves its own RemoveNode call
-		// cleanly with nil.
-		for _, cn := range summary.confNotifications {
-			l.notifyConfWaiter(cn.opID, cn.err)
-		}
-		if hasSnapMeta && (len(snapMeta.SeenConfOps) > 0 || len(snapMeta.SeenConfOpEntries) > 0) {
-			l.resolveSnapshotConfWaiters(snapMeta)
-		}
-
-		// Resolve committed command proposal waiters BEFORE publishing l.sealed
-		// so an Append retry loop can never observe l.sealed==true before its
-		// committed outcome is buffered in waiter.ch. Publish l.sealed and
-		// l.sealBarrierIndex BEFORE resolving Seal waiters so immediate post-Seal
-		// ReadRange/Watermark calls never observe a zero sealBarrierIndex.
-		for _, n := range summary.notifications {
-			if !n.isSeal {
-				l.notifyWaiter(n.propID, n.out)
-			}
-		}
-		if hasSnapMeta && len(snapOutcomes) > 0 {
-			l.resolveSnapshotCommandWaiters(snapOutcomes)
-		}
-
-		if snapSealed && !summary.sealed {
-			summary.sealed = true
-			summary.sealBarrierIndex = snapSealBarrier
-			summary.sealedCmdIndex = snapSealedCmdIdx
-		}
-		if summary.sealed {
-			l.stateMu.Lock()
-			if !l.sealed {
-				l.sealed = true
-				l.sealing = false
-				l.sealBarrierIndex = summary.sealBarrierIndex
-				l.sealedCmdIndex = summary.sealedCmdIndex
-			}
-			l.stateMu.Unlock()
-		}
-		for _, n := range summary.notifications {
-			if n.isSeal {
-				l.notifyWaiter(n.propID, n.out)
-			}
-		}
-		if hasSnapMeta && snapMeta.Sealed {
-			l.resolveSnapshotSealWaiters(g.lastCmdWM)
-		}
-
-		if g.evicted && !g.evictionHandled {
-			g.evictionHandled = true
-			g.binding.unregisterTransport()
-			l.cleanupNodePeerRoutes(g.nodeID)
-			g.binding.markEvicted()
-			failPendingReads(g.pendingReads, ErrNodeEvicted)
-			l.onNodeEvicted(g.nodeID)
-			continue
-		}
-
-		if len(g.pendingReads) > 0 {
-			curLead := g.binding.leadID.Load()
-			for _, id := range sortedPendingReadKeys(g.pendingReads) {
-				pr := g.pendingReads[id]
-				if curLead == raft.None || (pr.leadID != 0 && curLead != pr.leadID) {
-					pr.ch.Send(readIndexReply{err: errors.New("safekeeper: leader lost or changed during read index")})
-					delete(g.pendingReads, id)
-				}
-			}
-		}
-
-		w.retryPendingWALCompact(g)
-		if maxRetained := l.maxRetainedEntries; maxRetained > 0 && g.walErr == nil && g.appliedIndex > maxRetained {
-			if firstIdx, err := g.storage.FirstIndex(); err == nil && g.appliedIndex >= firstIdx {
-				retained := g.appliedIndex - firstIdx + 1
-				margin := maxRetained / 4
-				if margin < 64 {
-					margin = 64
-				}
-				if retained >= maxRetained+margin {
-					target := g.appliedIndex - maxRetained
-					if target >= firstIdx {
-						_ = w.handleCompact(g, target)
+					if hasSnapMeta {
+						g.snapMeta = snapMeta
+						g.lastMemberAddIndex = snapMeta.LastMemberAddIndex
+						g.lastMemberAddTransferFloor = snapMeta.LastMemberAddTransferFloor
+						g.snapshotRetainedRecords = filterRetainedRecords(snapMeta.RetainedRecords, effectiveCompactedIdx, snapIdx)
+						snapOutcomes = propOutcomeMap(snapMeta, l.partitionID, l.epoch)
+						g.compactedSeenProps = snapOutcomes
+						for id, wm := range snapOutcomes {
+							if existing, ok := g.seenProps[id]; !ok || (existing.Index == 0 && wm.Index > 0) {
+								g.seenProps[id] = wm
+							}
+						}
+						g.memberAddrs = cloneMemberAddrs(snapMeta.MemberAddrs)
+						g.compactedSeenConfOps = confOpIndexMap(snapMeta)
+						// Adopt the exact deterministic seenConfOps state from the snapshot.
+						g.seenConfOps = cloneConfOpIndexMap(g.compactedSeenConfOps)
+						for _, id := range slices.Sorted(maps.Keys(g.memberAddrs)) {
+							addr := g.memberAddrs[id]
+							if id != g.nodeID && addr != "" && isMemberInConfState(g.confState, id) {
+								snapPeerUpdates = append(snapPeerUpdates, peerUpdate{
+									nodeID: id,
+									addr:   addr,
+									remove: false,
+								})
+							}
+						}
+						if snapMeta.LastCmdWM.Index >= g.lastCmdWM.Index {
+							g.lastCmdWM = snapMeta.LastCmdWM
+						}
+						if snapMeta.Sealed && !g.sealed {
+							g.sealed = true
+							g.sealBarrierIndex = snapMeta.SealBarrierIndex
+							snapSealed = true
+							snapSealBarrier = snapMeta.SealBarrierIndex
+							snapSealedCmdIdx = g.lastCmdWM.Index
+						}
+					} else {
+						g.snapshotRetainedRecords = nil
+					}
+					if snapIdx > g.appliedIndex {
+						g.appliedIndex = snapIdx
+					}
+					if snapIdx > g.commitIndex {
+						g.commitIndex = snapIdx
 					}
 				}
+				if len(rd.Entries) > 0 {
+					_ = g.storage.Append(rd.Entries)
+				}
+				if !raft.IsEmptyHardState(rd.HardState) {
+					_ = g.storage.SetHardState(rd.HardState)
+					if c := rd.HardState.GetCommit(); c > g.commitIndex {
+						g.commitIndex = c
+					}
+				}
+
+				type snapReport struct {
+					to     uint64
+					status raft.SnapshotStatus
+				}
+				var snapReports []snapReport
+				if !preSentAll {
+					for i, m := range rd.Messages {
+						if preSent != nil && preSent[i] {
+							continue
+						}
+						if m.GetTo() == 0 || m.GetTo() == g.nodeID {
+							continue
+						}
+						sendErr := g.binding.transport.Send(context.Background(), m)
+						if m.GetType() == raftpb.MsgSnap {
+							status := raft.SnapshotFinish
+							if sendErr != nil {
+								status = raft.SnapshotFailure
+							}
+							snapReports = append(snapReports, snapReport{to: m.GetTo(), status: status})
+						}
+					}
+				}
+
+				var summary applySummary
+				if len(rd.CommittedEntries) > 0 {
+					summary = l.applyCommittedEntries(g, rd.CommittedEntries, true)
+				}
+
+				for _, rs := range rd.ReadStates {
+					if len(rs.RequestCtx) == len(readCtxKey{}) {
+						var rid readCtxKey
+						copy(rid[:], rs.RequestCtx)
+						if pr, ok := g.pendingReads[rid]; ok {
+							pr.readIndex = rs.Index
+							pr.ready = true
+						}
+					}
+				}
+				if len(g.pendingReads) > 0 {
+					for _, id := range sortedPendingReadKeys(g.pendingReads) {
+						pr := g.pendingReads[id]
+						if pr.ready && g.appliedIndex >= pr.readIndex {
+							pr.ch.Send(readIndexReply{index: pr.readIndex})
+							delete(g.pendingReads, id)
+						}
+					}
+				}
+
+				g.rn.Advance(rd)
+				for _, sr := range snapReports {
+					g.rn.ReportSnapshot(sr.to, sr.status)
+				}
+				w.updateStatus(g)
+
+				// If the log prefix was previously compacted (g.compactedIndex > 0) and
+				// membership just changed, refresh ONLY the in-memory Raft transfer
+				// snapshot to g.appliedIndex (NEVER compacting retained memory entries
+				// or WAL segments) so go.etcd.io/raft/v3 joiners catching up via MsgSnap
+				// always receive a Snapshot.Metadata.ConfState containing them while
+				// ReadRange and crash recovery retain all uncompacted command payloads.
+				if summary.confChanged && g.compactedIndex > 0 {
+					l.refreshTransferSnapshot(g)
+				}
+
+				// Apply transport PeerUpdater hooks BEFORE resolving conf-change waiters
+				// so callers returning from AddVoter/RemoveNode observe updated peer routes.
+				// Route transitions are serialized under l.peerRouteMu with provisional
+				// rollbacks so a timed-out AddVoter never clobbers a committed route.
+				for _, pu := range snapPeerUpdates {
+					if pu.remove {
+						l.commitPeerRouteRemove(g.nodeID, pu.nodeID, g.peerUpdater, g.peerUpdaterScoped)
+					} else {
+						l.commitPeerRouteAdd(g.nodeID, pu.nodeID, pu.addr, g.peerUpdater, g.peerUpdaterScoped)
+					}
+				}
+				for _, pu := range summary.peerUpdates {
+					if pu.remove {
+						l.commitPeerRouteRemove(g.nodeID, pu.nodeID, g.peerUpdater, g.peerUpdaterScoped)
+					} else {
+						l.commitPeerRouteAdd(g.nodeID, pu.nodeID, pu.addr, g.peerUpdater, g.peerUpdaterScoped)
+					}
+				}
+
+				// Resolve conf-change waiters BEFORE local self-eviction fails unrelated
+				// waiters so a leader removing itself resolves its own RemoveNode call
+				// cleanly with nil.
+				for _, cn := range summary.confNotifications {
+					l.notifyConfWaiter(cn.opID, cn.err)
+				}
+				if hasSnapMeta && (len(snapMeta.SeenConfOps) > 0 || len(snapMeta.SeenConfOpEntries) > 0) {
+					l.resolveSnapshotConfWaiters(snapMeta)
+				}
+
+				// Resolve committed command proposal waiters BEFORE publishing l.sealed
+				// so an Append retry loop can never observe l.sealed==true before its
+				// committed outcome is buffered in waiter.ch. Publish l.sealed and
+				// l.sealBarrierIndex BEFORE resolving Seal waiters so immediate post-Seal
+				// ReadRange/Watermark calls never observe a zero sealBarrierIndex.
+				for _, n := range summary.notifications {
+					if !n.isSeal {
+						l.notifyWaiter(n.propID, n.out)
+					}
+				}
+				if hasSnapMeta && len(snapOutcomes) > 0 {
+					l.resolveSnapshotCommandWaiters(snapOutcomes)
+				}
+
+				if snapSealed && !summary.sealed {
+					summary.sealed = true
+					summary.sealBarrierIndex = snapSealBarrier
+					summary.sealedCmdIndex = snapSealedCmdIdx
+				}
+				if summary.sealed {
+					l.stateMu.Lock()
+					if !l.sealed {
+						l.sealed = true
+						l.sealing = false
+						l.sealBarrierIndex = summary.sealBarrierIndex
+						l.sealedCmdIndex = summary.sealedCmdIndex
+					}
+					l.stateMu.Unlock()
+				}
+				for _, n := range summary.notifications {
+					if n.isSeal {
+						l.notifyWaiter(n.propID, n.out)
+					}
+				}
+				if hasSnapMeta && snapMeta.Sealed {
+					l.resolveSnapshotSealWaiters(g.lastCmdWM)
+				}
+
+				if g.evicted && !g.evictionHandled {
+					g.evictionHandled = true
+					g.binding.unregisterTransport()
+					l.cleanupNodePeerRoutes(g.nodeID)
+					g.binding.markEvicted()
+					failPendingReads(g.pendingReads, ErrNodeEvicted)
+					l.onNodeEvicted(g.nodeID)
+					break
+				}
+
+				if len(g.pendingReads) > 0 {
+					curLead := g.binding.leadID.Load()
+					for _, id := range sortedPendingReadKeys(g.pendingReads) {
+						pr := g.pendingReads[id]
+						if curLead == raft.None || (pr.leadID != 0 && curLead != pr.leadID) {
+							pr.ch.Send(readIndexReply{err: errors.New("safekeeper: leader lost or changed during read index")})
+							delete(g.pendingReads, id)
+						}
+					}
+				}
+
+				w.retryPendingWALCompact(g)
+				if maxRetained := l.maxRetainedEntries; maxRetained > 0 && g.walErr == nil && g.appliedIndex > maxRetained {
+					if firstIdx, err := g.storage.FirstIndex(); err == nil && g.appliedIndex >= firstIdx {
+						retained := g.appliedIndex - firstIdx + 1
+						margin := maxRetained / 4
+						if margin < 64 {
+							margin = 64
+						}
+						if retained >= maxRetained+margin {
+							target := g.appliedIndex - maxRetained
+							if target >= firstIdx {
+								_ = w.handleCompact(g, target)
+							}
+						}
+					}
+				}
+			}
+			if g.walErr == nil && !g.evictionHandled && g.rn.HasReady() {
+				dirty[k] = g
 			}
 		}
 	}

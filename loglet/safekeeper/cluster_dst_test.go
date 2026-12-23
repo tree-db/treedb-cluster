@@ -418,8 +418,18 @@ func runSafekeeperClusterDST(
 
 				// Pick a live node to submit Append.
 				mu.Lock()
-				targetID := nodeIDs[rng.IntN(len(nodeIDs))]
-				lg := nodes[targetID]
+				var liveIDs []uint64
+				for _, id := range nodeIDs {
+					if nodes[id] != nil && !hosts[id].Dead() {
+						liveIDs = append(liveIDs, id)
+					}
+				}
+				var targetID uint64
+				var lg *Loglet
+				if len(liveIDs) > 0 {
+					targetID = liveIDs[rng.IntN(len(liveIDs))]
+					lg = nodes[targetID]
+				}
 				mu.Unlock()
 				if lg != nil && !hosts[targetID].Dead() {
 					payload := makeClusterPayload(seq)
