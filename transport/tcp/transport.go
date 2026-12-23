@@ -245,8 +245,23 @@ func NewTCPTransport(cfg TCPConfig) (*TCPTransport, error) {
 	ln, err = world.Net().Listen("tcp", listenAddr)
 	if err == nil && cfg.TLSConfig != nil {
 		srvCfg := cfg.TLSConfig.Clone()
-		if dst.Simulated(world) && srvCfg.Time == nil {
-			srvCfg.Time = world.Now
+		if dst.Simulated(world) {
+			if srvCfg.Time == nil {
+				srvCfg.Time = world.Now
+			}
+			if origGetConfig := srvCfg.GetConfigForClient; origGetConfig != nil {
+				srvCfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+					selected, err := origGetConfig(hello)
+					if err != nil || selected == nil {
+						return selected, err
+					}
+					cloned := selected.Clone()
+					if cloned.Time == nil {
+						cloned.Time = world.Now
+					}
+					return cloned, nil
+				}
+			}
 		}
 		ln = tls.NewListener(ln, srvCfg)
 	}

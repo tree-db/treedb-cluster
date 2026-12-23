@@ -341,13 +341,14 @@ func TestTCPTransport_DST_SimulatedTLS(t *testing.T) {
 		const muteAddr = "mute:7499"
 
 		var (
-			started    atomic.Int32
-			allDone    atomic.Int32
-			muteReady  atomic.Bool
-			gotFrom1   atomic.Bool
-			gotFrom2   atomic.Bool
-			authCalls  atomic.Int64
-			muteDialed atomic.Bool
+			started        atomic.Int32
+			allDone        atomic.Int32
+			muteReady      atomic.Bool
+			gotFrom1       atomic.Bool
+			gotFrom2       atomic.Bool
+			authCalls      atomic.Int64
+			getConfigCalls atomic.Int64
+			muteDialed     atomic.Bool
 		)
 
 		// Accepting-but-mute peer: completes TCP accept and stalls without
@@ -406,6 +407,17 @@ func TestTCPTransport_DST_SimulatedTLS(t *testing.T) {
 					ClientCAs:    caPool,
 					ClientAuth:   tls.RequireAndVerifyClientCert,
 					MinVersion:   tls.VersionTLS13,
+				}
+				if nodeID == 2 {
+					dynamicCfg := srvTLS
+					srvTLS = &tls.Config{
+						GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+							getConfigCalls.Add(1)
+							// Intentionally return a config with Time == nil to verify
+							// NewTCPTransport wraps GetConfigForClient and injects world.Now.
+							return dynamicCfg, nil
+						},
+					}
 				}
 				cliTLS := &tls.Config{
 					Certificates: []tls.Certificate{cert},
@@ -532,6 +544,9 @@ func TestTCPTransport_DST_SimulatedTLS(t *testing.T) {
 			}
 			if authCalls.Load() < 2 {
 				return fmt.Errorf("expected at least 2 authorized mTLS messages, got %d", authCalls.Load())
+			}
+			if getConfigCalls.Load() == 0 {
+				return fmt.Errorf("expected GetConfigForClient callback to be invoked on node 2")
 			}
 			if !muteDialed.Load() {
 				return fmt.Errorf("expected mute peer mid-handshake timeout check to run")
