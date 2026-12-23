@@ -16,7 +16,6 @@ import (
 	"sync/atomic"
 
 	"github.com/prince776/go-dst-kit/dst"
-	"github.com/prince776/go-dst-kit/realworld"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -1318,14 +1317,16 @@ func writeFull(w io.Writer, data []byte) error {
 var syncDirFn = syncDir
 
 func compactSyncDirW(w *dst.World, dir string) error {
-	if w == nil || w == realworld.Default() {
+	w = dst.Or(w)
+	if !dst.Simulated(w) {
 		return syncDirFn(dir)
 	}
 	return syncDirW(w, dir)
 }
 
 func syncDirW(w *dst.World, dir string) error {
-	if w == nil || w == realworld.Default() {
+	w = dst.Or(w)
+	if !dst.Simulated(w) {
 		return syncDir(dir)
 	}
 	f, err := dst.Open(w.FS(), dir)
