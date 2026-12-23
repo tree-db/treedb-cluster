@@ -204,7 +204,7 @@ func (o *dstGroupOracle) syncFromLoaded(st WALState) {
 
 func runDiskWALDST(t *testing.T, opts dsttest.Options, disableSync bool, allowCorrupt bool, allowTransientOpenErr bool) dsttest.Report {
 	t.Helper()
-	return dsttest.Sweep(t, opts, func(h *dsttest.Harness) {
+	body := func(h *dsttest.Harness) {
 		const dir = "wal"
 		var mu sync.Mutex
 		oracle := newDSTGroupOracle(0xD15C0001)
@@ -421,12 +421,17 @@ func runDiskWALDST(t *testing.T, opts dsttest.Options, disableSync bool, allowCo
 		h.Final("durable_and_reopenable", func(_ *dst.World) error {
 			return checkRecovery(walHost.World(), true)
 		})
-	})
+	}
+	if disableSync {
+		return dsttest.Sweep(t, opts, body)
+	}
+	dsttest.Run(t, opts, body)
+	return dsttest.Report{}
 }
 
-func runGroupWALDST(t *testing.T, opts dsttest.Options, disableSync bool, allowTransientOpenErr bool) dsttest.Report {
+func runGroupWALDST(t *testing.T, opts dsttest.Options, disableSync bool, allowTransientOpenErr bool) {
 	t.Helper()
-	return dsttest.Sweep(t, opts, func(h *dsttest.Harness) {
+	dsttest.Run(t, opts, func(h *dsttest.Harness) {
 		const dir = "gwal"
 		groupKeys := []string{"g1", "g2", "g3"}
 		var mu sync.Mutex
@@ -630,42 +635,30 @@ func diskErrorsMix() fault.Mix {
 }
 
 func TestDiskWAL_DST_Strict2000(t *testing.T) {
-	rep := runDiskWALDST(t, dsttest.Options{
+	runDiskWALDST(t, dsttest.Options{
 		Seeds:         2000,
 		Faults:        strictPowerLossMix(),
 		FaultPhase:    4 * time.Second,
 		RecoveryPhase: 2 * time.Second,
 	}, false, false, false)
-	if !rep.OK() {
-		t.Fatalf("DiskWAL strict DST failed: %d/%d seeds failed; first=%+v", len(rep.Failed), rep.Runs, rep.Failed[0])
-	}
-	t.Logf("DiskWAL strict DST OK: %d seeds in %v", rep.Runs, rep.Wall)
 }
 
 func TestDiskWAL_DST_DiskErrors2000(t *testing.T) {
-	rep := runDiskWALDST(t, dsttest.Options{
+	runDiskWALDST(t, dsttest.Options{
 		Seeds:         2000,
 		Faults:        diskErrorsMix(),
 		FaultPhase:    4 * time.Second,
 		RecoveryPhase: 2 * time.Second,
 	}, false, false, true)
-	if !rep.OK() {
-		t.Fatalf("DiskWAL disk-errors DST failed: %d/%d seeds failed; first=%+v", len(rep.Failed), rep.Runs, rep.Failed[0])
-	}
-	t.Logf("DiskWAL disk-errors DST OK: %d seeds in %v", rep.Runs, rep.Wall)
 }
 
 func TestDiskWAL_DST_Corrupt500(t *testing.T) {
-	rep := runDiskWALDST(t, dsttest.Options{
+	runDiskWALDST(t, dsttest.Options{
 		Seeds:         500,
 		Faults:        fault.Enable("disk.corrupt"),
 		FaultPhase:    4 * time.Second,
 		RecoveryPhase: 2 * time.Second,
 	}, false, true, false)
-	if !rep.OK() {
-		t.Fatalf("DiskWAL corrupt DST detected silent corruption: %d/%d seeds failed; first=%+v", len(rep.Failed), rep.Runs, rep.Failed[0])
-	}
-	t.Logf("DiskWAL corrupt DST OK (0 silent corruptions): %d seeds in %v", rep.Runs, rep.Wall)
 }
 
 func TestDiskWAL_DST_DisableSyncPlant(t *testing.T) {
@@ -682,33 +675,25 @@ func TestDiskWAL_DST_DisableSyncPlant(t *testing.T) {
 }
 
 func TestGroupWAL_DST_Strict1000(t *testing.T) {
-	rep := runGroupWALDST(t, dsttest.Options{
+	runGroupWALDST(t, dsttest.Options{
 		Seeds:         1000,
 		Faults:        strictPowerLossMix(),
 		FaultPhase:    4 * time.Second,
 		RecoveryPhase: 2 * time.Second,
 	}, false, false)
-	if !rep.OK() {
-		t.Fatalf("GroupWAL strict DST failed: %d/%d seeds failed; first=%+v", len(rep.Failed), rep.Runs, rep.Failed[0])
-	}
-	t.Logf("GroupWAL strict DST OK: %d seeds in %v", rep.Runs, rep.Wall)
 }
 
 func TestGroupWAL_DST_DiskErrors1000(t *testing.T) {
-	rep := runGroupWALDST(t, dsttest.Options{
+	runGroupWALDST(t, dsttest.Options{
 		Seeds:         1000,
 		Faults:        diskErrorsMix(),
 		FaultPhase:    4 * time.Second,
 		RecoveryPhase: 2 * time.Second,
 	}, false, true)
-	if !rep.OK() {
-		t.Fatalf("GroupWAL disk-errors DST failed: %d/%d seeds failed; first=%+v", len(rep.Failed), rep.Runs, rep.Failed[0])
-	}
-	t.Logf("GroupWAL disk-errors DST OK: %d seeds in %v", rep.Runs, rep.Wall)
 }
 
 func TestSimWALDirLockExclusive(t *testing.T) {
-	rep := dsttest.Sweep(t, dsttest.Options{
+	dsttest.Run(t, dsttest.Options{
 		Seeds:         1,
 		FaultPhase:    time.Second,
 		RecoveryPhase: time.Second,
@@ -763,9 +748,6 @@ func TestSimWALDirLockExclusive(t *testing.T) {
 			_ = g3.Close()
 		})
 	})
-	if !rep.OK() {
-		t.Fatalf("TestSimWALDirLockExclusive failed: %+v", rep.Failed)
-	}
 }
 
 func TestDSTGroupOracleRejectsCorruptStates(t *testing.T) {

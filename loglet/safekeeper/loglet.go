@@ -1,6 +1,7 @@
 package safekeeper
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -1183,8 +1185,8 @@ func (l *Loglet) QuiescentNodes() int {
 func (l *Loglet) WakeAll() {
 	l.nodesMu.RLock()
 	defer l.nodesMu.RUnlock()
-	for _, n := range l.nodes {
-		if n != nil {
+	for _, id := range slices.Sorted(maps.Keys(l.nodes)) {
+		if n := l.nodes[id]; n != nil {
 			n.tryEnqueue(skCmd{kind: skCmdWake, groupKey: l.groupKey})
 		}
 	}
@@ -1852,8 +1854,8 @@ func (l *Loglet) Close() error {
 
 	l.nodesMu.Lock()
 	nodes := make([]*skNodeBinding, 0, len(l.nodes))
-	for id, n := range l.nodes {
-		if n != nil {
+	for _, id := range slices.Sorted(maps.Keys(l.nodes)) {
+		if n := l.nodes[id]; n != nil {
 			nodes = append(nodes, n)
 		}
 		delete(l.nodes, id)
@@ -1881,22 +1883,22 @@ func (l *Loglet) Close() error {
 	}
 
 	l.waitersMu.Lock()
-	for id, w := range l.waiters {
-		w.resolve(propOutcome{err: virtuallog.ErrClosed})
+	for _, id := range slices.Sorted(maps.Keys(l.waiters)) {
+		l.waiters[id].resolve(propOutcome{err: virtuallog.ErrClosed})
 		delete(l.waiters, id)
 	}
 	l.waitersMu.Unlock()
 
 	l.confWaitersMu.Lock()
-	for id, w := range l.confWaiters {
-		w.resolve(virtuallog.ErrClosed)
+	for _, id := range slices.Sorted(maps.Keys(l.confWaiters)) {
+		l.confWaiters[id].resolve(virtuallog.ErrClosed)
 		delete(l.confWaiters, id)
 	}
 	l.confWaitersMu.Unlock()
 
 	l.nodesMu.Lock()
-	for _, wal := range l.wals {
-		if wal != nil {
+	for _, id := range slices.Sorted(maps.Keys(l.wals)) {
+		if wal := l.wals[id]; wal != nil {
 			_ = wal.Close()
 		}
 	}
@@ -2328,7 +2330,8 @@ func (l *Loglet) resolveSnapshotCommandWaiters(outcomes map[uint64]replication.W
 		return
 	}
 	var resolved []deferredNotification
-	for propID, w := range l.waiters {
+	for _, propID := range slices.Sorted(maps.Keys(l.waiters)) {
+		w := l.waiters[propID]
 		if w.isSeal {
 			continue
 		}
@@ -2361,8 +2364,8 @@ func (l *Loglet) resolveSnapshotSealWaiters(sealedWM replication.Watermark) {
 		return
 	}
 	var resolved []deferredNotification
-	for propID, w := range l.waiters {
-		if w.isSeal {
+	for _, propID := range slices.Sorted(maps.Keys(l.waiters)) {
+		if l.waiters[propID].isSeal {
 			resolved = append(resolved, deferredNotification{
 				propID: propID,
 				out:    propOutcome{wm: sealedWM},
@@ -2952,7 +2955,9 @@ func (w *skWorker) run() {
 				w.flushDirty(dirty)
 			}),
 			dst.OnRecv(w.tickCh, func(_ struct{}, _ bool) {
-				for k, g := range w.groups {
+				groupKeys := slices.Sorted(maps.Keys(w.groups))
+				for _, k := range groupKeys {
+					g := w.groups[k]
 					if g.walErr != nil || g.evicted {
 						continue
 					}
@@ -2967,7 +2972,8 @@ func (w *skWorker) run() {
 					dirty[k] = g
 				}
 				w.flushDirty(dirty)
-				for _, g := range w.groups {
+				for _, k := range slices.Sorted(maps.Keys(w.groups)) {
+					g := w.groups[k]
 					if g.walErr != nil || g.evicted || g.quiescent {
 						continue
 					}
@@ -2976,15 +2982,13 @@ func (w *skWorker) run() {
 			}),
 		)
 		if stopped {
-			for _, g := range w.groups {
+			for _, k := range slices.Sorted(maps.Keys(w.groups)) {
+				g := w.groups[k]
 				if g.binding != nil {
 					g.binding.unregisterTransport()
 					g.binding.markDetached()
 				}
-				for id, pr := range g.pendingReads {
-					pr.ch.Send(readIndexReply{err: virtuallog.ErrClosed})
-					delete(g.pendingReads, id)
-				}
+				failPendingReads(g.pendingReads, virtuallog.ErrClosed)
 			}
 			for {
 				cmd, ok, received := w.inbox.TryRecv()
@@ -3049,10 +3053,7 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		if g, ok := w.groups[cmd.groupKey]; ok {
 			delete(w.groups, cmd.groupKey)
 			delete(dirty, cmd.groupKey)
-			for id, pr := range g.pendingReads {
-				pr.ch.Send(readIndexReply{err: virtuallog.ErrClosed})
-				delete(g.pendingReads, id)
-			}
+			failPendingReads(g.pendingReads, virtuallog.ErrClosed)
 			if g.binding != nil {
 				g.binding.markDetached()
 			}
@@ -4396,8 +4397,25 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 	return meta, cs, nil
 }
 
+func sortedPendingReadKeys(pending map[readCtxKey]*pendingRead) []readCtxKey {
+	return slices.SortedFunc(maps.Keys(pending), func(a, b readCtxKey) int {
+		return bytes.Compare(a[:], b[:])
+	})
+}
+
+func failPendingReads(pending map[readCtxKey]*pendingRead, err error) {
+	if len(pending) == 0 {
+		return
+	}
+	for _, id := range sortedPendingReadKeys(pending) {
+		pending[id].ch.Send(readIndexReply{err: err})
+		delete(pending, id)
+	}
+}
+
 func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
-	for k, g := range dirty {
+	for _, k := range slices.Sorted(maps.Keys(dirty)) {
+		g := dirty[k]
 		delete(dirty, k)
 		if g.walErr != nil || g.evictionHandled {
 			continue
@@ -4415,18 +4433,12 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			meta, err := decodeSnapshotMeta(rd.Snapshot.GetData())
 			if err != nil {
 				g.walErr = err
-				for id, pr := range g.pendingReads {
-					pr.ch.Send(readIndexReply{err: err})
-					delete(g.pendingReads, id)
-				}
+				failPendingReads(g.pendingReads, err)
 				continue
 			}
 			if err := l.validateSnapshotMeta(meta); err != nil {
 				g.walErr = err
-				for id, pr := range g.pendingReads {
-					pr.ch.Send(readIndexReply{err: err})
-					delete(g.pendingReads, id)
-				}
+				failPendingReads(g.pendingReads, err)
 				continue
 			}
 			snapMeta = meta
@@ -4436,10 +4448,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 		if !raft.IsEmptyHardState(rd.HardState) || !raft.IsEmptySnap(rd.Snapshot) || len(rd.Entries) > 0 {
 			if err := g.wal.Save(rd.HardState, rd.Snapshot, rd.Entries); err != nil {
 				g.walErr = err
-				for id, pr := range g.pendingReads {
-					pr.ch.Send(readIndexReply{err: err})
-					delete(g.pendingReads, id)
-				}
+				failPendingReads(g.pendingReads, err)
 				continue
 			}
 		}
@@ -4490,7 +4499,8 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 				g.compactedSeenConfOps = confOpIndexMap(snapMeta)
 				// Adopt the exact deterministic seenConfOps state from the snapshot.
 				g.seenConfOps = cloneConfOpIndexMap(g.compactedSeenConfOps)
-				for id, addr := range g.memberAddrs {
+				for _, id := range slices.Sorted(maps.Keys(g.memberAddrs)) {
+					addr := g.memberAddrs[id]
 					if id != g.nodeID && addr != "" && isMemberInConfState(g.confState, id) {
 						snapPeerUpdates = append(snapPeerUpdates, peerUpdate{
 							nodeID: id,
@@ -4563,10 +4573,13 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 				}
 			}
 		}
-		for id, pr := range g.pendingReads {
-			if pr.ready && g.appliedIndex >= pr.readIndex {
-				pr.ch.Send(readIndexReply{index: pr.readIndex})
-				delete(g.pendingReads, id)
+		if len(g.pendingReads) > 0 {
+			for _, id := range sortedPendingReadKeys(g.pendingReads) {
+				pr := g.pendingReads[id]
+				if pr.ready && g.appliedIndex >= pr.readIndex {
+					pr.ch.Send(readIndexReply{index: pr.readIndex})
+					delete(g.pendingReads, id)
+				}
 			}
 		}
 
@@ -4658,17 +4671,15 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 			g.binding.unregisterTransport()
 			l.cleanupNodePeerRoutes(g.nodeID)
 			g.binding.markEvicted()
-			for id, pr := range g.pendingReads {
-				pr.ch.Send(readIndexReply{err: ErrNodeEvicted})
-				delete(g.pendingReads, id)
-			}
+			failPendingReads(g.pendingReads, ErrNodeEvicted)
 			l.onNodeEvicted(g.nodeID)
 			continue
 		}
 
 		if len(g.pendingReads) > 0 {
 			curLead := g.binding.leadID.Load()
-			for id, pr := range g.pendingReads {
+			for _, id := range sortedPendingReadKeys(g.pendingReads) {
+				pr := g.pendingReads[id]
 				if curLead == raft.None || (pr.leadID != 0 && curLead != pr.leadID) {
 					pr.ch.Send(readIndexReply{err: errors.New("safekeeper: leader lost or changed during read index")})
 					delete(g.pendingReads, id)

@@ -3,7 +3,9 @@ package safekeeper
 import (
 	"context"
 	"fmt"
+	"maps"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -168,8 +170,8 @@ func (e *Engine) Close() error {
 		return nil
 	}
 	attachments := make([]engineAttachment, 0, len(e.attached))
-	for k, att := range e.attached {
-		attachments = append(attachments, att)
+	for _, k := range slices.Sorted(maps.Keys(e.attached)) {
+		attachments = append(attachments, e.attached[k])
 		delete(e.attached, k)
 	}
 	e.mu.Unlock()
