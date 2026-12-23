@@ -3,6 +3,7 @@ module github.com/tree-db/treedb-cluster
 go 1.26.0
 
 require (
+	github.com/prince776/go-dst-kit v0.4.0
 	go.etcd.io/raft/v3 v3.7.0
 	google.golang.org/protobuf v1.36.12
 	treedb.dev v0.1.24
@@ -20,7 +21,6 @@ require (
 	github.com/parquet-go/jsonlite v1.5.7 // indirect
 	github.com/parquet-go/parquet-go v0.33.0 // indirect
 	github.com/pierrec/lz4/v4 v4.1.36-0.20261212211254-8812da3e29e4 // indirect
-	github.com/prince776/go-dst-kit v0.3.1-0.20261215130654-4bbd76c6003a // indirect
 	github.com/tidwall/btree v1.8.1 // indirect
 	github.com/tidwall/gjson v1.14.3 // indirect
 	github.com/tidwall/match v1.1.1 // indirect
