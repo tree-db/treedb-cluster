@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"time"
@@ -1039,15 +1040,15 @@ func (l *Loglet) onNodeEvicted(nodeID uint64) {
 			l.evictedCh.Close()
 		})
 		l.waitersMu.Lock()
-		for id, w := range l.waiters {
-			w.resolve(propOutcome{err: ErrNodeEvicted})
+		for _, id := range slices.Sorted(maps.Keys(l.waiters)) {
+			l.waiters[id].resolve(propOutcome{err: ErrNodeEvicted})
 			delete(l.waiters, id)
 		}
 		l.waitersMu.Unlock()
 
 		l.confWaitersMu.Lock()
-		for id, w := range l.confWaiters {
-			w.resolve(ErrNodeEvicted)
+		for _, id := range slices.Sorted(maps.Keys(l.confWaiters)) {
+			l.confWaiters[id].resolve(ErrNodeEvicted)
 			delete(l.confWaiters, id)
 		}
 		l.confWaitersMu.Unlock()

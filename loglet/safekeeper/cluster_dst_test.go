@@ -3,9 +3,11 @@ package safekeeper
 import (
 	"bytes"
 	"context"
+	cryptorand "crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"sync"
 	"sync/atomic"
@@ -22,6 +24,22 @@ import (
 
 	"github.com/tree-db/treedb-cluster/virtuallog"
 )
+
+type dstSeededCryptoRand struct {
+	fallback io.Reader
+}
+
+func (r dstSeededCryptoRand) Read(p []byte) (int, error) {
+	if w := dst.Current(); w != nil && dst.Simulated(w) {
+		return w.Rand().Stream("crypto/rand").CryptoRead(p)
+	}
+	return r.fallback.Read(p)
+}
+
+func init() {
+	//dst:ok go.etcd.io/raft/v3 draws election timeouts from package-global crypto/rand.Reader.
+	cryptorand.Reader = dstSeededCryptoRand{fallback: cryptorand.Reader}
+}
 
 type dstClusterTransport struct {
 	netW     *dst.World
@@ -230,7 +248,7 @@ func runSafekeeperClusterDST(
 	dupPct int,
 	maxDelay time.Duration,
 	injectPartitions bool,
-) dsttest.Report {
+) {
 	t.Helper()
 
 	var totalAcked atomic.Int64
@@ -239,12 +257,11 @@ func runSafekeeperClusterDST(
 	var totalDrops atomic.Int64
 	var totalDups atomic.Int64
 
-	rep := dsttest.Sweep(t, dsttest.Options{
-		Seeds:             seeds,
-		Faults:            mix,
-		FaultPhase:        4 * time.Second,
-		RecoveryPhase:     4 * time.Second,
-		DeterminismChecks: -1, // go.etcd.io/raft/v3 uses package-global math/rand for election timeouts
+	dsttest.Run(t, dsttest.Options{
+		Seeds:         seeds,
+		Faults:        mix,
+		FaultPhase:    4 * time.Second,
+		RecoveryPhase: 4 * time.Second,
 	}, func(h *dsttest.Harness) {
 		const (
 			partID   = "cluster-dst-p1"
@@ -512,8 +529,10 @@ func runSafekeeperClusterDST(
 			// Reopen full 3-node quorum from each host's simdisk.
 			reopened := make(map[uint64]*Loglet, nodeCnt)
 			defer func() {
-				for _, lg := range reopened {
-					_ = lg.Close()
+				for _, id := range nodeIDs {
+					if lg := reopened[id]; lg != nil {
+						_ = lg.Close()
+					}
 				}
 			}()
 			for _, id := range nodeIDs {
@@ -609,14 +628,10 @@ func runSafekeeperClusterDST(
 			return nil
 		})
 	})
-
-	t.Logf("Cluster DST summary: runs=%d failed=%d wall=%v coverage=%v",
-		rep.Runs, len(rep.Failed), rep.Wall, rep.Coverage)
-	return rep
 }
 
 func TestSafekeeperCluster_DST_Strict200(t *testing.T) {
-	rep := runSafekeeperClusterDST(
+	runSafekeeperClusterDST(
 		t,
 		200,
 		clusterStrictMix(),
@@ -626,13 +641,10 @@ func TestSafekeeperCluster_DST_Strict200(t *testing.T) {
 		25*time.Millisecond,
 		true,
 	)
-	if !rep.OK() {
-		t.Fatalf("Safekeeper 3-node strict DST failed: %d/%d seeds failed; first=%+v", len(rep.Failed), rep.Runs, rep.Failed[0])
-	}
 }
 
 func TestSafekeeperCluster_DST_DiskErrors100(t *testing.T) {
-	rep := runSafekeeperClusterDST(
+	runSafekeeperClusterDST(
 		t,
 		100,
 		clusterCombinedMix(),
@@ -642,7 +654,4 @@ func TestSafekeeperCluster_DST_DiskErrors100(t *testing.T) {
 		20*time.Millisecond,
 		true,
 	)
-	if !rep.OK() {
-		t.Fatalf("Safekeeper 3-node disk-errors DST failed: %d/%d seeds failed; first=%+v", len(rep.Failed), rep.Runs, rep.Failed[0])
-	}
 }
