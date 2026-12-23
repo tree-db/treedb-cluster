@@ -10,11 +10,11 @@ on:
         required: false
         default: ""
       seeds:
-        description: 'Override seed count (-dst.seeds) for dsttest.Run packages (0 = test default)'
+        description: 'Override seed count (-dst.seeds) for non-plant DST sweeps (0 = test default)'
         required: false
         default: "2000"
       detector_seeds:
-        description: 'Override seed count (-dst.seeds) for v0.4.0 detector sweep (0 = test default)'
+        description: 'Seed count (-dst.seeds) for v0.4.0 DST detectors (0 = skip detector step)'
         required: false
         default: "100"
 
@@ -60,18 +60,25 @@ jobs:
           if [ -z "${DETECTOR_SEEDS}" ]; then
             DETECTOR_SEEDS="100"
           fi
-          case "${FIRST}" in
-            *[!0-9]*) echo "first_seed must be an unsigned integer" >&2; exit 1 ;;
-          esac
-          case "${SEEDS}" in
-            *[!0-9]*) echo "seeds must be an unsigned integer" >&2; exit 1 ;;
-          esac
-          case "${DETECTOR_SEEDS}" in
-            *[!0-9]*) echo "detector_seeds must be an unsigned integer" >&2; exit 1 ;;
-          esac
-          echo "first=${FIRST}" >> "${GITHUB_OUTPUT}"
-          echo "seeds=${SEEDS}" >> "${GITHUB_OUTPUT}"
-          echo "detector_seeds=${DETECTOR_SEEDS}" >> "${GITHUB_OUTPUT}"
+          for pair in "first_seed:${FIRST}" "seeds:${SEEDS}" "detector_seeds:${DETECTOR_SEEDS}"; do
+            name="${pair%%:*}"
+            val="${pair#*:}"
+            case "${val}" in
+              ""|*[!0-9]*)
+                echo "::error::Invalid ${name}=${val} (must be an unsigned integer)"
+                exit 1
+                ;;
+            esac
+          done
+          SEEDS="${SEEDS#"${SEEDS%%[!0]*}"}"
+          [ -n "${SEEDS}" ] || SEEDS="0"
+          DETECTOR_SEEDS="${DETECTOR_SEEDS#"${DETECTOR_SEEDS%%[!0]*}"}"
+          [ -n "${DETECTOR_SEEDS}" ] || DETECTOR_SEEDS="0"
+          {
+            echo "first=${FIRST}"
+            echo "seeds=${SEEDS}"
+            echo "detector_seeds=${DETECTOR_SEEDS}"
+          } >> "${GITHUB_OUTPUT}"
           echo "DST soak base seed=${FIRST} seeds=${SEEDS} detector_seeds=${DETECTOR_SEEDS}"
 
       - name: Run DST plant controls (default seeds)
@@ -83,7 +90,7 @@ jobs:
             -run '^TestDiskWAL_DST_DisableSyncPlant$'
 
       - name: Run high-seed DST sweeps (rotating base seed)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.seed.outcome == 'success' }}
         timeout-minutes: 25
         env:
           DST_FIRST: ${{ steps.seed.outputs.first }}
@@ -103,7 +110,7 @@ jobs:
             "${ARGS[@]}"
 
       - name: Run v0.4.0 DST detectors (race, lockdep, leaks, useafterclose)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.seed.outcome == 'success' && steps.seed.outputs.detector_seeds != '0' }}
         timeout-minutes: 20
         env:
           DST_FIRST: ${{ steps.seed.outputs.first }}
@@ -112,16 +119,18 @@ jobs:
           set -euo pipefail
           BUNDLE_DIR="${RUNNER_TEMP}/dst-bundles/detectors"
           mkdir -p "${BUNDLE_DIR}"
-          ARGS=(-dst.first="${DST_FIRST}")
-          if [ "${DST_DETECTOR_SEEDS}" != "0" ]; then
-            ARGS+=(-dst.seeds="${DST_DETECTOR_SEEDS}")
-          fi
-          ARGS+=(-dst.keepgoing -dst.race -dst.lockdep -dst.leaks -dst.useafterclose -dst.bundle="${BUNDLE_DIR}")
           go test -trimpath -race -count=1 -timeout 18m -v \
             ./controlplane ./loglet/s3cas ./loglet/safekeeper ./transport/tcp ./virtuallog \
             -run '_DST_' \
             -skip 'DisableSyncPlant' \
-            "${ARGS[@]}"
+            -dst.first="${DST_FIRST}" \
+            -dst.seeds="${DST_DETECTOR_SEEDS}" \
+            -dst.keepgoing \
+            -dst.race \
+            -dst.lockdep \
+            -dst.leaks \
+            -dst.useafterclose \
+            -dst.bundle="${BUNDLE_DIR}"
 
       - name: Upload DST failure bundles
         if: ${{ failure() || cancelled() }}
