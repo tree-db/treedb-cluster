@@ -694,3 +694,220 @@ func TestController_DefaultControllerIDDeterministic(t *testing.T) {
 		t.Fatalf("different seeds produced identical default ControllerID %q", id1)
 	}
 }
+
+type conflictInjectingStore struct {
+	inner             controlplane.MetadataStore
+	world             *dst.World
+	remainingConflict int
+	mu                sync.Mutex
+	timestamps        []time.Time
+}
+
+func (s *conflictInjectingStore) Load(ctx context.Context) (*controlplane.ClusterState, string, error) {
+	return s.inner.Load(ctx)
+}
+
+func (s *conflictInjectingStore) CompareAndSwap(ctx context.Context, expectedToken string, next *controlplane.ClusterState) (string, error) {
+	s.mu.Lock()
+	s.timestamps = append(s.timestamps, s.world.Now().UTC())
+	if s.remainingConflict > 0 {
+		s.remainingConflict--
+		s.mu.Unlock()
+		return "", fmt.Errorf("%w: injected contention", controlplane.ErrConflict)
+	}
+	s.mu.Unlock()
+	return s.inner.CompareAndSwap(ctx, expectedToken, next)
+}
+
+func (s *conflictInjectingStore) attemptTimestamps() []time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]time.Time, len(s.timestamps))
+	copy(out, s.timestamps)
+	return out
+}
+
+func TestController_MutateState_CASBackoffAndDeterminism(t *testing.T) {
+	run := func(seed uint64) []time.Duration {
+		t.Helper()
+		var delays []time.Duration
+		var runErr error
+		res := dsttest.RunSeed(seed, dsttest.Options{}, func(h *dsttest.Harness) {
+			h.Host("ctrl", func(w *dst.World) {
+				store := &conflictInjectingStore{
+					inner:             controlplane.NewMemoryStore(),
+					world:             w,
+					remainingConflict: 5,
+				}
+				ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+					Store:         store,
+					ControllerID:  "ctrl-backoff",
+					MaxCASRetries: 6,
+					World:         w,
+				})
+				if err != nil {
+					runErr = fmt.Errorf("NewController: %w", err)
+					return
+				}
+				_, err = ctrl.RegisterNode(context.Background(), controlplane.NodeInfo{
+					NodeID: "node-a",
+					AZ:     "az-a",
+					Role:   controlplane.NodeRoleCombined,
+				})
+				if err != nil {
+					runErr = fmt.Errorf("RegisterNode: %w", err)
+					return
+				}
+				ts := store.attemptTimestamps()
+				if len(ts) != 6 {
+					runErr = fmt.Errorf("expected 6 CAS attempts (5 conflicts + 1 success), got %d", len(ts))
+					return
+				}
+				delays = make([]time.Duration, len(ts)-1)
+				expectedCaps := []time.Duration{
+					2 * time.Millisecond,
+					4 * time.Millisecond,
+					8 * time.Millisecond,
+					16 * time.Millisecond,
+					32 * time.Millisecond,
+				}
+				for i := 1; i < len(ts); i++ {
+					d := ts[i].Sub(ts[i-1])
+					delays[i-1] = d
+					minD := expectedCaps[i-1] / 2
+					maxD := expectedCaps[i-1]
+					if d < minD || d > maxD {
+						runErr = fmt.Errorf("attempt %d backoff %s outside [%s, %s]", i, d, minD, maxD)
+						return
+					}
+				}
+			})
+		}, nil)
+		if res.Err != nil {
+			t.Fatalf("RunSeed(%d): %v", seed, res.Err)
+		}
+		if runErr != nil {
+			t.Fatalf("seed %d: %v", seed, runErr)
+		}
+		return delays
+	}
+
+	d1 := run(101)
+	d2 := run(101)
+	d3 := run(202)
+	for i := range d1 {
+		if d1[i] != d2[i] {
+			t.Fatalf("same seed produced different backoff delays: %v vs %v", d1, d2)
+		}
+	}
+	allEqual := true
+	for i := range d1 {
+		if d1[i] != d3[i] {
+			allEqual = false
+			break
+		}
+	}
+	if allEqual {
+		t.Fatalf("different seeds produced identical jittered backoff delays: %v", d1)
+	}
+}
+
+func TestController_MutateState_CASBackoffExhaustionNoFinalSleep(t *testing.T) {
+	var runErr error
+	res := dsttest.RunSeed(7, dsttest.Options{}, func(h *dsttest.Harness) {
+		h.Host("ctrl", func(w *dst.World) {
+			store := &conflictInjectingStore{
+				inner:             controlplane.NewMemoryStore(),
+				world:             w,
+				remainingConflict: 100,
+			}
+			ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+				Store:         store,
+				ControllerID:  "ctrl-exhaust",
+				MaxCASRetries: 4,
+				World:         w,
+			})
+			if err != nil {
+				runErr = fmt.Errorf("NewController: %w", err)
+				return
+			}
+			_, err = ctrl.RegisterNode(context.Background(), controlplane.NodeInfo{
+				NodeID: "node-a",
+				AZ:     "az-a",
+				Role:   controlplane.NodeRoleCombined,
+			})
+			finishedAt := w.Now().UTC()
+			if !errors.Is(err, controlplane.ErrConflict) {
+				runErr = fmt.Errorf("expected ErrConflict, got %v", err)
+				return
+			}
+			ts := store.attemptTimestamps()
+			if len(ts) != 4 {
+				runErr = fmt.Errorf("expected 4 CAS attempts, got %d", len(ts))
+				return
+			}
+			if gap := finishedAt.Sub(ts[len(ts)-1]); gap != 0 {
+				runErr = fmt.Errorf("expected no sleep after final CAS conflict, elapsed %s", gap)
+				return
+			}
+		})
+	}, nil)
+	if res.Err != nil {
+		t.Fatalf("RunSeed: %v", res.Err)
+	}
+	if runErr != nil {
+		t.Fatal(runErr)
+	}
+}
+
+func TestController_MutateState_CASBackoffContextCancel(t *testing.T) {
+	var runErr error
+	res := dsttest.RunSeed(19, dsttest.Options{}, func(h *dsttest.Harness) {
+		h.Host("ctrl", func(w *dst.World) {
+			store := &conflictInjectingStore{
+				inner:             controlplane.NewMemoryStore(),
+				world:             w,
+				remainingConflict: 100,
+			}
+			ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+				Store:         store,
+				ControllerID:  "ctrl-cancel",
+				MaxCASRetries: 16,
+				World:         w,
+			})
+			if err != nil {
+				runErr = fmt.Errorf("NewController: %w", err)
+				return
+			}
+			const cancelAfter = 500 * time.Microsecond
+			start := w.Now().UTC()
+			ctx, cancel := dst.WithTimeout(w, context.Background(), cancelAfter)
+			defer cancel()
+
+			_, err = ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+				NodeID: "node-a",
+				AZ:     "az-a",
+				Role:   controlplane.NodeRoleCombined,
+			})
+			elapsed := w.Now().UTC().Sub(start)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				runErr = fmt.Errorf("expected context.DeadlineExceeded, got %v", err)
+				return
+			}
+			if ts := store.attemptTimestamps(); len(ts) != 1 {
+				runErr = fmt.Errorf("expected 1 CAS attempt before cancel, got %d", len(ts))
+				return
+			}
+			if elapsed != cancelAfter {
+				runErr = fmt.Errorf("expected cancel at %s, returned after %s", cancelAfter, elapsed)
+				return
+			}
+		})
+	}, nil)
+	if res.Err != nil {
+		t.Fatalf("RunSeed: %v", res.Err)
+	}
+	if runErr != nil {
+		t.Fatal(runErr)
+	}
+}
