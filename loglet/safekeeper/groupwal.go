@@ -89,23 +89,24 @@ type GroupWALStore struct {
 	world           *dst.World
 	fs              dst.FS
 
-	mu                    dst.Mutex
-	flushCond             *dst.Cond
-	closed                bool
-	poisoned              error
-	lockFile              dst.File
-	flushing              bool
-	pending               []*groupWriteReq
-	segments              []*diskWALSegment
-	segBySeq              map[uint64]*diskWALSegment
-	lastSeq               uint64
-	activeFile            dst.File
-	activeSize            int64
-	activePreallocSize    int64
-	unsynced              bool
-	pendingCompactDirSync bool
-	groups                map[string]*groupWALState
-	fsyncCount            atomic.Int64
+	mu                     dst.Mutex
+	flushCond              *dst.Cond
+	closed                 bool
+	poisoned               error
+	lockFile               dst.File
+	flushing               bool
+	pending                []*groupWriteReq
+	segments               []*diskWALSegment
+	segBySeq               map[uint64]*diskWALSegment
+	lastSeq                uint64
+	activeFile             dst.File
+	activeSize             int64
+	activePreallocSize     int64
+	activeTruncateUnsynced bool
+	unsynced               bool
+	pendingCompactDirSync  bool
+	groups                 map[string]*groupWALState
+	fsyncCount             atomic.Int64
 }
 
 // OpenGroupWALStore opens or creates a multiplexed GroupWALStore in dir,
@@ -248,8 +249,9 @@ func OpenGroupWALStore(dir string, opts DiskWALOptions) (*GroupWALStore, error) 
 	return s, nil
 }
 
-// FsyncCount returns the total number of successful os.File.Sync() syscalls
-// performed on WAL segment files during steady-state operations after open.
+// FsyncCount returns the total number of successful WAL segment durability
+// syscalls (fdatasync on preallocated Linux segments or fsync via os.File.Sync)
+// performed during steady-state operations after open.
 // Always 0 when DisableSync is true.
 func (s *GroupWALStore) FsyncCount() int64 {
 	return s.fsyncCount.Load()
@@ -300,19 +302,23 @@ func (s *GroupWALStore) Close() error {
 		f := s.activeFile
 		activeSize := s.activeSize
 		preallocSize := s.activePreallocSize
+		truncateUnsynced := s.activeTruncateUnsynced
 		s.activeFile = nil
 		s.activePreallocSize = 0
+		s.activeTruncateUnsynced = false
 		if preallocSize > activeSize {
 			if err := f.Truncate(activeSize); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
-		if !s.disableSync && s.unsynced {
+		if !s.disableSync && (s.unsynced || truncateUnsynced) {
 			if err := f.Sync(); err != nil && firstErr == nil {
 				firstErr = err
 			} else if err == nil {
-				s.fsyncCount.Add(1)
-				s.unsynced = false
+				if s.unsynced {
+					s.fsyncCount.Add(1)
+					s.unsynced = false
+				}
 			}
 		}
 		if err := f.Close(); err != nil && firstErr == nil {
@@ -674,6 +680,7 @@ func (s *GroupWALStore) flushOneBatchLocked() {
 	s.mu.Lock()
 	if ioErr != nil {
 		s.activePreallocSize = 0
+		s.activeTruncateUnsynced = true
 		if truncErr != nil || seekErr != nil {
 			s.poisoned = fmt.Errorf("safekeeper groupwal: poisoned after rollback failure (cause=%v, truncate=%v, seek=%v)", ioErr, truncErr, seekErr)
 		}
@@ -684,6 +691,9 @@ func (s *GroupWALStore) flushOneBatchLocked() {
 	s.activeSize = startOff + totalBytes
 	if needSync && !disableSync {
 		s.unsynced = false
+		if !useDataSync {
+			s.activeTruncateUnsynced = false
+		}
 	} else {
 		s.unsynced = true
 	}
@@ -1115,6 +1125,7 @@ func (s *GroupWALStore) rollbackActiveLocked(cause error) {
 	truncErr := s.activeFile.Truncate(s.activeSize)
 	_, seekErr := s.activeFile.Seek(s.activeSize, io.SeekStart)
 	s.activePreallocSize = 0
+	s.activeTruncateUnsynced = true
 	if truncErr != nil || seekErr != nil {
 		s.poisoned = fmt.Errorf("safekeeper groupwal: poisoned after rollback failure (cause=%v, truncate=%v, seek=%v)", cause, truncErr, seekErr)
 	}
@@ -1134,6 +1145,9 @@ func (s *GroupWALStore) appendFrameSyncLocked(buf []byte) error {
 		}
 		s.fsyncCount.Add(1)
 		s.unsynced = false
+		if !useDataSync {
+			s.activeTruncateUnsynced = false
+		}
 	} else {
 		s.unsynced = true
 	}
@@ -1143,14 +1157,14 @@ func (s *GroupWALStore) appendFrameSyncLocked(buf []byte) error {
 
 func (s *GroupWALStore) rotateLocked() error {
 	if s.activeFile != nil {
-		didTruncate := false
 		if s.activePreallocSize > s.activeSize {
 			if err := s.activeFile.Truncate(s.activeSize); err != nil {
 				return fmt.Errorf("safekeeper groupwal: truncate closing segment: %w", err)
 			}
-			didTruncate = true
+			s.activePreallocSize = 0
+			s.activeTruncateUnsynced = true
 		}
-		if !s.disableSync && (s.unsynced || didTruncate) {
+		if !s.disableSync && (s.unsynced || s.activeTruncateUnsynced) {
 			if err := s.activeFile.Sync(); err != nil {
 				return fmt.Errorf("safekeeper groupwal: sync closing segment: %w", err)
 			}
@@ -1158,11 +1172,13 @@ func (s *GroupWALStore) rotateLocked() error {
 				s.fsyncCount.Add(1)
 				s.unsynced = false
 			}
+			s.activeTruncateUnsynced = false
 		}
 		f := s.activeFile
 		s.activeFile = nil
 		s.activeSize = 0
 		s.activePreallocSize = 0
+		s.activeTruncateUnsynced = false
 		s.unsynced = false
 		if err := f.Close(); err != nil {
 			return fmt.Errorf("safekeeper groupwal: close rotating segment: %w", err)
@@ -1212,6 +1228,7 @@ func (s *GroupWALStore) rotateLocked() error {
 	s.activeFile = f
 	s.activeSize = 0
 	s.activePreallocSize = preallocSize
+	s.activeTruncateUnsynced = false
 	s.unsynced = false
 	s.segments = append(s.segments, seg)
 	s.segBySeq[nextSeq] = seg
@@ -1357,12 +1374,26 @@ func scanGroupSegmentFile(
 				}
 				break
 			}
+			if canTruncateTailAt(off) &&
+				len(data) > off+walFrameHeaderBytes &&
+				isAllZero(data[off+walFrameHeaderBytes:]) &&
+				isTornHeaderPrefixIntoZeros(data[off:off+walFrameHeaderBytes], groupWALMagic, groupWALFormatVersion) {
+				truncated = true
+				break
+			}
 			return 0, 0, fmt.Errorf("%w: invalid frame header in group WAL segment %q at offset %d", ErrCorruptWAL, path, off)
 		}
 
 		wantHdrCRC := binary.BigEndian.Uint32(data[off+walFrameHeaderPrefixBytes : off+walFrameHeaderBytes])
 		gotHdrCRC := crc32.ChecksumIEEE(data[off : off+walFrameHeaderPrefixBytes])
 		if gotHdrCRC != wantHdrCRC {
+			if canTruncateTailAt(off) &&
+				len(data) > off+walFrameHeaderBytes &&
+				isAllZero(data[off+walFrameHeaderBytes:]) &&
+				isTornHeaderPrefixIntoZeros(data[off:off+walFrameHeaderBytes], groupWALMagic, groupWALFormatVersion) {
+				truncated = true
+				break
+			}
 			return 0, 0, fmt.Errorf("%w: header crc32 mismatch in group WAL segment %q at offset %d (got 0x%08x, want 0x%08x)", ErrCorruptWAL, path, off, gotHdrCRC, wantHdrCRC)
 		}
 
@@ -1387,6 +1418,13 @@ func scanGroupSegmentFile(
 		wantCRC := binary.BigEndian.Uint32(data[payloadEnd:frameEnd])
 		gotCRC := crc32.Checksum(data[off:payloadEnd], walCRC32CTable)
 		if gotCRC != wantCRC {
+			if canTruncateTailAt(off) &&
+				frameEnd < len(data) &&
+				isAllZero(data[frameEnd:]) &&
+				wantCRC == 0 {
+				truncated = true
+				break
+			}
 			return 0, 0, fmt.Errorf("%w: crc32c mismatch in group WAL segment %q at offset %d (got 0x%08x, want 0x%08x)", ErrCorruptWAL, path, off, gotCRC, wantCRC)
 		}
 
