@@ -12,6 +12,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -1338,8 +1339,11 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 		simRetryTimer = w.NewTimer(retryInterval)
 		defer simRetryTimer.Stop()
 	} else {
-		retryTimer = time.NewTimer(retryInterval)
-		defer retryTimer.Stop()
+		defer func() {
+			if retryTimer != nil {
+				releaseRetryTimer(retryTimer)
+			}
+		}()
 	}
 
 	for {
@@ -1374,7 +1378,15 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 
 		node := l.pickProposalNode()
 		if node != nil {
-			_ = l.submitProposalToNode(ctx, node, rawFrame)
+			// Fire-and-forget enqueue avoids allocating a per-Append reply
+			// channel and waiting for a synchronous skWorker round-trip when
+			// targetNodeID == 0; commit outcomes arrive on waiter.ch while
+			// failover, eviction, and closure are handled by the select below.
+			_ = node.enqueue(skCmd{
+				kind:     skCmdPropose,
+				groupKey: l.groupKey,
+				data:     rawFrame,
+			})
 		}
 
 		if simWorld {
@@ -1416,7 +1428,11 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 			continue
 		}
 
-		retryTimer.Reset(retryInterval)
+		if retryTimer == nil {
+			retryTimer = acquireRetryTimer(retryInterval)
+		} else {
+			retryTimer.Reset(retryInterval)
+		}
 		select {
 		case out := <-waiter.ch.Raw():
 			return out.wm, out.err
@@ -2271,6 +2287,29 @@ func (l *Loglet) pickProposalNode() *skNodeBinding {
 	return nil
 }
 
+// retryTimerPool recycles real-world *time.Timer instances for appendInternal
+// retry waits. It is never touched when dst.Simulated(w) is true.
+var retryTimerPool sync.Pool
+
+func acquireRetryTimer(d time.Duration) *time.Timer {
+	if v := retryTimerPool.Get(); v != nil {
+		t := v.(*time.Timer)
+		t.Reset(d)
+		return t
+	}
+	return time.NewTimer(d)
+}
+
+func releaseRetryTimer(t *time.Timer) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	retryTimerPool.Put(t)
+}
+
 func (l *Loglet) submitProposalToNode(ctx context.Context, node *skNodeBinding, rawFrame []byte) error {
 	errCh := dst.MakeChan[error](l.world, 1)
 	if !node.enqueue(skCmd{
@@ -3090,7 +3129,9 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 	if !ok {
 		switch cmd.kind {
 		case skCmdPropose, skCmdProposeConfChange:
-			cmd.propErrCh.Send(virtuallog.ErrNoActiveLoglet)
+			if cmd.propErrCh != (dst.Chan[error]{}) {
+				cmd.propErrCh.Send(virtuallog.ErrNoActiveLoglet)
+			}
 		case skCmdReadIndex:
 			cmd.readIdxCh.Send(readIndexReply{err: virtuallog.ErrNoActiveLoglet})
 		case skCmdReadRange:
@@ -3170,17 +3211,23 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		}
 	case skCmdPropose:
 		if g.evicted {
-			cmd.propErrCh.Send(ErrNodeEvicted)
+			if cmd.propErrCh != (dst.Chan[error]{}) {
+				cmd.propErrCh.Send(ErrNodeEvicted)
+			}
 			return
 		}
 		if g.walErr != nil {
-			cmd.propErrCh.Send(g.walErr)
+			if cmd.propErrCh != (dst.Chan[error]{}) {
+				cmd.propErrCh.Send(g.walErr)
+			}
 			return
 		}
 		w.wakeGroup(g)
 		err := g.rn.Propose(cmd.data)
 		dirty[g.key] = g
-		cmd.propErrCh.Send(err)
+		if cmd.propErrCh != (dst.Chan[error]{}) {
+			cmd.propErrCh.Send(err)
+		}
 	case skCmdProposeConfChange:
 		if g.evicted {
 			cmd.propErrCh.Send(ErrNodeEvicted)

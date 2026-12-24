@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sort"
 	"sync"
 
 	"go.etcd.io/raft/v3"
@@ -65,15 +66,112 @@ type CompactableWALStore interface {
 	Compact(upToIndex uint64) error
 }
 
+type clonedEntryAlloc struct {
+	entry raftpb.Entry
+	term  uint64
+	index uint64
+	typ   raftpb.EntryType
+}
+
+func cloneRaftEntryInto(dst *clonedEntryAlloc, src *raftpb.Entry, data []byte) *raftpb.Entry {
+	if src == nil {
+		return nil
+	}
+	if src.Term != nil {
+		dst.term = *src.Term
+		dst.entry.Term = &dst.term
+	}
+	if src.Index != nil {
+		dst.index = *src.Index
+		dst.entry.Index = &dst.index
+	}
+	if src.Type != nil {
+		dst.typ = *src.Type
+		dst.entry.Type = &dst.typ
+	}
+	if len(src.Data) > 0 {
+		copy(data, src.Data)
+		dst.entry.Data = data
+	} else if src.Data != nil {
+		dst.entry.Data = []byte{}
+	}
+	return &dst.entry
+}
+
+// cloneRaftEntry returns a deep copy of e, isolating all proto2 pointer scalar
+// fields (Term, Index, Type) and payload bytes without protobuf reflection.
+func cloneRaftEntry(e *raftpb.Entry) *raftpb.Entry {
+	if e == nil {
+		return nil
+	}
+	var data []byte
+	if len(e.Data) > 0 {
+		data = make([]byte, len(e.Data))
+	}
+	return cloneRaftEntryInto(&clonedEntryAlloc{}, e, data)
+}
+
+type clonedHardStateAlloc struct {
+	hs     raftpb.HardState
+	term   uint64
+	vote   uint64
+	commit uint64
+}
+
+func copyHardStateInto(dst *clonedHardStateAlloc, src *raftpb.HardState) *raftpb.HardState {
+	dst.hs.Term = nil
+	dst.hs.Vote = nil
+	dst.hs.Commit = nil
+	if src.Term != nil {
+		dst.term = *src.Term
+		dst.hs.Term = &dst.term
+	}
+	if src.Vote != nil {
+		dst.vote = *src.Vote
+		dst.hs.Vote = &dst.vote
+	}
+	if src.Commit != nil {
+		dst.commit = *src.Commit
+		dst.hs.Commit = &dst.commit
+	}
+	return &dst.hs
+}
+
+// cloneHardState returns a zero-reflection deep copy of hs, isolating all three
+// proto2 *uint64 scalar pointer fields (Term, Vote, Commit).
+func cloneHardState(hs *raftpb.HardState) *raftpb.HardState {
+	if hs == nil {
+		return nil
+	}
+	var alloc clonedHardStateAlloc
+	return copyHardStateInto(&alloc, hs)
+}
+
+func cloneSnapshot(snap *raftpb.Snapshot) *raftpb.Snapshot {
+	if snap == nil {
+		return nil
+	}
+	return proto.Clone(snap).(*raftpb.Snapshot)
+}
+
+func isStrictlyAscending(entries []*raftpb.Entry) bool {
+	for i := 1; i < len(entries); i++ {
+		if entries[i].GetIndex() <= entries[i-1].GetIndex() {
+			return false
+		}
+	}
+	return true
+}
+
 // MemoryWALStore is an in-memory durable WALStore that survives node crashes
 // and restarts while cloning protobuf state defensively.
 type MemoryWALStore struct {
 	mu              sync.Mutex
-	hs              []byte
-	snap            []byte
+	hs              *raftpb.HardState
+	hsAlloc         clonedHardStateAlloc
+	snap            *raftpb.Snapshot
 	latestSnapIndex uint64
-	entries         map[uint64][]byte
-	maxIndex        uint64
+	entries         []*raftpb.Entry
 }
 
 var (
@@ -83,8 +181,60 @@ var (
 
 // NewMemoryWALStore constructs an empty MemoryWALStore.
 func NewMemoryWALStore() *MemoryWALStore {
-	return &MemoryWALStore{
-		entries: make(map[uint64][]byte),
+	return &MemoryWALStore{}
+}
+
+func (s *MemoryWALStore) maybeShrinkEntriesLocked() {
+	rem := len(s.entries)
+	if cap(s.entries) > 1024 && rem*4 < cap(s.entries) {
+		shrunk := make([]*raftpb.Entry, rem)
+		copy(shrunk, s.entries)
+		s.entries = shrunk
+	}
+}
+
+func (s *MemoryWALStore) pruneEntriesUpToLocked(cutoff uint64) {
+	if len(s.entries) == 0 {
+		return
+	}
+	keep := sort.Search(len(s.entries), func(i int) bool {
+		return s.entries[i].GetIndex() > cutoff
+	})
+	if keep == 0 {
+		return
+	}
+	rem := copy(s.entries, s.entries[keep:])
+	clear(s.entries[rem:])
+	s.entries = s.entries[:rem]
+	s.maybeShrinkEntriesLocked()
+}
+
+func (s *MemoryWALStore) appendClonedEntriesLocked(entries []*raftpb.Entry) {
+	if len(entries) == 1 {
+		s.entries = append(s.entries, cloneRaftEntry(entries[0]))
+		return
+	}
+	totalData := 0
+	for _, e := range entries {
+		if e != nil {
+			totalData += len(e.Data)
+		}
+	}
+	allocs := make([]clonedEntryAlloc, len(entries))
+	var dataBuf []byte
+	if totalData > 0 {
+		dataBuf = make([]byte, totalData)
+	}
+	s.entries = slices.Grow(s.entries, len(entries))
+	off := 0
+	for i, e := range entries {
+		var d []byte
+		if e != nil && len(e.Data) > 0 {
+			n := len(e.Data)
+			d = dataBuf[off : off+n : off+n]
+			off += n
+		}
+		s.entries = append(s.entries, cloneRaftEntryInto(&allocs[i], e, d))
 	}
 }
 
@@ -98,58 +248,53 @@ func (s *MemoryWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entri
 	defer s.mu.Unlock()
 
 	if !raft.IsEmptySnap(snap) {
-		raw, err := proto.Marshal(snap)
-		if err != nil {
-			return fmt.Errorf("safekeeper wal: marshal snapshot: %w", err)
-		}
-		s.snap = raw
-		snapIdx := snap.GetMetadata().GetIndex()
-		s.latestSnapIndex = snapIdx
+		s.snap = cloneSnapshot(snap)
+		s.latestSnapIndex = snap.GetMetadata().GetIndex()
 		clear(s.entries)
-		s.maxIndex = snapIdx
+		s.entries = s.entries[:0]
+		s.maybeShrinkEntriesLocked()
 	}
 
 	if len(entries) > 0 {
-		first := entries[0].GetIndex()
-		// Truncate any conflicting suffix from a superseded term without
-		// scanning the entire map on sequential appends.
-		if first <= s.maxIndex {
-			if s.maxIndex-first < uint64(len(s.entries)) {
-				for idx := first; idx <= s.maxIndex; idx++ {
-					delete(s.entries, idx)
-				}
+		ascending := isStrictlyAscending(entries)
+		if ascending && (len(s.entries) == 0 || entries[0].GetIndex() > s.entries[len(s.entries)-1].GetIndex()) {
+			s.appendClonedEntriesLocked(entries)
+		} else {
+			first := entries[0].GetIndex()
+			cut := sort.Search(len(s.entries), func(i int) bool {
+				return s.entries[i].GetIndex() >= first
+			})
+			if cut < len(s.entries) {
+				clear(s.entries[cut:])
+				s.entries = s.entries[:cut]
+			}
+			if ascending {
+				s.appendClonedEntriesLocked(entries)
 			} else {
-				for idx := range s.entries {
-					if idx >= first {
-						delete(s.entries, idx)
+				for _, e := range entries {
+					idx := e.GetIndex()
+					cloned := cloneRaftEntry(e)
+					n := len(s.entries)
+					if n == 0 || idx > s.entries[n-1].GetIndex() {
+						s.entries = append(s.entries, cloned)
+						continue
+					}
+					pos := sort.Search(n, func(i int) bool {
+						return s.entries[i].GetIndex() >= idx
+					})
+					if pos < n && s.entries[pos].GetIndex() == idx {
+						s.entries[pos] = cloned
+					} else {
+						s.entries = slices.Insert(s.entries, pos, cloned)
 					}
 				}
 			}
-			if first > 0 {
-				s.maxIndex = first - 1
-			} else {
-				s.maxIndex = 0
-			}
-		}
-		for _, e := range entries {
-			raw, err := proto.Marshal(e)
-			if err != nil {
-				return fmt.Errorf("safekeeper wal: marshal entry %d: %w", e.GetIndex(), err)
-			}
-			idx := e.GetIndex()
-			s.entries[idx] = raw
-			if idx > s.maxIndex {
-				s.maxIndex = idx
-			}
+			s.maybeShrinkEntriesLocked()
 		}
 	}
 
 	if !raft.IsEmptyHardState(hs) {
-		raw, err := proto.Marshal(hs)
-		if err != nil {
-			return fmt.Errorf("safekeeper wal: marshal hardstate: %w", err)
-		}
-		s.hs = raw
+		s.hs = copyHardStateInto(&s.hsAlloc, hs)
 	}
 	return nil
 }
@@ -160,35 +305,16 @@ func (s *MemoryWALStore) Load() (WALState, error) {
 	defer s.mu.Unlock()
 
 	var st WALState
-	if len(s.hs) > 0 {
-		hs := &raftpb.HardState{}
-		if err := proto.Unmarshal(s.hs, hs); err != nil {
-			return WALState{}, fmt.Errorf("safekeeper wal: unmarshal hardstate: %w", err)
-		}
-		st.HardState = hs
+	if s.hs != nil {
+		st.HardState = cloneHardState(s.hs)
 	}
-	if len(s.snap) > 0 {
-		snap := &raftpb.Snapshot{}
-		if err := proto.Unmarshal(s.snap, snap); err != nil {
-			return WALState{}, fmt.Errorf("safekeeper wal: unmarshal snapshot: %w", err)
-		}
-		st.Snapshot = snap
+	if s.snap != nil {
+		st.Snapshot = cloneSnapshot(s.snap)
 	}
-
 	if len(s.entries) > 0 {
-		indices := make([]uint64, 0, len(s.entries))
-		for idx := range s.entries {
-			indices = append(indices, idx)
-		}
-		slices.Sort(indices)
-		st.Entries = make([]*raftpb.Entry, 0, len(indices))
-		for _, idx := range indices {
-			raw := s.entries[idx]
-			e := &raftpb.Entry{}
-			if err := proto.Unmarshal(raw, e); err != nil {
-				return WALState{}, fmt.Errorf("safekeeper wal: unmarshal entry %d: %w", idx, err)
-			}
-			st.Entries = append(st.Entries, e)
+		st.Entries = make([]*raftpb.Entry, len(s.entries))
+		for i, e := range s.entries {
+			st.Entries[i] = cloneRaftEntry(e)
 		}
 	}
 	return st, nil
@@ -201,31 +327,13 @@ func (s *MemoryWALStore) SaveCompactSnapshot(hs *raftpb.HardState, snap *raftpb.
 	defer s.mu.Unlock()
 
 	if !raft.IsEmptySnap(snap) {
-		raw, err := proto.Marshal(snap)
-		if err != nil {
-			return fmt.Errorf("safekeeper wal: marshal compact snapshot: %w", err)
-		}
-		s.snap = raw
+		s.snap = cloneSnapshot(snap)
 		snapIdx := snap.GetMetadata().GetIndex()
 		s.latestSnapIndex = snapIdx
-		var newMax uint64 = snapIdx
-		for idx := range s.entries {
-			if idx <= snapIdx {
-				delete(s.entries, idx)
-				continue
-			}
-			if idx > newMax {
-				newMax = idx
-			}
-		}
-		s.maxIndex = newMax
+		s.pruneEntriesUpToLocked(snapIdx)
 	}
 	if !raft.IsEmptyHardState(hs) {
-		raw, err := proto.Marshal(hs)
-		if err != nil {
-			return fmt.Errorf("safekeeper wal: marshal hardstate: %w", err)
-		}
-		s.hs = raw
+		s.hs = copyHardStateInto(&s.hsAlloc, hs)
 	}
 	return nil
 }
@@ -245,17 +353,7 @@ func (s *MemoryWALStore) Compact(upToIndex uint64) error {
 			virtuallog.ErrInvalidConfig, upToIndex, s.latestSnapIndex)
 	}
 
-	newMax := s.latestSnapIndex
-	for idx := range s.entries {
-		if idx <= upToIndex {
-			delete(s.entries, idx)
-			continue
-		}
-		if idx > newMax {
-			newMax = idx
-		}
-	}
-	s.maxIndex = newMax
+	s.pruneEntriesUpToLocked(upToIndex)
 	return nil
 }
 
