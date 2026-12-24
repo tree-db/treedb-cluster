@@ -20,7 +20,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"treedb.dev/objstore"
 
-	"github.com/tree-db/treedb-cluster/transport/tcp"
+	"github.com/tree-db/treedb-distributed/transport/tcp"
 )
 
 func TestTCPTransport_DST_SimNetFaultsAndHeal(t *testing.T) {

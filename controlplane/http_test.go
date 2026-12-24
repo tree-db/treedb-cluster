@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tree-db/treedb-cluster/controlplane"
+	"github.com/tree-db/treedb-distributed/controlplane"
 )
 
 func startTestHTTPServer(t *testing.T, ctrl *controlplane.Controller, maxBodyBytes int64) (*controlplane.Server, *controlplane.Client, string) {

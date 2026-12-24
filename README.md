@@ -1,8 +1,8 @@
-# `treedb-cluster`
+# `treedb-distributed`
 
-[![CI](https://github.com/tree-db/treedb-cluster/actions/workflows/ci.yml/badge.svg)](https://github.com/tree-db/treedb-cluster/actions/workflows/ci.yml)
+[![CI](https://github.com/tree-db/treedb-distributed/actions/workflows/ci.yml/badge.svg)](https://github.com/tree-db/treedb-distributed/actions/workflows/ci.yml)
 
-`github.com/tree-db/treedb-cluster` implements TreeDB's two-tier **`VirtualLog` / `Loglet`** consensus and durability architecture over the narrow [`treedb.dev/replication`](https://github.com/tree-db/treedb/tree/main/replication) and [`treedb.dev/objstore`](https://github.com/tree-db/treedb/tree/main/objstore) seams, as locked in ADR `08` (`tree-db/treedb-strategy/08-phase0-consensus-durability-adr.md`).
+`github.com/tree-db/treedb-distributed` implements TreeDB's two-tier **`VirtualLog` / `Loglet`** consensus and durability architecture over the narrow [`treedb.dev/replication`](https://github.com/tree-db/treedb/tree/main/replication) and [`treedb.dev/objstore`](https://github.com/tree-db/treedb/tree/main/objstore) seams, as locked in ADR `08` (`tree-db/treedb-strategy/08-phase0-consensus-durability-adr.md`).
 
 ## Two-Tier Architecture
 

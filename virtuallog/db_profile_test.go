@@ -12,7 +12,7 @@ import (
 	"treedb.dev/objstore"
 	"treedb.dev/replication"
 
-	"github.com/tree-db/treedb-cluster/virtuallog"
+	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
 func TestOpenPartitionHost_DefaultDBProfile_AppliesToFreshDirAndPreservesExisting(t *testing.T) {

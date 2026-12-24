@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tree-db/treedb-cluster/controlplane"
+	"github.com/tree-db/treedb-distributed/controlplane"
 )
 
 var (
@@ -44,20 +44,20 @@ func ensureTrack2CBinaries(t *testing.T) (cpBin, nodeBin, skBin string) {
 		}
 		e2eBinDir = dir
 		builtControlPlaneBin = filepath.Join(dir, "treedb-controlplane")
-		if err := buildBinary(builtControlPlaneBin, "../../cmd/treedb-controlplane"); err != nil {
+		if err := buildBinary(builtControlPlaneBin, "../cmd/treedb-controlplane"); err != nil {
 			cpBinErr = fmt.Errorf("build treedb-controlplane: %w", err)
 			return
 		}
 		if builtNodeBin == "" {
 			builtNodeBin = filepath.Join(dir, "treedb-node")
-			if err := buildBinary(builtNodeBin, "../../cmd/treedb-node"); err != nil {
+			if err := buildBinary(builtNodeBin, "../cmd/treedb-node"); err != nil {
 				cpBinErr = fmt.Errorf("build treedb-node: %w", err)
 				return
 			}
 		}
 		if builtSafekeeperBin == "" {
 			builtSafekeeperBin = filepath.Join(dir, "treedb-safekeeper")
-			if err := buildBinary(builtSafekeeperBin, "../../cmd/treedb-safekeeper"); err != nil {
+			if err := buildBinary(builtSafekeeperBin, "../cmd/treedb-safekeeper"); err != nil {
 				cpBinErr = fmt.Errorf("build treedb-safekeeper: %w", err)
 				return
 			}

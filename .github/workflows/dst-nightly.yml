@@ -136,6 +136,6 @@ jobs:
         if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: treedb-cluster-dst-bundles-${{ github.run_id }}
+          name: treedb-distributed-dst-bundles-${{ github.run_id }}
           path: ${{ runner.temp }}/dst-bundles
           if-no-files-found: ignore

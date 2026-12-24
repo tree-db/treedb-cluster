@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/prince776/go-dst-kit/dst"
-	"github.com/tree-db/treedb-cluster/virtuallog"
+	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
 const (

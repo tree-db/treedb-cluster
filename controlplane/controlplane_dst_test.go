@@ -12,7 +12,7 @@ import (
 	"github.com/prince776/go-dst-kit/dsttest"
 	"treedb.dev/objstore"
 
-	"github.com/tree-db/treedb-cluster/controlplane"
+	"github.com/tree-db/treedb-distributed/controlplane"
 )
 
 var errCPDSTTransient = errors.New("dst: simulated object store 503")

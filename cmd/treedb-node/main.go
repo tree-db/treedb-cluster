@@ -19,7 +19,7 @@ import (
 
 	treedb "treedb.dev"
 
-	"github.com/tree-db/treedb-cluster/cluster/node"
+	"github.com/tree-db/treedb-distributed/node"
 )
 
 func main() {

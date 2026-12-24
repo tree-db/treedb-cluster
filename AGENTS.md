@@ -1,4 +1,4 @@
-# AGENTS.md — `github.com/tree-db/treedb-cluster`
+# AGENTS.md — `github.com/tree-db/treedb-distributed`
 
 This repository implements TreeDB's two-tier **`VirtualLog` / `Loglet`** consensus and durability layer as locked in ADR `08` (`tree-db/treedb-strategy/08-phase0-consensus-durability-adr.md`).
 

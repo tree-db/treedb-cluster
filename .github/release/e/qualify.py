@@ -12,7 +12,7 @@ import sys
 import tempfile
 import urllib.request
 
-CLUSTER = "tree-db/treedb-cluster"
+CLUSTER = "tree-db/treedb-distributed"
 ENGINE_URL = "https://github.com/tree-db/treedb.git"
 ENGINE_COMPARE = "https://api.github.com/repos/tree-db/treedb/compare/"
 WORKFLOW_REF = f"{CLUSTER}/.github/workflows/qualify-engine.yml@refs/heads/main"
@@ -20,9 +20,9 @@ MODULE = "treedb.dev"
 SHA = r"[a-f0-9]{40}"
 TAG = r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 RECOVERY = {
-    ("cluster/node", "TestMultiProcess_ModeA_SelfHostedNoS3_FailoverAndP2PRestore"),
-    ("cluster/node", "TestMultiProcess_ModeB_CloudHot_DisaggregatedSafekeeperFailover"),
-    ("cluster/node", "TestMultiProcess_ModeC_CloudCold_S3HTTP_CrashRecovery"),
+    ("node", "TestMultiProcess_ModeA_SelfHostedNoS3_FailoverAndP2PRestore"),
+    ("node", "TestMultiProcess_ModeB_CloudHot_DisaggregatedSafekeeperFailover"),
+    ("node", "TestMultiProcess_ModeC_CloudCold_S3HTTP_CrashRecovery"),
     ("sim", "TestSim_SafekeeperLeaderCrashPartitionReorderAndLinearizability"),
     ("sim", "TestSim_WarmStandbyReplicasConcurrentLinearizableReadsAndInstantFailover"),
     ("loglet/safekeeper", "TestSafekeeper_DiskWAL_EndToEnd_RestartCompactReopen"),

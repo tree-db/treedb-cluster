@@ -1,4 +1,4 @@
-module github.com/tree-db/treedb-cluster
+module github.com/tree-db/treedb-distributed
 
 go 1.26.0
 

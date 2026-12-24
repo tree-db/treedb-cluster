@@ -15,8 +15,8 @@ import (
 
 	treedb "treedb.dev"
 
-	"github.com/tree-db/treedb-cluster/controlplane"
-	"github.com/tree-db/treedb-cluster/virtuallog"
+	"github.com/tree-db/treedb-distributed/controlplane"
+	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
 func TestNodeConfig_DBProfileDefaultsAndValidation(t *testing.T) {

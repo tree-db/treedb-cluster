@@ -17,8 +17,8 @@ import (
 	treedb "treedb.dev"
 	"treedb.dev/replication"
 
-	"github.com/tree-db/treedb-cluster/controlplane"
-	"github.com/tree-db/treedb-cluster/virtuallog"
+	"github.com/tree-db/treedb-distributed/controlplane"
+	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
 const (

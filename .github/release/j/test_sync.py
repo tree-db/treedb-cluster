@@ -1,3 +1,4 @@
+import json
 from unittest.mock import patch
 import unittest
 import sync
@@ -101,3 +102,27 @@ class Reconcile(unittest.TestCase):
     def test_prerelease_order(self):
         self.assertLess(sync.version_order("v0.1.2-0.123-abc"),sync.version_order("v0.1.2"))
         self.assertGreater(sync.version_order("v0.1.3-0.123-abc"),sync.version_order("v0.1.2"))
+
+    def test_legacy_v010_manifest_repository_grandfathered(self):
+        manifest_v010 = json.dumps({
+            "repository": "tree-db/treedb-cluster",
+            "tag": "v0.1.0",
+            "commit": A,
+            "request": {"module_versions": {"engine": "v0.1.24"}},
+        })
+        manifest_v011 = json.dumps({
+            "repository": "tree-db/treedb-cluster",
+            "tag": "v0.1.1",
+            "commit": B,
+            "request": {"module_versions": {"engine": "v0.1.25"}},
+        })
+        rel_v010 = {"tag_name": "v0.1.0", "assets": [{"name": "release-manifest.json"}, {"name": "publication.json"}]}
+        rel_v011 = {"tag_name": "v0.1.1", "assets": [{"name": "release-manifest.json"}, {"name": "publication.json"}]}
+        with patch("sync.reader", return_value=__import__("contextlib").nullcontext()),                 patch("sync.releases", side_effect=[[rel_v010], []]),                 patch("sync.asset", return_value=manifest_v010),                 patch("sync.target", return_value=A):
+            pending, prev, completed = sync.outstanding("")
+            self.assertIsNone(pending)
+            self.assertEqual(prev, "v0.1.0")
+            self.assertIn("v0.1.24", completed)
+        with patch("sync.reader", return_value=__import__("contextlib").nullcontext()),                 patch("sync.releases", side_effect=[[rel_v011], []]),                 patch("sync.asset", return_value=manifest_v011),                 patch("sync.target", return_value=B):
+            with self.assertRaisesRegex(ValueError, "conflicting downstream manifest"):
+                sync.outstanding("")
