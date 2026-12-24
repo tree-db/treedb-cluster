@@ -177,7 +177,33 @@ func TestSafekeeper_LeaderSendsMsgAppBeforeWALSaveCompletes(t *testing.T) {
 	}
 
 	// Warm up one committed write so initial election Term/Vote is durably
-	// persisted on the leader and followers know the current leader.
+	// persisted on the leader and both followers transition into StateReplicate.
+	var warmupAckMu sync.Mutex
+	warmupAcked := make(map[uint64]bool, 2)
+	var warmupIndex atomic.Uint64
+	bothFollowersAckedCh := make(chan struct{})
+	var bothAckedOnce sync.Once
+	transport.SetObservers(
+		nil,
+		func(nodeID uint64, msg *raftpb.Message) {
+			if nodeID != leader || msg.GetType() != raftpb.MsgAppResp || msg.GetReject() {
+				return
+			}
+			want := warmupIndex.Load()
+			if want == 0 || msg.GetIndex() < want {
+				return
+			}
+			warmupAckMu.Lock()
+			if msg.GetFrom() != leader {
+				warmupAcked[msg.GetFrom()] = true
+				if len(warmupAcked) >= 2 {
+					bothAckedOnce.Do(func() { close(bothFollowersAckedCh) })
+				}
+			}
+			warmupAckMu.Unlock()
+		},
+	)
+
 	warmupWM, err := sk.Append(ctx, replication.CommandEnvelope{
 		Watermark:      replication.Watermark{PartitionID: "sk-leader-presend", Epoch: 1},
 		IdempotencyKey: "warmup",
@@ -186,6 +212,48 @@ func TestSafekeeper_LeaderSendsMsgAppBeforeWALSaveCompletes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("warmup Append: %v", err)
 	}
+	warmupIndex.Store(warmupWM.Index)
+	// Also check if both followers already persisted warmupWM.Index before
+	// warmupIndex was stored, and wait until the leader has received MsgAppResp
+	// from both followers (ensuring neither follower remains in StateProbe).
+	if err := func() error {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			select {
+			case <-bothFollowersAckedCh:
+				return nil
+			case <-time.After(10 * time.Millisecond):
+			}
+			// Check whether both followers already acked by verifying WAL + sending a tiny second warmup if needed.
+			allPersisted := true
+			for _, id := range []uint64{1, 2, 3} {
+				if id == leader {
+					continue
+				}
+				fst, lerr := wals[id].Load()
+				if lerr != nil {
+					return lerr
+				}
+				var lastIdx uint64
+				if len(fst.Entries) > 0 {
+					lastIdx = fst.Entries[len(fst.Entries)-1].GetIndex()
+				}
+				if lastIdx < warmupWM.Index || fst.HardState.GetCommit() < warmupWM.Index {
+					allPersisted = false
+					break
+				}
+			}
+			if allPersisted {
+				return nil
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("timed out waiting for both followers to replicate warmup index %d", warmupWM.Index)
+			}
+		}
+	}(); err != nil {
+		t.Fatal(err)
+	}
+	transport.SetObservers(nil, nil)
 
 	leaderWAL := wals[leader]
 	st, err := leaderWAL.Load()
@@ -491,11 +559,22 @@ func TestSafekeeper_FollowerPersistsBeforeSendingResponses(t *testing.T) {
 			t.Fatalf("warmup Append: %v", err)
 		}
 
-		// Drop commit-only empty MsgApp messages to followerID so followerID
-		// persists the next entry with Commit < wmN.Index and learns Commit == wmN.Index
-		// via a ReadIndex MsgHeartbeat (triggering HardState.Commit save + MsgHeartbeatResp).
+		// Drop commit-only empty MsgApp and periodic empty-context MsgHeartbeat
+		// messages to followerID so followerID persists the next entry with
+		// Commit < wmN.Index and learns Commit == wmN.Index exclusively via the
+		// contextual ReadIndex MsgHeartbeat (triggering HardState.Commit save +
+		// MsgHeartbeatResp).
 		transport.base.SetDropPredicate(func(m *raftpb.Message) bool {
-			return m.GetTo() == followerID && m.GetType() == raftpb.MsgApp && len(m.GetEntries()) == 0
+			if m.GetTo() != followerID {
+				return false
+			}
+			if m.GetType() == raftpb.MsgApp && len(m.GetEntries()) == 0 {
+				return true
+			}
+			if m.GetType() == raftpb.MsgHeartbeat && len(m.GetContext()) == 0 {
+				return true
+			}
+			return false
 		})
 		defer transport.base.SetDropPredicate(nil)
 
