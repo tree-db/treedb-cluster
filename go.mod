@@ -7,7 +7,7 @@ require (
 	go.etcd.io/raft/v3 v3.7.0
 	golang.org/x/sys v0.48.0
 	google.golang.org/protobuf v1.36.12
-	treedb.dev v0.1.24
+	treedb.dev v0.1.25-0.20261224001115-2d955826d170
 )
 
 require (
