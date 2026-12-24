@@ -812,20 +812,22 @@ func extendWALPrealloc(
 	// frame length and recovers cleanly while a complete corrupt frame at EOF
 	// still fails closed.
 	if endOffset > maxSegmentBytes {
-		if st.preallocSize > activeSize {
+		if st.preallocSize > activeSize || st.truncateUnsynced {
 			wasUnsynced := st.unsynced
-			if truncErr := f.Truncate(activeSize); truncErr != nil {
+			if st.preallocSize > activeSize {
+				if truncErr := f.Truncate(activeSize); truncErr != nil {
+					st.preallocSize = 0
+					st.useDSync = false
+					st.dsyncProbed = false
+					st.truncateUnsynced = true
+					pErr := fmt.Errorf("%s: poisoned after truncating prealloc tail before oversized write: %w", errPrefix, truncErr)
+					return pErr, pErr
+				}
 				st.preallocSize = 0
 				st.useDSync = false
 				st.dsyncProbed = false
 				st.truncateUnsynced = true
-				pErr := fmt.Errorf("%s: poisoned after truncating prealloc tail before oversized write: %w", errPrefix, truncErr)
-				return pErr, pErr
 			}
-			st.preallocSize = 0
-			st.useDSync = false
-			st.dsyncProbed = false
-			st.truncateUnsynced = true
 			if syncErr := syncWALPreallocFn(f); syncErr != nil {
 				if wasUnsynced {
 					pErr := fmt.Errorf("%s: poisoned after syncing truncated segment with unsynced prefix before oversized write: %w", errPrefix, syncErr)

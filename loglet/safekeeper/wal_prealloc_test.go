@@ -4123,3 +4123,136 @@ func TestWALStore_OversizedWriteZeroGuardTornTailRecovery(t *testing.T) {
 		})
 	})
 }
+
+func TestWALStore_OversizedTruncateRetryAndPoisonPaths(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only written-extent oversized prealloc truncate path test")
+	}
+
+	const maxSegBytes = int64(4096)
+	oversizedPayload := bytes.Repeat([]byte("O"), 8192)
+
+	t.Run("sync_fails_once_clean_prefix_then_retry_syncs_truncate_before_write", func(t *testing.T) {
+		dir := t.TempDir()
+		ds, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+
+		injected := errors.New("injected oversized truncate sync error")
+		var syncCalls atomic.Int64
+		origSync := syncWALPreallocFn
+		t.Cleanup(func() { syncWALPreallocFn = origSync })
+		syncWALPreallocFn = func(f dst.File) error {
+			if syncCalls.Add(1) == 1 {
+				return injected
+			}
+			return origSync(f)
+		}
+
+		// First attempt: activeSize==0, activePreallocSize==4096, unsynced==false.
+		// Truncate(0) succeeds -> syncWALPreallocFn fails -> returns error without poisoning,
+		// leaving activePreallocSize==0 and activeTruncateUnsynced==true.
+		err = ds.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 1, oversizedPayload)})
+		if !errors.Is(err, injected) {
+			_ = ds.Close()
+			t.Fatalf("first oversized Save err = %v, want %v", err, injected)
+		}
+		ds.mu.Lock()
+		poisoned := ds.poisoned
+		preallocAfterFail := ds.activePreallocSize
+		truncUnsyncedAfterFail := ds.activeTruncateUnsynced
+		ds.mu.Unlock()
+		if poisoned != nil || preallocAfterFail != 0 || !truncUnsyncedAfterFail {
+			_ = ds.Close()
+			t.Fatalf("post-fail state mismatch: poisoned=%v prealloc=%d truncUnsynced=%v, want nil/0/true",
+				poisoned, preallocAfterFail, truncUnsyncedAfterFail)
+		}
+		if got := syncCalls.Load(); got != 1 {
+			_ = ds.Close()
+			t.Fatalf("syncWALPreallocFn calls after first attempt = %d, want 1", got)
+		}
+
+		// Retry: activePreallocSize==0 but activeTruncateUnsynced==true -> MUST invoke
+		// syncWALPreallocFn a second time to durably sync the prior truncation before writing!
+		if err := ds.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 1, oversizedPayload)}); err != nil {
+			_ = ds.Close()
+			t.Fatalf("retry oversized Save failed: %v", err)
+		}
+		if got := syncCalls.Load(); got != 2 {
+			_ = ds.Close()
+			t.Fatalf("syncWALPreallocFn calls after retry = %d, want 2 (must re-sync unsynced truncate)", got)
+		}
+		ds.mu.Lock()
+		truncUnsyncedAfterRetry := ds.activeTruncateUnsynced
+		ds.mu.Unlock()
+		if truncUnsyncedAfterRetry {
+			_ = ds.Close()
+			t.Fatalf("expected activeTruncateUnsynced=false after retry")
+		}
+		if err := ds.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		reopened, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("reopen after retry: %v", err)
+		}
+		st, err := reopened.Load()
+		_ = reopened.Close()
+		if err != nil || len(st.Entries) != 1 || !bytes.Equal(st.Entries[0].GetData(), oversizedPayload) {
+			t.Fatalf("reopen state mismatch: err=%v entries=%d", err, len(st.Entries))
+		}
+	})
+
+	t.Run("sync_fails_with_unsynced_prefix_poisons_store", func(t *testing.T) {
+		dir := t.TempDir()
+		ds, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+		defer func() { _ = ds.Close() }()
+
+		injected := errors.New("injected unsynced oversized truncate sync error")
+		origSync := syncWALPreallocFn
+		t.Cleanup(func() { syncWALPreallocFn = origSync })
+		syncWALPreallocFn = func(_ dst.File) error { return injected }
+
+		ds.mu.Lock()
+		ds.unsynced = true
+		err = ds.ensurePreallocLocked(maxSegBytes + 2048)
+		poisoned := ds.poisoned
+		ds.mu.Unlock()
+
+		if !errors.Is(err, injected) || poisoned == nil {
+			t.Fatalf("expected poisoned error wrapping %v, got err=%v poisoned=%v", injected, err, poisoned)
+		}
+		if retryErr := ds.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 1, []byte("retry"))}); retryErr == nil {
+			t.Fatalf("expected subsequent Save on poisoned store to fail")
+		}
+	})
+
+	t.Run("truncate_failure_poisons_store", func(t *testing.T) {
+		dir := t.TempDir()
+		ds, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+		defer func() { _ = ds.Close() }()
+
+		truncErr := errors.New("injected oversized truncate failure")
+		ds.mu.Lock()
+		origFile := ds.activeFile
+		ds.activeFile = &failTruncateWrapperFile{File: origFile, truncErr: truncErr}
+		err = ds.ensurePreallocLocked(maxSegBytes + 2048)
+		poisoned := ds.poisoned
+		ds.activeFile = origFile
+		ds.mu.Unlock()
+
+		if !errors.Is(err, truncErr) || poisoned == nil {
+			t.Fatalf("expected poisoned error wrapping %v, got err=%v poisoned=%v", truncErr, err, poisoned)
+		}
+		if retryErr := ds.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 1, []byte("retry"))}); retryErr == nil {
+			t.Fatalf("expected subsequent Save on poisoned store to fail")
+		}
+	})
+}
