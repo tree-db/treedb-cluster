@@ -10,12 +10,15 @@ import (
 	"runtime"
 	"slices"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/prince776/go-dst-kit/dst"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/tree-db/treedb-cluster/virtuallog"
 )
 
 func makePreallocTestHS(term, vote, commit uint64) *raftpb.HardState {
@@ -1377,6 +1380,14 @@ func TestWALStore_TornWriteIntoPreallocatedZeroTail(t *testing.T) {
 }
 
 func BenchmarkDiskWALStore_SaveSync(b *testing.B) {
+	benchmarkDiskWALStoreSaveSync(b, 256)
+}
+
+func BenchmarkDiskWALStore_SaveSync_16KB(b *testing.B) {
+	benchmarkDiskWALStoreSaveSync(b, 16<<10)
+}
+
+func benchmarkDiskWALStoreSaveSync(b *testing.B, payloadBytes int) {
 	dir := b.TempDir()
 	store, err := OpenDiskWALStore(dir, DiskWALOptions{})
 	if err != nil {
@@ -1384,7 +1395,7 @@ func BenchmarkDiskWALStore_SaveSync(b *testing.B) {
 	}
 	defer func() { _ = store.Close() }()
 
-	payload := bytes.Repeat([]byte("w"), 256)
+	payload := bytes.Repeat([]byte("w"), payloadBytes)
 	latencies := make([]time.Duration, 0, b.N)
 
 	b.ResetTimer()
@@ -1409,5 +1420,974 @@ func BenchmarkDiskWALStore_SaveSync(b *testing.B) {
 		b.ReportMetric(float64(p95.Microseconds())/1000.0, "p95_ms")
 		b.ReportMetric(float64(p99.Microseconds())/1000.0, "p99_ms")
 		b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "ops/s")
+	}
+}
+
+func TestDiskWALStore_ChunkedZeroFillGrowthAndReopen(t *testing.T) {
+	const maxSegBytes = int64(2 << 20) // 2 MiB
+	dir := t.TempDir()
+
+	var probeCalls atomic.Int64
+	origProbe := probeWALPwritev2DSyncFn
+	probeWALPwritev2DSyncFn = func(w *dst.World, f dst.File, offset int64) (bool, error) {
+		probeCalls.Add(1)
+		return origProbe(w, f, offset)
+	}
+	t.Cleanup(func() { probeWALPwritev2DSyncFn = origProbe })
+
+	store, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+	if err != nil {
+		t.Fatalf("OpenDiskWALStore: %v", err)
+	}
+
+	store.mu.Lock()
+	segPath := store.segments[0].path
+	initPrealloc := store.activePreallocSize
+	initProbed := store.activeDSyncProbed
+	store.mu.Unlock()
+
+	if runtime.GOOS == "linux" {
+		if initPrealloc != initialWALZeroFillBytes {
+			_ = store.Close()
+			t.Fatalf("initial activePreallocSize = %d, want %d", initPrealloc, initialWALZeroFillBytes)
+		}
+		if !initProbed || probeCalls.Load() != 1 {
+			_ = store.Close()
+			t.Fatalf("initial probe state: activeDSyncProbed=%v probeCalls=%d, want true/1", initProbed, probeCalls.Load())
+		}
+		fi, err := os.Stat(segPath)
+		if err != nil {
+			_ = store.Close()
+			t.Fatalf("Stat initial segment: %v", err)
+		}
+		if fi.Size() != initialWALZeroFillBytes {
+			_ = store.Close()
+			t.Fatalf("initial segment file size = %d, want %d", fi.Size(), initialWALZeroFillBytes)
+		}
+	}
+
+	payload := bytes.Repeat([]byte("c"), 64<<10) // 64 KiB per Save
+	var saveCount int64
+	var idx uint64
+	saveOne := func() {
+		idx++
+		saveCount++
+		if err := store.Save(
+			makePreallocTestHS(1, 1, idx),
+			nil,
+			[]*raftpb.Entry{makePreallocTestEntry(1, idx, payload)},
+		); err != nil {
+			_ = store.Close()
+			t.Fatalf("Save %d: %v", idx, err)
+		}
+	}
+
+	// Cross 256 KiB boundary (5 * ~64 KiB ~= 320 KiB) -> should grow to 1 MiB.
+	for i := 0; i < 5; i++ {
+		saveOne()
+	}
+	store.mu.Lock()
+	prealloc1M := store.activePreallocSize
+	segCountAfter1M := len(store.segments)
+	store.mu.Unlock()
+	if segCountAfter1M != 1 {
+		_ = store.Close()
+		t.Fatalf("unexpected rotation at 320 KiB: segments=%d", segCountAfter1M)
+	}
+	if runtime.GOOS == "linux" {
+		if prealloc1M != 1<<20 {
+			_ = store.Close()
+			t.Fatalf("after 256 KiB boundary: activePreallocSize = %d, want %d", prealloc1M, 1<<20)
+		}
+		fi, err := os.Stat(segPath)
+		if err != nil {
+			_ = store.Close()
+			t.Fatalf("Stat after 1 MiB growth: %v", err)
+		}
+		if fi.Size() != 1<<20 {
+			_ = store.Close()
+			t.Fatalf("file size after 1 MiB growth = %d, want %d", fi.Size(), 1<<20)
+		}
+		if got := probeCalls.Load(); got != 1 {
+			_ = store.Close()
+			t.Fatalf("RWF_DSYNC re-probed on chunk extension: probeCalls=%d, want 1", got)
+		}
+	}
+
+	// Cross 1 MiB boundary (17 * ~64 KiB ~= 1.09 MiB) -> should grow to 2 MiB.
+	for i := 0; i < 12; i++ {
+		saveOne()
+	}
+	store.mu.Lock()
+	prealloc2M := store.activePreallocSize
+	activeBeforeClose := store.activeSize
+	store.mu.Unlock()
+	if runtime.GOOS == "linux" {
+		if prealloc2M != maxSegBytes {
+			_ = store.Close()
+			t.Fatalf("after 1 MiB boundary: activePreallocSize = %d, want %d", prealloc2M, maxSegBytes)
+		}
+		fi, err := os.Stat(segPath)
+		if err != nil {
+			_ = store.Close()
+			t.Fatalf("Stat after 2 MiB growth: %v", err)
+		}
+		if fi.Size() != maxSegBytes {
+			_ = store.Close()
+			t.Fatalf("file size after 2 MiB growth = %d, want %d", fi.Size(), maxSegBytes)
+		}
+		if got := probeCalls.Load(); got != 1 {
+			_ = store.Close()
+			t.Fatalf("RWF_DSYNC re-probed on 2 MiB extension: probeCalls=%d, want 1", got)
+		}
+	}
+	if got := store.FsyncCount(); got != saveCount {
+		_ = store.Close()
+		t.Fatalf("FsyncCount = %d, want %d (extension f.Sync must not increment FsyncCount)", got, saveCount)
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	fiClosed, err := os.Stat(segPath)
+	if err != nil {
+		t.Fatalf("Stat after Close: %v", err)
+	}
+	if fiClosed.Size() != activeBeforeClose {
+		t.Fatalf("closed segment size = %d, want %d", fiClosed.Size(), activeBeforeClose)
+	}
+
+	// Reopen and verify zero-fill tail [lastValidSize, reopenTarget) does not disturb existing frames.
+	reopened, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+	if err != nil {
+		t.Fatalf("reopen DiskWALStore: %v", err)
+	}
+	if runtime.GOOS == "linux" {
+		wantReopenTarget := reopenWALZeroFillTarget(activeBeforeClose, maxSegBytes)
+		reopened.mu.Lock()
+		gotPrealloc := reopened.activePreallocSize
+		gotProbed := reopened.activeDSyncProbed
+		reopened.mu.Unlock()
+		if gotPrealloc != wantReopenTarget {
+			_ = reopened.Close()
+			t.Fatalf("reopened activePreallocSize = %d, want %d", gotPrealloc, wantReopenTarget)
+		}
+		if !gotProbed {
+			_ = reopened.Close()
+			t.Fatalf("reopened activeDSyncProbed = false, want true")
+		}
+	}
+
+	st, err := reopened.Load()
+	if err != nil {
+		_ = reopened.Close()
+		t.Fatalf("Load after reopen: %v", err)
+	}
+	if uint64(len(st.Entries)) != idx || st.HardState.GetCommit() != idx {
+		_ = reopened.Close()
+		t.Fatalf("recovered entries=%d commit=%d, want %d", len(st.Entries), st.HardState.GetCommit(), idx)
+	}
+
+	// Append one more entry after reopen and verify clean truncation on Close.
+	idx++
+	if err := reopened.Save(
+		makePreallocTestHS(1, 1, idx),
+		nil,
+		[]*raftpb.Entry{makePreallocTestEntry(1, idx, []byte("after-reopen"))},
+	); err != nil {
+		_ = reopened.Close()
+		t.Fatalf("Save after reopen: %v", err)
+	}
+	reopened.mu.Lock()
+	finalActiveSize := reopened.activeSize
+	reopened.mu.Unlock()
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("Close reopened: %v", err)
+	}
+	fiFinal, err := os.Stat(segPath)
+	if err != nil {
+		t.Fatalf("Stat final: %v", err)
+	}
+	if fiFinal.Size() != finalActiveSize {
+		t.Fatalf("final closed size = %d, want %d", fiFinal.Size(), finalActiveSize)
+	}
+
+	verifyStore, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+	if err != nil {
+		t.Fatalf("reopen verify: %v", err)
+	}
+	defer func() { _ = verifyStore.Close() }()
+	st2, err := verifyStore.Load()
+	if err != nil {
+		t.Fatalf("Load verify: %v", err)
+	}
+	if uint64(len(st2.Entries)) != idx || string(st2.Entries[len(st2.Entries)-1].GetData()) != "after-reopen" {
+		t.Fatalf("verify state mismatch: len=%d last=%q", len(st2.Entries), st2.Entries[len(st2.Entries)-1].GetData())
+	}
+}
+
+func TestGroupWALStore_ChunkedZeroFillGrowthAndReopen(t *testing.T) {
+	const maxSegBytes = int64(2 << 20) // 2 MiB
+	dir := t.TempDir()
+
+	var probeCalls atomic.Int64
+	origProbe := probeWALPwritev2DSyncFn
+	probeWALPwritev2DSyncFn = func(w *dst.World, f dst.File, offset int64) (bool, error) {
+		probeCalls.Add(1)
+		return origProbe(w, f, offset)
+	}
+	t.Cleanup(func() { probeWALPwritev2DSyncFn = origProbe })
+
+	store, err := OpenGroupWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+	if err != nil {
+		t.Fatalf("OpenGroupWALStore: %v", err)
+	}
+
+	store.mu.Lock()
+	segPath := store.segments[0].path
+	initPrealloc := store.activePreallocSize
+	store.mu.Unlock()
+
+	if runtime.GOOS == "linux" {
+		if initPrealloc != initialWALZeroFillBytes {
+			_ = store.Close()
+			t.Fatalf("initial group activePreallocSize = %d, want %d", initPrealloc, initialWALZeroFillBytes)
+		}
+		if got := probeCalls.Load(); got != 1 {
+			_ = store.Close()
+			t.Fatalf("initial group probeCalls = %d, want 1", got)
+		}
+	}
+
+	g := store.ForGroup("chunk#1")
+	payload := bytes.Repeat([]byte("g"), 64<<10)
+	var saveCount int64
+	var idx uint64
+	saveOne := func() {
+		idx++
+		saveCount++
+		if err := g.Save(
+			makePreallocTestHS(1, 1, idx),
+			nil,
+			[]*raftpb.Entry{makePreallocTestEntry(1, idx, payload)},
+		); err != nil {
+			_ = store.Close()
+			t.Fatalf("group Save %d: %v", idx, err)
+		}
+	}
+
+	// Cross 256 KiB -> 1 MiB.
+	for i := 0; i < 5; i++ {
+		saveOne()
+	}
+	if runtime.GOOS == "linux" {
+		store.mu.Lock()
+		got := store.activePreallocSize
+		store.mu.Unlock()
+		if got != 1<<20 {
+			_ = store.Close()
+			t.Fatalf("group activePreallocSize after 256 KiB = %d, want %d", got, 1<<20)
+		}
+		if probeCalls.Load() != 1 {
+			_ = store.Close()
+			t.Fatalf("group RWF_DSYNC re-probed on 1 MiB growth: %d", probeCalls.Load())
+		}
+	}
+
+	// Cross 1 MiB -> 2 MiB.
+	for i := 0; i < 12; i++ {
+		saveOne()
+	}
+	store.mu.Lock()
+	prealloc2M := store.activePreallocSize
+	activeBeforeClose := store.activeSize
+	store.mu.Unlock()
+	if runtime.GOOS == "linux" {
+		if prealloc2M != maxSegBytes {
+			_ = store.Close()
+			t.Fatalf("group activePreallocSize after 1 MiB = %d, want %d", prealloc2M, maxSegBytes)
+		}
+		if probeCalls.Load() != 1 {
+			_ = store.Close()
+			t.Fatalf("group RWF_DSYNC re-probed on 2 MiB growth: %d", probeCalls.Load())
+		}
+	}
+	if got := store.FsyncCount(); got != saveCount {
+		_ = store.Close()
+		t.Fatalf("group FsyncCount = %d, want %d", got, saveCount)
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close group store: %v", err)
+	}
+	fiClosed, err := os.Stat(segPath)
+	if err != nil {
+		t.Fatalf("Stat closed group segment: %v", err)
+	}
+	if fiClosed.Size() != activeBeforeClose {
+		t.Fatalf("closed group segment size = %d, want %d", fiClosed.Size(), activeBeforeClose)
+	}
+
+	reopened, err := OpenGroupWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+	if err != nil {
+		t.Fatalf("reopen GroupWALStore: %v", err)
+	}
+	st, err := reopened.ForGroup("chunk#1").Load()
+	if err != nil {
+		_ = reopened.Close()
+		t.Fatalf("Load reopened group: %v", err)
+	}
+	if uint64(len(st.Entries)) != idx || st.HardState.GetCommit() != idx {
+		_ = reopened.Close()
+		t.Fatalf("reopened group entries=%d commit=%d, want %d", len(st.Entries), st.HardState.GetCommit(), idx)
+	}
+	idx++
+	if err := reopened.ForGroup("chunk#1").Save(
+		makePreallocTestHS(1, 1, idx),
+		nil,
+		[]*raftpb.Entry{makePreallocTestEntry(1, idx, []byte("group-after-reopen"))},
+	); err != nil {
+		_ = reopened.Close()
+		t.Fatalf("Save after group reopen: %v", err)
+	}
+	reopened.mu.Lock()
+	finalActiveSize := reopened.activeSize
+	reopened.mu.Unlock()
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("Close reopened group store: %v", err)
+	}
+	fiFinal, err := os.Stat(segPath)
+	if err != nil {
+		t.Fatalf("Stat final group segment: %v", err)
+	}
+	if fiFinal.Size() != finalActiveSize {
+		t.Fatalf("final closed group segment size = %d, want %d", fiFinal.Size(), finalActiveSize)
+	}
+}
+
+func TestWALStore_RWFDSyncProbeFallbackAndCursorSafety(t *testing.T) {
+	t.Run("probe_unsupported_fallback_disk_and_group", func(t *testing.T) {
+		origProbe := probeWALPwritev2DSyncFn
+		probeWALPwritev2DSyncFn = func(_ *dst.World, _ dst.File, _ int64) (bool, error) {
+			return false, nil
+		}
+		t.Cleanup(func() { probeWALPwritev2DSyncFn = origProbe })
+
+		// DiskWALStore
+		dir := t.TempDir()
+		ds, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: 8192})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+		if runtime.GOOS == "linux" {
+			ds.mu.Lock()
+			if !ds.activeDSyncProbed || ds.activeUseDSync {
+				ds.mu.Unlock()
+				_ = ds.Close()
+				t.Fatalf("disk probe fallback state: probed=%v useDSync=%v, want true/false", ds.activeDSyncProbed, ds.activeUseDSync)
+			}
+			ds.mu.Unlock()
+		}
+		if err := ds.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 1, []byte("fdatasync-fallback"))}); err != nil {
+			_ = ds.Close()
+			t.Fatalf("DiskWALStore Save: %v", err)
+		}
+		if err := ds.Close(); err != nil {
+			t.Fatalf("DiskWALStore Close: %v", err)
+		}
+		ds2, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: 8192})
+		if err != nil {
+			t.Fatalf("reopen DiskWALStore: %v", err)
+		}
+		st, err := ds2.Load()
+		_ = ds2.Close()
+		if err != nil || len(st.Entries) != 1 || string(st.Entries[0].GetData()) != "fdatasync-fallback" {
+			t.Fatalf("DiskWALStore fallback recovery failed: err=%v st=%+v", err, st)
+		}
+
+		// GroupWALStore
+		gdir := t.TempDir()
+		gs, err := OpenGroupWALStore(gdir, DiskWALOptions{MaxSegmentBytes: 8192})
+		if err != nil {
+			t.Fatalf("OpenGroupWALStore: %v", err)
+		}
+		if runtime.GOOS == "linux" {
+			gs.mu.Lock()
+			if !gs.activeDSyncProbed || gs.activeUseDSync {
+				gs.mu.Unlock()
+				_ = gs.Close()
+				t.Fatalf("group probe fallback state: probed=%v useDSync=%v, want true/false", gs.activeDSyncProbed, gs.activeUseDSync)
+			}
+			gs.mu.Unlock()
+		}
+		if err := gs.ForGroup("fb#1").Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 1, []byte("group-fdatasync-fallback"))}); err != nil {
+			_ = gs.Close()
+			t.Fatalf("GroupWALStore Save: %v", err)
+		}
+		if err := gs.Close(); err != nil {
+			t.Fatalf("GroupWALStore Close: %v", err)
+		}
+		gs2, err := OpenGroupWALStore(gdir, DiskWALOptions{MaxSegmentBytes: 8192})
+		if err != nil {
+			t.Fatalf("reopen GroupWALStore: %v", err)
+		}
+		gst, err := gs2.ForGroup("fb#1").Load()
+		_ = gs2.Close()
+		if err != nil || len(gst.Entries) != 1 || string(gst.Entries[0].GetData()) != "group-fdatasync-fallback" {
+			t.Fatalf("GroupWALStore fallback recovery failed: err=%v st=%+v", err, gst)
+		}
+	})
+
+	t.Run("probe_hard_io_error_propagates", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("Linux-only zero-fill probe path")
+		}
+		injected := errors.New("injected probe EIO")
+		origProbe := probeWALPwritev2DSyncFn
+		probeWALPwritev2DSyncFn = func(_ *dst.World, _ dst.File, _ int64) (bool, error) {
+			return false, injected
+		}
+		t.Cleanup(func() { probeWALPwritev2DSyncFn = origProbe })
+
+		dir := t.TempDir()
+		if _, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: 8192}); !errors.Is(err, injected) {
+			t.Fatalf("expected OpenDiskWALStore probe error %v, got %v", injected, err)
+		}
+		// Failed segment creation must have cleaned up wal-0000000000000001.seg.
+		if _, err := os.Stat(filepath.Join(dir, segmentFilename(1))); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected failed segment to be removed, stat err=%v", err)
+		}
+	})
+
+	t.Run("probe_errno_classification", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("Linux-only pwritev2(RWF_DSYNC) errno classification")
+		}
+		f, err := os.CreateTemp(t.TempDir(), "probe-errno-*")
+		if err != nil {
+			t.Fatalf("CreateTemp: %v", err)
+		}
+		defer func() { _ = f.Close() }()
+
+		orig := probePwritev2DSyncFn
+		t.Cleanup(func() { probePwritev2DSyncFn = orig })
+
+		for _, unsupportedErr := range []error{syscall.EOPNOTSUPP, syscall.EINVAL, syscall.ENOSYS} {
+			probePwritev2DSyncFn = func(_ int, _ []byte, _ int64) error {
+				return unsupportedErr
+			}
+			supported, err := probeWALPwritev2DSync(dst.Or(nil), f, 0)
+			if err != nil || supported {
+				t.Fatalf("probeWALPwritev2DSync(%v) = (%v, %v), want (false, nil)", unsupportedErr, supported, err)
+			}
+		}
+
+		probePwritev2DSyncFn = func(_ int, _ []byte, _ int64) error {
+			return syscall.EIO
+		}
+		supported, err := probeWALPwritev2DSync(dst.Or(nil), f, 0)
+		if !errors.Is(err, syscall.EIO) || supported {
+			t.Fatalf("probeWALPwritev2DSync(EIO) = (%v, %v), want (false, EIO)", supported, err)
+		}
+	})
+
+	t.Run("wrapper_after_pwritev2_seeks_explicitly", func(t *testing.T) {
+		dir := t.TempDir()
+		store, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: 8192})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+		if err := store.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 1, []byte("frame-one"))}); err != nil {
+			_ = store.Close()
+			t.Fatalf("Save 1: %v", err)
+		}
+		// Wrap activeFile in syncCountWrapperFile (which does not implement SyscallConn).
+		// On Linux, Save 1 used pwritev2/pwrite, leaving the OS file offset at 0.
+		// writeAndSyncWALFrameAt must seek explicitly to activeSize before writeFull.
+		store.mu.Lock()
+		wrapped := &syncCountWrapperFile{File: store.activeFile}
+		store.activeFile = wrapped
+		store.mu.Unlock()
+
+		if err := store.Save(makePreallocTestHS(1, 1, 2), nil, []*raftpb.Entry{makePreallocTestEntry(1, 2, []byte("frame-two"))}); err != nil {
+			_ = store.Close()
+			t.Fatalf("Save 2 via wrapper: %v", err)
+		}
+		if wrapped.syncCalls.Load() != 1 {
+			_ = store.Close()
+			t.Fatalf("expected 1 fallback Sync() call on wrapper, got %d", wrapped.syncCalls.Load())
+		}
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		reopened, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: 8192})
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		st, err := reopened.Load()
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if len(st.Entries) != 2 || string(st.Entries[0].GetData()) != "frame-one" || string(st.Entries[1].GetData()) != "frame-two" {
+			t.Fatalf("expected both frames intact after wrapper write, got %+v", st.Entries)
+		}
+	})
+}
+
+type failTruncateWrapperFile struct {
+	dst.File
+	truncErr error
+}
+
+func (f *failTruncateWrapperFile) Truncate(int64) error {
+	return f.truncErr
+}
+
+func TestWALStore_ZeroFillSpaceExhaustedFallbackAndPoisoning(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only written-extent ENOSPC/EDQUOT fallback")
+	}
+
+	t.Run("disk_rotate_enospc_on_pwrite_and_sync_then_reset_on_next_rotate", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			onSync  bool
+			errCode error
+		}{
+			{name: "pwrite_enospc", onSync: false, errCode: syscall.ENOSPC},
+			{name: "sync_edquot", onSync: true, errCode: syscall.EDQUOT},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				origZero := zeroFillWALRangeFn
+				origSync := syncWALPreallocFn
+				var failOnce atomic.Bool
+				failOnce.Store(true)
+				if tc.onSync {
+					syncWALPreallocFn = func(f dst.File) error {
+						if failOnce.CompareAndSwap(true, false) {
+							return tc.errCode
+						}
+						return origSync(f)
+					}
+				} else {
+					zeroFillWALRangeFn = func(w *dst.World, f dst.File, from, to int64) (bool, error) {
+						if failOnce.CompareAndSwap(true, false) {
+							return false, tc.errCode
+						}
+						return origZero(w, f, from, to)
+					}
+				}
+				t.Cleanup(func() {
+					zeroFillWALRangeFn = origZero
+					syncWALPreallocFn = origSync
+				})
+
+				store, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: 4096})
+				if err != nil {
+					t.Fatalf("OpenDiskWALStore should fall back cleanly on %s: %v", tc.name, err)
+				}
+				store.mu.Lock()
+				gotPrealloc := store.activePreallocSize
+				gotDisabled := store.activePreallocDisabled
+				gotTruncUnsynced := store.activeTruncateUnsynced
+				gotUseDSync := store.activeUseDSync
+				seg1Path := store.segments[0].path
+				store.mu.Unlock()
+				if gotPrealloc != 0 || !gotDisabled || !gotTruncUnsynced || gotUseDSync {
+					_ = store.Close()
+					t.Fatalf("unexpected fallback state: prealloc=%d disabled=%v truncUnsynced=%v useDSync=%v",
+						gotPrealloc, gotDisabled, gotTruncUnsynced, gotUseDSync)
+				}
+
+				fi, err := os.Stat(seg1Path)
+				if err != nil || fi.Size() != 0 {
+					_ = store.Close()
+					t.Fatalf("expected rolled-back segment size 0, got size=%v err=%v", fi, err)
+				}
+
+				// Save must succeed via unreserved write + full f.Sync() and clear activeTruncateUnsynced.
+				if err := store.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 1, []byte("after-enospc"))}); err != nil {
+					_ = store.Close()
+					t.Fatalf("Save after ENOSPC fallback: %v", err)
+				}
+				store.mu.Lock()
+				if store.activeTruncateUnsynced {
+					store.mu.Unlock()
+					_ = store.Close()
+					t.Fatalf("expected activeTruncateUnsynced=false after full-sync Save")
+				}
+				// Rotating to a new segment must reset activePreallocDisabled and re-enable written-extent prealloc.
+				err = store.rotateLocked()
+				seg2Prealloc := store.activePreallocSize
+				seg2Disabled := store.activePreallocDisabled
+				store.mu.Unlock()
+				if err != nil {
+					_ = store.Close()
+					t.Fatalf("rotateLocked: %v", err)
+				}
+				if seg2Disabled || seg2Prealloc != 4096 {
+					_ = store.Close()
+					t.Fatalf("new rotated segment did not reset prealloc state: disabled=%v prealloc=%d", seg2Disabled, seg2Prealloc)
+				}
+				if err := store.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+
+				reopened, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: 4096})
+				if err != nil {
+					t.Fatalf("reopen: %v", err)
+				}
+				st, err := reopened.Load()
+				_ = reopened.Close()
+				if err != nil || len(st.Entries) != 1 || string(st.Entries[0].GetData()) != "after-enospc" {
+					t.Fatalf("recovery after ENOSPC fallback failed: err=%v st=%+v", err, st)
+				}
+			})
+		}
+	})
+
+	t.Run("mid_segment_extension_enospc_disk_and_group", func(t *testing.T) {
+		const maxSegBytes = int64(2 << 20)
+		payload := bytes.Repeat([]byte("e"), 64<<10)
+
+		// DiskWALStore mid-segment delalloc ENOSPC on extension f.Sync().
+		dir := t.TempDir()
+		ds, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+		// 3 * ~64 KiB ~= 192 KiB (< 256 KiB initial chunk).
+		for i := uint64(1); i <= 3; i++ {
+			if err := ds.Save(makePreallocTestHS(1, 1, i), nil, []*raftpb.Entry{makePreallocTestEntry(1, i, payload)}); err != nil {
+				_ = ds.Close()
+				t.Fatalf("Save %d: %v", i, err)
+			}
+		}
+		ds.mu.Lock()
+		preBefore := ds.activePreallocSize
+		ds.mu.Unlock()
+		if preBefore != initialWALZeroFillBytes {
+			_ = ds.Close()
+			t.Fatalf("expected activePreallocSize=%d before boundary crossing, got %d", initialWALZeroFillBytes, preBefore)
+		}
+		origSync := syncWALPreallocFn
+		syncWALPreallocFn = func(_ dst.File) error { return syscall.ENOSPC }
+		// Save 4 crosses 256 KiB -> extension f.Sync() returns ENOSPC -> rolls back & falls back cleanly.
+		err = ds.Save(makePreallocTestHS(1, 1, 4), nil, []*raftpb.Entry{makePreallocTestEntry(1, 4, payload)})
+		syncWALPreallocFn = origSync
+		if err != nil {
+			_ = ds.Close()
+			t.Fatalf("Save 4 should survive extension ENOSPC: %v", err)
+		}
+		ds.mu.Lock()
+		gotPrealloc := ds.activePreallocSize
+		gotDisabled := ds.activePreallocDisabled
+		gotUseDSync := ds.activeUseDSync
+		ds.mu.Unlock()
+		if gotPrealloc != 0 || !gotDisabled || gotUseDSync {
+			_ = ds.Close()
+			t.Fatalf("unexpected DiskWALStore post-ENOSPC state: prealloc=%d disabled=%v useDSync=%v",
+				gotPrealloc, gotDisabled, gotUseDSync)
+		}
+		if err := ds.Close(); err != nil {
+			t.Fatalf("DiskWALStore Close: %v", err)
+		}
+		ds2, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("reopen DiskWALStore: %v", err)
+		}
+		st, err := ds2.Load()
+		_ = ds2.Close()
+		if err != nil || len(st.Entries) != 4 {
+			t.Fatalf("DiskWALStore recovery after mid-segment ENOSPC failed: err=%v entries=%d", err, len(st.Entries))
+		}
+
+		// GroupWALStore mid-segment delalloc EDQUOT on extension f.Sync().
+		gdir := t.TempDir()
+		gs, err := OpenGroupWALStore(gdir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenGroupWALStore: %v", err)
+		}
+		gh := gs.ForGroup("enospc#1")
+		for i := uint64(1); i <= 3; i++ {
+			if err := gh.Save(makePreallocTestHS(1, 1, i), nil, []*raftpb.Entry{makePreallocTestEntry(1, i, payload)}); err != nil {
+				_ = gs.Close()
+				t.Fatalf("group Save %d: %v", i, err)
+			}
+		}
+		gs.mu.Lock()
+		gPreBefore := gs.activePreallocSize
+		gs.mu.Unlock()
+		if gPreBefore != initialWALZeroFillBytes {
+			_ = gs.Close()
+			t.Fatalf("expected group activePreallocSize=%d before boundary crossing, got %d", initialWALZeroFillBytes, gPreBefore)
+		}
+		syncWALPreallocFn = func(_ dst.File) error { return syscall.EDQUOT }
+		err = gh.Save(makePreallocTestHS(1, 1, 4), nil, []*raftpb.Entry{makePreallocTestEntry(1, 4, payload)})
+		syncWALPreallocFn = origSync
+		if err != nil {
+			_ = gs.Close()
+			t.Fatalf("group Save 4 should survive extension EDQUOT: %v", err)
+		}
+		gs.mu.Lock()
+		gPrealloc := gs.activePreallocSize
+		gDisabled := gs.activePreallocDisabled
+		gUseDSync := gs.activeUseDSync
+		gs.mu.Unlock()
+		if gPrealloc != 0 || !gDisabled || gUseDSync {
+			_ = gs.Close()
+			t.Fatalf("unexpected GroupWALStore post-EDQUOT state: prealloc=%d disabled=%v useDSync=%v",
+				gPrealloc, gDisabled, gUseDSync)
+		}
+		if err := gs.Close(); err != nil {
+			t.Fatalf("GroupWALStore Close: %v", err)
+		}
+		gs2, err := OpenGroupWALStore(gdir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("reopen GroupWALStore: %v", err)
+		}
+		gst, err := gs2.ForGroup("enospc#1").Load()
+		_ = gs2.Close()
+		if err != nil || len(gst.Entries) != 4 {
+			t.Fatalf("GroupWALStore recovery after mid-segment EDQUOT failed: err=%v entries=%d", err, len(gst.Entries))
+		}
+	})
+
+	t.Run("ensurePrealloc_truncate_failure_poisons_store", func(t *testing.T) {
+		dir := t.TempDir()
+		store, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: 2 << 20})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+		defer func() { _ = store.Close() }()
+
+		origZero := zeroFillWALRangeFn
+		zeroFillWALRangeFn = func(_ *dst.World, _ dst.File, _, _ int64) (bool, error) {
+			return false, syscall.ENOSPC
+		}
+		t.Cleanup(func() { zeroFillWALRangeFn = origZero })
+
+		store.mu.Lock()
+		origFile := store.activeFile
+		store.activeFile = &failTruncateWrapperFile{File: origFile, truncErr: errors.New("injected truncate failure")}
+		err = store.ensurePreallocLocked(initialWALZeroFillBytes + 1024)
+		poisoned := store.poisoned
+		store.activeFile = origFile
+		store.mu.Unlock()
+
+		if err == nil || poisoned == nil {
+			t.Fatalf("expected ensurePreallocLocked to poison store on truncate failure: err=%v poisoned=%v", err, poisoned)
+		}
+	})
+}
+
+func legacyEncodeBatchPayload(t *testing.T, hs *raftpb.HardState, hasNewHS bool, snap *raftpb.Snapshot, hasSnap bool, entries []*raftpb.Entry) []byte {
+	t.Helper()
+	var snapRaw, hsRaw []byte
+	var err error
+	if hasSnap {
+		snapRaw, err = proto.Marshal(snap)
+		if err != nil {
+			t.Fatalf("marshal snap: %v", err)
+		}
+	}
+	if hasNewHS {
+		hsRaw, err = proto.Marshal(hs)
+		if err != nil {
+			t.Fatalf("marshal hs: %v", err)
+		}
+	}
+	entryRaws := make([][]byte, len(entries))
+	total := 4 + len(snapRaw) + 4 + len(hsRaw) + 4
+	for i, e := range entries {
+		raw, err := proto.Marshal(e)
+		if err != nil {
+			t.Fatalf("marshal entry %d: %v", i, err)
+		}
+		entryRaws[i] = raw
+		total += 4 + len(raw)
+	}
+	buf := make([]byte, total)
+	pos := 0
+	binary.BigEndian.PutUint32(buf[pos:pos+4], uint32(len(snapRaw)))
+	pos += 4
+	pos += copy(buf[pos:], snapRaw)
+	binary.BigEndian.PutUint32(buf[pos:pos+4], uint32(len(hsRaw)))
+	pos += 4
+	pos += copy(buf[pos:], hsRaw)
+	binary.BigEndian.PutUint32(buf[pos:pos+4], uint32(len(entryRaws)))
+	pos += 4
+	for _, raw := range entryRaws {
+		binary.BigEndian.PutUint32(buf[pos:pos+4], uint32(len(raw)))
+		pos += 4
+		pos += copy(buf[pos:], raw)
+	}
+	return buf
+}
+
+func TestEncodeBatchWALFrame_ByteIdenticalParity(t *testing.T) {
+	makeSnap := func(idx, term uint64, data []byte) *raftpb.Snapshot {
+		return &raftpb.Snapshot{
+			Data: data,
+			Metadata: &raftpb.SnapshotMetadata{
+				Index: proto.Uint64(idx),
+				Term:  proto.Uint64(term),
+			},
+		}
+	}
+
+	manyEntries := make([]*raftpb.Entry, 80) // > 64 stack entryLensStack
+	for i := range manyEntries {
+		manyEntries[i] = makePreallocTestEntry(2, uint64(i+1), []byte(fmt.Sprintf("entry-%03d", i+1)))
+	}
+
+	cases := []struct {
+		name     string
+		hs       *raftpb.HardState
+		hasNewHS bool
+		snap     *raftpb.Snapshot
+		hasSnap  bool
+		entries  []*raftpb.Entry
+		wantMax  uint64
+	}{
+		{
+			name:     "hardstate_only",
+			hs:       makePreallocTestHS(3, 2, 10),
+			hasNewHS: true,
+		},
+		{
+			name:     "snapshot_and_hardstate",
+			hs:       makePreallocTestHS(4, 1, 50),
+			hasNewHS: true,
+			snap:     makeSnap(50, 4, []byte("snapshot-bytes")),
+			hasSnap:  true,
+		},
+		{
+			name:    "entries_only",
+			entries: []*raftpb.Entry{makePreallocTestEntry(1, 7, []byte("solo-entry"))},
+			wantMax: 7,
+		},
+		{
+			name:     "full_batch_with_snap_hs_and_entries",
+			hs:       makePreallocTestHS(5, 3, 103),
+			hasNewHS: true,
+			snap:     makeSnap(100, 5, bytes.Repeat([]byte("S"), 512)),
+			hasSnap:  true,
+			entries: []*raftpb.Entry{
+				makePreallocTestEntry(5, 101, []byte("a")),
+				makePreallocTestEntry(5, 102, bytes.Repeat([]byte("b"), 4096)),
+				makePreallocTestEntry(5, 103, nil),
+			},
+			wantMax: 103,
+		},
+		{
+			name:     "large_entry_count_exceeds_stack_lens",
+			hs:       makePreallocTestHS(2, 1, 80),
+			hasNewHS: true,
+			entries:  manyEntries,
+			wantMax:  80,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			legacyPayload := legacyEncodeBatchPayload(t, tc.hs, tc.hasNewHS, tc.snap, tc.hasSnap, tc.entries)
+
+			// 1. DiskWALStore frame parity
+			wantDisk, err := encodeWALFrame(walFrameKindBatch, legacyPayload)
+			if err != nil {
+				t.Fatalf("legacy encodeWALFrame: %v", err)
+			}
+			gotDisk, hsRaw, snapRaw, maxIdx, err := encodeBatchWALFrame(tc.hs, tc.hasNewHS, tc.snap, tc.hasSnap, tc.entries)
+			if err != nil {
+				t.Fatalf("encodeBatchWALFrame: %v", err)
+			}
+			if !bytes.Equal(gotDisk, wantDisk) {
+				t.Fatalf("DiskWALStore frame mismatch (got %d bytes, want %d bytes)", len(gotDisk), len(wantDisk))
+			}
+			if maxIdx != tc.wantMax {
+				t.Fatalf("batchMaxEntryIdx = %d, want %d", maxIdx, tc.wantMax)
+			}
+			if tc.hasNewHS {
+				wantHS, _ := proto.Marshal(tc.hs)
+				if !bytes.Equal(hsRaw, wantHS) {
+					t.Fatalf("hsRaw mismatch")
+				}
+			} else if len(hsRaw) != 0 {
+				t.Fatalf("unexpected non-empty hsRaw")
+			}
+			if tc.hasSnap {
+				wantSnap, _ := proto.Marshal(tc.snap)
+				if !bytes.Equal(snapRaw, wantSnap) {
+					t.Fatalf("snapRaw mismatch")
+				}
+			} else if len(snapRaw) != 0 {
+				t.Fatalf("unexpected non-empty snapRaw")
+			}
+
+			// 2. GroupWALStore frame parity
+			const gk = "part-42#epoch-7"
+			wantGroup, err := encodeGroupWALFrame(walFrameKindBatch, gk, legacyPayload)
+			if err != nil {
+				t.Fatalf("legacy encodeGroupWALFrame: %v", err)
+			}
+			gotGroup, gHSRaw, gSnapRaw, gMaxIdx, err := encodeGroupBatchWALFrame(gk, tc.hs, tc.hasNewHS, tc.snap, tc.hasSnap, tc.entries)
+			if err != nil {
+				t.Fatalf("encodeGroupBatchWALFrame: %v", err)
+			}
+			if !bytes.Equal(gotGroup, wantGroup) {
+				t.Fatalf("GroupWALStore frame mismatch (got %d bytes, want %d bytes)", len(gotGroup), len(wantGroup))
+			}
+			if gMaxIdx != tc.wantMax {
+				t.Fatalf("group batchMaxEntryIdx = %d, want %d", gMaxIdx, tc.wantMax)
+			}
+			if !bytes.Equal(gHSRaw, hsRaw) || !bytes.Equal(gSnapRaw, snapRaw) {
+				t.Fatalf("group hsRaw/snapRaw mismatch vs disk")
+			}
+		})
+	}
+
+	// Empty groupKey must fail with virtuallog.ErrInvalidConfig.
+	if _, _, _, _, err := encodeGroupBatchWALFrame("", makePreallocTestHS(1, 1, 1), true, nil, false, nil); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for empty groupKey, got %v", err)
+	}
+
+	// Verify latestHS does not pin a large WAL frame backing array in DiskWALStore or GroupWALStore.
+	largeData := bytes.Repeat([]byte("x"), 32<<10)
+	dir := t.TempDir()
+	ds, err := OpenDiskWALStore(dir, DiskWALOptions{})
+	if err != nil {
+		t.Fatalf("OpenDiskWALStore: %v", err)
+	}
+	if err := ds.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 1, largeData)}); err != nil {
+		_ = ds.Close()
+		t.Fatalf("DiskWALStore Save: %v", err)
+	}
+	ds.mu.Lock()
+	hsCap := cap(ds.latestHS)
+	ds.mu.Unlock()
+	_ = ds.Close()
+	if hsCap >= 1024 {
+		t.Fatalf("DiskWALStore latestHS pinned large frame backing array: cap=%d", hsCap)
+	}
+
+	gdir := t.TempDir()
+	gs, err := OpenGroupWALStore(gdir, DiskWALOptions{})
+	if err != nil {
+		t.Fatalf("OpenGroupWALStore: %v", err)
+	}
+	if err := gs.ForGroup("pin#1").Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 1, largeData)}); err != nil {
+		_ = gs.Close()
+		t.Fatalf("GroupWALStore Save: %v", err)
+	}
+	gs.mu.Lock()
+	gHSCap := cap(gs.groups["pin#1"].latestHS)
+	gs.mu.Unlock()
+	_ = gs.Close()
+	if gHSCap >= 1024 {
+		t.Fatalf("GroupWALStore latestHS pinned large frame backing array: cap=%d", gHSCap)
 	}
 }

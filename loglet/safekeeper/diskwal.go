@@ -24,7 +24,9 @@ import (
 )
 
 const (
-	defaultDiskWALMaxSegmentBytes int64 = 16 << 20 // 16 MiB
+	defaultDiskWALMaxSegmentBytes int64 = 16 << 20  // 16 MiB
+	initialWALZeroFillBytes       int64 = 256 << 10 // 256 KiB
+	walZeroFillGrowthFactor       int64 = 4
 
 	walFormatVersion byte = 1
 
@@ -41,8 +43,11 @@ const (
 )
 
 var (
-	walMagic       = []byte{'S', 'K', 'W', 'L'}
-	walCRC32CTable = crc32.MakeTable(crc32.Castagnoli)
+	walMagic                = []byte{'S', 'K', 'W', 'L'}
+	walCRC32CTable          = crc32.MakeTable(crc32.Castagnoli)
+	zeroFillWALRangeFn      = zeroFillWALRange
+	probeWALPwritev2DSyncFn = probeWALPwritev2DSync
+	syncWALPreallocFn       = func(f dst.File) error { return f.Sync() }
 )
 
 // DiskWALOptions configures an on-disk segmented Safekeeper WALStore.
@@ -91,6 +96,9 @@ type DiskWALStore struct {
 	activeFile             dst.File
 	activeSize             int64
 	activePreallocSize     int64
+	activePreallocDisabled bool
+	activeUseDSync         bool
+	activeDSyncProbed      bool
 	activeTruncateUnsynced bool
 	latestHS               []byte
 	hasHS                  bool
@@ -244,18 +252,40 @@ func OpenDiskWALStore(dir string, opts DiskWALOptions) (*DiskWALStore, error) {
 		return nil, fmt.Errorf("safekeeper diskwal: open active segment %q: %w", lastSeg.path, err)
 	}
 	var preallocSize int64
+	var preallocDisabled bool
+	var useDSync bool
+	var dsyncProbed bool
+	var truncUnsynced bool
 	if !s.disableSync && lastValidSize < s.maxSegmentBytes {
-		preallocated, err := preallocateWALFile(s.world, f, s.maxSegmentBytes)
-		if err != nil {
-			_ = f.Close()
-			return nil, fmt.Errorf("safekeeper diskwal: preallocate active segment %q: %w", lastSeg.path, err)
+		target := reopenWALZeroFillTarget(lastValidSize, s.maxSegmentBytes)
+		written, err := zeroFillWALRangeFn(s.world, f, lastValidSize, target)
+		if err == nil && written {
+			err = syncWALPreallocFn(f)
 		}
-		if preallocated {
-			if err := f.Sync(); err != nil {
+		if err != nil {
+			if isWALSpaceExhaustedErr(err) {
+				if truncErr := f.Truncate(lastValidSize); truncErr != nil {
+					_ = f.Close()
+					return nil, fmt.Errorf("safekeeper diskwal: rollback preallocated active segment %q: %w", lastSeg.path, truncErr)
+				}
+				preallocDisabled = true
+				truncUnsynced = true
+			} else {
+				_ = f.Truncate(lastValidSize)
 				_ = f.Close()
-				return nil, fmt.Errorf("safekeeper diskwal: sync preallocated active segment %q: %w", lastSeg.path, err)
+				return nil, fmt.Errorf("safekeeper diskwal: preallocate active segment %q: %w", lastSeg.path, err)
 			}
-			preallocSize = s.maxSegmentBytes
+		} else if written {
+			preallocSize = target
+			if target > lastValidSize {
+				supported, probeErr := probeWALPwritev2DSyncFn(s.world, f, lastValidSize)
+				if probeErr != nil {
+					_ = f.Close()
+					return nil, fmt.Errorf("safekeeper diskwal: probe RWF_DSYNC active segment %q: %w", lastSeg.path, probeErr)
+				}
+				useDSync = supported
+				dsyncProbed = true
+			}
 		}
 	}
 	if _, err := f.Seek(lastValidSize, io.SeekStart); err != nil {
@@ -268,6 +298,10 @@ func OpenDiskWALStore(dir string, opts DiskWALOptions) (*DiskWALStore, error) {
 	s.activeFile = f
 	s.activeSize = lastValidSize
 	s.activePreallocSize = preallocSize
+	s.activePreallocDisabled = preallocDisabled
+	s.activeUseDSync = useDSync
+	s.activeDSyncProbed = dsyncProbed
+	s.activeTruncateUnsynced = truncUnsynced
 	if lastValidSize > 0 && !s.disableSync {
 		// Mark reopened non-empty active segment unsynced so a clean Close or
 		// rotation flushes any previously unsynced commit-only tail frame.
@@ -324,46 +358,11 @@ func (s *DiskWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entries
 		s.mu.Unlock()
 	}
 
-	var hsRaw []byte
-	var snapRaw []byte
 	var snapIdx uint64
-	var entryRaws [][]byte
-	var batchMaxEntryIdx uint64
-
 	if hasSnap {
-		raw, err := proto.Marshal(snap)
-		if err != nil {
-			return fmt.Errorf("safekeeper diskwal: marshal snapshot: %w", err)
-		}
-		snapRaw = raw
 		snapIdx = snap.GetMetadata().GetIndex()
 	}
-	if hasEntries {
-		entryRaws = make([][]byte, len(entries))
-		for i, e := range entries {
-			raw, err := proto.Marshal(e)
-			if err != nil {
-				return fmt.Errorf("safekeeper diskwal: marshal entry %d: %w", e.GetIndex(), err)
-			}
-			entryRaws[i] = raw
-			if idx := e.GetIndex(); idx > batchMaxEntryIdx {
-				batchMaxEntryIdx = idx
-			}
-		}
-	}
-	if hasNewHS {
-		raw, err := proto.Marshal(hs)
-		if err != nil {
-			return fmt.Errorf("safekeeper diskwal: marshal hardstate: %w", err)
-		}
-		hsRaw = raw
-	}
-
-	payload, err := encodeBatchPayload(hsRaw, snapRaw, entryRaws)
-	if err != nil {
-		return err
-	}
-	frame, err := encodeWALFrame(walFrameKindBatch, payload)
+	frame, hsRaw, snapRaw, batchMaxEntryIdx, err := encodeBatchWALFrame(hs, hasNewHS, snap, hasSnap, entries)
 	if err != nil {
 		return err
 	}
@@ -403,11 +402,11 @@ func (s *DiskWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entries
 		activeSeg.maxEntryIndex = batchMaxEntryIdx
 	}
 	if len(snapRaw) > 0 {
-		s.latestSnap = snapRaw
+		s.latestSnap = bytes.Clone(snapRaw)
 		s.latestSnapIndex = snapIdx
 	}
 	if len(hsRaw) > 0 {
-		s.latestHS = hsRaw
+		s.latestHS = bytes.Clone(hsRaw)
 		s.hasHS = true
 		s.lastHSTerm = hs.GetTerm()
 		s.lastHSVote = hs.GetVote()
@@ -655,6 +654,9 @@ func (s *DiskWALStore) Close() error {
 		truncateUnsynced := s.activeTruncateUnsynced
 		s.activeFile = nil
 		s.activePreallocSize = 0
+		s.activePreallocDisabled = false
+		s.activeUseDSync = false
+		s.activeDSyncProbed = false
 		s.activeTruncateUnsynced = false
 		if preallocSize > activeSize {
 			if err := f.Truncate(activeSize); err != nil && firstErr == nil {
@@ -689,24 +691,80 @@ func (s *DiskWALStore) rollbackActiveLocked(cause error) {
 	truncErr := s.activeFile.Truncate(s.activeSize)
 	_, seekErr := s.activeFile.Seek(s.activeSize, io.SeekStart)
 	s.activePreallocSize = 0
+	s.activeUseDSync = false
+	s.activeDSyncProbed = false
 	s.activeTruncateUnsynced = true
 	if truncErr != nil || seekErr != nil {
 		s.poisoned = fmt.Errorf("safekeeper diskwal: poisoned after rollback failure (cause=%v, truncate=%v, seek=%v)", cause, truncErr, seekErr)
 	}
 }
 
+func (s *DiskWALStore) ensurePreallocLocked(endOffset int64) error {
+	if s.disableSync || s.activePreallocDisabled || s.activeFile == nil {
+		return nil
+	}
+	if endOffset > s.maxSegmentBytes || endOffset <= s.activePreallocSize {
+		return nil
+	}
+	fromOffset := s.activeSize
+	if s.activePreallocSize > fromOffset {
+		fromOffset = s.activePreallocSize
+	}
+	target := nextWALZeroFillTarget(s.activePreallocSize, endOffset, s.maxSegmentBytes)
+	if target <= fromOffset {
+		return nil
+	}
+	written, err := zeroFillWALRangeFn(s.world, s.activeFile, fromOffset, target)
+	if err == nil && written {
+		err = syncWALPreallocFn(s.activeFile)
+	}
+	if err != nil {
+		truncErr := s.activeFile.Truncate(s.activeSize)
+		s.activePreallocSize = 0
+		s.activeUseDSync = false
+		s.activeDSyncProbed = false
+		s.activeTruncateUnsynced = true
+		if truncErr != nil {
+			s.poisoned = fmt.Errorf("safekeeper diskwal: poisoned after prealloc rollback failure (cause=%v, truncate=%v)", err, truncErr)
+			return s.poisoned
+		}
+		if isWALSpaceExhaustedErr(err) {
+			s.activePreallocDisabled = true
+			return nil
+		}
+		return fmt.Errorf("safekeeper diskwal: extend preallocated segment: %w", err)
+	}
+	if !written {
+		return nil
+	}
+	s.activePreallocSize = target
+	s.activeTruncateUnsynced = false
+	if !s.activeDSyncProbed && target > fromOffset {
+		supported, probeErr := probeWALPwritev2DSyncFn(s.world, s.activeFile, fromOffset)
+		if probeErr != nil {
+			s.activeUseDSync = false
+			s.activeDSyncProbed = false
+			return fmt.Errorf("safekeeper diskwal: probe RWF_DSYNC: %w", probeErr)
+		}
+		s.activeUseDSync = supported
+		s.activeDSyncProbed = true
+	}
+	return nil
+}
+
 func (s *DiskWALStore) appendFrameLocked(frame []byte, mustSync bool) error {
-	if err := writeFull(s.activeFile, frame); err != nil {
+	startOff := s.activeSize
+	endOffset := startOff + int64(len(frame))
+	if err := s.ensurePreallocLocked(endOffset); err != nil {
+		return err
+	}
+	useDataSync := endOffset <= s.activePreallocSize
+	useDSync := useDataSync && s.activeUseDSync
+	if err := writeAndSyncWALFrameAt(s.world, s.activeFile, frame, startOff, mustSync, s.disableSync, useDataSync, useDSync); err != nil {
 		s.rollbackActiveLocked(err)
 		return fmt.Errorf("safekeeper diskwal: write frame: %w", err)
 	}
-	endOffset := s.activeSize + int64(len(frame))
 	if mustSync && !s.disableSync {
-		useDataSync := endOffset <= s.activePreallocSize
-		if err := syncWALData(s.world, s.activeFile, useDataSync); err != nil {
-			s.rollbackActiveLocked(err)
-			return fmt.Errorf("safekeeper diskwal: sync frame: %w", err)
-		}
 		s.fsyncCount.Add(1)
 		s.unsynced = false
 		if !useDataSync {
@@ -726,6 +784,8 @@ func (s *DiskWALStore) rotateLocked() error {
 				return fmt.Errorf("safekeeper diskwal: truncate closing segment: %w", err)
 			}
 			s.activePreallocSize = 0
+			s.activeUseDSync = false
+			s.activeDSyncProbed = false
 			s.activeTruncateUnsynced = true
 		}
 		if !s.disableSync && (s.unsynced || s.activeTruncateUnsynced) {
@@ -742,6 +802,9 @@ func (s *DiskWALStore) rotateLocked() error {
 		s.activeFile = nil
 		s.activeSize = 0
 		s.activePreallocSize = 0
+		s.activePreallocDisabled = false
+		s.activeUseDSync = false
+		s.activeDSyncProbed = false
 		s.activeTruncateUnsynced = false
 		s.unsynced = false
 		if err := f.Close(); err != nil {
@@ -756,24 +819,48 @@ func (s *DiskWALStore) rotateLocked() error {
 		return fmt.Errorf("safekeeper diskwal: create segment %q: %w", path, err)
 	}
 	var preallocSize int64
+	var preallocDisabled bool
+	var useDSync bool
+	var dsyncProbed bool
+	var truncUnsynced bool
 	if !s.disableSync {
-		preallocated, err := preallocateWALFile(s.world, f, s.maxSegmentBytes)
-		if err != nil {
-			_ = f.Close()
-			if rmErr := s.fs.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				s.poisoned = fmt.Errorf("safekeeper diskwal: poisoned after failed rotation prealloc cleanup %q: %v (prealloc: %v)", path, rmErr, err)
-			}
-			return fmt.Errorf("safekeeper diskwal: preallocate segment %q: %w", path, err)
+		target := nextWALZeroFillTarget(0, 0, s.maxSegmentBytes)
+		written, err := zeroFillWALRangeFn(s.world, f, 0, target)
+		if err == nil && written {
+			err = syncWALPreallocFn(f)
 		}
-		if preallocated {
-			if err := f.Sync(); err != nil {
+		if err != nil {
+			if isWALSpaceExhaustedErr(err) {
+				if truncErr := f.Truncate(0); truncErr != nil {
+					_ = f.Close()
+					if rmErr := s.fs.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+						s.poisoned = fmt.Errorf("safekeeper diskwal: poisoned after failed rotation prealloc rollback cleanup %q: %v (truncate: %v, cause: %v)", path, rmErr, truncErr, err)
+					}
+					return fmt.Errorf("safekeeper diskwal: rollback preallocated segment %q: %w", path, truncErr)
+				}
+				preallocDisabled = true
+				truncUnsynced = true
+			} else {
 				_ = f.Close()
 				if rmErr := s.fs.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-					s.poisoned = fmt.Errorf("safekeeper diskwal: poisoned after failed rotation prealloc sync cleanup %q: %v (sync: %v)", path, rmErr, err)
+					s.poisoned = fmt.Errorf("safekeeper diskwal: poisoned after failed rotation prealloc cleanup %q: %v (prealloc: %v)", path, rmErr, err)
 				}
-				return fmt.Errorf("safekeeper diskwal: sync preallocated segment %q: %w", path, err)
+				return fmt.Errorf("safekeeper diskwal: preallocate segment %q: %w", path, err)
 			}
-			preallocSize = s.maxSegmentBytes
+		} else if written {
+			preallocSize = target
+			if target > 0 {
+				supported, probeErr := probeWALPwritev2DSyncFn(s.world, f, 0)
+				if probeErr != nil {
+					_ = f.Close()
+					if rmErr := s.fs.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+						s.poisoned = fmt.Errorf("safekeeper diskwal: poisoned after failed rotation probe cleanup %q: %v (probe: %v)", path, rmErr, probeErr)
+					}
+					return fmt.Errorf("safekeeper diskwal: probe RWF_DSYNC for segment %q: %w", path, probeErr)
+				}
+				useDSync = supported
+				dsyncProbed = true
+			}
 		}
 		if err := syncDirW(s.world, s.dir); err != nil {
 			_ = f.Close()
@@ -788,7 +875,10 @@ func (s *DiskWALStore) rotateLocked() error {
 	s.activeFile = f
 	s.activeSize = 0
 	s.activePreallocSize = preallocSize
-	s.activeTruncateUnsynced = false
+	s.activePreallocDisabled = preallocDisabled
+	s.activeUseDSync = useDSync
+	s.activeDSyncProbed = dsyncProbed
+	s.activeTruncateUnsynced = truncUnsynced
 	s.unsynced = false
 	s.lastCheckpointValid = false
 	s.segments = append(s.segments, &diskWALSegment{
@@ -796,6 +886,52 @@ func (s *DiskWALStore) rotateLocked() error {
 		path: path,
 	})
 	return nil
+}
+
+func nextWALZeroFillTarget(curPrealloc, needed, maxSeg int64) int64 {
+	if maxSeg <= 0 {
+		return 0
+	}
+	target := curPrealloc
+	if target <= 0 {
+		target = initialWALZeroFillBytes
+	} else if target > maxSeg/walZeroFillGrowthFactor {
+		target = maxSeg
+	} else {
+		target *= walZeroFillGrowthFactor
+		if target < initialWALZeroFillBytes {
+			target = initialWALZeroFillBytes
+		}
+	}
+	for target < needed && target < maxSeg {
+		if target > maxSeg/walZeroFillGrowthFactor {
+			target = maxSeg
+			break
+		}
+		target *= walZeroFillGrowthFactor
+	}
+	if target > maxSeg {
+		target = maxSeg
+	}
+	return target
+}
+
+func reopenWALZeroFillTarget(lastValidSize, maxSeg int64) int64 {
+	if maxSeg <= 0 || lastValidSize >= maxSeg {
+		return lastValidSize
+	}
+	target := initialWALZeroFillBytes
+	if lastValidSize > 0 {
+		if lastValidSize > maxSeg-initialWALZeroFillBytes {
+			target = maxSeg
+		} else if sum := lastValidSize + initialWALZeroFillBytes; sum > target {
+			target = sum
+		}
+	}
+	if target > maxSeg {
+		target = maxSeg
+	}
+	return target
 }
 
 func segmentFilename(seq uint64) string {
@@ -873,35 +1009,148 @@ func encodeWALFrame(kind byte, payload []byte) ([]byte, error) {
 	return frame, nil
 }
 
-func encodeBatchPayload(hsRaw, snapRaw []byte, entryRaws [][]byte) ([]byte, error) {
-	if uint64(len(snapRaw)) > math.MaxUint32 || uint64(len(hsRaw)) > math.MaxUint32 || uint64(len(entryRaws)) > math.MaxUint32 {
-		return nil, errors.New("safekeeper diskwal: batch component exceeds uint32 length")
+func encodeBatchWALFrame(
+	hs *raftpb.HardState,
+	hasNewHS bool,
+	snap *raftpb.Snapshot,
+	hasSnap bool,
+	entries []*raftpb.Entry,
+) (frame, hsRaw, snapRaw []byte, batchMaxEntryIdx uint64, err error) {
+	return encodeBatchWALFrameWithHeader(walMagic, walFormatVersion, "", hs, hasNewHS, snap, hasSnap, entries)
+}
+
+func encodeBatchWALFrameWithHeader(
+	magic []byte,
+	version byte,
+	groupKey string,
+	hs *raftpb.HardState,
+	hasNewHS bool,
+	snap *raftpb.Snapshot,
+	hasSnap bool,
+	entries []*raftpb.Entry,
+) (frame, hsRaw, snapRaw []byte, batchMaxEntryIdx uint64, err error) {
+	errPrefix := "safekeeper diskwal"
+	if len(groupKey) > 0 {
+		errPrefix = "safekeeper groupwal"
 	}
-	total := 4 + len(snapRaw) + 4 + len(hsRaw) + 4
-	for _, raw := range entryRaws {
-		if uint64(len(raw)) > math.MaxUint32 {
-			return nil, errors.New("safekeeper diskwal: entry exceeds uint32 length")
+
+	var snapLen int
+	if hasSnap {
+		snapLen = proto.Size(snap)
+		if uint64(snapLen) > math.MaxUint32 {
+			return nil, nil, nil, 0, fmt.Errorf("%s: batch component exceeds uint32 length", errPrefix)
 		}
-		total += 4 + len(raw)
 	}
-	buf := make([]byte, total)
-	pos := 0
-	binary.BigEndian.PutUint32(buf[pos:pos+4], uint32(len(snapRaw)))
-	pos += 4
-	pos += copy(buf[pos:], snapRaw)
-
-	binary.BigEndian.PutUint32(buf[pos:pos+4], uint32(len(hsRaw)))
-	pos += 4
-	pos += copy(buf[pos:], hsRaw)
-
-	binary.BigEndian.PutUint32(buf[pos:pos+4], uint32(len(entryRaws)))
-	pos += 4
-	for _, raw := range entryRaws {
-		binary.BigEndian.PutUint32(buf[pos:pos+4], uint32(len(raw)))
-		pos += 4
-		pos += copy(buf[pos:], raw)
+	var hsLen int
+	if hasNewHS {
+		hsLen = proto.Size(hs)
+		if uint64(hsLen) > math.MaxUint32 {
+			return nil, nil, nil, 0, fmt.Errorf("%s: batch component exceeds uint32 length", errPrefix)
+		}
 	}
-	return buf, nil
+	if uint64(len(entries)) > math.MaxUint32 {
+		return nil, nil, nil, 0, fmt.Errorf("%s: batch component exceeds uint32 length", errPrefix)
+	}
+
+	var payloadLen uint64
+	if len(groupKey) > 0 {
+		payloadLen = 4 + uint64(len(groupKey))
+	}
+	payloadLen += 4 + uint64(snapLen) + 4 + uint64(hsLen) + 4
+
+	var entryLensStack [64]int
+	var entryLens []int
+	if len(entries) <= len(entryLensStack) {
+		entryLens = entryLensStack[:len(entries)]
+	} else {
+		entryLens = make([]int, len(entries))
+	}
+	for i, e := range entries {
+		sz := proto.Size(e)
+		if uint64(sz) > math.MaxUint32 {
+			return nil, nil, nil, 0, fmt.Errorf("%s: entry exceeds uint32 length", errPrefix)
+		}
+		entryLens[i] = sz
+		payloadLen += 4 + uint64(sz)
+		if idx := e.GetIndex(); idx > batchMaxEntryIdx {
+			batchMaxEntryIdx = idx
+		}
+	}
+	if payloadLen > math.MaxUint32-walFrameMinBytes {
+		return nil, nil, nil, 0, fmt.Errorf("%s: frame payload too large (%d bytes)", errPrefix, payloadLen)
+	}
+
+	totalLen := walFrameHeaderBytes + int(payloadLen) + walFrameTrailerBytes
+	frame = make([]byte, walFrameHeaderBytes, totalLen)
+	copy(frame[0:4], magic)
+	frame[4] = version
+	frame[5] = walFrameKindBatch
+	binary.BigEndian.PutUint32(frame[6:10], uint32(payloadLen))
+	hdrCRC := crc32.ChecksumIEEE(frame[0:walFrameHeaderPrefixBytes])
+	binary.BigEndian.PutUint32(frame[walFrameHeaderPrefixBytes:walFrameHeaderBytes], hdrCRC)
+
+	if len(groupKey) > 0 {
+		frame = binary.BigEndian.AppendUint32(frame, uint32(len(groupKey)))
+		frame = append(frame, groupKey...)
+	}
+
+	var mo proto.MarshalOptions
+	frame = binary.BigEndian.AppendUint32(frame, uint32(snapLen))
+	var snapStart, snapEnd int
+	if hasSnap {
+		snapStart = len(frame)
+		frame, err = mo.MarshalAppend(frame, snap)
+		if err != nil {
+			return nil, nil, nil, 0, fmt.Errorf("%s: marshal snapshot: %w", errPrefix, err)
+		}
+		snapEnd = len(frame)
+		if snapEnd-snapStart != snapLen {
+			return nil, nil, nil, 0, fmt.Errorf("%s: snapshot marshal size mismatch (got %d, want %d)", errPrefix, snapEnd-snapStart, snapLen)
+		}
+	}
+
+	frame = binary.BigEndian.AppendUint32(frame, uint32(hsLen))
+	var hsStart, hsEnd int
+	if hasNewHS {
+		hsStart = len(frame)
+		frame, err = mo.MarshalAppend(frame, hs)
+		if err != nil {
+			return nil, nil, nil, 0, fmt.Errorf("%s: marshal hardstate: %w", errPrefix, err)
+		}
+		hsEnd = len(frame)
+		if hsEnd-hsStart != hsLen {
+			return nil, nil, nil, 0, fmt.Errorf("%s: hardstate marshal size mismatch (got %d, want %d)", errPrefix, hsEnd-hsStart, hsLen)
+		}
+	}
+
+	frame = binary.BigEndian.AppendUint32(frame, uint32(len(entries)))
+	for i, e := range entries {
+		wantLen := entryLens[i]
+		frame = binary.BigEndian.AppendUint32(frame, uint32(wantLen))
+		start := len(frame)
+		frame, err = mo.MarshalAppend(frame, e)
+		if err != nil {
+			return nil, nil, nil, 0, fmt.Errorf("%s: marshal entry %d: %w", errPrefix, e.GetIndex(), err)
+		}
+		if len(frame)-start != wantLen {
+			return nil, nil, nil, 0, fmt.Errorf("%s: entry %d marshal size mismatch (got %d, want %d)", errPrefix, e.GetIndex(), len(frame)-start, wantLen)
+		}
+	}
+
+	if len(frame) != walFrameHeaderBytes+int(payloadLen) {
+		return nil, nil, nil, 0, fmt.Errorf("%s: encoded payload size mismatch (got %d, want %d)", errPrefix, len(frame)-walFrameHeaderBytes, payloadLen)
+	}
+
+	bodyCRC := crc32.Checksum(frame, walCRC32CTable)
+	frame = binary.BigEndian.AppendUint32(frame, bodyCRC)
+
+	if hsEnd > hsStart {
+		hsRaw = frame[hsStart:hsEnd]
+	}
+	if snapEnd > snapStart {
+		snapRaw = frame[snapStart:snapEnd]
+	}
+	return frame, hsRaw, snapRaw, batchMaxEntryIdx, nil
 }
 
 func encodeCompactCheckpointPayload(compactedUpTo uint64, hsRaw, snapRaw []byte) ([]byte, error) {
