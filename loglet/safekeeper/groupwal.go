@@ -645,7 +645,11 @@ func (s *GroupWALStore) flushOneBatchLocked() {
 	segSeq := s.lastSeq
 	disableSync := s.disableSync
 	useDataSync := startOff+totalBytes <= s.activePreallocSize
-	useDSync := useDataSync && s.activeUseDSync
+	// Snapshot before s.mu.Unlock(): Linux pwritev2(RWF_DSYNC) only flushes
+	// [startOff, startOff+totalBytes), so bypass it whenever prior frames in
+	// [0, startOff) remain unsynced so full-file fdatasync/fsync flushes all
+	// earlier dirty pages before clearing s.unsynced.
+	useDSync := useDataSync && s.activeUseDSync && !s.unsynced
 	world := s.world
 
 	// Unlock s.mu across the slow disk write + sync so concurrent
@@ -1194,7 +1198,7 @@ func (s *GroupWALStore) appendFrameSyncLocked(buf []byte) error {
 		return err
 	}
 	useDataSync := endOffset <= s.activePreallocSize
-	useDSync := useDataSync && s.activeUseDSync
+	useDSync := useDataSync && s.activeUseDSync && !s.unsynced
 	if err := writeAndSyncWALFrameAt(s.world, s.activeFile, buf, startOff, true, s.disableSync, useDataSync, useDSync); err != nil {
 		s.rollbackActiveLocked(err)
 		return fmt.Errorf("safekeeper groupwal: write frame: %w", err)

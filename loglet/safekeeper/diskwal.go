@@ -759,7 +759,11 @@ func (s *DiskWALStore) appendFrameLocked(frame []byte, mustSync bool) error {
 		return err
 	}
 	useDataSync := endOffset <= s.activePreallocSize
-	useDSync := useDataSync && s.activeUseDSync
+	// Linux pwritev2(RWF_DSYNC) only flushes [startOff, endOffset) via
+	// vfs_fsync_range. Bypass it whenever earlier frames in [0, startOff) are
+	// unsynced so full-file fdatasync/fsync flushes prior dirty pages before
+	// clearing s.unsynced.
+	useDSync := useDataSync && s.activeUseDSync && !s.unsynced
 	if err := writeAndSyncWALFrameAt(s.world, s.activeFile, frame, startOff, mustSync, s.disableSync, useDataSync, useDSync); err != nil {
 		s.rollbackActiveLocked(err)
 		return fmt.Errorf("safekeeper diskwal: write frame: %w", err)

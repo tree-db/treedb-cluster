@@ -8,7 +8,10 @@ import (
 	"github.com/prince776/go-dst-kit/dst"
 )
 
-var probePwritev2DSyncFn func(fd int, data []byte, offset int64) error
+var (
+	probePwritev2DSyncFn func(fd int, data []byte, offset int64) error
+	onLinuxWALSyncMode   func(usedDSync bool)
+)
 
 func isWALSpaceExhaustedErr(_ error) bool {
 	return false

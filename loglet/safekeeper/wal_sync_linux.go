@@ -19,7 +19,10 @@ type syscallConnFile interface {
 // extended WAL ranges into written extents via explicit-offset pwrite.
 var walZeroChunk [initialWALZeroFillBytes]byte
 
-var probePwritev2DSyncFn = pwritev2DSyncFD
+var (
+	probePwritev2DSyncFn = pwritev2DSyncFD
+	onLinuxWALSyncMode   func(usedDSync bool)
+)
 
 func isWALSpaceExhaustedErr(err error) bool {
 	return errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.EDQUOT)
@@ -157,6 +160,9 @@ func writeAndSyncWALFrameAt(w *dst.World, f dst.File, frame []byte, offset int64
 				}); err != nil {
 					return err
 				}
+				if sysErr == nil && onLinuxWALSyncMode != nil {
+					onLinuxWALSyncMode(true)
+				}
 				return sysErr
 			}
 			var sysErr error
@@ -175,6 +181,9 @@ func writeAndSyncWALFrameAt(w *dst.World, f dst.File, frame []byte, offset int64
 			}
 			if sysErr != nil {
 				return sysErr
+			}
+			if mustSync && !disableSync && useDataSync && onLinuxWALSyncMode != nil {
+				onLinuxWALSyncMode(false)
 			}
 			if mustSync && !disableSync && !useDataSync {
 				return f.Sync()
