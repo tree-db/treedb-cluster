@@ -27,6 +27,7 @@ const (
 	defaultDiskWALMaxSegmentBytes int64 = 16 << 20  // 16 MiB
 	initialWALZeroFillBytes       int64 = 256 << 10 // 256 KiB
 	walZeroFillGrowthFactor       int64 = 4
+	walZeroGuardBytes             int64 = 4 << 10 // 4 KiB zero tail guard when a frame fills maxSegmentBytes
 
 	walFormatVersion byte = 1
 
@@ -721,14 +722,28 @@ func extendWALPrealloc(
 	if disableSync || st.preallocDisabled || f == nil {
 		return nil, nil
 	}
-	if endOffset > maxSegmentBytes || endOffset <= st.preallocSize {
+	if endOffset > maxSegmentBytes {
+		return nil, nil
+	}
+	// Reserve a non-empty zero guard past endOffset so torn-tail recovery
+	// (frameEnd < len(data) && isAllZero(data[frameEnd:])) always distinguishes
+	// a partial frame write into preallocated zeros from corruption at EOF.
+	required := endOffset + 1
+	if required <= st.preallocSize {
 		return nil, nil
 	}
 	fromOffset := activeSize
 	if st.preallocSize > fromOffset {
 		fromOffset = st.preallocSize
 	}
-	target := nextWALZeroFillTarget(st.preallocSize, endOffset, maxSegmentBytes)
+	var target int64
+	if required <= maxSegmentBytes {
+		target = nextWALZeroFillTarget(st.preallocSize, required, maxSegmentBytes)
+	} else if maxSegmentBytes <= math.MaxInt64-walZeroGuardBytes {
+		target = maxSegmentBytes + walZeroGuardBytes
+	} else {
+		target = maxSegmentBytes
+	}
 	if target <= fromOffset {
 		return nil, nil
 	}
@@ -821,10 +836,12 @@ func (s *DiskWALStore) ensurePreallocLocked(endOffset int64) error {
 func (s *DiskWALStore) appendFrameLocked(frame []byte, mustSync bool) error {
 	startOff := s.activeSize
 	endOffset := startOff + int64(len(frame))
-	if err := s.ensurePreallocLocked(endOffset); err != nil {
-		return err
+	if mustSync {
+		if err := s.ensurePreallocLocked(endOffset); err != nil {
+			return err
+		}
 	}
-	useDataSync := endOffset <= s.activePreallocSize
+	useDataSync := endOffset < s.activePreallocSize
 	// Linux pwritev2(RWF_DSYNC) only flushes [startOff, endOffset) via
 	// vfs_fsync_range. Bypass it whenever earlier frames in [0, startOff) are
 	// unsynced so full-file fdatasync/fsync flushes prior dirty pages before
@@ -842,6 +859,9 @@ func (s *DiskWALStore) appendFrameLocked(frame []byte, mustSync bool) error {
 		}
 	} else {
 		s.unsynced = true
+		if endOffset > s.activePreallocSize {
+			s.activeTruncateUnsynced = true
+		}
 	}
 	s.activeSize = endOffset
 	return nil

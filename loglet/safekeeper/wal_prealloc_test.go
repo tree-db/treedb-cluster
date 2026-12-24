@@ -2778,6 +2778,8 @@ func TestGroupWALStore_MidSegmentGrowthDoesNotHoldMutex(t *testing.T) {
 	select {
 	case <-inGrowth:
 	case <-time.After(5 * time.Second):
+		close(releaseGrowth)
+		<-saveDone
 		t.Fatalf("timed out waiting for mid-segment growth syncWALPreallocFn")
 	}
 
@@ -2813,4 +2815,404 @@ func TestGroupWALStore_MidSegmentGrowthDoesNotHoldMutex(t *testing.T) {
 	if supportsDSync && (dsyncCalls.Load() != 1 || fdatasyncCalls.Load() != 0) {
 		t.Fatalf("post-growth batch write should reuse RWF_DSYNC after growth f.Sync cleared unsynced: dsync=%d fdatasync=%d", dsyncCalls.Load(), fdatasyncCalls.Load())
 	}
+}
+
+// buildExactSizeEntryPayload returns a byte slice payload whose encoded WAL
+// batch frame (with the given HardState, entry index, and optional groupKey)
+// has exact total byte length wantFrameBytes.
+func buildExactSizeEntryPayload(t *testing.T, groupKey string, hs *raftpb.HardState, idx uint64, wantFrameBytes int64) []byte {
+	t.Helper()
+	encodeLen := func(dataLen int) int64 {
+		e := makePreallocTestEntry(1, idx, bytes.Repeat([]byte("z"), dataLen))
+		var frame []byte
+		var err error
+		if groupKey == "" {
+			frame, _, _, _, err = encodeBatchWALFrame(hs, true, nil, false, []*raftpb.Entry{e})
+		} else {
+			frame, _, _, _, err = encodeGroupBatchWALFrame(groupKey, hs, true, nil, false, []*raftpb.Entry{e})
+		}
+		if err != nil {
+			t.Fatalf("encode frame (dataLen=%d): %v", dataLen, err)
+		}
+		return int64(len(frame))
+	}
+	baseLen := encodeLen(0)
+	if wantFrameBytes < baseLen {
+		t.Fatalf("wantFrameBytes %d < minimum frame size %d", wantFrameBytes, baseLen)
+	}
+	guess := int(wantFrameBytes - baseLen)
+	for attempt := 0; attempt < 8; attempt++ {
+		got := encodeLen(guess)
+		if got == wantFrameBytes {
+			return bytes.Repeat([]byte("z"), guess)
+		}
+		guess += int(wantFrameBytes - got)
+		if guess < 0 {
+			t.Fatalf("cannot construct exact frame of %d bytes", wantFrameBytes)
+		}
+	}
+	t.Fatalf("failed to converge on exact frame size %d (last got=%d)", wantFrameBytes, encodeLen(guess))
+	return nil
+}
+
+func TestWALStore_ExactBoundaryZeroGuardTornTailRecovery(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only written-extent zero-guard boundary test")
+	}
+
+	cases := []struct {
+		name            string
+		maxSegBytes     int64
+		boundaryTarget  int64
+		wantMinPrealloc int64
+	}{
+		{
+			name:            "exact_256KiB_chunk_boundary",
+			maxSegBytes:     2 << 20,
+			boundaryTarget:  initialWALZeroFillBytes,
+			wantMinPrealloc: 1 << 20,
+		},
+		{
+			name:            "exact_maxSegmentBytes_boundary",
+			maxSegBytes:     4096,
+			boundaryTarget:  4096,
+			wantMinPrealloc: 4096 + walZeroGuardBytes,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("disk_"+tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ds, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: tc.maxSegBytes})
+			if err != nil {
+				t.Fatalf("OpenDiskWALStore: %v", err)
+			}
+			if err := ds.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 1, []byte("seed-1"))}); err != nil {
+				_ = ds.Close()
+				t.Fatalf("Save 1: %v", err)
+			}
+			ds.mu.Lock()
+			frame1End := ds.activeSize
+			segPath := ds.segments[0].path
+			ds.mu.Unlock()
+
+			hs2 := makePreallocTestHS(1, 1, 2)
+			payload2 := buildExactSizeEntryPayload(t, "", hs2, 2, tc.boundaryTarget-frame1End)
+			if err := ds.Save(hs2, nil, []*raftpb.Entry{makePreallocTestEntry(1, 2, payload2)}); err != nil {
+				_ = ds.Close()
+				t.Fatalf("Save 2 (exact boundary): %v", err)
+			}
+
+			ds.mu.Lock()
+			gotActive := ds.activeSize
+			gotPrealloc := ds.activePreallocSize
+			activeF := ds.activeFile
+			lockF := ds.lockFile
+			ds.activeFile = nil
+			ds.lockFile = nil
+			ds.closed = true
+			ds.mu.Unlock()
+			_ = activeF.Close()
+			_ = unlockWALDir(lockF)
+
+			if gotActive != tc.boundaryTarget {
+				t.Fatalf("activeSize = %d, want exact boundary %d", gotActive, tc.boundaryTarget)
+			}
+			if gotPrealloc < tc.wantMinPrealloc {
+				t.Fatalf("activePreallocSize = %d, want >= %d (must leave non-empty zero guard)", gotPrealloc, tc.wantMinPrealloc)
+			}
+
+			// Simulate a torn write of frame 2: intact header + partial body, zeroed remainder + trailer.
+			raw, err := os.ReadFile(segPath)
+			if err != nil {
+				t.Fatalf("ReadFile: %v", err)
+			}
+			if int64(len(raw)) <= tc.boundaryTarget {
+				t.Fatalf("segment file size = %d, want > boundary %d for zero guard", len(raw), tc.boundaryTarget)
+			}
+			clearStart := frame1End + walFrameHeaderBytes + 16
+			clear(raw[clearStart:tc.boundaryTarget])
+			if err := os.WriteFile(segPath, raw, 0o644); err != nil {
+				t.Fatalf("WriteFile torn frame: %v", err)
+			}
+
+			reopened, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: tc.maxSegBytes})
+			if err != nil {
+				t.Fatalf("reopen after torn exact-boundary frame failed: %v", err)
+			}
+			st, err := reopened.Load()
+			if err != nil {
+				_ = reopened.Close()
+				t.Fatalf("Load: %v", err)
+			}
+			if len(st.Entries) != 1 || string(st.Entries[0].GetData()) != "seed-1" {
+				_ = reopened.Close()
+				t.Fatalf("unexpected recovered state: entries=%d", len(st.Entries))
+			}
+			if err := reopened.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			fi, err := os.Stat(segPath)
+			if err != nil || fi.Size() != frame1End {
+				t.Fatalf("recovered segment size = %v (err=%v), want %d", fi, err, frame1End)
+			}
+		})
+
+		t.Run("group_"+tc.name, func(t *testing.T) {
+			const gk = "exact-bound#1"
+			dir := t.TempDir()
+			gs, err := OpenGroupWALStore(dir, DiskWALOptions{MaxSegmentBytes: tc.maxSegBytes})
+			if err != nil {
+				t.Fatalf("OpenGroupWALStore: %v", err)
+			}
+			gh := gs.ForGroup(gk)
+			if err := gh.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 1, []byte("gseed-1"))}); err != nil {
+				_ = gs.Close()
+				t.Fatalf("group Save 1: %v", err)
+			}
+			gs.mu.Lock()
+			frame1End := gs.activeSize
+			segPath := gs.segments[0].path
+			gs.mu.Unlock()
+
+			hs2 := makePreallocTestHS(1, 1, 2)
+			payload2 := buildExactSizeEntryPayload(t, gk, hs2, 2, tc.boundaryTarget-frame1End)
+			if err := gh.Save(hs2, nil, []*raftpb.Entry{makePreallocTestEntry(1, 2, payload2)}); err != nil {
+				_ = gs.Close()
+				t.Fatalf("group Save 2 (exact boundary): %v", err)
+			}
+
+			gs.mu.Lock()
+			gotActive := gs.activeSize
+			gotPrealloc := gs.activePreallocSize
+			activeF := gs.activeFile
+			lockF := gs.lockFile
+			gs.activeFile = nil
+			gs.lockFile = nil
+			gs.closed = true
+			gs.mu.Unlock()
+			_ = activeF.Close()
+			_ = unlockWALDir(lockF)
+
+			if gotActive != tc.boundaryTarget {
+				t.Fatalf("group activeSize = %d, want exact boundary %d", gotActive, tc.boundaryTarget)
+			}
+			if gotPrealloc < tc.wantMinPrealloc {
+				t.Fatalf("group activePreallocSize = %d, want >= %d", gotPrealloc, tc.wantMinPrealloc)
+			}
+
+			raw, err := os.ReadFile(segPath)
+			if err != nil {
+				t.Fatalf("ReadFile: %v", err)
+			}
+			if int64(len(raw)) <= tc.boundaryTarget {
+				t.Fatalf("group segment file size = %d, want > boundary %d", len(raw), tc.boundaryTarget)
+			}
+			clearStart := frame1End + walFrameHeaderBytes + 16
+			clear(raw[clearStart:tc.boundaryTarget])
+			if err := os.WriteFile(segPath, raw, 0o644); err != nil {
+				t.Fatalf("WriteFile torn group frame: %v", err)
+			}
+
+			reopened, err := OpenGroupWALStore(dir, DiskWALOptions{MaxSegmentBytes: tc.maxSegBytes})
+			if err != nil {
+				t.Fatalf("reopen group after torn exact-boundary frame failed: %v", err)
+			}
+			st, err := reopened.ForGroup(gk).Load()
+			if err != nil {
+				_ = reopened.Close()
+				t.Fatalf("group Load: %v", err)
+			}
+			if len(st.Entries) != 1 || string(st.Entries[0].GetData()) != "gseed-1" {
+				_ = reopened.Close()
+				t.Fatalf("unexpected recovered group state: entries=%d", len(st.Entries))
+			}
+			if err := reopened.Close(); err != nil {
+				t.Fatalf("group Close: %v", err)
+			}
+			fi, err := os.Stat(segPath)
+			if err != nil || fi.Size() != frame1End {
+				t.Fatalf("recovered group segment size = %v (err=%v), want %d", fi, err, frame1End)
+			}
+		})
+	}
+}
+
+func TestWALStore_CommitOnlyBoundaryCrossingSkipsPreallocSync(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only written-extent commit-only boundary test")
+	}
+
+	const maxSegBytes = int64(2 << 20)
+
+	t.Run("disk_wal", func(t *testing.T) {
+		dir := t.TempDir()
+		ds, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+
+		// Fill segment to 10 bytes short of 256 KiB so the next commit-only
+		// HardState frame (~36 bytes) crosses 256 KiB without rotating.
+		hs1 := makePreallocTestHS(1, 1, 1)
+		payload1 := buildExactSizeEntryPayload(t, "", hs1, 1, initialWALZeroFillBytes-10)
+		if err := ds.Save(hs1, nil, []*raftpb.Entry{makePreallocTestEntry(1, 1, payload1)}); err != nil {
+			_ = ds.Close()
+			t.Fatalf("Save 1: %v", err)
+		}
+		ds.mu.Lock()
+		preBefore := ds.activePreallocSize
+		sizeBefore := ds.activeSize
+		ds.mu.Unlock()
+		if preBefore != initialWALZeroFillBytes || sizeBefore != initialWALZeroFillBytes-10 {
+			_ = ds.Close()
+			t.Fatalf("setup mismatch: prealloc=%d size=%d", preBefore, sizeBefore)
+		}
+
+		var preallocSyncCalls atomic.Int64
+		origSync := syncWALPreallocFn
+		t.Cleanup(func() { syncWALPreallocFn = origSync })
+		syncWALPreallocFn = func(f dst.File) error {
+			preallocSyncCalls.Add(1)
+			return origSync(f)
+		}
+
+		// Commit-only HardState update crossing 256 KiB must NOT trigger prealloc sync.
+		if err := ds.Save(makePreallocTestHS(1, 1, 2), nil, nil); err != nil {
+			_ = ds.Close()
+			t.Fatalf("commit-only Save crossing 256 KiB: %v", err)
+		}
+		if got := preallocSyncCalls.Load(); got != 0 {
+			_ = ds.Close()
+			t.Fatalf("commit-only Save called syncWALPreallocFn %d times, want 0", got)
+		}
+		ds.mu.Lock()
+		sizeAfterCommitOnly := ds.activeSize
+		unsyncedAfter := ds.unsynced
+		truncUnsyncedAfter := ds.activeTruncateUnsynced
+		ds.mu.Unlock()
+		if sizeAfterCommitOnly <= initialWALZeroFillBytes || !unsyncedAfter || !truncUnsyncedAfter {
+			_ = ds.Close()
+			t.Fatalf("post commit-only state mismatch: size=%d unsynced=%v truncUnsynced=%v",
+				sizeAfterCommitOnly, unsyncedAfter, truncUnsyncedAfter)
+		}
+
+		// Subsequent synced Save triggers prealloc growth (starting at activeSize,
+		// preserving the commit-only frame) and syncs [0, 1 MiB).
+		if err := ds.Save(makePreallocTestHS(1, 1, 2), nil, []*raftpb.Entry{makePreallocTestEntry(1, 2, []byte("post-commit-only"))}); err != nil {
+			_ = ds.Close()
+			t.Fatalf("synced Save 2: %v", err)
+		}
+		if got := preallocSyncCalls.Load(); got != 1 {
+			_ = ds.Close()
+			t.Fatalf("synced Save 2 preallocSyncCalls = %d, want 1", got)
+		}
+		ds.mu.Lock()
+		preAfter := ds.activePreallocSize
+		unsyncedFinal := ds.unsynced
+		truncUnsyncedFinal := ds.activeTruncateUnsynced
+		ds.mu.Unlock()
+		if preAfter != 1<<20 || unsyncedFinal || truncUnsyncedFinal {
+			_ = ds.Close()
+			t.Fatalf("post synced Save state mismatch: prealloc=%d unsynced=%v truncUnsynced=%v",
+				preAfter, unsyncedFinal, truncUnsyncedFinal)
+		}
+
+		if err := ds.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		reopened, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		st, err := reopened.Load()
+		_ = reopened.Close()
+		if err != nil || len(st.Entries) != 2 || st.HardState.GetCommit() != 2 || string(st.Entries[1].GetData()) != "post-commit-only" {
+			t.Fatalf("reopen state mismatch: err=%v entries=%d commit=%d", err, len(st.Entries), st.HardState.GetCommit())
+		}
+	})
+
+	t.Run("group_wal", func(t *testing.T) {
+		const gk = "commit-only-bound#1"
+		dir := t.TempDir()
+		gs, err := OpenGroupWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenGroupWALStore: %v", err)
+		}
+		gh := gs.ForGroup(gk)
+
+		hs1 := makePreallocTestHS(1, 1, 1)
+		payload1 := buildExactSizeEntryPayload(t, gk, hs1, 1, initialWALZeroFillBytes-10)
+		if err := gh.Save(hs1, nil, []*raftpb.Entry{makePreallocTestEntry(1, 1, payload1)}); err != nil {
+			_ = gs.Close()
+			t.Fatalf("group Save 1: %v", err)
+		}
+		gs.mu.Lock()
+		preBefore := gs.activePreallocSize
+		sizeBefore := gs.activeSize
+		gs.mu.Unlock()
+		if preBefore != initialWALZeroFillBytes || sizeBefore != initialWALZeroFillBytes-10 {
+			_ = gs.Close()
+			t.Fatalf("group setup mismatch: prealloc=%d size=%d", preBefore, sizeBefore)
+		}
+
+		var preallocSyncCalls atomic.Int64
+		origSync := syncWALPreallocFn
+		t.Cleanup(func() { syncWALPreallocFn = origSync })
+		syncWALPreallocFn = func(f dst.File) error {
+			preallocSyncCalls.Add(1)
+			return origSync(f)
+		}
+
+		if err := gh.Save(makePreallocTestHS(1, 1, 2), nil, nil); err != nil {
+			_ = gs.Close()
+			t.Fatalf("group commit-only Save crossing 256 KiB: %v", err)
+		}
+		if got := preallocSyncCalls.Load(); got != 0 {
+			_ = gs.Close()
+			t.Fatalf("group commit-only Save called syncWALPreallocFn %d times, want 0", got)
+		}
+		gs.mu.Lock()
+		sizeAfterCommitOnly := gs.activeSize
+		unsyncedAfter := gs.unsynced
+		truncUnsyncedAfter := gs.activeTruncateUnsynced
+		gs.mu.Unlock()
+		if sizeAfterCommitOnly <= initialWALZeroFillBytes || !unsyncedAfter || !truncUnsyncedAfter {
+			_ = gs.Close()
+			t.Fatalf("group post commit-only state mismatch: size=%d unsynced=%v truncUnsynced=%v",
+				sizeAfterCommitOnly, unsyncedAfter, truncUnsyncedAfter)
+		}
+
+		if err := gh.Save(makePreallocTestHS(1, 1, 2), nil, []*raftpb.Entry{makePreallocTestEntry(1, 2, []byte("gpost-commit-only"))}); err != nil {
+			_ = gs.Close()
+			t.Fatalf("group synced Save 2: %v", err)
+		}
+		if got := preallocSyncCalls.Load(); got != 1 {
+			_ = gs.Close()
+			t.Fatalf("group synced Save 2 preallocSyncCalls = %d, want 1", got)
+		}
+		gs.mu.Lock()
+		preAfter := gs.activePreallocSize
+		unsyncedFinal := gs.unsynced
+		truncUnsyncedFinal := gs.activeTruncateUnsynced
+		gs.mu.Unlock()
+		if preAfter != 1<<20 || unsyncedFinal || truncUnsyncedFinal {
+			_ = gs.Close()
+			t.Fatalf("group post synced Save state mismatch: prealloc=%d unsynced=%v truncUnsynced=%v",
+				preAfter, unsyncedFinal, truncUnsyncedFinal)
+		}
+
+		if err := gs.Close(); err != nil {
+			t.Fatalf("group Close: %v", err)
+		}
+		reopened, err := OpenGroupWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("reopen group: %v", err)
+		}
+		st, err := reopened.ForGroup(gk).Load()
+		_ = reopened.Close()
+		if err != nil || len(st.Entries) != 2 || st.HardState.GetCommit() != 2 || string(st.Entries[1].GetData()) != "gpost-commit-only" {
+			t.Fatalf("reopen group state mismatch: err=%v entries=%d commit=%d", err, len(st.Entries), st.HardState.GetCommit())
+		}
+	})
 }
