@@ -461,11 +461,7 @@ func (h *PartitionHost) syncToIndex(ctx context.Context, targetEpoch, targetInde
 		h.opMu.Unlock()
 		return replication.Watermark{}, ErrClosed
 	}
-	curWM, err := h.applier.AppliedWatermark(h.partitionID)
-	if err != nil {
-		h.opMu.Unlock()
-		return replication.Watermark{}, err
-	}
+	curWM := h.appliedWM
 	if watermarkAtLeast(curWM, targetEpoch, targetIndex) {
 		h.opMu.Unlock()
 		return curWM, nil
@@ -596,11 +592,8 @@ func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet)
 			return fmt.Errorf("%w: next epoch %d != expected consecutive epoch %d", ErrInvalidConfig, nextEpochLoglet.Epoch(), oldEpoch+1)
 		}
 	}
-	appliedWM, err := h.applier.AppliedWatermark(h.partitionID)
+	appliedWM := h.appliedWM
 	h.opMu.Unlock()
-	if err != nil {
-		return err
-	}
 
 	if !resumingSameSuccessor {
 		// Require oldLoglet to be sealed/fenced before draining and rebinding so
@@ -649,25 +642,31 @@ func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet)
 	}
 
 	h.appendMu.Lock()
-	h.opMu.Lock()
+	h.applyMu.Lock()
 	unlockPhase3 := func() {
-		h.opMu.Unlock()
+		h.applyMu.Unlock()
 		h.appendMu.Unlock()
 	}
+
+	h.opMu.Lock()
 	if h.closed {
+		h.opMu.Unlock()
 		unlockPhase3()
 		return ErrClosed
 	}
 	if h.role != RoleFollower {
+		h.opMu.Unlock()
 		unlockPhase3()
 		return fmt.Errorf("%w: FollowEpoch requires RoleFollower", ErrInvalidConfig)
 	}
 	if h.vlog == nil {
+		h.opMu.Unlock()
 		unlockPhase3()
 		return ErrNoActiveLoglet
 	}
 	if h.vlog.ActiveLoglet() != oldLoglet {
 		curEpoch := h.vlog.Epoch()
+		h.opMu.Unlock()
 		unlockPhase3()
 		return fmt.Errorf("%w: active loglet changed during FollowEpoch from epoch %d to %d", ErrFenced, oldEpoch, curEpoch)
 	}
@@ -677,23 +676,29 @@ func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet)
 	} else {
 		curEpoch := h.vlog.Epoch()
 		if nextEpochLoglet.Epoch() <= curEpoch {
+			h.opMu.Unlock()
 			unlockPhase3()
 			return fmt.Errorf("%w: next epoch %d <= current epoch %d", ErrStaleEpoch, nextEpochLoglet.Epoch(), curEpoch)
 		}
 		if nextEpochLoglet.Epoch() != curEpoch+1 {
+			h.opMu.Unlock()
 			unlockPhase3()
 			return fmt.Errorf("%w: next epoch %d != expected consecutive epoch %d", ErrInvalidConfig, nextEpochLoglet.Epoch(), curEpoch+1)
 		}
 		nextVlog, err = NewVirtualLog(h.partitionID, h.ownerID, nextEpochLoglet, h.expectedETag)
 		if err != nil {
+			h.opMu.Unlock()
 			unlockPhase3()
 			return err
 		}
 	}
+	h.opMu.Unlock()
 
-	appliedAnyNext, applyErr := h.applyPreFetchedEnvelopesLocked(ctx, nextEnvs, nextEpochLoglet.Epoch())
+	appliedAnyNext, applyErr := h.applyPreFetchedEnvelopesUnderApplyMu(ctx, nextEnvs, nextEpochLoglet.Epoch())
+
+	h.opMu.Lock()
 	if applyErr != nil {
-		if appliedAnyNext && !resumingSameSuccessor {
+		if appliedAnyNext && !resumingSameSuccessor && !h.closed {
 			// At least one record from nextEpoch was durably applied to TreeDB;
 			// bind h.vlog to nextVlog and mark partialTransitionFollow so a
 			// FollowEpoch retry resumes cleanly on nextEpochLoglet without
@@ -702,12 +707,19 @@ func (h *PartitionHost) FollowEpoch(ctx context.Context, nextEpochLoglet Loglet)
 			h.vlogPtr.Store(nextVlog)
 			h.partialTransition = partialTransitionFollow
 		}
+		h.opMu.Unlock()
 		unlockPhase3()
 		return fmt.Errorf("virtuallog: apply epoch %d catch-up records: %w", nextEpochLoglet.Epoch(), applyErr)
+	}
+	if h.closed {
+		h.opMu.Unlock()
+		unlockPhase3()
+		return ErrClosed
 	}
 	h.vlog = nextVlog
 	h.vlogPtr.Store(nextVlog)
 	h.partialTransition = partialTransitionNone
+	h.opMu.Unlock()
 	unlockPhase3()
 
 	return nil
@@ -803,12 +815,9 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 			return fmt.Errorf("%w: next epoch %d != expected consecutive epoch %d", ErrInvalidConfig, nextEpochLoglet.Epoch(), oldEpoch+1)
 		}
 	}
-	appliedWM, err := h.applier.AppliedWatermark(h.partitionID)
+	appliedWM := h.appliedWM
 	refreshedETag := h.expectedETag
 	h.opMu.Unlock()
-	if err != nil {
-		return err
-	}
 
 	if !resumingSameSuccessor {
 		// Mandatory linearizability fence: seal oldLoglet BEFORE draining it.
@@ -875,25 +884,31 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 	}
 
 	h.appendMu.Lock()
-	h.opMu.Lock()
+	h.applyMu.Lock()
 	unlockPhase3 := func() {
-		h.opMu.Unlock()
+		h.applyMu.Unlock()
 		h.appendMu.Unlock()
 	}
+
+	h.opMu.Lock()
 	if h.closed {
+		h.opMu.Unlock()
 		unlockPhase3()
 		return ErrClosed
 	}
 	if h.role != RoleFollower {
+		h.opMu.Unlock()
 		unlockPhase3()
 		return fmt.Errorf("%w: PromoteToPrimary requires RoleFollower", ErrInvalidConfig)
 	}
 	if h.vlog == nil {
+		h.opMu.Unlock()
 		unlockPhase3()
 		return ErrNoActiveLoglet
 	}
 	if h.vlog.ActiveLoglet() != oldLoglet {
 		curEpoch := h.vlog.Epoch()
+		h.opMu.Unlock()
 		unlockPhase3()
 		return fmt.Errorf("%w: active loglet changed during promotion from epoch %d to %d", ErrFenced, oldEpoch, curEpoch)
 	}
@@ -901,29 +916,36 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 	if resumingSameSuccessor {
 		nextVlog = h.vlog
 		if nextVlog.Descriptor().Sealed {
+			h.opMu.Unlock()
 			unlockPhase3()
 			return fmt.Errorf("%w: successor epoch %d descriptor is sealed", ErrEpochSealed, nextEpochLoglet.Epoch())
 		}
 	} else {
 		curEpoch := h.vlog.Epoch()
 		if nextEpochLoglet.Epoch() <= curEpoch {
+			h.opMu.Unlock()
 			unlockPhase3()
 			return fmt.Errorf("%w: next epoch %d <= current epoch %d", ErrStaleEpoch, nextEpochLoglet.Epoch(), curEpoch)
 		}
 		if nextEpochLoglet.Epoch() != curEpoch+1 {
+			h.opMu.Unlock()
 			unlockPhase3()
 			return fmt.Errorf("%w: next epoch %d != expected consecutive epoch %d", ErrInvalidConfig, nextEpochLoglet.Epoch(), curEpoch+1)
 		}
 		nextVlog, err = NewVirtualLog(h.partitionID, h.ownerID, nextEpochLoglet, refreshedETag)
 		if err != nil {
+			h.opMu.Unlock()
 			unlockPhase3()
 			return err
 		}
 	}
+	h.opMu.Unlock()
 
-	appliedAnyNext, applyErr := h.applyPreFetchedEnvelopesLocked(ctx, nextEnvs, nextEpochLoglet.Epoch())
+	appliedAnyNext, applyErr := h.applyPreFetchedEnvelopesUnderApplyMu(ctx, nextEnvs, nextEpochLoglet.Epoch())
+
+	h.opMu.Lock()
 	if applyErr != nil {
-		if appliedAnyNext && !resumingSameSuccessor {
+		if appliedAnyNext && !resumingSameSuccessor && !h.closed {
 			// At least one record from nextEpoch was durably applied to TreeDB;
 			// persist refreshed ETag and bind h.vlog to nextVlog (keeping
 			// RoleFollower with partialTransitionPromote) so retrying
@@ -935,8 +957,14 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 			h.vlogPtr.Store(nextVlog)
 			h.partialTransition = partialTransitionPromote
 		}
+		h.opMu.Unlock()
 		unlockPhase3()
 		return fmt.Errorf("virtuallog: apply epoch %d catch-up records: %w", nextEpochLoglet.Epoch(), applyErr)
+	}
+	if h.closed {
+		h.opMu.Unlock()
+		unlockPhase3()
+		return ErrClosed
 	}
 	if !resumingSameSuccessor {
 		h.expectedETag = refreshedETag
@@ -948,6 +976,7 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 	h.partialTransition = partialTransitionNone
 	h.role = RolePrimary
 	h.roleCode.Store(roleToCode(RolePrimary))
+	h.opMu.Unlock()
 	unlockPhase3()
 
 	promoted = true
@@ -1003,12 +1032,9 @@ func (h *PartitionHost) PromoteToPrimaryWithFactory(ctx context.Context, openNex
 	}
 	oldEpoch := oldLoglet.Epoch()
 	resumingSameSuccessor := h.partialTransition == partialTransitionPromote
-	appliedWM, err := h.applier.AppliedWatermark(h.partitionID)
+	appliedWM := h.appliedWM
 	refreshedETag := h.expectedETag
 	h.opMu.Unlock()
-	if err != nil {
-		return err
-	}
 
 	var (
 		nextEpochLoglet Loglet
@@ -1105,25 +1131,31 @@ func (h *PartitionHost) PromoteToPrimaryWithFactory(ctx context.Context, openNex
 
 	// Phase 3: Atomically apply initial successor catch-up and publish RolePrimary.
 	h.appendMu.Lock()
-	h.opMu.Lock()
+	h.applyMu.Lock()
 	unlockPhase3 := func() {
-		h.opMu.Unlock()
+		h.applyMu.Unlock()
 		h.appendMu.Unlock()
 	}
+
+	h.opMu.Lock()
 	if h.closed {
+		h.opMu.Unlock()
 		unlockPhase3()
 		return ErrClosed
 	}
 	if h.role != RoleFollower {
+		h.opMu.Unlock()
 		unlockPhase3()
 		return fmt.Errorf("%w: PromoteToPrimaryWithFactory requires RoleFollower", ErrInvalidConfig)
 	}
 	if h.vlog == nil {
+		h.opMu.Unlock()
 		unlockPhase3()
 		return ErrNoActiveLoglet
 	}
 	if h.vlog.ActiveLoglet() != oldLoglet {
 		curEpoch := h.vlog.Epoch()
+		h.opMu.Unlock()
 		unlockPhase3()
 		return fmt.Errorf("%w: active loglet changed during promotion from epoch %d to %d", ErrFenced, oldEpoch, curEpoch)
 	}
@@ -1131,29 +1163,36 @@ func (h *PartitionHost) PromoteToPrimaryWithFactory(ctx context.Context, openNex
 	if resumingSameSuccessor {
 		nextVlog = h.vlog
 		if nextVlog.Descriptor().Sealed {
+			h.opMu.Unlock()
 			unlockPhase3()
 			return fmt.Errorf("%w: successor epoch %d descriptor is sealed", ErrEpochSealed, nextEpochLoglet.Epoch())
 		}
 	} else {
 		curEpoch := h.vlog.Epoch()
 		if nextEpochLoglet.Epoch() <= curEpoch {
+			h.opMu.Unlock()
 			unlockPhase3()
 			return fmt.Errorf("%w: next epoch %d <= current epoch %d", ErrStaleEpoch, nextEpochLoglet.Epoch(), curEpoch)
 		}
 		if nextEpochLoglet.Epoch() != curEpoch+1 {
+			h.opMu.Unlock()
 			unlockPhase3()
 			return fmt.Errorf("%w: next epoch %d != expected consecutive epoch %d", ErrInvalidConfig, nextEpochLoglet.Epoch(), curEpoch+1)
 		}
 		nextVlog, err = NewVirtualLog(h.partitionID, h.ownerID, nextEpochLoglet, refreshedETag)
 		if err != nil {
+			h.opMu.Unlock()
 			unlockPhase3()
 			return err
 		}
 	}
+	h.opMu.Unlock()
 
-	appliedAnyNext, applyErr := h.applyPreFetchedEnvelopesLocked(ctx, nextEnvs, nextEpochLoglet.Epoch())
+	appliedAnyNext, applyErr := h.applyPreFetchedEnvelopesUnderApplyMu(ctx, nextEnvs, nextEpochLoglet.Epoch())
+
+	h.opMu.Lock()
 	if applyErr != nil {
-		if appliedAnyNext && !resumingSameSuccessor {
+		if appliedAnyNext && !resumingSameSuccessor && !h.closed {
 			h.expectedETag = refreshedETag
 			etagCopy := refreshedETag
 			h.etagPtr.Store(&etagCopy)
@@ -1162,8 +1201,14 @@ func (h *PartitionHost) PromoteToPrimaryWithFactory(ctx context.Context, openNex
 			h.partialTransition = partialTransitionPromote
 			bound = true
 		}
+		h.opMu.Unlock()
 		unlockPhase3()
 		return fmt.Errorf("virtuallog: apply epoch %d catch-up records: %w", nextEpochLoglet.Epoch(), applyErr)
+	}
+	if h.closed {
+		h.opMu.Unlock()
+		unlockPhase3()
+		return ErrClosed
 	}
 	if !resumingSameSuccessor {
 		h.expectedETag = refreshedETag
@@ -1176,6 +1221,7 @@ func (h *PartitionHost) PromoteToPrimaryWithFactory(ctx context.Context, openNex
 	bound = true
 	h.role = RolePrimary
 	h.roleCode.Store(roleToCode(RolePrimary))
+	h.opMu.Unlock()
 	unlockPhase3()
 
 	promoted = true
@@ -1346,10 +1392,50 @@ func (h *PartitionHost) fetchLogletEnvelopes(ctx context.Context, loglet Loglet,
 	return envs, nil
 }
 
+func (h *PartitionHost) applyPreFetchedEnvelopesUnderApplyMu(ctx context.Context, envs []replication.CommandEnvelope, targetEpoch uint64) (appliedAny bool, err error) {
+	return h.applyPreFetchedEnvelopes(ctx, envs, targetEpoch, false)
+}
+
 func (h *PartitionHost) applyPreFetchedEnvelopesLocked(ctx context.Context, envs []replication.CommandEnvelope, targetEpoch uint64) (appliedAny bool, err error) {
-	onApplied := func(_ replication.CommandEnvelope, res replication.ApplyResult) {
-		if res.Applied || res.Watermark.Epoch == targetEpoch {
-			appliedAny = true
+	return h.applyPreFetchedEnvelopes(ctx, envs, targetEpoch, true)
+}
+
+func (h *PartitionHost) applyPreFetchedEnvelopes(ctx context.Context, envs []replication.CommandEnvelope, targetEpoch uint64, opMuHeld bool) (appliedAny bool, err error) {
+	if len(envs) == 0 {
+		return false, nil
+	}
+	var (
+		applyFn       replication.ApplyFunc
+		canBatchApply func(replication.CommandEnvelope) bool
+		ba            replication.BatchApplier
+	)
+	if opMuHeld {
+		applyFn = h.applyFn
+		canBatchApply = h.canBatchApply
+		ba = h.activeBatchApplierLocked()
+	} else {
+		h.opMu.Lock()
+		applyFn = h.applyFn
+		canBatchApply = h.canBatchApply
+		ba = h.activeBatchApplierLocked()
+		h.opMu.Unlock()
+	}
+	onBatch := func(_ []replication.CommandEnvelope, results []replication.ApplyResult) {
+		if len(results) == 0 {
+			return
+		}
+		for _, res := range results {
+			if res.Applied || res.Watermark.Epoch == targetEpoch {
+				appliedAny = true
+			}
+		}
+		lastWM := results[len(results)-1].Watermark
+		if opMuHeld {
+			h.advanceAppliedWMLocked(lastWM)
+		} else {
+			h.opMu.Lock()
+			h.advanceAppliedWMLocked(lastWM)
+			h.opMu.Unlock()
 		}
 	}
 	var pending []replication.CommandEnvelope
@@ -1357,18 +1443,18 @@ func (h *PartitionHost) applyPreFetchedEnvelopesLocked(ctx context.Context, envs
 		if len(pending) == 0 {
 			return nil
 		}
-		ferr := h.applyReplayRunLocked(ctx, pending, h.applyFn, onApplied)
+		ferr := h.applyReplayRunUnderApplyMu(ctx, ba, pending, applyFn, onBatch)
 		pending = pending[:0]
 		return ferr
 	}
 	for _, env := range envs {
-		if h.applyFn == nil {
+		if applyFn == nil {
 			if ferr := flushPending(); ferr != nil {
 				return appliedAny, ferr
 			}
 			return appliedAny, fmt.Errorf("%w: cannot replay record at index %d without ApplyFunc", ErrInvalidConfig, env.Watermark.Index)
 		}
-		if h.canBatchEnvelopeLocked(env) {
+		if canBatchApply != nil && ba != nil && canBatchApply(env) {
 			pending = append(pending, env)
 			if len(pending) >= maxApplyBatch {
 				if ferr := flushPending(); ferr != nil {
@@ -1380,11 +1466,11 @@ func (h *PartitionHost) applyPreFetchedEnvelopesLocked(ctx context.Context, envs
 		if ferr := flushPending(); ferr != nil {
 			return appliedAny, ferr
 		}
-		res, applyErr := h.applyEnvelopeLocked(ctx, env, h.applyFn)
+		res, applyErr := h.applyEnvelopeUnderApplyMu(ctx, env, applyFn)
 		if applyErr != nil {
 			return appliedAny, fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, applyErr)
 		}
-		onApplied(env, res)
+		onBatch([]replication.CommandEnvelope{env}, []replication.ApplyResult{res})
 	}
 	if ferr := flushPending(); ferr != nil {
 		return appliedAny, ferr
@@ -1394,8 +1480,8 @@ func (h *PartitionHost) applyPreFetchedEnvelopesLocked(ctx context.Context, envs
 
 // drainLogletUnlocked pulls committed records from loglet (or the active Loglet
 // when loglet == nil) above the local persisted watermark up to maxIndex (0
-// means unbounded). Blocking ReadRange RPCs run strictly outside opMu while
-// StateApplier mutations run under opMu.
+// means unbounded). Blocking ReadRange RPCs run strictly outside applyMu/opMu
+// while StateApplier mutations run under applyMu -> dbMu with opMu unlocked.
 func (h *PartitionHost) drainLogletUnlocked(
 	ctx context.Context,
 	loglet Loglet,
@@ -1425,11 +1511,8 @@ func (h *PartitionHost) drainLogletUnlocked(
 			return replication.Watermark{}, ErrNoActiveLoglet
 		}
 	}
-	appliedWM, err := h.applier.AppliedWatermark(h.partitionID)
+	appliedWM := h.appliedWM
 	h.opMu.Unlock()
-	if err != nil {
-		return replication.Watermark{}, err
-	}
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -1449,11 +1532,8 @@ func (h *PartitionHost) drainLogletUnlocked(
 				if h.vlog != nil {
 					if active := h.vlog.ActiveLoglet(); active != nil && active != loglet {
 						loglet = active
-						appliedWM, err = h.applier.AppliedWatermark(h.partitionID)
+						appliedWM = h.appliedWM
 						h.opMu.Unlock()
-						if err != nil {
-							return replication.Watermark{}, err
-						}
 						continue
 					}
 				}
@@ -1495,39 +1575,40 @@ func (h *PartitionHost) drainLogletUnlocked(
 				h.opMu.Unlock()
 				return replication.Watermark{}, ErrClosed
 			}
-			appliedWM, err = h.applier.AppliedWatermark(h.partitionID)
+			appliedWM = h.appliedWM
 			h.opMu.Unlock()
-			return appliedWM, err
+			return appliedWM, nil
 		}
 
+		h.applyMu.Lock()
 		h.opMu.Lock()
 		if h.closed {
 			h.opMu.Unlock()
+			h.applyMu.Unlock()
 			return replication.Watermark{}, ErrClosed
 		}
 		if requireActive {
 			if h.vlog == nil || h.vlog.ActiveLoglet() == nil {
 				h.opMu.Unlock()
+				h.applyMu.Unlock()
 				return replication.Watermark{}, ErrNoActiveLoglet
 			}
 			if active := h.vlog.ActiveLoglet(); active != loglet {
 				loglet = active
-				appliedWM, err = h.applier.AppliedWatermark(h.partitionID)
+				appliedWM = h.appliedWM
 				h.opMu.Unlock()
-				if err != nil {
-					return replication.Watermark{}, err
-				}
+				h.applyMu.Unlock()
 				continue
 			}
 		}
+		curWM := h.appliedWM
+		applyFn := h.applyFn
+		canBatchApply := h.canBatchApply
+		ba := h.activeBatchApplierLocked()
+		h.opMu.Unlock()
 
-		curWM, err := h.applier.AppliedWatermark(h.partitionID)
-		if err != nil {
-			h.opMu.Unlock()
-			return replication.Watermark{}, err
-		}
 		if curWM.Epoch > logletEpoch {
-			h.opMu.Unlock()
+			h.applyMu.Unlock()
 			return curWM, fmt.Errorf("%w: DB applied epoch %d > loglet epoch %d", ErrStaleEpoch, curWM.Epoch, logletEpoch)
 		}
 		minIndex := uint64(1)
@@ -1541,19 +1622,28 @@ func (h *PartitionHost) drainLogletUnlocked(
 		progressed := false
 		reachedMax := false
 		var pending []replication.CommandEnvelope
-		onApplied := func(env replication.CommandEnvelope, res replication.ApplyResult) {
-			h.recordRecentResultLocked(env.Watermark.Epoch, env.Watermark.Index, AppendResult{
-				Watermark: res.Watermark,
-				Response:  res.Response,
-				Duplicate: res.Duplicate,
-			})
+		onBatch := func(envs []replication.CommandEnvelope, results []replication.ApplyResult) {
+			if len(envs) == 0 {
+				return
+			}
+			h.opMu.Lock()
+			for i, env := range envs {
+				res := results[i]
+				h.recordRecentResultLocked(env.Watermark.Epoch, env.Watermark.Index, AppendResult{
+					Watermark: res.Watermark,
+					Response:  res.Response,
+					Duplicate: res.Duplicate,
+				})
+			}
+			h.advanceAppliedWMLocked(results[len(results)-1].Watermark)
+			h.opMu.Unlock()
 			progressed = true
 		}
 		flushPending := func() error {
 			if len(pending) == 0 {
 				return nil
 			}
-			ferr := h.applyReplayRunLocked(ctx, pending, h.applyFn, onApplied)
+			ferr := h.applyReplayRunUnderApplyMu(ctx, ba, pending, applyFn, onBatch)
 			pending = pending[:0]
 			return ferr
 		}
@@ -1566,67 +1656,67 @@ func (h *PartitionHost) drainLogletUnlocked(
 				reachedMax = true
 				break
 			}
-			if h.applyFn == nil {
+			if applyFn == nil {
 				if ferr := flushPending(); ferr != nil {
-					h.opMu.Unlock()
+					h.applyMu.Unlock()
 					return curWM, ferr
 				}
-				h.opMu.Unlock()
+				h.applyMu.Unlock()
 				return curWM, fmt.Errorf("%w: cannot replay record at index %d without ApplyFunc", ErrInvalidConfig, rec.Watermark.Index)
 			}
 			env, decErr := envelopeFromRecord(rec)
 			if decErr != nil {
 				if ferr := flushPending(); ferr != nil {
-					h.opMu.Unlock()
+					h.applyMu.Unlock()
 					return curWM, ferr
 				}
-				h.opMu.Unlock()
+				h.applyMu.Unlock()
 				return curWM, decErr
 			}
 			if valErr := validateRecordEnvelope(env, h.partitionID, logletEpoch); valErr != nil {
 				if ferr := flushPending(); ferr != nil {
-					h.opMu.Unlock()
+					h.applyMu.Unlock()
 					return curWM, ferr
 				}
-				h.opMu.Unlock()
+				h.applyMu.Unlock()
 				return curWM, valErr
 			}
-			if h.canBatchEnvelopeLocked(env) {
+			if canBatchApply != nil && ba != nil && canBatchApply(env) {
 				pending = append(pending, env)
 				fromIndex = rec.Watermark.Index + 1
 				if len(pending) >= maxApplyBatch {
 					if ferr := flushPending(); ferr != nil {
-						h.opMu.Unlock()
+						h.applyMu.Unlock()
 						return curWM, ferr
 					}
 				}
 				continue
 			}
 			if ferr := flushPending(); ferr != nil {
-				h.opMu.Unlock()
+				h.applyMu.Unlock()
 				return curWM, ferr
 			}
-			res, applyErr := h.applyEnvelopeLocked(ctx, env, h.applyFn)
+			res, applyErr := h.applyEnvelopeUnderApplyMu(ctx, env, applyFn)
 			if applyErr != nil {
-				h.opMu.Unlock()
+				h.applyMu.Unlock()
 				return curWM, fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, applyErr)
 			}
-			onApplied(env, res)
+			onBatch([]replication.CommandEnvelope{env}, []replication.ApplyResult{res})
 			fromIndex = rec.Watermark.Index + 1
 		}
 		if ferr := flushPending(); ferr != nil {
-			h.opMu.Unlock()
+			h.applyMu.Unlock()
 			return curWM, ferr
 		}
 
-		if progressed {
+		h.opMu.Lock()
+		if progressed && !h.applyDrainerActive {
 			h.pokeLowestReadyApplyLocked()
 		}
-		appliedWM, err = h.applier.AppliedWatermark(h.partitionID)
+		appliedWM = h.appliedWM
 		h.opMu.Unlock()
-		if err != nil {
-			return replication.Watermark{}, err
-		}
+		h.applyMu.Unlock()
+
 		if reachedMax || (maxIndex > 0 && fromIndex > maxIndex) {
 			return appliedWM, nil
 		}

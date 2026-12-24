@@ -312,20 +312,29 @@ func openHybridMountedDB(
 	}, nil
 }
 
-// checkpointCutHybridLocked exports an incremental consensus-watermarked
+// checkpointCutHybridUnderApplyMu exports an incremental consensus-watermarked
 // snapshot from a hybrid-mounted PartitionHost, carrying forward mounted remote
-// segments via objstore.StageIncrementalSnapshot(..., h.lastManifest, ...) and
+// segments via objstore.StageIncrementalSnapshot(..., lastManifest, ...) and
 // publishing via PublishManifestConditional (when supported) or PublishManifest.
 //
-// Caller MUST hold h.opMu.
-func (h *PartitionHost) checkpointCutHybridLocked(
+// Caller MUST hold h.applyMu (with h.opMu unlocked).
+func (h *PartitionHost) checkpointCutHybridUnderApplyMu(
 	ctx context.Context,
 	wm replication.Watermark,
 ) (*objstore.SnapshotManifest, string, error) {
 	if h.db == nil || h.remoteHandle == nil {
 		return nil, "", ErrClosed
 	}
-	if h.lastManifest == nil {
+	h.opMu.Lock()
+	if h.closed {
+		h.opMu.Unlock()
+		return nil, "", ErrClosed
+	}
+	lastManifest := cloneSnapshotManifest(h.lastManifest)
+	expectedETag := h.expectedETag
+	h.opMu.Unlock()
+
+	if lastManifest == nil {
 		return nil, "", fmt.Errorf("%w: hybrid checkpoint requires prior manifest", ErrInvalidConfig)
 	}
 	if wm.PartitionID != h.partitionID {
@@ -333,7 +342,7 @@ func (h *PartitionHost) checkpointCutHybridLocked(
 	}
 
 	supportsCond := objstore.SupportsConditional(h.backend)
-	if strings.TrimSpace(h.expectedETag) != "" && !supportsCond {
+	if strings.TrimSpace(expectedETag) != "" && !supportsCond {
 		return nil, "", fmt.Errorf("virtuallog: ExpectedETag fencing requires objstore.ConditionalBackend: %w", errors.ErrUnsupported)
 	}
 
@@ -349,7 +358,7 @@ func (h *PartitionHost) checkpointCutHybridLocked(
 		h.dbDir,
 		h.backend,
 		h.prefix,
-		h.lastManifest,
+		lastManifest,
 		pubOpts,
 	)
 	if err != nil {
@@ -362,7 +371,7 @@ func (h *PartitionHost) checkpointCutHybridLocked(
 
 	// Re-verify persisted watermark after staging so concurrent direct mutations
 	// cannot publish a manifest whose embedded watermark disagrees with DB state.
-	postWM, err := h.applier.AppliedWatermark(h.partitionID)
+	postWM, err := h.appliedWatermarkUnderApplyMu()
 	if err != nil {
 		return nil, "", err
 	}
@@ -376,12 +385,12 @@ func (h *PartitionHost) checkpointCutHybridLocked(
 		if !ok {
 			return nil, "", fmt.Errorf("virtuallog: ExpectedETag fencing requires objstore.ConditionalBackend: %w", errors.ErrUnsupported)
 		}
-		newETag, err = objstore.PublishManifestConditional(ctx, cond, h.prefix, manifest, h.expectedETag)
+		newETag, err = objstore.PublishManifestConditional(ctx, cond, h.prefix, manifest, expectedETag)
 		if err != nil {
 			return nil, "", err
 		}
 	} else {
-		if strings.TrimSpace(h.expectedETag) != "" {
+		if strings.TrimSpace(expectedETag) != "" {
 			return nil, "", fmt.Errorf("virtuallog: ExpectedETag fencing requires objstore.ConditionalBackend: %w", errors.ErrUnsupported)
 		}
 		if err := objstore.PublishManifest(ctx, h.backend, h.prefix, manifest); err != nil {
@@ -392,19 +401,25 @@ func (h *PartitionHost) checkpointCutHybridLocked(
 		}
 	}
 
+	h.opMu.Lock()
 	if supportsCond {
 		h.expectedETag = newETag
 		etagCopy := newETag
 		h.etagPtr.Store(&etagCopy)
-		h.vlog.UpdateManifestETag(newETag)
+		if h.vlog != nil {
+			h.vlog.UpdateManifestETag(newETag)
+		}
 	} else {
 		h.expectedETag = ""
 		empty := ""
 		h.etagPtr.Store(&empty)
-		h.vlog.UpdateManifestETag("")
+		if h.vlog != nil {
+			h.vlog.UpdateManifestETag("")
+		}
 	}
 	h.lastManifest = cloneSnapshotManifest(manifest)
 	h.setMountedSnapshotIDLocked(manifest.SnapshotID)
+	h.opMu.Unlock()
 	return cloneSnapshotManifest(manifest), newETag, nil
 }
 
@@ -480,11 +495,8 @@ func (h *PartitionHost) recoverStaleHybridRead(ctx context.Context, reqEpoch, re
 	}
 	activeLoglet := h.vlog.ActiveLoglet()
 	activeEpoch := activeLoglet.Epoch()
-	prevWM, err := h.applier.AppliedWatermark(h.partitionID)
+	prevWM := h.appliedWM
 	h.opMu.Unlock()
-	if err != nil {
-		return err
-	}
 
 	if _, err := h.catchUpFromSnapshot(ctx, activeLoglet, activeEpoch, prevWM, true); err != nil {
 		return err
@@ -538,7 +550,9 @@ func (h *PartitionHost) replayStagedLoglet(
 	if h.applyFuncFactory != nil {
 		stageApplyFn = h.applyFuncFactory(stageDB)
 	} else {
+		h.opMu.Lock()
 		stageApplyFn = h.applyFn
+		h.opMu.Unlock()
 	}
 	if stageApplyFn == nil {
 		return stagedWM, fmt.Errorf("%w: cannot replay staged tail without ApplyFunc", ErrInvalidConfig)
@@ -794,49 +808,56 @@ func (h *PartitionHost) catchUpFromSnapshot(
 		}
 	}
 
-	// Acquire opMu for the swap. For stale hybrid remounts, ensure the staged
-	// DB has caught up to at least the live applied watermark under opMu before
-	// exposing the replacement DB so concurrent readers never observe a
-	// watermark regression.
+	// Acquire applyMu per attempt. Release applyMu before any retry
+	// reopen/replay outside locks; once ready to swap, keep applyMu held (with
+	// opMu unlocked) across dbMu close/rename/reopen so opMu is never held
+	// across db.Close and dbMu -> opMu never occurs.
 	for attempt := 0; ; attempt++ {
+		h.applyMu.Lock()
 		h.opMu.Lock()
 		if h.closed {
 			h.opMu.Unlock()
+			h.applyMu.Unlock()
 			return replication.Watermark{}, ErrClosed
 		}
 		if h.role != RoleFollower {
 			h.opMu.Unlock()
+			h.applyMu.Unlock()
 			return replication.Watermark{}, ErrReadOnlyReplica
 		}
 		if err := ctx.Err(); err != nil {
 			h.opMu.Unlock()
+			h.applyMu.Unlock()
 			return replication.Watermark{}, err
 		}
-		curWM, err := h.applier.AppliedWatermark(h.partitionID)
+		lastManifest := cloneSnapshotManifest(h.lastManifest)
+		nextLoglet := activeLoglet
+		if h.vlog != nil {
+			if active := h.vlog.ActiveLoglet(); active != nil {
+				nextLoglet = active
+			}
+		}
+		h.opMu.Unlock()
+
+		curWM, err := h.appliedWatermarkUnderApplyMu()
 		if err != nil {
-			h.opMu.Unlock()
+			h.applyMu.Unlock()
 			return replication.Watermark{}, err
 		}
 		if allowStaleRemount {
-			if h.lastManifest != nil {
-				if h.lastManifest.SnapshotID == targetManifest.SnapshotID {
-					h.opMu.Unlock()
+			if lastManifest != nil {
+				if lastManifest.SnapshotID == targetManifest.SnapshotID {
+					h.applyMu.Unlock()
 					return curWM, nil
 				}
-				if !watermarkAtLeast(targetWM, h.lastManifest.ConsensusEpoch, h.lastManifest.ConsensusIndex) {
-					h.opMu.Unlock()
+				if !watermarkAtLeast(targetWM, lastManifest.ConsensusEpoch, lastManifest.ConsensusIndex) {
+					h.applyMu.Unlock()
 					return replication.Watermark{}, fmt.Errorf("%w: remote snapshot %q watermark %+v is older than mounted snapshot %q (epoch=%d index=%d)",
-						objstore.ErrRemoteSnapshotStale, targetManifest.SnapshotID, targetWM, h.lastManifest.SnapshotID, h.lastManifest.ConsensusEpoch, h.lastManifest.ConsensusIndex)
+						objstore.ErrRemoteSnapshotStale, targetManifest.SnapshotID, targetWM, lastManifest.SnapshotID, lastManifest.ConsensusEpoch, lastManifest.ConsensusIndex)
 				}
 			}
 			if watermarkStrictlyAfter(curWM, expectedSwappedWM) {
-				nextLoglet := activeLoglet
-				if h.vlog != nil {
-					if active := h.vlog.ActiveLoglet(); active != nil {
-						nextLoglet = active
-					}
-				}
-				h.opMu.Unlock()
+				h.applyMu.Unlock()
 				if !h.hybridMount {
 					return replication.Watermark{}, fmt.Errorf("%w: live watermark %+v advanced past staged snapshot %+v", ErrStaleEpoch, curWM, expectedSwappedWM)
 				}
@@ -878,20 +899,33 @@ func (h *PartitionHost) catchUpFromSnapshot(
 				continue
 			}
 		} else if !watermarkStrictlyAfter(targetWM, curWM) {
-			h.opMu.Unlock()
+			h.applyMu.Unlock()
 			return curWM, nil
 		}
-		// Keep h.opMu held through the swap below.
+		// Keep h.applyMu held (with h.opMu unlocked) through the swap below.
 		break
 	}
-	defer h.opMu.Unlock()
+	defer h.applyMu.Unlock()
+
+	h.opMu.Lock()
+	if h.closed {
+		h.opMu.Unlock()
+		return replication.Watermark{}, ErrClosed
+	}
+	prevManifestKey := h.hybridManifestKey
+	if prevManifestKey == "" {
+		prevManifestKey = objstore.DefaultManifestFileName
+	}
+	prevManifestRaw := h.hybridManifestRaw
+	h.opMu.Unlock()
 
 	h.dbMu.Lock()
-	defer h.dbMu.Unlock()
 	if h.dbClosed {
+		h.dbMu.Unlock()
 		return replication.Watermark{}, ErrClosed
 	}
 	if err := ctx.Err(); err != nil {
+		h.dbMu.Unlock()
 		return replication.Watermark{}, err
 	}
 
@@ -899,21 +933,18 @@ func (h *PartitionHost) catchUpFromSnapshot(
 	// failure can cleanly restore a usable DB without permanently stranding
 	// the replica in ErrClosed.
 	hadHybrid := h.remoteHandle != nil
-	prevManifestKey := h.hybridManifestKey
-	if prevManifestKey == "" {
-		prevManifestKey = objstore.DefaultManifestFileName
-	}
-	prevManifestRaw := h.hybridManifestRaw
 
 	// Close the active local DB / hybrid handle before swapping directories.
 	if h.remoteHandle != nil {
 		if cerr := h.remoteHandle.Close(); cerr != nil {
+			h.dbMu.Unlock()
 			return replication.Watermark{}, fmt.Errorf("virtuallog: close old hybrid handle for catch-up: %w", cerr)
 		}
 		h.remoteHandle = nil
 		h.db = nil
 	} else if h.db != nil {
 		if cerr := h.db.Close(); cerr != nil {
+			h.dbMu.Unlock()
 			return replication.Watermark{}, fmt.Errorf("virtuallog: close old DB for catch-up: %w", cerr)
 		}
 		h.db = nil
@@ -924,6 +955,8 @@ func (h *PartitionHost) catchUpFromSnapshot(
 	reopenCtx, cancelReopen := dst.WithTimeout(h.world, context.WithoutCancel(ctx), defaultGCRefreshTimeout)
 	defer cancelReopen()
 
+	// rollbackAndReopen MUST be called while holding h.dbMu and always releases
+	// h.dbMu before returning (and before acquiring h.opMu).
 	rollbackAndReopen := func(restoreBackup bool, swapErr error) (replication.Watermark, error) {
 		if restoreBackup {
 			_ = os.RemoveAll(h.dbDir)
@@ -931,6 +964,7 @@ func (h *PartitionHost) catchUpFromSnapshot(
 				h.dbClosed = true
 				h.db = nil
 				h.remoteHandle = nil
+				h.dbMu.Unlock()
 				return replication.Watermark{}, fmt.Errorf("%w (restore backup dir failed: %v)", swapErr, rerr)
 			}
 		}
@@ -988,16 +1022,30 @@ func (h *PartitionHost) catchUpFromSnapshot(
 			h.dbClosed = true
 			h.db = nil
 			h.remoteHandle = nil
+			h.dbMu.Unlock()
 			return replication.Watermark{}, fmt.Errorf("%w (rollback reopen failed: %v)", swapErr, reopenErr)
 		}
 
+		restoredWM, werr := restoredApplier.AppliedWatermark(h.partitionID)
 		h.remoteHandle = restoredHandle
 		h.db = restoredDB
 		h.applier = restoredApplier
 		h.dbClosed = false
+		h.dbMu.Unlock()
+
+		var restoredApplyFn replication.ApplyFunc
 		if h.applyFuncFactory != nil {
-			h.applyFn = h.applyFuncFactory(restoredDB)
+			restoredApplyFn = h.applyFuncFactory(restoredDB)
 		}
+
+		h.opMu.Lock()
+		if h.applyFuncFactory != nil {
+			h.applyFn = restoredApplyFn
+		}
+		if werr == nil {
+			h.setAppliedWMLocked(restoredWM)
+		}
+		h.opMu.Unlock()
 		return replication.Watermark{}, swapErr
 	}
 
@@ -1063,6 +1111,14 @@ func (h *PartitionHost) catchUpFromSnapshot(
 	h.remoteHandle = newHandle
 	h.db = newDB
 	h.applier = newApplier
+	h.dbMu.Unlock()
+
+	var newApplyFn replication.ApplyFunc
+	if h.applyFuncFactory != nil {
+		newApplyFn = h.applyFuncFactory(newDB)
+	}
+
+	h.opMu.Lock()
 	h.lastManifest = cloneSnapshotManifest(targetManifest)
 	h.setMountedSnapshotIDLocked(targetManifest.SnapshotID)
 	if h.hybridMount {
@@ -1085,7 +1141,9 @@ func (h *PartitionHost) catchUpFromSnapshot(
 		}
 	}
 	if h.applyFuncFactory != nil {
-		h.applyFn = h.applyFuncFactory(newDB)
+		h.applyFn = newApplyFn
 	}
+	h.setAppliedWMLocked(reopenedWM)
+	h.opMu.Unlock()
 	return reopenedWM, nil
 }
