@@ -5,6 +5,7 @@ go 1.26.0
 require (
 	github.com/prince776/go-dst-kit v0.4.0
 	go.etcd.io/raft/v3 v3.7.0
+	golang.org/x/sys v0.48.0
 	google.golang.org/protobuf v1.36.12
 	treedb.dev v0.1.24
 )
@@ -32,5 +33,4 @@ require (
 	github.com/twpayne/go-geom v1.6.1 // indirect
 	github.com/zeebo/xxh3 v1.2.0 // indirect
 	go.mongodb.org/mongo-driver/v2 v2.6.0 // indirect
-	golang.org/x/sys v0.48.0 // indirect
 )

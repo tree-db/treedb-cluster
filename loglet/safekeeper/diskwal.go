@@ -82,32 +82,35 @@ type DiskWALStore struct {
 	world           *dst.World
 	fs              dst.FS
 
-	mu                    dst.Mutex
-	closed                bool
-	poisoned              error
-	lockFile              dst.File
-	segments              []*diskWALSegment
-	lastSeq               uint64
-	activeFile            dst.File
-	activeSize            int64
-	latestHS              []byte
-	hasHS                 bool
-	lastHSTerm            uint64
-	lastHSVote            uint64
-	lastHSCommit          uint64
-	latestSnap            []byte
-	latestSnapIndex       uint64
-	lastCheckpointValid   bool
-	lastCheckpointUpTo    uint64
-	lastCheckpointHS      []byte
-	lastCheckpointSnap    []byte
-	pendingCompactDirSync bool
-	unsynced              bool
-	fsyncCount            atomic.Int64
+	mu                     dst.Mutex
+	closed                 bool
+	poisoned               error
+	lockFile               dst.File
+	segments               []*diskWALSegment
+	lastSeq                uint64
+	activeFile             dst.File
+	activeSize             int64
+	activePreallocSize     int64
+	activeTruncateUnsynced bool
+	latestHS               []byte
+	hasHS                  bool
+	lastHSTerm             uint64
+	lastHSVote             uint64
+	lastHSCommit           uint64
+	latestSnap             []byte
+	latestSnapIndex        uint64
+	lastCheckpointValid    bool
+	lastCheckpointUpTo     uint64
+	lastCheckpointHS       []byte
+	lastCheckpointSnap     []byte
+	pendingCompactDirSync  bool
+	unsynced               bool
+	fsyncCount             atomic.Int64
 }
 
-// FsyncCount returns the number of successful os.File.Sync() syscalls
-// performed on WAL segment files during steady-state operations after open.
+// FsyncCount returns the number of successful WAL segment durability syscalls
+// (fdatasync on preallocated Linux segments or fsync via os.File.Sync)
+// performed during steady-state operations after open.
 // Always 0 when DisableSync is true.
 func (s *DiskWALStore) FsyncCount() int64 {
 	return s.fsyncCount.Load()
@@ -240,6 +243,21 @@ func OpenDiskWALStore(dir string, opts DiskWALOptions) (*DiskWALStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("safekeeper diskwal: open active segment %q: %w", lastSeg.path, err)
 	}
+	var preallocSize int64
+	if !s.disableSync && lastValidSize < s.maxSegmentBytes {
+		preallocated, err := preallocateWALFile(s.world, f, s.maxSegmentBytes)
+		if err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("safekeeper diskwal: preallocate active segment %q: %w", lastSeg.path, err)
+		}
+		if preallocated {
+			if err := f.Sync(); err != nil {
+				_ = f.Close()
+				return nil, fmt.Errorf("safekeeper diskwal: sync preallocated active segment %q: %w", lastSeg.path, err)
+			}
+			preallocSize = s.maxSegmentBytes
+		}
+	}
 	if _, err := f.Seek(lastValidSize, io.SeekStart); err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("safekeeper diskwal: seek active segment %q: %w", lastSeg.path, err)
@@ -249,6 +267,7 @@ func OpenDiskWALStore(dir string, opts DiskWALOptions) (*DiskWALStore, error) {
 	s.lastSeq = lastSeg.seq
 	s.activeFile = f
 	s.activeSize = lastValidSize
+	s.activePreallocSize = preallocSize
 	if lastValidSize > 0 && !s.disableSync {
 		// Mark reopened non-empty active segment unsynced so a clean Close or
 		// rotation flushes any previously unsynced commit-only tail frame.
@@ -412,9 +431,13 @@ func (s *DiskWALStore) Load() (WALState, error) {
 	for i, seg := range s.segments {
 		isFirst := i == 0
 		isLast := i == len(s.segments)-1
+		maxBytes := int64(-1)
+		if isLast && s.activeFile != nil {
+			maxBytes = s.activeSize
+		}
 		// Load on an already-open DiskWALStore is strictly read-only: never
 		// truncate or mutate the active segment behind activeFile/activeSize.
-		_, maxIdx, err := scanSegmentFile(s.fs, seg.path, seg.seq, isFirst, isLast, false, s.disableSync, acc)
+		_, maxIdx, err := scanSegmentFileWithLimit(s.fs, seg.path, seg.seq, isFirst, isLast, false, s.disableSync, maxBytes, acc)
 		if err != nil {
 			return WALState{}, err
 		}
@@ -627,13 +650,25 @@ func (s *DiskWALStore) Close() error {
 	var firstErr error
 	if s.activeFile != nil {
 		f := s.activeFile
+		activeSize := s.activeSize
+		preallocSize := s.activePreallocSize
+		truncateUnsynced := s.activeTruncateUnsynced
 		s.activeFile = nil
-		if !s.disableSync && s.unsynced {
+		s.activePreallocSize = 0
+		s.activeTruncateUnsynced = false
+		if preallocSize > activeSize {
+			if err := f.Truncate(activeSize); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if !s.disableSync && (s.unsynced || truncateUnsynced) {
 			if err := f.Sync(); err != nil && firstErr == nil {
 				firstErr = err
 			} else if err == nil {
-				s.fsyncCount.Add(1)
-				s.unsynced = false
+				if s.unsynced {
+					s.fsyncCount.Add(1)
+					s.unsynced = false
+				}
 			}
 		}
 		if err := f.Close(); err != nil && firstErr == nil {
@@ -653,6 +688,8 @@ func (s *DiskWALStore) Close() error {
 func (s *DiskWALStore) rollbackActiveLocked(cause error) {
 	truncErr := s.activeFile.Truncate(s.activeSize)
 	_, seekErr := s.activeFile.Seek(s.activeSize, io.SeekStart)
+	s.activePreallocSize = 0
+	s.activeTruncateUnsynced = true
 	if truncErr != nil || seekErr != nil {
 		s.poisoned = fmt.Errorf("safekeeper diskwal: poisoned after rollback failure (cause=%v, truncate=%v, seek=%v)", cause, truncErr, seekErr)
 	}
@@ -663,32 +700,49 @@ func (s *DiskWALStore) appendFrameLocked(frame []byte, mustSync bool) error {
 		s.rollbackActiveLocked(err)
 		return fmt.Errorf("safekeeper diskwal: write frame: %w", err)
 	}
+	endOffset := s.activeSize + int64(len(frame))
 	if mustSync && !s.disableSync {
-		if err := s.activeFile.Sync(); err != nil {
+		useDataSync := endOffset <= s.activePreallocSize
+		if err := syncWALData(s.world, s.activeFile, useDataSync); err != nil {
 			s.rollbackActiveLocked(err)
 			return fmt.Errorf("safekeeper diskwal: sync frame: %w", err)
 		}
 		s.fsyncCount.Add(1)
 		s.unsynced = false
+		if !useDataSync {
+			s.activeTruncateUnsynced = false
+		}
 	} else {
 		s.unsynced = true
 	}
-	s.activeSize += int64(len(frame))
+	s.activeSize = endOffset
 	return nil
 }
 
 func (s *DiskWALStore) rotateLocked() error {
 	if s.activeFile != nil {
-		if !s.disableSync && s.unsynced {
+		if s.activePreallocSize > s.activeSize {
+			if err := s.activeFile.Truncate(s.activeSize); err != nil {
+				return fmt.Errorf("safekeeper diskwal: truncate closing segment: %w", err)
+			}
+			s.activePreallocSize = 0
+			s.activeTruncateUnsynced = true
+		}
+		if !s.disableSync && (s.unsynced || s.activeTruncateUnsynced) {
 			if err := s.activeFile.Sync(); err != nil {
 				return fmt.Errorf("safekeeper diskwal: sync closing segment: %w", err)
 			}
-			s.fsyncCount.Add(1)
-			s.unsynced = false
+			if s.unsynced {
+				s.fsyncCount.Add(1)
+				s.unsynced = false
+			}
+			s.activeTruncateUnsynced = false
 		}
 		f := s.activeFile
 		s.activeFile = nil
 		s.activeSize = 0
+		s.activePreallocSize = 0
+		s.activeTruncateUnsynced = false
 		s.unsynced = false
 		if err := f.Close(); err != nil {
 			return fmt.Errorf("safekeeper diskwal: close rotating segment: %w", err)
@@ -701,7 +755,26 @@ func (s *DiskWALStore) rotateLocked() error {
 	if err != nil {
 		return fmt.Errorf("safekeeper diskwal: create segment %q: %w", path, err)
 	}
+	var preallocSize int64
 	if !s.disableSync {
+		preallocated, err := preallocateWALFile(s.world, f, s.maxSegmentBytes)
+		if err != nil {
+			_ = f.Close()
+			if rmErr := s.fs.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				s.poisoned = fmt.Errorf("safekeeper diskwal: poisoned after failed rotation prealloc cleanup %q: %v (prealloc: %v)", path, rmErr, err)
+			}
+			return fmt.Errorf("safekeeper diskwal: preallocate segment %q: %w", path, err)
+		}
+		if preallocated {
+			if err := f.Sync(); err != nil {
+				_ = f.Close()
+				if rmErr := s.fs.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					s.poisoned = fmt.Errorf("safekeeper diskwal: poisoned after failed rotation prealloc sync cleanup %q: %v (sync: %v)", path, rmErr, err)
+				}
+				return fmt.Errorf("safekeeper diskwal: sync preallocated segment %q: %w", path, err)
+			}
+			preallocSize = s.maxSegmentBytes
+		}
 		if err := syncDirW(s.world, s.dir); err != nil {
 			_ = f.Close()
 			if rmErr := s.fs.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
@@ -714,6 +787,8 @@ func (s *DiskWALStore) rotateLocked() error {
 	s.lastSeq = nextSeq
 	s.activeFile = f
 	s.activeSize = 0
+	s.activePreallocSize = preallocSize
+	s.activeTruncateUnsynced = false
 	s.unsynced = false
 	s.lastCheckpointValid = false
 	s.segments = append(s.segments, &diskWALSegment{
@@ -1131,8 +1206,50 @@ func isAllZero(b []byte) bool {
 	return true
 }
 
+// isTornHeaderPrefixIntoZeros reports whether a 14-byte WAL frame header slice
+// is consistent with a torn write into a preallocated zero-filled tail:
+//   - Tear within bytes 0..5 (magic, version, kind): every byte before the first
+//     zero matches the expected magic/version prefix, and all remaining bytes
+//     in the 14-byte header are zero.
+//   - Tear within bytes 6..13 (payloadLen, hdrCRC): bytes 0..5 form a valid
+//     magic/version/kind prefix, and the header CRC32 is either all zero
+//     (tear before hdrCRC) or ends with a zero byte (tear within hdrCRC).
+//
+// Callers MUST additionally verify that the segment has a non-empty all-zero
+// preallocated tail after the 14-byte header and that tail truncation is
+// permitted at this offset.
+func isTornHeaderPrefixIntoZeros(hdr []byte, magic []byte, version byte) bool {
+	if len(hdr) != walFrameHeaderBytes || len(magic) != 4 {
+		return false
+	}
+	for i := 0; i < 6; i++ {
+		if hdr[i] == 0 {
+			return i > 0 && isAllZero(hdr[i:])
+		}
+		switch {
+		case i < 4:
+			if hdr[i] != magic[i] {
+				return false
+			}
+		case i == 4:
+			if hdr[4] != version {
+				return false
+			}
+		case i == 5:
+			if hdr[5] != walFrameKindBatch && hdr[5] != walFrameKindCompactCheckpoint {
+				return false
+			}
+		}
+	}
+	return hdr[walFrameHeaderBytes-1] == 0
+}
+
 func scanSegmentFile(fsys dst.FS, path string, seq uint64, isFirst bool, isLast bool, allowTruncate bool, disableSync bool, acc *walReplayAcc) (int64, uint64, error) {
-	data, err := readFileFS(fsys, path)
+	return scanSegmentFileWithLimit(fsys, path, seq, isFirst, isLast, allowTruncate, disableSync, -1, acc)
+}
+
+func scanSegmentFileWithLimit(fsys dst.FS, path string, seq uint64, isFirst bool, isLast bool, allowTruncate bool, disableSync bool, maxBytes int64, acc *walReplayAcc) (int64, uint64, error) {
+	data, err := readFileFSWithLimit(fsys, path, maxBytes)
 	if err != nil {
 		return 0, 0, fmt.Errorf("safekeeper diskwal: read segment %q: %w", path, err)
 	}
@@ -1147,14 +1264,17 @@ func scanSegmentFile(fsys dst.FS, path string, seq uint64, isFirst bool, isLast 
 	// (allowTruncate==true) on the last segment, and never at offset 0 of a
 	// compacted base segment (seq > 1 and first surviving segment), because
 	// doing so would silently wipe the sole surviving compaction checkpoint.
-	canTruncateTailAt := func(off int) bool {
-		if !allowTruncate || !isLast {
+	allowZeroTailAt := func(off int) bool {
+		if !isLast {
 			return false
 		}
 		if off == 0 && isFirst && seq > 1 {
 			return false
 		}
 		return true
+	}
+	canTruncateTailAt := func(off int) bool {
+		return allowTruncate && allowZeroTailAt(off)
 	}
 
 	off := 0
@@ -1164,6 +1284,12 @@ func scanSegmentFile(fsys dst.FS, path string, seq uint64, isFirst bool, isLast 
 	for off < len(data) {
 		rem := len(data) - off
 		if rem < walFrameHeaderBytes {
+			if allowZeroTailAt(off) && isAllZero(data[off:]) {
+				if allowTruncate {
+					truncated = true
+				}
+				break
+			}
 			if !canTruncateTailAt(off) {
 				return 0, 0, fmt.Errorf("%w: truncated header in segment %q at offset %d", ErrCorruptWAL, path, off)
 			}
@@ -1176,7 +1302,16 @@ func scanSegmentFile(fsys dst.FS, path string, seq uint64, isFirst bool, isLast 
 			(data[off+5] == walFrameKindBatch || data[off+5] == walFrameKindCompactCheckpoint)
 
 		if !validHeader {
-			if canTruncateTailAt(off) && isAllZero(data[off:]) {
+			if allowZeroTailAt(off) && isAllZero(data[off:]) {
+				if allowTruncate {
+					truncated = true
+				}
+				break
+			}
+			if canTruncateTailAt(off) &&
+				len(data) > off+walFrameHeaderBytes &&
+				isAllZero(data[off+walFrameHeaderBytes:]) &&
+				isTornHeaderPrefixIntoZeros(data[off:off+walFrameHeaderBytes], walMagic, walFormatVersion) {
 				truncated = true
 				break
 			}
@@ -1186,6 +1321,13 @@ func scanSegmentFile(fsys dst.FS, path string, seq uint64, isFirst bool, isLast 
 		wantHdrCRC := binary.BigEndian.Uint32(data[off+walFrameHeaderPrefixBytes : off+walFrameHeaderBytes])
 		gotHdrCRC := crc32.ChecksumIEEE(data[off : off+walFrameHeaderPrefixBytes])
 		if gotHdrCRC != wantHdrCRC {
+			if canTruncateTailAt(off) &&
+				len(data) > off+walFrameHeaderBytes &&
+				isAllZero(data[off+walFrameHeaderBytes:]) &&
+				isTornHeaderPrefixIntoZeros(data[off:off+walFrameHeaderBytes], walMagic, walFormatVersion) {
+				truncated = true
+				break
+			}
 			// A complete header whose header CRC32 fails indicates corruption
 			// (e.g., bit-flip in payloadLen on a synced final frame), never a
 			// recoverable torn payload write.
@@ -1213,6 +1355,13 @@ func scanSegmentFile(fsys dst.FS, path string, seq uint64, isFirst bool, isLast 
 		wantCRC := binary.BigEndian.Uint32(data[payloadEnd:frameEnd])
 		gotCRC := crc32.Checksum(data[off:payloadEnd], walCRC32CTable)
 		if gotCRC != wantCRC {
+			if canTruncateTailAt(off) &&
+				frameEnd < len(data) &&
+				isAllZero(data[frameEnd:]) &&
+				wantCRC == 0 {
+				truncated = true
+				break
+			}
 			// Complete frame with bad CRC must fail closed (never silently roll
 			// back a potentially synced HardState vote/term frame).
 			return 0, 0, fmt.Errorf("%w: crc32c mismatch in segment %q at offset %d (got 0x%08x, want 0x%08x)", ErrCorruptWAL, path, off, gotCRC, wantCRC)
@@ -1342,11 +1491,18 @@ func syncDirW(w *dst.World, dir string) error {
 }
 
 func readFileFS(fsys dst.FS, path string) ([]byte, error) {
+	return readFileFSWithLimit(fsys, path, -1)
+}
+
+func readFileFSWithLimit(fsys dst.FS, path string, maxBytes int64) ([]byte, error) {
 	f, err := fsys.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
+	if maxBytes >= 0 {
+		return io.ReadAll(io.LimitReader(f, maxBytes))
+	}
 	return io.ReadAll(f)
 }
 
