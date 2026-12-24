@@ -1872,7 +1872,7 @@ func TestWALStore_RWFDSyncProbeFallbackAndCursorSafety(t *testing.T) {
 		orig := probePwritev2DSyncFn
 		t.Cleanup(func() { probePwritev2DSyncFn = orig })
 
-		for _, unsupportedErr := range []error{syscall.EOPNOTSUPP, syscall.EINVAL, syscall.ENOSYS} {
+		for _, unsupportedErr := range []error{syscall.EOPNOTSUPP, syscall.EINVAL, syscall.ENOSYS, syscall.EPERM} {
 			probePwritev2DSyncFn = func(_ int, _ []byte, _ int64) error {
 				return unsupportedErr
 			}
@@ -2616,4 +2616,201 @@ func TestWALStore_UnsyncedCommitOnlyForcesFullFdatasyncBeforeRWFDSync(t *testing
 			t.Fatalf("reopen group state mismatch: err=%v entries=%d commit=%d", err, len(st.Entries), st.HardState.GetCommit())
 		}
 	})
+}
+
+func TestWALStore_PreallocSyncErrorWithUnsyncedPrefixPoisons(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only written-extent mid-segment prealloc sync test")
+	}
+
+	const maxSegBytes = int64(2 << 20)
+	payload := bytes.Repeat([]byte("u"), 64<<10)
+
+	t.Run("disk_wal", func(t *testing.T) {
+		dir := t.TempDir()
+		ds, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+		defer func() { _ = ds.Close() }()
+
+		// 3 * ~64 KiB ~= 192 KiB (< 256 KiB initial chunk).
+		for i := uint64(1); i <= 3; i++ {
+			if err := ds.Save(makePreallocTestHS(1, 1, i), nil, []*raftpb.Entry{makePreallocTestEntry(1, i, payload)}); err != nil {
+				t.Fatalf("Save %d: %v", i, err)
+			}
+		}
+		// Append an unsynced commit-only HardState frame -> ds.unsynced == true.
+		if err := ds.Save(makePreallocTestHS(1, 1, 4), nil, nil); err != nil {
+			t.Fatalf("commit-only Save: %v", err)
+		}
+		ds.mu.Lock()
+		unsyncedBefore := ds.unsynced
+		preBefore := ds.activePreallocSize
+		ds.mu.Unlock()
+		if !unsyncedBefore || preBefore != initialWALZeroFillBytes {
+			t.Fatalf("precondition mismatch: unsynced=%v prealloc=%d, want true/%d", unsyncedBefore, preBefore, initialWALZeroFillBytes)
+		}
+
+		origSync := syncWALPreallocFn
+		t.Cleanup(func() { syncWALPreallocFn = origSync })
+		func() {
+			syncWALPreallocFn = func(_ dst.File) error { return syscall.ENOSPC }
+			defer func() { syncWALPreallocFn = origSync }()
+			// Save 4 crosses 256 KiB -> extension f.Sync() fails with ENOSPC while unsynced==true.
+			// Must NOT swallow ENOSPC as a fallback; must return error and poison the store.
+			err = ds.Save(makePreallocTestHS(1, 1, 4), nil, []*raftpb.Entry{makePreallocTestEntry(1, 4, payload)})
+		}()
+		if !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("expected ENOSPC error from prealloc sync with unsynced prefix, got %v", err)
+		}
+		ds.mu.Lock()
+		poisoned := ds.poisoned
+		ds.mu.Unlock()
+		if poisoned == nil {
+			t.Fatalf("expected DiskWALStore to be poisoned after unsynced prealloc sync failure")
+		}
+		if retryErr := ds.Save(makePreallocTestHS(1, 1, 5), nil, []*raftpb.Entry{makePreallocTestEntry(1, 5, []byte("retry"))}); retryErr == nil {
+			t.Fatalf("expected subsequent Save on poisoned DiskWALStore to fail")
+		}
+	})
+
+	t.Run("group_wal", func(t *testing.T) {
+		dir := t.TempDir()
+		gs, err := OpenGroupWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenGroupWALStore: %v", err)
+		}
+		defer func() { _ = gs.Close() }()
+
+		gh := gs.ForGroup("unsynced-poison#1")
+		for i := uint64(1); i <= 3; i++ {
+			if err := gh.Save(makePreallocTestHS(1, 1, i), nil, []*raftpb.Entry{makePreallocTestEntry(1, i, payload)}); err != nil {
+				t.Fatalf("group Save %d: %v", i, err)
+			}
+		}
+		if err := gh.Save(makePreallocTestHS(1, 1, 4), nil, nil); err != nil {
+			t.Fatalf("group commit-only Save: %v", err)
+		}
+		gs.mu.Lock()
+		unsyncedBefore := gs.unsynced
+		preBefore := gs.activePreallocSize
+		gs.mu.Unlock()
+		if !unsyncedBefore || preBefore != initialWALZeroFillBytes {
+			t.Fatalf("group precondition mismatch: unsynced=%v prealloc=%d, want true/%d", unsyncedBefore, preBefore, initialWALZeroFillBytes)
+		}
+
+		origSync := syncWALPreallocFn
+		t.Cleanup(func() { syncWALPreallocFn = origSync })
+		func() {
+			syncWALPreallocFn = func(_ dst.File) error { return syscall.ENOSPC }
+			defer func() { syncWALPreallocFn = origSync }()
+			err = gh.Save(makePreallocTestHS(1, 1, 4), nil, []*raftpb.Entry{makePreallocTestEntry(1, 4, payload)})
+		}()
+		if !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("expected ENOSPC error from group prealloc sync with unsynced prefix, got %v", err)
+		}
+		gs.mu.Lock()
+		poisoned := gs.poisoned
+		gs.mu.Unlock()
+		if poisoned == nil {
+			t.Fatalf("expected GroupWALStore to be poisoned after unsynced prealloc sync failure")
+		}
+		if retryErr := gh.Save(makePreallocTestHS(1, 1, 5), nil, []*raftpb.Entry{makePreallocTestEntry(1, 5, []byte("retry"))}); retryErr == nil {
+			t.Fatalf("expected subsequent Save on poisoned GroupWALStore to fail")
+		}
+	})
+}
+
+func TestGroupWALStore_MidSegmentGrowthDoesNotHoldMutex(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only written-extent mid-segment growth concurrency test")
+	}
+
+	const maxSegBytes = int64(2 << 20)
+	payload := bytes.Repeat([]byte("m"), 64<<10)
+
+	dir := t.TempDir()
+	gs, err := OpenGroupWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+	if err != nil {
+		t.Fatalf("OpenGroupWALStore: %v", err)
+	}
+	defer func() { _ = gs.Close() }()
+
+	ghA := gs.ForGroup("grow-a#1")
+	for i := uint64(1); i <= 3; i++ {
+		if err := ghA.Save(makePreallocTestHS(1, 1, i), nil, []*raftpb.Entry{makePreallocTestEntry(1, i, payload)}); err != nil {
+			t.Fatalf("Save %d: %v", i, err)
+		}
+	}
+	// Mark unsynced via commit-only Save so we also verify successful growth
+	// clears unsynced and allows the immediately following batch write to use RWF_DSYNC.
+	if err := ghA.Save(makePreallocTestHS(1, 1, 4), nil, nil); err != nil {
+		t.Fatalf("commit-only Save: %v", err)
+	}
+
+	inGrowth := make(chan struct{})
+	releaseGrowth := make(chan struct{})
+	origSync := syncWALPreallocFn
+	t.Cleanup(func() { syncWALPreallocFn = origSync })
+	syncWALPreallocFn = func(f dst.File) error {
+		close(inGrowth)
+		<-releaseGrowth
+		return origSync(f)
+	}
+
+	var dsyncCalls, fdatasyncCalls atomic.Int64
+	origObs := onLinuxWALSyncMode
+	t.Cleanup(func() { onLinuxWALSyncMode = origObs })
+	onLinuxWALSyncMode = func(usedDSync bool) {
+		if usedDSync {
+			dsyncCalls.Add(1)
+		} else {
+			fdatasyncCalls.Add(1)
+		}
+	}
+
+	saveDone := make(chan error, 1)
+	go func() {
+		saveDone <- ghA.Save(makePreallocTestHS(1, 1, 4), nil, []*raftpb.Entry{makePreallocTestEntry(1, 4, payload)})
+	}()
+
+	select {
+	case <-inGrowth:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for mid-segment growth syncWALPreallocFn")
+	}
+
+	// While growth I/O is blocked, s.mu MUST be unlocked so concurrent callers
+	// can acquire s.mu (and enqueue into s.pending) without blocking on disk I/O.
+	lockDone := make(chan struct{})
+	go func() {
+		gs.mu.Lock()
+		gs.mu.Unlock()
+		close(lockDone)
+	}()
+	select {
+	case <-lockDone:
+	case <-time.After(2 * time.Second):
+		close(releaseGrowth)
+		<-saveDone
+		t.Fatalf("GroupWALStore held s.mu across mid-segment growth I/O")
+	}
+
+	close(releaseGrowth)
+	if err := <-saveDone; err != nil {
+		t.Fatalf("Save across growth failed: %v", err)
+	}
+
+	gs.mu.Lock()
+	gotPrealloc := gs.activePreallocSize
+	gotUnsynced := gs.unsynced
+	supportsDSync := gs.activeUseDSync
+	gs.mu.Unlock()
+	if gotPrealloc != 1<<20 || gotUnsynced {
+		t.Fatalf("post-growth state mismatch: prealloc=%d unsynced=%v, want %d/false", gotPrealloc, gotUnsynced, 1<<20)
+	}
+	if supportsDSync && (dsyncCalls.Load() != 1 || fdatasyncCalls.Load() != 0) {
+		t.Fatalf("post-growth batch write should reuse RWF_DSYNC after growth f.Sync cleared unsynced: dsync=%d fdatasync=%d", dsyncCalls.Load(), fdatasyncCalls.Load())
+	}
 }

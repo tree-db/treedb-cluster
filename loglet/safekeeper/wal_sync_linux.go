@@ -110,6 +110,13 @@ func zeroFillWALRange(w *dst.World, f dst.File, fromOffset, toOffset int64) (boo
 // probeWALPwritev2DSync safely probes pwritev2(RWF_DSYNC) support once per
 // segment by performing an idempotent 1-byte zero write at offset inside a
 // newly zero-filled tail. Works with os.O_WRONLY without ReadAt.
+func isPwritev2Unsupported(err error) bool {
+	return errors.Is(err, unix.EOPNOTSUPP) ||
+		errors.Is(err, unix.EINVAL) ||
+		errors.Is(err, unix.ENOSYS) ||
+		errors.Is(err, unix.EPERM)
+}
+
 func probeWALPwritev2DSync(w *dst.World, f dst.File, offset int64) (bool, error) {
 	if dst.Simulated(dst.Or(w)) || f == nil || offset < 0 {
 		return false, nil
@@ -130,9 +137,7 @@ func probeWALPwritev2DSync(w *dst.World, f dst.File, offset int64) (bool, error)
 		return false, err
 	}
 	if sysErr != nil {
-		if errors.Is(sysErr, unix.EOPNOTSUPP) ||
-			errors.Is(sysErr, unix.EINVAL) ||
-			errors.Is(sysErr, unix.ENOSYS) {
+		if isPwritev2Unsupported(sysErr) {
 			return false, nil
 		}
 		return false, sysErr
@@ -160,10 +165,17 @@ func writeAndSyncWALFrameAt(w *dst.World, f dst.File, frame []byte, offset int64
 				}); err != nil {
 					return err
 				}
-				if sysErr == nil && onLinuxWALSyncMode != nil {
-					onLinuxWALSyncMode(true)
+				if sysErr == nil {
+					if obs := onLinuxWALSyncMode; obs != nil {
+						obs(true)
+					}
+					return nil
 				}
-				return sysErr
+				if !isPwritev2Unsupported(sysErr) {
+					return sysErr
+				}
+				// Fall through cleanly to pwrite + fdatasync if pwritev2(RWF_DSYNC)
+				// is rejected as unsupported at runtime (e.g. seccomp EPERM/ENOSYS).
 			}
 			var sysErr error
 			if err := rc.Control(func(fd uintptr) {
@@ -182,8 +194,10 @@ func writeAndSyncWALFrameAt(w *dst.World, f dst.File, frame []byte, offset int64
 			if sysErr != nil {
 				return sysErr
 			}
-			if mustSync && !disableSync && useDataSync && onLinuxWALSyncMode != nil {
-				onLinuxWALSyncMode(false)
+			if mustSync && !disableSync && useDataSync {
+				if obs := onLinuxWALSyncMode; obs != nil {
+					obs(false)
+				}
 			}
 			if mustSync && !disableSync && !useDataSync {
 				return f.Sync()

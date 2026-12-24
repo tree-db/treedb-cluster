@@ -635,26 +635,59 @@ func (s *GroupWALStore) flushOneBatchLocked() {
 		}
 	}
 
+	f := s.activeFile
 	startOff := s.activeSize
-	if err := s.ensurePreallocLocked(startOff + totalBytes); err != nil {
-		s.failBatchLocked(batch, err)
+	segSeq := s.lastSeq
+	maxSegBytes := s.maxSegmentBytes
+	disableSync := s.disableSync
+	world := s.world
+	preallocState := walPreallocState{
+		preallocSize:     s.activePreallocSize,
+		preallocDisabled: s.activePreallocDisabled,
+		useDSync:         s.activeUseDSync,
+		dsyncProbed:      s.activeDSyncProbed,
+		truncateUnsynced: s.activeTruncateUnsynced,
+		unsynced:         s.unsynced,
+	}
+
+	// Unlock s.mu across both optional segment-growth zero-fill/sync and the
+	// batch write+sync so concurrent partitions accumulate into the next
+	// coalesced batch with zero lock contention. s.flushing == true guarantees
+	// exclusive ownership of activeFile and active* prealloc/sync state.
+	s.mu.Unlock()
+
+	poisonErr, preallocErr := extendWALPrealloc(
+		"safekeeper groupwal",
+		world,
+		f,
+		startOff,
+		startOff+totalBytes,
+		maxSegBytes,
+		disableSync,
+		&preallocState,
+	)
+	if preallocErr != nil {
+		s.mu.Lock()
+		s.activePreallocSize = preallocState.preallocSize
+		s.activePreallocDisabled = preallocState.preallocDisabled
+		s.activeUseDSync = preallocState.useDSync
+		s.activeDSyncProbed = preallocState.dsyncProbed
+		s.activeTruncateUnsynced = preallocState.truncateUnsynced
+		s.unsynced = preallocState.unsynced
+		if poisonErr != nil {
+			s.poisoned = poisonErr
+		}
+		s.failBatchLocked(batch, preallocErr)
 		return
 	}
 
-	f := s.activeFile
-	segSeq := s.lastSeq
-	disableSync := s.disableSync
-	useDataSync := startOff+totalBytes <= s.activePreallocSize
-	// Snapshot before s.mu.Unlock(): Linux pwritev2(RWF_DSYNC) only flushes
-	// [startOff, startOff+totalBytes), so bypass it whenever prior frames in
-	// [0, startOff) remain unsynced so full-file fdatasync/fsync flushes all
+	useDataSync := startOff+totalBytes <= preallocState.preallocSize
+	// Linux pwritev2(RWF_DSYNC) only flushes [startOff, startOff+totalBytes).
+	// If segment growth just succeeded above, preallocState.unsynced was cleared
+	// by whole-file f.Sync(); otherwise bypass RWF_DSYNC whenever prior frames
+	// in [0, startOff) remain unsynced so full-file fdatasync/fsync flushes all
 	// earlier dirty pages before clearing s.unsynced.
-	useDSync := useDataSync && s.activeUseDSync && !s.unsynced
-	world := s.world
-
-	// Unlock s.mu across the slow disk write + sync so concurrent
-	// partitions accumulate into the next coalesced batch with zero contention.
-	s.mu.Unlock()
+	useDSync := useDataSync && preallocState.useDSync && !preallocState.unsynced
 
 	var batchBuf []byte
 	if len(batch) == 1 {
@@ -681,6 +714,12 @@ func (s *GroupWALStore) flushOneBatchLocked() {
 	}
 
 	s.mu.Lock()
+	s.activePreallocSize = preallocState.preallocSize
+	s.activePreallocDisabled = preallocState.preallocDisabled
+	s.activeUseDSync = preallocState.useDSync
+	s.activeDSyncProbed = preallocState.dsyncProbed
+	s.activeTruncateUnsynced = preallocState.truncateUnsynced
+	s.unsynced = preallocState.unsynced
 	if ioErr != nil {
 		s.activePreallocSize = 0
 		s.activeUseDSync = false
@@ -1139,56 +1178,25 @@ func (s *GroupWALStore) rollbackActiveLocked(cause error) {
 }
 
 func (s *GroupWALStore) ensurePreallocLocked(endOffset int64) error {
-	if s.disableSync || s.activePreallocDisabled || s.activeFile == nil {
-		return nil
+	st := walPreallocState{
+		preallocSize:     s.activePreallocSize,
+		preallocDisabled: s.activePreallocDisabled,
+		useDSync:         s.activeUseDSync,
+		dsyncProbed:      s.activeDSyncProbed,
+		truncateUnsynced: s.activeTruncateUnsynced,
+		unsynced:         s.unsynced,
 	}
-	if endOffset > s.maxSegmentBytes || endOffset <= s.activePreallocSize {
-		return nil
+	poisonErr, err := extendWALPrealloc("safekeeper groupwal", s.world, s.activeFile, s.activeSize, endOffset, s.maxSegmentBytes, s.disableSync, &st)
+	s.activePreallocSize = st.preallocSize
+	s.activePreallocDisabled = st.preallocDisabled
+	s.activeUseDSync = st.useDSync
+	s.activeDSyncProbed = st.dsyncProbed
+	s.activeTruncateUnsynced = st.truncateUnsynced
+	s.unsynced = st.unsynced
+	if poisonErr != nil {
+		s.poisoned = poisonErr
 	}
-	fromOffset := s.activeSize
-	if s.activePreallocSize > fromOffset {
-		fromOffset = s.activePreallocSize
-	}
-	target := nextWALZeroFillTarget(s.activePreallocSize, endOffset, s.maxSegmentBytes)
-	if target <= fromOffset {
-		return nil
-	}
-	written, err := zeroFillWALRangeFn(s.world, s.activeFile, fromOffset, target)
-	if err == nil && written {
-		err = syncWALPreallocFn(s.activeFile)
-	}
-	if err != nil {
-		truncErr := s.activeFile.Truncate(s.activeSize)
-		s.activePreallocSize = 0
-		s.activeUseDSync = false
-		s.activeDSyncProbed = false
-		s.activeTruncateUnsynced = true
-		if truncErr != nil {
-			s.poisoned = fmt.Errorf("safekeeper groupwal: poisoned after prealloc rollback failure (cause=%v, truncate=%v)", err, truncErr)
-			return s.poisoned
-		}
-		if isWALSpaceExhaustedErr(err) {
-			s.activePreallocDisabled = true
-			return nil
-		}
-		return fmt.Errorf("safekeeper groupwal: extend preallocated segment: %w", err)
-	}
-	if !written {
-		return nil
-	}
-	s.activePreallocSize = target
-	s.activeTruncateUnsynced = false
-	if !s.activeDSyncProbed && target > fromOffset {
-		supported, probeErr := probeWALPwritev2DSyncFn(s.world, s.activeFile, fromOffset)
-		if probeErr != nil {
-			s.activeUseDSync = false
-			s.activeDSyncProbed = false
-			return fmt.Errorf("safekeeper groupwal: probe RWF_DSYNC: %w", probeErr)
-		}
-		s.activeUseDSync = supported
-		s.activeDSyncProbed = true
-	}
-	return nil
+	return err
 }
 
 func (s *GroupWALStore) appendFrameSyncLocked(buf []byte) error {

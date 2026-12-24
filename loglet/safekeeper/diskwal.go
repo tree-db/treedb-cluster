@@ -699,57 +699,123 @@ func (s *DiskWALStore) rollbackActiveLocked(cause error) {
 	}
 }
 
-func (s *DiskWALStore) ensurePreallocLocked(endOffset int64) error {
-	if s.disableSync || s.activePreallocDisabled || s.activeFile == nil {
-		return nil
+type walPreallocState struct {
+	preallocSize     int64
+	preallocDisabled bool
+	useDSync         bool
+	dsyncProbed      bool
+	truncateUnsynced bool
+	unsynced         bool
+}
+
+func extendWALPrealloc(
+	errPrefix string,
+	w *dst.World,
+	f dst.File,
+	activeSize int64,
+	endOffset int64,
+	maxSegmentBytes int64,
+	disableSync bool,
+	st *walPreallocState,
+) (poisonErr error, err error) {
+	if disableSync || st.preallocDisabled || f == nil {
+		return nil, nil
 	}
-	if endOffset > s.maxSegmentBytes || endOffset <= s.activePreallocSize {
-		return nil
+	if endOffset > maxSegmentBytes || endOffset <= st.preallocSize {
+		return nil, nil
 	}
-	fromOffset := s.activeSize
-	if s.activePreallocSize > fromOffset {
-		fromOffset = s.activePreallocSize
+	fromOffset := activeSize
+	if st.preallocSize > fromOffset {
+		fromOffset = st.preallocSize
 	}
-	target := nextWALZeroFillTarget(s.activePreallocSize, endOffset, s.maxSegmentBytes)
+	target := nextWALZeroFillTarget(st.preallocSize, endOffset, maxSegmentBytes)
 	if target <= fromOffset {
-		return nil
+		return nil, nil
 	}
-	written, err := zeroFillWALRangeFn(s.world, s.activeFile, fromOffset, target)
-	if err == nil && written {
-		err = syncWALPreallocFn(s.activeFile)
-	}
-	if err != nil {
-		truncErr := s.activeFile.Truncate(s.activeSize)
-		s.activePreallocSize = 0
-		s.activeUseDSync = false
-		s.activeDSyncProbed = false
-		s.activeTruncateUnsynced = true
+
+	written, zErr := zeroFillWALRangeFn(w, f, fromOffset, target)
+	if zErr != nil {
+		truncErr := f.Truncate(activeSize)
+		st.preallocSize = 0
+		st.useDSync = false
+		st.dsyncProbed = false
+		st.truncateUnsynced = true
 		if truncErr != nil {
-			s.poisoned = fmt.Errorf("safekeeper diskwal: poisoned after prealloc rollback failure (cause=%v, truncate=%v)", err, truncErr)
-			return s.poisoned
+			pErr := fmt.Errorf("%s: poisoned after prealloc rollback failure (cause=%v, truncate=%v)", errPrefix, zErr, truncErr)
+			return pErr, pErr
 		}
-		if isWALSpaceExhaustedErr(err) {
-			s.activePreallocDisabled = true
-			return nil
+		if isWALSpaceExhaustedErr(zErr) {
+			st.preallocDisabled = true
+			return nil, nil
 		}
-		return fmt.Errorf("safekeeper diskwal: extend preallocated segment: %w", err)
+		return nil, fmt.Errorf("%s: extend preallocated segment: %w", errPrefix, zErr)
 	}
 	if !written {
-		return nil
+		return nil, nil
 	}
-	s.activePreallocSize = target
-	s.activeTruncateUnsynced = false
-	if !s.activeDSyncProbed && target > fromOffset {
-		supported, probeErr := probeWALPwritev2DSyncFn(s.world, s.activeFile, fromOffset)
-		if probeErr != nil {
-			s.activeUseDSync = false
-			s.activeDSyncProbed = false
-			return fmt.Errorf("safekeeper diskwal: probe RWF_DSYNC: %w", probeErr)
+
+	wasUnsynced := st.unsynced
+	if syncErr := syncWALPreallocFn(f); syncErr != nil {
+		truncErr := f.Truncate(activeSize)
+		st.preallocSize = 0
+		st.useDSync = false
+		st.dsyncProbed = false
+		st.truncateUnsynced = true
+		if wasUnsynced {
+			// Whole-file f.Sync() failed while earlier acknowledged frames in
+			// [0, activeSize) were unsynced; writeback of that prefix may have
+			// failed. Never swallow ENOSPC/EDQUOT as a fallback — poison the
+			// store so no subsequent retry can acknowledge durability.
+			pErr := fmt.Errorf("%s: poisoned after prealloc sync failure with unsynced prefix (truncate=%v): %w", errPrefix, truncErr, syncErr)
+			return pErr, pErr
 		}
-		s.activeUseDSync = supported
-		s.activeDSyncProbed = true
+		if truncErr != nil {
+			pErr := fmt.Errorf("%s: poisoned after prealloc rollback failure (cause=%v, truncate=%v)", errPrefix, syncErr, truncErr)
+			return pErr, pErr
+		}
+		if isWALSpaceExhaustedErr(syncErr) {
+			st.preallocDisabled = true
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%s: sync extended preallocated segment: %w", errPrefix, syncErr)
 	}
-	return nil
+
+	st.preallocSize = target
+	st.truncateUnsynced = false
+	st.unsynced = false
+	if !st.dsyncProbed && target > fromOffset {
+		supported, probeErr := probeWALPwritev2DSyncFn(w, f, fromOffset)
+		if probeErr != nil {
+			st.useDSync = false
+			st.dsyncProbed = false
+			return nil, fmt.Errorf("%s: probe RWF_DSYNC: %w", errPrefix, probeErr)
+		}
+		st.useDSync = supported
+		st.dsyncProbed = true
+	}
+	return nil, nil
+}
+
+func (s *DiskWALStore) ensurePreallocLocked(endOffset int64) error {
+	st := walPreallocState{
+		preallocSize:     s.activePreallocSize,
+		preallocDisabled: s.activePreallocDisabled,
+		useDSync:         s.activeUseDSync,
+		dsyncProbed:      s.activeDSyncProbed,
+		truncateUnsynced: s.activeTruncateUnsynced,
+		unsynced:         s.unsynced,
+	}
+	poisonErr, err := extendWALPrealloc("safekeeper diskwal", s.world, s.activeFile, s.activeSize, endOffset, s.maxSegmentBytes, s.disableSync, &st)
+	s.activePreallocSize = st.preallocSize
+	s.activePreallocDisabled = st.preallocDisabled
+	s.activeUseDSync = st.useDSync
+	s.activeDSyncProbed = st.dsyncProbed
+	s.activeTruncateUnsynced = st.truncateUnsynced
+	s.unsynced = st.unsynced
+	if poisonErr != nil {
+		s.poisoned = poisonErr
+	}
+	return err
 }
 
 func (s *DiskWALStore) appendFrameLocked(frame []byte, mustSync bool) error {
