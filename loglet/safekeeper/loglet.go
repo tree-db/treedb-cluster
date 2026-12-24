@@ -240,6 +240,7 @@ type skCmd struct {
 	propErrCh      dst.Chan[error]
 	proposeHandled *atomic.Uint64
 	proposeAttempt uint64
+	wakeFlag       *atomic.Bool
 	readIdxCh      dst.Chan[readIndexReply]
 	rangeCh        dst.Chan[readRangeReply]
 	wmCh           dst.Chan[wmReply]
@@ -657,6 +658,7 @@ type skNodeBinding struct {
 	leadID       atomic.Uint64
 	quiescent    atomic.Bool
 	evicted      atomic.Bool
+	wakePending  atomic.Bool
 	commitIndex  atomic.Uint64
 	appliedIndex atomic.Uint64
 }
@@ -680,9 +682,25 @@ func (b *skNodeBinding) markDetached() {
 	b.isLeader.Store(false)
 	b.leadID.Store(0)
 	b.quiescent.Store(false)
+	b.wakePending.Store(false)
 	b.detachOnce.Do(func() {
 		b.doneCh.Close()
 	})
+}
+
+func (b *skNodeBinding) tryWake(groupKey string) bool {
+	if !b.wakePending.CompareAndSwap(false, true) {
+		return false
+	}
+	if !b.tryEnqueue(skCmd{
+		kind:     skCmdWake,
+		groupKey: groupKey,
+		wakeFlag: &b.wakePending,
+	}) {
+		b.wakePending.Store(false)
+		return false
+	}
+	return true
 }
 
 func (b *skNodeBinding) tryEnqueue(cmd skCmd) bool {
@@ -1201,12 +1219,18 @@ func (l *Loglet) QuiescentNodes() int {
 
 // WakeAll wakes all live Safekeeper nodes out of quiescence without blocking
 // (a full worker inbox already guarantees the worker is awake and active).
+// Outstanding wake commands per node binding are coalesced so concurrent
+// retry timers cannot flood worker inboxes under backlog.
 func (l *Loglet) WakeAll() {
+	l.wakeAllExcept(nil)
+}
+
+func (l *Loglet) wakeAllExcept(skip *skNodeBinding) {
 	l.nodesMu.RLock()
 	defer l.nodesMu.RUnlock()
 	for _, id := range slices.Sorted(maps.Keys(l.nodes)) {
-		if n := l.nodes[id]; n != nil {
-			n.tryEnqueue(skCmd{kind: skCmdWake, groupKey: l.groupKey})
+		if n := l.nodes[id]; n != nil && n != skip {
+			n.tryWake(l.groupKey)
 		}
 	}
 }
@@ -1366,6 +1390,15 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 
 	var attemptedNode *skNodeBinding
 	var attemptSeq uint64
+	retryWake := func() {
+		if attemptedNode != nil && waiter.proposeHandled.Load() < attemptSeq {
+			if _, _, detached := attemptedNode.doneCh.TryRecv(); !detached {
+				l.wakeAllExcept(attemptedNode)
+				return
+			}
+		}
+		l.WakeAll()
+	}
 	for {
 		// Check waiter.ch BEFORE l.sealed/l.closed so an already-committed
 		// append whose outcome is buffered never falsely returns ErrEpochSealed.
@@ -1455,7 +1488,7 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 					retErr = ctx.Err()
 				}),
 				dst.OnRecv(simRetryTimer.C, func(_ time.Time, _ bool) {
-					l.WakeAll()
+					retryWake()
 				}),
 			)
 			if gotOut {
@@ -1485,8 +1518,9 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 		case <-ctx.Done():
 			return replication.Watermark{}, ctx.Err()
 		case <-retryTimer.C:
-			// Wake all nodes in case quorum is quiescent or leader changed.
-			l.WakeAll()
+			// Wake peers (skipping attemptedNode while its proposal is still queued)
+			// in case quorum is quiescent or leader changed.
+			retryWake()
 		}
 	}
 }
@@ -2905,6 +2939,9 @@ func shardForKey(key string, shards int) int {
 
 func failCmdClosed(cmd skCmd) {
 	markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt)
+	if cmd.wakeFlag != nil {
+		cmd.wakeFlag.Store(false)
+	}
 	if cmd.propErrCh != (dst.Chan[error]{}) {
 		cmd.propErrCh.Send(virtuallog.ErrClosed)
 	}
@@ -3168,6 +3205,10 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 	g, ok := w.groups[cmd.groupKey]
 	if !ok {
 		switch cmd.kind {
+		case skCmdWake:
+			if cmd.wakeFlag != nil {
+				cmd.wakeFlag.Store(false)
+			}
 		case skCmdPropose, skCmdProposeConfChange:
 			markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt)
 			if cmd.propErrCh != (dst.Chan[error]{}) {
@@ -3239,6 +3280,9 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 			dirty[g.key] = g
 		}
 	case skCmdWake:
+		if cmd.wakeFlag != nil {
+			cmd.wakeFlag.Store(false)
+		}
 		if g.evicted {
 			return
 		}

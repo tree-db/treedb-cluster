@@ -510,85 +510,101 @@ func TestSafekeeper_AppendFastPath_NoDuplicateRetryWhileQueued(t *testing.T) {
 	}, func(h *dsttest.Harness) {
 		w := h.World()
 		h.Sometimes("no-dup-while-queued")
+		h.Sometimes("peer-wake-coalesced")
 		h.Sometimes("retry-after-handled")
 		h.Sometimes("retry-after-node-stop")
 
 		ctx, cancel := dst.WithTimeout(w, context.Background(), 10*time.Second)
 		defer cancel()
 
-		// Build a minimal Loglet wired to a stub worker inbox we drain manually,
-		// simulating a stalled skWorker (e.g. blocked in WAL flush) without races.
-		wk := &skWorker{
-			inbox:  dst.MakeChan[skCmd](w, 64),
-			tickCh: dst.MakeChan[struct{}](w, 1),
-			stopCh: dst.MakeChan[struct{}](w, 0),
-			doneCh: dst.MakeChan[struct{}](w, 0),
+		// Build a minimal 2-node Loglet wired to stub worker inboxes we drain
+		// manually: node 1 is the attempted leader (stalled in WAL flush), and
+		// node 2 is a peer that should receive coalesced wakeups.
+		makeStubNode := func(id uint64, isLeader bool) (*skWorker, *skNodeBinding) {
+			wk := &skWorker{
+				inbox:  dst.MakeChan[skCmd](w, 64),
+				tickCh: dst.MakeChan[struct{}](w, 1),
+				stopCh: dst.MakeChan[struct{}](w, 0),
+				doneCh: dst.MakeChan[struct{}](w, 0),
+			}
+			node := &skNode{
+				id:         id,
+				world:      w,
+				workers:    []*skWorker{wk},
+				stopTickCh: dst.MakeChan[struct{}](w, 0),
+				tickDoneCh: dst.MakeChan[struct{}](w, 0),
+				doneCh:     dst.MakeChan[struct{}](w, 0),
+			}
+			wk.node = node
+			binding := &skNodeBinding{
+				node:     node,
+				id:       id,
+				groupKey: "rp8-queued-dedup/1",
+				doneCh:   dst.MakeChan[struct{}](w, 0),
+			}
+			binding.isLeader.Store(isLeader)
+			binding.leadID.Store(1)
+			return wk, binding
 		}
-		node := &skNode{
-			id:         1,
-			world:      w,
-			workers:    []*skWorker{wk},
-			stopTickCh: dst.MakeChan[struct{}](w, 0),
-			tickDoneCh: dst.MakeChan[struct{}](w, 0),
-			doneCh:     dst.MakeChan[struct{}](w, 0),
-		}
-		wk.node = node
-		binding := &skNodeBinding{
-			node:     node,
-			id:       1,
-			groupKey: "rp8-queued-dedup/1",
-			doneCh:   dst.MakeChan[struct{}](w, 0),
-		}
-		binding.isLeader.Store(true)
-		binding.leadID.Store(1)
+
+		wk1, binding1 := makeStubNode(1, true)
+		wk2, binding2 := makeStubNode(2, false)
 
 		l := &Loglet{
 			partitionID:  "rp8-queued-dedup",
 			epoch:        1,
 			groupKey:     "rp8-queued-dedup/1",
-			nodeIDs:      []uint64{1},
+			nodeIDs:      []uint64{1, 2},
 			tickInterval: 10 * time.Millisecond,
 			electionTick: 5, // retryInterval = 50ms
 			world:        w,
-			nodes:        map[uint64]*skNodeBinding{1: binding},
+			nodes:        map[uint64]*skNodeBinding{1: binding1, 2: binding2},
 			waiters:      make(map[uint64]*propWaiter),
 			closedCh:     dst.MakeChan[struct{}](w, 0),
 			evictedCh:    dst.MakeChan[struct{}](w, 0),
 		}
 
-		resCh := dst.MakeChan[error](w, 1)
-		w.Go(func() {
-			_, err := l.Append(ctx, replication.CommandEnvelope{
-				Watermark:      replication.Watermark{PartitionID: "rp8-queued-dedup", Epoch: 1},
-				IdempotencyKey: "k-dedup",
-				Payload:        []byte("payload"),
+		resCh1 := dst.MakeChan[error](w, 1)
+		resCh2 := dst.MakeChan[error](w, 1)
+		startAppend := func(key string, resCh dst.Chan[error]) {
+			w.Go(func() {
+				_, err := l.Append(ctx, replication.CommandEnvelope{
+					Watermark:      replication.Watermark{PartitionID: "rp8-queued-dedup", Epoch: 1},
+					IdempotencyKey: key,
+					Payload:        []byte("payload"),
+				})
+				resCh.Send(err)
 			})
-			resCh.Send(err)
-		})
+		}
+		startAppend("k-dedup-1", resCh1)
+		startAppend("k-dedup-2", resCh2)
 
-		// 1. Wait for the initial skCmdPropose to land in wk.inbox.
-		var firstCmd skCmd
-		for {
-			cmd, ok := wk.inbox.Recv()
+		// 1. Wait for both initial skCmdPropose commands to land in wk1.inbox.
+		var firstCmds []skCmd
+		for len(firstCmds) < 2 {
+			cmd, ok := wk1.inbox.Recv()
 			if !ok {
-				h.Failf("inbox closed unexpectedly before first propose")
+				h.Failf("inbox1 closed unexpectedly before initial proposes")
 				return
 			}
 			if cmd.kind == skCmdPropose {
-				firstCmd = cmd
-				break
+				firstCmds = append(firstCmds, cmd)
 			}
 		}
-		if firstCmd.proposeHandled == nil || firstCmd.proposeAttempt != 1 {
-			h.Failf("unexpected first propose tracking: ptr=%v attempt=%d", firstCmd.proposeHandled, firstCmd.proposeAttempt)
-			return
+		for i, c := range firstCmds {
+			if c.proposeHandled == nil || c.proposeAttempt != 1 {
+				h.Failf("unexpected first propose[%d] tracking: ptr=%v attempt=%d", i, c.proposeHandled, c.proposeAttempt)
+				return
+			}
 		}
 
-		// 2. Advance simulated time past 3 retry intervals while firstCmd is STILL
-		// queued (not marked handled). Verify ZERO duplicate skCmdPropose arrive.
+		// 2. Advance simulated time past 3 retry intervals while both proposals
+		// are STILL queued on node 1:
+		// - node 1 must receive ZERO duplicate skCmdPropose AND ZERO skCmdWake
+		// - peer node 2 must receive exactly ONE coalesced skCmdWake (not 6!)
 		w.Sleep(180 * time.Millisecond)
 		for {
-			cmd, ok, received := wk.inbox.TryRecv()
+			cmd, ok, received := wk1.inbox.TryRecv()
 			if !received || !ok {
 				break
 			}
@@ -596,37 +612,80 @@ func TestSafekeeper_AppendFastPath_NoDuplicateRetryWhileQueued(t *testing.T) {
 				h.Failf("duplicate skCmdPropose enqueued while attempt 1 still queued (attempt=%d)", cmd.proposeAttempt)
 				return
 			}
+			if cmd.kind == skCmdWake {
+				h.Failf("redundant skCmdWake enqueued on attemptedNode while proposal still queued")
+				return
+			}
 		}
 		h.Mark("no-dup-while-queued")
 
-		// 3. Mark attempt 1 handled (simulating worker dequeue + g.rn.Propose).
-		// On the next retry interval, appendInternal MUST enqueue attempt 2.
-		markProposeHandled(firstCmd.proposeHandled, firstCmd.proposeAttempt)
+		var peerWakes []skCmd
+		for {
+			cmd, ok, received := wk2.inbox.TryRecv()
+			if !received || !ok {
+				break
+			}
+			if cmd.kind == skCmdWake {
+				peerWakes = append(peerWakes, cmd)
+			}
+		}
+		if len(peerWakes) != 1 || peerWakes[0].wakeFlag == nil {
+			h.Failf("expected exactly 1 coalesced skCmdWake on peer node 2, got %d", len(peerWakes))
+			return
+		}
+		// Simulate peer worker handling the coalesced wake, clearing wakePending,
+		// so a subsequent retry tick can issue a fresh coalesced wake.
+		peerWakes[0].wakeFlag.Store(false)
+		w.Sleep(80 * time.Millisecond)
+		reWakeCount := 0
+		for {
+			cmd, ok, received := wk2.inbox.TryRecv()
+			if !received || !ok {
+				break
+			}
+			if cmd.kind == skCmdWake {
+				reWakeCount++
+				if cmd.wakeFlag != nil {
+					cmd.wakeFlag.Store(false)
+				}
+			}
+		}
+		if reWakeCount != 1 {
+			h.Failf("expected 1 fresh peer skCmdWake after clearing wakePending, got %d", reWakeCount)
+			return
+		}
+		h.Mark("peer-wake-coalesced")
+
+		// 3. Mark attempt 1 handled for the first appender (simulating worker
+		// dequeue + g.rn.Propose). On the next retry interval, appendInternal
+		// MUST enqueue attempt 2.
+		markProposeHandled(firstCmds[0].proposeHandled, firstCmds[0].proposeAttempt)
 		w.Sleep(100 * time.Millisecond)
 
 		var secondCmd skCmd
 		foundSecond := false
 		for {
-			cmd, ok, received := wk.inbox.TryRecv()
+			cmd, ok, received := wk1.inbox.TryRecv()
 			if !received || !ok {
 				break
 			}
-			if cmd.kind == skCmdPropose {
+			if cmd.kind == skCmdPropose && cmd.proposeAttempt == 2 {
 				secondCmd = cmd
 				foundSecond = true
 				break
 			}
 		}
-		if !foundSecond || secondCmd.proposeAttempt != 2 {
-			h.Failf("expected retry attempt 2 after attempt 1 handled, got found=%v attempt=%d", foundSecond, secondCmd.proposeAttempt)
+		if !foundSecond {
+			h.Failf("expected retry attempt 2 after attempt 1 handled")
 			return
 		}
 		h.Mark("retry-after-handled")
 
 		// 4. Simulate worker shutdown draining attempt 2 via failCmdClosed + node
-		// detachment; verify Append can proceed to retry or exit cleanly on Close.
+		// detachment; verify both Appends exit cleanly on Close.
 		failCmdClosed(secondCmd)
-		binding.markDetached()
+		failCmdClosed(firstCmds[1])
+		binding1.markDetached()
 		if secondCmd.proposeHandled.Load() < 2 {
 			h.Failf("failCmdClosed did not mark attempt 2 handled: got %d", secondCmd.proposeHandled.Load())
 			return
@@ -638,10 +697,12 @@ func TestSafekeeper_AppendFastPath_NoDuplicateRetryWhileQueued(t *testing.T) {
 		l.stateMu.Unlock()
 		l.closedCh.Close()
 
-		gotErr, _ := resCh.Recv()
-		if !errors.Is(gotErr, virtuallog.ErrClosed) {
-			h.Failf("Append exit err = %v, want ErrClosed", gotErr)
-			return
+		for i, ch := range []dst.Chan[error]{resCh1, resCh2} {
+			gotErr, _ := ch.Recv()
+			if !errors.Is(gotErr, virtuallog.ErrClosed) {
+				h.Failf("Append[%d] exit err = %v, want ErrClosed", i, gotErr)
+				return
+			}
 		}
 	})
 }
