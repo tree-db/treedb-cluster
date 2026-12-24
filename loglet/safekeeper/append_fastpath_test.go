@@ -513,6 +513,7 @@ func TestSafekeeper_AppendFastPath_NoDuplicateRetryWhileQueued(t *testing.T) {
 		h.Sometimes("peer-wake-coalesced")
 		h.Sometimes("grace-interval-after-propose")
 		h.Sometimes("retry-after-handled")
+		h.Sometimes("immediate-retry-after-rejected")
 		h.Sometimes("retry-after-node-stop")
 
 		ctx, cancel := dst.WithTimeout(w, context.Background(), 10*time.Second)
@@ -698,10 +699,35 @@ func TestSafekeeper_AppendFastPath_NoDuplicateRetryWhileQueued(t *testing.T) {
 		}
 		h.Mark("retry-after-handled")
 
+		// 3b. Mark attempt 1 rejected (proposed=false) on the second appender
+		// while node 1 is still live and attached. Unlike proposed=true, the
+		// very next single retry tick MUST immediately enqueue attempt 2
+		// without consuming a grace interval.
+		markProposeHandled(firstCmds[1].proposeHandled, firstCmds[1].proposeAttempt, false)
+		w.Sleep(60 * time.Millisecond)
+		var rejectedRetryCmd skCmd
+		foundRejectedRetry := false
+		for {
+			cmd, ok, received := wk1.inbox.TryRecv()
+			if !received || !ok {
+				break
+			}
+			if cmd.kind == skCmdPropose && cmd.proposeHandled == firstCmds[1].proposeHandled && cmd.proposeAttempt == 2 {
+				rejectedRetryCmd = cmd
+				foundRejectedRetry = true
+				break
+			}
+		}
+		if !foundRejectedRetry {
+			h.Failf("expected immediate retry attempt 2 on next tick after proposed=false on live node")
+			return
+		}
+		h.Mark("immediate-retry-after-rejected")
+
 		// 4. Simulate worker shutdown draining attempt 2 via failCmdClosed + node
 		// detachment; verify both Appends exit cleanly on Close.
 		failCmdClosed(secondCmd)
-		failCmdClosed(firstCmds[1])
+		failCmdClosed(rejectedRetryCmd)
 		binding1.markDetached()
 		if (secondCmd.proposeHandled.Load() >> 1) < 2 {
 			h.Failf("failCmdClosed did not mark attempt 2 handled: got seq=%d", secondCmd.proposeHandled.Load()>>1)
@@ -925,6 +951,11 @@ func TestSafekeeper_AppendFastPath_EvictionAndFailover(t *testing.T) {
 	})
 
 	t.Run("real_world_pooled_timer_concurrent_failover_and_close", func(t *testing.T) {
+		// LIFO cleanup order: sk.Close() and cancel() run BEFORE wg.Wait(),
+		// guaranteeing every spawned goroutine exits even on early t.Fatalf.
+		var wg sync.WaitGroup
+		defer wg.Wait()
+
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 
@@ -950,55 +981,57 @@ func TestSafekeeper_AppendFastPath_EvictionAndFailover(t *testing.T) {
 		}
 		defer func() { _ = sk.Close() }()
 
-		leader, err := sk.WaitLeader(ctx)
-		if err != nil {
+		if _, err := sk.WaitLeader(ctx); err != nil {
 			t.Fatalf("WaitLeader: %v", err)
 		}
 
-		// Record the initial leader term via a warmup write.
-		warmWM, err := sk.Append(ctx, replication.CommandEnvelope{
+		// Ensure the cluster is actively committing before arming the barrier.
+		if _, err := sk.Append(ctx, replication.CommandEnvelope{
 			Watermark:      replication.Watermark{PartitionID: "rp8-real-failover", Epoch: 1},
 			IdempotencyKey: "warmup",
 			Payload:        []byte("warmup-payload"),
-		})
-		if err != nil {
+		}); err != nil {
 			t.Fatalf("warmup Append: %v", err)
 		}
 
-		// Arm the transport interceptor on the initial leader so the barrier
-		// append's MsgApp is deterministically held uncommitted on that leader
-		// until KillNode(leader) triggers election + pooled retryTimer retry.
-		intercept.armLeader(leader)
+		// Arm the transport interceptor for whichever leader proposes the
+		// barrier append, holding its MsgApp uncommitted on that leader until
+		// KillNode(killedLeader) triggers election + pooled retryTimer retry.
+		intercept.arm()
 
-		barrierDone := make(chan struct {
+		type barrierResult struct {
 			wm  replication.Watermark
 			err error
-		}, 1)
+		}
+		barrierDone := make(chan barrierResult, 1)
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			wm, err := sk.Append(ctx, replication.CommandEnvelope{
 				Watermark:      replication.Watermark{PartitionID: "rp8-real-failover", Epoch: 1},
 				IdempotencyKey: "barrier-key",
 				Payload:        marker,
 			})
-			barrierDone <- struct {
-				wm  replication.Watermark
-				err error
-			}{wm: wm, err: err}
+			barrierDone <- barrierResult{wm: wm, err: err}
 		}()
 
-		// Deterministically wait until the barrier append is proposed on the
-		// old leader and its MsgApp is intercepted (zero wall-clock sleep).
+		// Deterministically wait until whichever leader proposes the barrier
+		// append has its MsgApp intercepted (zero wall-clock sleep; fail fast
+		// if barrierDone arrives unexpectedly early).
 		select {
 		case <-intercept.interceptedC:
+		case res := <-barrierDone:
+			t.Fatalf("barrier Append returned unexpectedly before failover: wm=%+v err=%v", res.wm, res.err)
 		case <-ctx.Done():
-			t.Fatalf("timed out waiting for barrier append MsgApp on leader %d", leader)
+			t.Fatalf("timed out waiting for barrier append MsgApp")
 		}
+		killedLeader := intercept.interceptedLeader.Load()
+		killedTerm := intercept.interceptedTerm.Load()
 
-		// Launch concurrent writers right as we kill the initial leader to
+		// Launch concurrent writers right as we kill the intercepted leader to
 		// exercise lazy pooled retryTimer acquisition, reset, and release.
 		const workers = 16
 		const perWorker = 8
-		var wg sync.WaitGroup
 		errCh := make(chan error, workers*perWorker)
 		for g := 0; g < workers; g++ {
 			wg.Add(1)
@@ -1016,8 +1049,8 @@ func TestSafekeeper_AppendFastPath_EvictionAndFailover(t *testing.T) {
 				}
 			}(g)
 		}
-		if err := sk.KillNode(leader); err != nil {
-			t.Fatalf("KillNode(%d): %v", leader, err)
+		if err := sk.KillNode(killedLeader); err != nil {
+			t.Fatalf("KillNode(%d): %v", killedLeader, err)
 		}
 
 		// Verify the exact barrier append retried via the pooled retryTimer
@@ -1026,9 +1059,9 @@ func TestSafekeeper_AppendFastPath_EvictionAndFailover(t *testing.T) {
 		if barrierRes.err != nil {
 			t.Fatalf("barrier Append across failover failed: %v", barrierRes.err)
 		}
-		if barrierRes.wm.Term <= warmWM.Term {
-			t.Fatalf("expected barrier Append to commit in a higher term after failover: got term %d <= initial term %d",
-				barrierRes.wm.Term, warmWM.Term)
+		if barrierRes.wm.Term <= killedTerm {
+			t.Fatalf("expected barrier Append to commit in a higher term after failover: got term %d <= killed leader term %d",
+				barrierRes.wm.Term, killedTerm)
 		}
 
 		wg.Wait()
@@ -1050,15 +1083,17 @@ func TestSafekeeper_AppendFastPath_EvictionAndFailover(t *testing.T) {
 }
 
 type failoverInterceptTransport struct {
-	base         *MemoryTransport
-	marker       []byte
-	armedLeader  atomic.Uint64
-	intercepted  sync.Once
-	interceptedC chan struct{}
+	base              *MemoryTransport
+	marker            []byte
+	armed             atomic.Bool
+	interceptedLeader atomic.Uint64
+	interceptedTerm   atomic.Uint64
+	intercepted       sync.Once
+	interceptedC      chan struct{}
 }
 
-func (f *failoverInterceptTransport) armLeader(id uint64) {
-	f.armedLeader.Store(id)
+func (f *failoverInterceptTransport) arm() {
+	f.armed.Store(true)
 }
 
 func (f *failoverInterceptTransport) Register(nodeID uint64, handler MessageHandler) {
@@ -1070,11 +1105,19 @@ func (f *failoverInterceptTransport) Unregister(nodeID uint64) {
 }
 
 func (f *failoverInterceptTransport) Send(ctx context.Context, msg *raftpb.Message) error {
-	if armed := f.armedLeader.Load(); armed != 0 && msg != nil && msg.GetFrom() == armed && msg.GetType() == raftpb.MsgApp {
+	if f.armed.Load() && msg != nil && msg.GetType() == raftpb.MsgApp {
+		from := msg.GetFrom()
 		for _, e := range msg.Entries {
 			if bytes.Contains(e.Data, f.marker) {
-				f.intercepted.Do(func() { close(f.interceptedC) })
-				return nil
+				if f.interceptedLeader.CompareAndSwap(0, from) {
+					f.interceptedTerm.Store(msg.GetTerm())
+					f.intercepted.Do(func() { close(f.interceptedC) })
+					return nil
+				}
+				if f.interceptedLeader.Load() == from {
+					return nil
+				}
+				break
 			}
 		}
 	}
