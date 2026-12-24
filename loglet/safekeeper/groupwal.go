@@ -349,70 +349,68 @@ func (s *GroupWALStore) Close() error {
 	s.flushCond.Broadcast()
 
 	var firstErr error
-	if s.activeFile != nil {
-		if s.deferredCommitCount > 0 && s.poisoned == nil {
-			keys := make([]string, 0, s.deferredCommitCount)
-			for gk, gs := range s.groups {
-				if len(gs.deferredCommitFrame) > 0 {
-					keys = append(keys, gk)
+	if s.deferredCommitCount > 0 && s.poisoned == nil {
+		keys := make([]string, 0, s.deferredCommitCount)
+		for gk, gs := range s.groups {
+			if len(gs.deferredCommitFrame) > 0 {
+				keys = append(keys, gk)
+			}
+		}
+		slices.Sort(keys)
+		var totalDeferred int
+		for _, gk := range keys {
+			totalDeferred += len(s.groups[gk].deferredCommitFrame)
+		}
+		if totalDeferred > 0 {
+			if s.activeFile == nil || (s.activeSize > 0 && s.activeSize+int64(totalDeferred) > s.maxSegmentBytes) {
+				if err := s.rotateLocked(); err != nil && firstErr == nil {
+					firstErr = err
 				}
 			}
-			slices.Sort(keys)
-			var totalDeferred int
-			for _, gk := range keys {
-				totalDeferred += len(s.groups[gk].deferredCommitFrame)
-			}
-			if totalDeferred > 0 {
-				if s.activeSize > 0 && s.activeSize+int64(totalDeferred) > s.maxSegmentBytes {
-					if err := s.rotateLocked(); err != nil && firstErr == nil {
-						firstErr = err
-					}
+			if firstErr == nil && s.activeFile != nil {
+				buf := make([]byte, totalDeferred)
+				pos := 0
+				for _, gk := range keys {
+					pos += copy(buf[pos:], s.groups[gk].deferredCommitFrame)
 				}
-				if firstErr == nil && s.activeFile != nil {
-					buf := make([]byte, totalDeferred)
-					pos := 0
+				if err := s.appendFrameSyncLocked(buf); err != nil && firstErr == nil {
+					firstErr = err
+				} else if err == nil {
 					for _, gk := range keys {
-						pos += copy(buf[pos:], s.groups[gk].deferredCommitFrame)
+						s.groups[gk].deferredCommitFrame = nil
 					}
-					if err := s.appendFrameSyncLocked(buf); err != nil && firstErr == nil {
-						firstErr = err
-					} else if err == nil {
-						for _, gk := range keys {
-							s.groups[gk].deferredCommitFrame = nil
-						}
-						s.deferredCommitCount = 0
-					}
+					s.deferredCommitCount = 0
 				}
 			}
 		}
-		if f := s.activeFile; f != nil {
-			activeSize := s.activeSize
-			preallocSize := s.activePreallocSize
-			truncateUnsynced := s.activeTruncateUnsynced
-			s.activeFile = nil
-			s.activePreallocSize = 0
-			s.activePreallocDisabled = false
-			s.activeUseDSync = false
-			s.activeDSyncProbed = false
-			s.activeTruncateUnsynced = false
-			if preallocSize > activeSize {
-				if err := f.Truncate(activeSize); err != nil && firstErr == nil {
-					firstErr = err
-				}
-			}
-			if !s.disableSync && (s.unsynced || truncateUnsynced) {
-				if err := f.Sync(); err != nil && firstErr == nil {
-					firstErr = err
-				} else if err == nil {
-					if s.unsynced {
-						s.fsyncCount.Add(1)
-						s.unsynced = false
-					}
-				}
-			}
-			if err := f.Close(); err != nil && firstErr == nil {
+	}
+	if f := s.activeFile; f != nil {
+		activeSize := s.activeSize
+		preallocSize := s.activePreallocSize
+		truncateUnsynced := s.activeTruncateUnsynced
+		s.activeFile = nil
+		s.activePreallocSize = 0
+		s.activePreallocDisabled = false
+		s.activeUseDSync = false
+		s.activeDSyncProbed = false
+		s.activeTruncateUnsynced = false
+		if preallocSize > activeSize {
+			if err := f.Truncate(activeSize); err != nil && firstErr == nil {
 				firstErr = err
 			}
+		}
+		if !s.disableSync && (s.unsynced || truncateUnsynced) {
+			if err := f.Sync(); err != nil && firstErr == nil {
+				firstErr = err
+			} else if err == nil {
+				if s.unsynced {
+					s.fsyncCount.Add(1)
+					s.unsynced = false
+				}
+			}
+		}
+		if err := f.Close(); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
 	if s.lockFile != nil {

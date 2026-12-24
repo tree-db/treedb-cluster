@@ -713,50 +713,48 @@ func (s *DiskWALStore) Close() error {
 	s.closed = true
 
 	var firstErr error
-	if s.activeFile != nil {
-		if len(s.deferredCommitFrame) > 0 && s.poisoned == nil {
-			deferred := s.deferredCommitFrame
-			if s.activeSize > 0 && s.activeSize+int64(len(deferred)) > s.maxSegmentBytes {
-				if err := s.rotateLocked(); err != nil && firstErr == nil {
-					firstErr = err
-				}
+	if len(s.deferredCommitFrame) > 0 && s.poisoned == nil {
+		deferred := s.deferredCommitFrame
+		if s.activeFile == nil || (s.activeSize > 0 && s.activeSize+int64(len(deferred)) > s.maxSegmentBytes) {
+			if err := s.rotateLocked(); err != nil && firstErr == nil {
+				firstErr = err
 			}
-			if firstErr == nil && s.activeFile != nil {
-				if err := s.appendFrameLocked(deferred, true); err != nil && firstErr == nil {
-					firstErr = err
-				} else if err == nil {
-					s.deferredCommitFrame = nil
+		}
+		if firstErr == nil && s.activeFile != nil {
+			if err := s.appendFrameLocked(deferred, true); err != nil && firstErr == nil {
+				firstErr = err
+			} else if err == nil {
+				s.deferredCommitFrame = nil
+			}
+		}
+	}
+	if f := s.activeFile; f != nil {
+		activeSize := s.activeSize
+		preallocSize := s.activePreallocSize
+		truncateUnsynced := s.activeTruncateUnsynced
+		s.activeFile = nil
+		s.activePreallocSize = 0
+		s.activePreallocDisabled = false
+		s.activeUseDSync = false
+		s.activeDSyncProbed = false
+		s.activeTruncateUnsynced = false
+		if preallocSize > activeSize {
+			if err := f.Truncate(activeSize); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if !s.disableSync && (s.unsynced || truncateUnsynced) {
+			if err := f.Sync(); err != nil && firstErr == nil {
+				firstErr = err
+			} else if err == nil {
+				if s.unsynced {
+					s.fsyncCount.Add(1)
+					s.unsynced = false
 				}
 			}
 		}
-		if f := s.activeFile; f != nil {
-			activeSize := s.activeSize
-			preallocSize := s.activePreallocSize
-			truncateUnsynced := s.activeTruncateUnsynced
-			s.activeFile = nil
-			s.activePreallocSize = 0
-			s.activePreallocDisabled = false
-			s.activeUseDSync = false
-			s.activeDSyncProbed = false
-			s.activeTruncateUnsynced = false
-			if preallocSize > activeSize {
-				if err := f.Truncate(activeSize); err != nil && firstErr == nil {
-					firstErr = err
-				}
-			}
-			if !s.disableSync && (s.unsynced || truncateUnsynced) {
-				if err := f.Sync(); err != nil && firstErr == nil {
-					firstErr = err
-				} else if err == nil {
-					if s.unsynced {
-						s.fsyncCount.Add(1)
-						s.unsynced = false
-					}
-				}
-			}
-			if err := f.Close(); err != nil && firstErr == nil {
-				firstErr = err
-			}
+		if err := f.Close(); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
 	if s.lockFile != nil {
@@ -803,12 +801,13 @@ func extendWALPrealloc(
 	if disableSync || st.preallocDisabled || f == nil {
 		return nil, nil
 	}
-	if endOffset > maxSegmentBytes {
-		return nil, nil
-	}
 	// Reserve a non-empty zero guard past endOffset so torn-tail recovery
 	// (frameEnd < len(data) && isAllZero(data[frameEnd:])) always distinguishes
-	// a partial frame write into preallocated zeros from corruption at EOF.
+	// a partial frame write into preallocated zeros from corruption at EOF,
+	// including when an oversized frame or batch exceeds maxSegmentBytes.
+	if endOffset > math.MaxInt64-1 {
+		return nil, nil
+	}
 	required := endOffset + 1
 	if required <= st.preallocSize {
 		return nil, nil
@@ -820,10 +819,10 @@ func extendWALPrealloc(
 	var target int64
 	if required <= maxSegmentBytes {
 		target = nextWALZeroFillTarget(st.preallocSize, required, maxSegmentBytes)
-	} else if maxSegmentBytes <= math.MaxInt64-walZeroGuardBytes {
-		target = maxSegmentBytes + walZeroGuardBytes
+	} else if endOffset <= math.MaxInt64-walZeroGuardBytes {
+		target = endOffset + walZeroGuardBytes
 	} else {
-		target = maxSegmentBytes
+		target = required
 	}
 	if target <= fromOffset {
 		return nil, nil

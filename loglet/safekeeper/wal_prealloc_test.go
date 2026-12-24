@@ -3748,4 +3748,246 @@ func TestWALStore_CloseDeferredCommitRotateAndErrorSafety(t *testing.T) {
 			t.Fatalf("reopen2 group Load mismatch: err=%v entries=%d", err, len(st2.Entries))
 		}
 	})
+
+	t.Run("close_with_nil_activeFile_flushes_deferred_commit", func(t *testing.T) {
+		// DiskWALStore: simulate earlier failed Save rotation leaving activeFile==nil
+		// while a deferredCommitFrame is present; Close() must open a fresh segment
+		// and durably flush the deferred commit.
+		dir := t.TempDir()
+		ds, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+		if err := ds.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{
+			makePreallocTestEntry(1, 1, []byte("e1")),
+			makePreallocTestEntry(1, 2, bytes.Repeat([]byte("n"), 3600)),
+		}); err != nil {
+			_ = ds.Close()
+			t.Fatalf("Save 1: %v", err)
+		}
+		ds.mu.Lock()
+		rem := maxSegBytes - ds.activeSize
+		ds.mu.Unlock()
+		pad := buildExactSizeEntryPayload(t, "", makePreallocTestHS(1, 1, 1), 3, rem-10)
+		if err := ds.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 3, pad)}); err != nil {
+			_ = ds.Close()
+			t.Fatalf("Save pad: %v", err)
+		}
+		if err := ds.Save(makePreallocTestHS(1, 1, 2), nil, nil); err != nil {
+			_ = ds.Close()
+			t.Fatalf("deferred commit-only Save: %v", err)
+		}
+		// Close outgoing segment cleanly and set activeFile = nil (simulating failed rotateLocked).
+		ds.mu.Lock()
+		if ds.activePreallocSize > ds.activeSize {
+			_ = ds.activeFile.Truncate(ds.activeSize)
+			_ = ds.activeFile.Sync()
+		}
+		_ = ds.activeFile.Close()
+		ds.activeFile = nil
+		ds.activeSize = 0
+		ds.activePreallocSize = 0
+		ds.mu.Unlock()
+
+		if err := ds.Close(); err != nil {
+			t.Fatalf("Close with nil activeFile + deferredCommitFrame: %v", err)
+		}
+		reopened, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("reopen after nil-activeFile Close: %v", err)
+		}
+		st, err := reopened.Load()
+		_ = reopened.Close()
+		if err != nil || st.HardState.GetCommit() != 2 || len(st.Entries) != 3 {
+			t.Fatalf("reopen state mismatch: err=%v commit=%d entries=%d", err, st.HardState.GetCommit(), len(st.Entries))
+		}
+
+		// GroupWALStore: same nil-activeFile + deferredCommitFrame Close() check.
+		const gk = "nil-active#1"
+		gdir := t.TempDir()
+		gs, err := OpenGroupWALStore(gdir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenGroupWALStore: %v", err)
+		}
+		gh := gs.ForGroup(gk)
+		if err := gh.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{
+			makePreallocTestEntry(1, 1, []byte("ge1")),
+			makePreallocTestEntry(1, 2, bytes.Repeat([]byte("n"), 3500)),
+		}); err != nil {
+			_ = gs.Close()
+			t.Fatalf("group Save 1: %v", err)
+		}
+		gs.mu.Lock()
+		grem := maxSegBytes - gs.activeSize
+		gs.mu.Unlock()
+		gpad := buildExactSizeEntryPayload(t, gk, makePreallocTestHS(1, 1, 1), 3, grem-10)
+		if err := gh.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 3, gpad)}); err != nil {
+			_ = gs.Close()
+			t.Fatalf("group Save pad: %v", err)
+		}
+		if err := gh.Save(makePreallocTestHS(1, 1, 2), nil, nil); err != nil {
+			_ = gs.Close()
+			t.Fatalf("group deferred commit-only Save: %v", err)
+		}
+		gs.mu.Lock()
+		if gs.activePreallocSize > gs.activeSize {
+			_ = gs.activeFile.Truncate(gs.activeSize)
+			_ = gs.activeFile.Sync()
+		}
+		_ = gs.activeFile.Close()
+		gs.activeFile = nil
+		gs.activeSize = 0
+		gs.activePreallocSize = 0
+		gs.mu.Unlock()
+
+		if err := gs.Close(); err != nil {
+			t.Fatalf("GroupWALStore Close with nil activeFile + deferredCommitFrame: %v", err)
+		}
+		greopened, err := OpenGroupWALStore(gdir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("reopen group after nil-activeFile Close: %v", err)
+		}
+		gst, err := greopened.ForGroup(gk).Load()
+		_ = greopened.Close()
+		if err != nil || gst.HardState.GetCommit() != 2 || len(gst.Entries) != 3 {
+			t.Fatalf("reopen group state mismatch: err=%v commit=%d entries=%d", err, gst.HardState.GetCommit(), len(gst.Entries))
+		}
+	})
+}
+
+func TestWALStore_OversizedWriteZeroGuardTornTailRecovery(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only written-extent oversized zero-guard test")
+	}
+
+	// Oversized single frame/batch exceeding maxSegmentBytes (e.g. maxSegmentBytes=64 KiB,
+	// frame length = initialWALZeroFillBytes = 256 KiB, or oversized multi-frame group batch
+	// whose first frame ends at initialWALZeroFillBytes): extendWALPrealloc MUST reserve
+	// walZeroGuardBytes past endOffset so a torn zeroed trailer recovers cleanly instead
+	// of returning ErrCorruptWAL.
+	t.Run("disk_oversized_at_256KiB", func(t *testing.T) {
+		const maxSegBytes = int64(64 << 10)
+		dir := t.TempDir()
+		ds, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+		hs1 := makePreallocTestHS(1, 1, 1)
+		payload1 := buildExactSizeEntryPayload(t, "", hs1, 1, initialWALZeroFillBytes)
+		if err := ds.Save(hs1, nil, []*raftpb.Entry{makePreallocTestEntry(1, 1, payload1)}); err != nil {
+			_ = ds.Close()
+			t.Fatalf("Save oversized 256 KiB frame: %v", err)
+		}
+		ds.mu.Lock()
+		gotActive := ds.activeSize
+		gotPrealloc := ds.activePreallocSize
+		segPath := ds.segments[0].path
+		af, lf := ds.activeFile, ds.lockFile
+		ds.activeFile, ds.lockFile, ds.closed = nil, nil, true
+		ds.mu.Unlock()
+		_ = af.Close()
+		_ = unlockWALDir(lf)
+
+		if gotActive != initialWALZeroFillBytes {
+			t.Fatalf("activeSize = %d, want %d", gotActive, initialWALZeroFillBytes)
+		}
+		if gotPrealloc < initialWALZeroFillBytes+walZeroGuardBytes {
+			t.Fatalf("oversized activePreallocSize = %d, want >= %d", gotPrealloc, initialWALZeroFillBytes+walZeroGuardBytes)
+		}
+
+		raw, err := os.ReadFile(segPath)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		if int64(len(raw)) <= initialWALZeroFillBytes {
+			t.Fatalf("oversized file size = %d, want > %d", len(raw), initialWALZeroFillBytes)
+		}
+		clear(raw[walFrameHeaderBytes+32 : initialWALZeroFillBytes])
+		if err := os.WriteFile(segPath, raw, 0o644); err != nil {
+			t.Fatalf("WriteFile torn oversized frame: %v", err)
+		}
+
+		reopened, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("reopen after torn oversized frame failed: %v", err)
+		}
+		st, err := reopened.Load()
+		_ = reopened.Close()
+		if err != nil || len(st.Entries) != 0 {
+			t.Fatalf("expected clean empty recovery after torn oversized frame 1, got err=%v entries=%d", err, len(st.Entries))
+		}
+	})
+
+	t.Run("group_oversized_batch_frame_at_256KiB", func(t *testing.T) {
+		const maxSegBytes = int64(64 << 10)
+		const gkA = "oversize-a#1"
+		const gkB = "oversize-b#1"
+		dir := t.TempDir()
+		gs, err := OpenGroupWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenGroupWALStore: %v", err)
+		}
+		// Queue two frames directly into one oversized coalesced batch where frame 1
+		// ends at exact initialWALZeroFillBytes (256 KiB) and frame 2 extends beyond it.
+		hsA := makePreallocTestHS(1, 1, 1)
+		pA := buildExactSizeEntryPayload(t, gkA, hsA, 1, initialWALZeroFillBytes)
+		frameA, hsRawA, _, maxA, err := encodeGroupBatchWALFrame(gkA, hsA, true, nil, false, []*raftpb.Entry{makePreallocTestEntry(1, 1, pA)})
+		if err != nil {
+			_ = gs.Close()
+			t.Fatalf("encode frameA: %v", err)
+		}
+		hsB := makePreallocTestHS(1, 2, 1)
+		frameB, hsRawB, _, maxB, err := encodeGroupBatchWALFrame(gkB, hsB, true, nil, false, []*raftpb.Entry{makePreallocTestEntry(1, 1, []byte("tail-b"))})
+		if err != nil {
+			_ = gs.Close()
+			t.Fatalf("encode frameB: %v", err)
+		}
+
+		gs.mu.Lock()
+		gs.getOrCreateGroupLocked(gkA).inflight++
+		gs.getOrCreateGroupLocked(gkB).inflight++
+		reqA := &groupWriteReq{groupKey: gkA, frame: frameA, mustSync: true, hasHS: true, hsRaw: bytes.Clone(hsRawA), hsTerm: 1, hsVote: 1, hsCommit: 1, batchMaxEntry: maxA}
+		reqB := &groupWriteReq{groupKey: gkB, frame: frameB, mustSync: true, hasHS: true, hsRaw: bytes.Clone(hsRawB), hsTerm: 1, hsVote: 2, hsCommit: 1, batchMaxEntry: maxB}
+		gs.pending = []*groupWriteReq{reqA, reqB}
+		gs.flushing = true
+		gs.flushOneBatchLocked()
+		gs.flushing = false
+		gotActive := gs.activeSize
+		gotPrealloc := gs.activePreallocSize
+		segPath := gs.segments[0].path
+		af, lf := gs.activeFile, gs.lockFile
+		gs.activeFile, gs.lockFile, gs.closed = nil, nil, true
+		gs.mu.Unlock()
+		_ = af.Close()
+		_ = unlockWALDir(lf)
+
+		if reqA.err != nil || reqB.err != nil {
+			t.Fatalf("oversized batch flush failed: reqA=%v reqB=%v", reqA.err, reqB.err)
+		}
+		wantActive := int64(len(frameA) + len(frameB))
+		if gotActive != wantActive || gotPrealloc < wantActive+walZeroGuardBytes {
+			t.Fatalf("oversized group prealloc mismatch: active=%d (want %d) prealloc=%d (want >= %d)",
+				gotActive, wantActive, gotPrealloc, wantActive+walZeroGuardBytes)
+		}
+
+		// Simulate crash tearing frameA at 256 KiB (leaving zeroed remainder of frameA + zeros past 256 KiB).
+		raw, err := os.ReadFile(segPath)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		clear(raw[walFrameHeaderBytes+32:])
+		if err := os.WriteFile(segPath, raw, 0o644); err != nil {
+			t.Fatalf("WriteFile torn oversized group batch: %v", err)
+		}
+
+		reopened, err := OpenGroupWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("reopen after torn oversized group batch failed: %v", err)
+		}
+		stA, err := reopened.ForGroup(gkA).Load()
+		_ = reopened.Close()
+		if err != nil || len(stA.Entries) != 0 {
+			t.Fatalf("expected clean empty recovery after torn oversized group batch, got err=%v entries=%d", err, len(stA.Entries))
+		}
+	})
 }
