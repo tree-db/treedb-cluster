@@ -79,6 +79,19 @@ type PartitionHostConfig struct {
 	// overridden to DBDir.
 	DBOptions *treedb.Options
 
+	// DefaultDBProfile optionally selects a canonical public TreeDB durability
+	// profile (e.g., treedb.ProfileCommandWALRelaxed,
+	// treedb.ProfileCommandWALDurable, or treedb.ProfileNoWALFast) to apply via
+	// treedb.ApplyProfile ONLY when opening a brand-new empty owned local DB
+	// directory and DBOptions does not already set ResolvedProfile.
+	//
+	// Existing DB directories and restored snapshots automatically inherit their
+	// persisted durability profile without triggering format mismatch errors.
+	// Invalid tokens, deprecated aliases, treedb.ProfileBenchUnsafe, and
+	// combining DefaultDBProfile with SharedDB fail closed upfront with
+	// ErrInvalidConfig.
+	DefaultDBProfile treedb.Profile
+
 	// AllowNoSnapshotBackend permits opening a PartitionHost or replica when
 	// Backend is nil (e.g., self-hosted no-S3 clusters operating directly over
 	// local TreeDB directories and a Loglet). Pre-existing local watermarks are
@@ -247,6 +260,9 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		if cfg.Backend != nil {
 			return nil, fmt.Errorf("%w: SharedDB cannot be combined with whole-DB snapshot Backend", ErrInvalidConfig)
 		}
+		if cfg.DefaultDBProfile != "" {
+			return nil, fmt.Errorf("%w: SharedDB cannot be combined with DefaultDBProfile", ErrInvalidConfig)
+		}
 	} else {
 		if strings.TrimSpace(cfg.DBDir) == "" {
 			return nil, fmt.Errorf("%w: db_dir is empty", ErrInvalidConfig)
@@ -259,6 +275,14 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		if cfg.Backend == nil && !cfg.AllowNoSnapshotBackend {
 			return nil, fmt.Errorf("%w: objstore backend is nil", ErrInvalidConfig)
 		}
+	}
+	var normalizedDefaultProfile treedb.Profile
+	if cfg.DefaultDBProfile != "" {
+		norm, ok := treedb.NormalizePublicProfile(cfg.DefaultDBProfile)
+		if !ok {
+			return nil, fmt.Errorf("%w: invalid DefaultDBProfile %q (want command_wal_relaxed, command_wal_durable, or no_wal_fast)", ErrInvalidConfig, cfg.DefaultDBProfile)
+		}
+		normalizedDefaultProfile = norm
 	}
 	if cfg.Loglet == nil {
 		return nil, fmt.Errorf("%w: loglet is nil", ErrNoActiveLoglet)
@@ -278,6 +302,7 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		lastManifest      *objstore.SnapshotManifest
 		hybridManifestKey string
 		hybridManifestRaw []byte
+		snapshotInstalled bool
 		db                *treedb.DB
 		applier           *replication.StateApplier
 	)
@@ -319,6 +344,7 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 				expectedETag = etag
 			}
 			lastManifest = cloneSnapshotManifest(restoredManifest)
+			snapshotInstalled = true
 		case errors.Is(installErr, objstore.ErrNotFound):
 			// Verify that <prefix>/manifest.json itself is absent before treating
 			// the partition as empty; if manifest.json exists (or Stat fails with
@@ -356,6 +382,15 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 			dbOpts = *cfg.DBOptions
 		}
 		dbOpts.Dir = cleanDir
+		if normalizedDefaultProfile != "" && !snapshotInstalled && dbOpts.ResolvedProfile == "" {
+			fresh, err := isEmptyOrMissingDir(cleanDir)
+			if err != nil {
+				return nil, fmt.Errorf("virtuallog: inspect db dir %q: %w", cleanDir, err)
+			}
+			if fresh {
+				treedb.ApplyProfile(&dbOpts, normalizedDefaultProfile)
+			}
+		}
 		var err error
 		db, err = treedb.Open(dbOpts)
 		if err != nil {
@@ -454,6 +489,17 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		return nil, fmt.Errorf("virtuallog: replay committed tail on mount: %w", err)
 	}
 	return host, nil
+}
+
+func isEmptyOrMissingDir(dir string) (bool, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		}
+		return false, err
+	}
+	return len(entries) == 0, nil
 }
 
 func validateLocalWatermark(
