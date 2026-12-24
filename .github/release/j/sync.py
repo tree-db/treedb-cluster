@@ -10,10 +10,11 @@ import sys
 import time
 
 ENGINE = "tree-db/treedb"
-REPO = "tree-db/treedb-cluster"
+REPO = "tree-db/treedb-distributed"
+LEGACY_REPOS = {"v0.1.0": "tree-db/treedb-cluster"}
 KEY = "cluster"
 SLOTS = ("cluster-engine",)
-CONTRACT = "afbddbab883ac5c7a258291c63108cb00e93b21ec8a6bfc8955acdb671491147"
+CONTRACT = "180fc0a998983ecbada3f16d6239fe227afd456b5de6a375a3581f842bdc1bdd"
 TAG = r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 
 
@@ -213,7 +214,10 @@ def outstanding(requested):
                 completed[engine] = release
             continue
         manifest = json.loads(asset(REPO, release, "release-manifest.json"))
-        require(manifest["repository"] == REPO and manifest["tag"] == tag
+        allowed_repos = {REPO}
+        if tag in LEGACY_REPOS:
+            allowed_repos.add(LEGACY_REPOS[tag])
+        require(manifest["repository"] in allowed_repos and manifest["tag"] == tag
                 and manifest["commit"] == target(REPO, tag), "conflicting downstream manifest")
         engine = manifest["request"]["module_versions"]["engine"]
         stable(engine)
@@ -312,7 +316,7 @@ def propose(tag):
     if not prs:
         command("git", "switch", "-c", branch)
         command("git", "add", "go.mod", "go.sum")
-        command("git", "-c", "user.name=TreeDB sync", "-c", "user.email=sync@users.noreply.github.com",
+        command("git", "-c", "user.name=TreeDB sync", "-c", "user.email=sync@treedb.dev",
                 "commit", "-m", title)
         payload = command("gh", "auth", "token").strip()
         import base64

@@ -39,12 +39,12 @@ func TestMain(m *testing.M) {
 	builtNodeBin = filepath.Join(tmpDir, "treedb-node")
 	builtSafekeeperBin = filepath.Join(tmpDir, "treedb-safekeeper")
 
-	if err := buildBinary(builtNodeBin, "../../cmd/treedb-node"); err != nil {
+	if err := buildBinary(builtNodeBin, "../cmd/treedb-node"); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		fmt.Fprintf(os.Stderr, "build treedb-node: %v\n", err)
 		os.Exit(1)
 	}
-	if err := buildBinary(builtSafekeeperBin, "../../cmd/treedb-safekeeper"); err != nil {
+	if err := buildBinary(builtSafekeeperBin, "../cmd/treedb-safekeeper"); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		fmt.Fprintf(os.Stderr, "build treedb-safekeeper: %v\n", err)
 		os.Exit(1)

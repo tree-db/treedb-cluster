@@ -15,7 +15,7 @@ import (
 
 	"treedb.dev/replication"
 
-	"github.com/tree-db/treedb-cluster/virtuallog"
+	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
 var (

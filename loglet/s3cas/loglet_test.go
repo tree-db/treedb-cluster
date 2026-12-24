@@ -13,8 +13,8 @@ import (
 	"treedb.dev/objstore"
 	"treedb.dev/replication"
 
-	"github.com/tree-db/treedb-cluster/loglet/s3cas"
-	"github.com/tree-db/treedb-cluster/virtuallog"
+	"github.com/tree-db/treedb-distributed/loglet/s3cas"
+	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
 func TestS3CAS_KeyLayoutMicroBatchAndSeal(t *testing.T) {

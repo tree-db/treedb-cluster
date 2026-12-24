@@ -22,7 +22,7 @@ import (
 	treedb "treedb.dev"
 	"treedb.dev/replication"
 
-	"github.com/tree-db/treedb-cluster/virtuallog"
+	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
 // Mode selects the cluster deployment topology for a TreeDB Node.

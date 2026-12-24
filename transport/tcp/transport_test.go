@@ -25,8 +25,8 @@ import (
 	"treedb.dev/objstore"
 	"treedb.dev/replication"
 
-	"github.com/tree-db/treedb-cluster/loglet/safekeeper"
-	"github.com/tree-db/treedb-cluster/transport/tcp"
+	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
+	"github.com/tree-db/treedb-distributed/transport/tcp"
 )
 
 // multiListenerRouter adapts per-node TCPTransport listeners to a single

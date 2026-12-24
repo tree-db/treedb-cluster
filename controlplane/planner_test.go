@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tree-db/treedb-cluster/controlplane"
+	"github.com/tree-db/treedb-distributed/controlplane"
 )
 
 func make3AZClusterState(now time.Time) *controlplane.ClusterState {

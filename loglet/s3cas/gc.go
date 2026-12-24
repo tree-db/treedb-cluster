@@ -10,7 +10,7 @@ import (
 	"treedb.dev/objstore"
 	"treedb.dev/replication"
 
-	"github.com/tree-db/treedb-cluster/virtuallog"
+	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
 // WALGCStats summarizes WAL objects inspected and reclaimed by PruneWALBefore.

@@ -15,7 +15,7 @@ import (
 	"github.com/prince776/go-dst-kit/dst"
 	"go.etcd.io/raft/v3/raftpb"
 
-	"github.com/tree-db/treedb-cluster/loglet/safekeeper"
+	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
 )
 
 const (

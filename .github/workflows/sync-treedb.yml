@@ -36,7 +36,7 @@ jobs:
           app-id: ${{ vars.READER_APP_ID }}
           private-key: ${{ secrets.READER_APP_PRIVATE_KEY }}
           owner: tree-db
-          repositories: treedb,treedb-cluster,treedb-bench,treedb-repo-mcp
+          repositories: treedb,treedb-distributed,treedb-bench,treedb-repo-mcp
           permission-actions: read
           permission-contents: read
       - uses: actions/checkout@v4
@@ -83,7 +83,7 @@ jobs:
           app-id: ${{ vars.READER_APP_ID }}
           private-key: ${{ secrets.READER_APP_PRIVATE_KEY }}
           owner: tree-db
-          repositories: treedb,treedb-cluster,treedb-bench,treedb-repo-mcp
+          repositories: treedb,treedb-distributed,treedb-bench,treedb-repo-mcp
           permission-actions: read
           permission-contents: read
       - uses: actions/checkout@v4

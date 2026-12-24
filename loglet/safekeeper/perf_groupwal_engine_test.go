@@ -16,8 +16,8 @@ import (
 	"go.etcd.io/raft/v3/raftpb"
 	"treedb.dev/replication"
 
-	"github.com/tree-db/treedb-cluster/loglet/safekeeper"
-	"github.com/tree-db/treedb-cluster/virtuallog"
+	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
+	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
 func TestDiskWALStore_MustSyncFsyncElisionAndFsyncCount(t *testing.T) {

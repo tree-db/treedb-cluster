@@ -19,10 +19,10 @@ import (
 
 	"treedb.dev/replication"
 
-	"github.com/tree-db/treedb-cluster/controlplane"
-	"github.com/tree-db/treedb-cluster/loglet/safekeeper"
-	"github.com/tree-db/treedb-cluster/transport/tcp"
-	"github.com/tree-db/treedb-cluster/virtuallog"
+	"github.com/tree-db/treedb-distributed/controlplane"
+	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
+	"github.com/tree-db/treedb-distributed/transport/tcp"
+	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
 const (

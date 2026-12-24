@@ -17,8 +17,8 @@ import (
 	"google.golang.org/protobuf/proto"
 	"treedb.dev/replication"
 
-	"github.com/tree-db/treedb-cluster/loglet/safekeeper"
-	"github.com/tree-db/treedb-cluster/virtuallog"
+	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
+	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
 func makeHS(term, vote, commit uint64) *raftpb.HardState {

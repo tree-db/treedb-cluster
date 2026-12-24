@@ -24,8 +24,8 @@ import (
 
 	"treedb.dev/objstore"
 
-	"github.com/tree-db/treedb-cluster/cluster/node"
-	"github.com/tree-db/treedb-cluster/controlplane"
+	"github.com/tree-db/treedb-distributed/node"
+	"github.com/tree-db/treedb-distributed/controlplane"
 )
 
 const maxAdminBodyBytes = 1 << 20 // 1 MiB

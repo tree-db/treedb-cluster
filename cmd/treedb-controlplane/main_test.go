@@ -7,7 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/tree-db/treedb-cluster/controlplane"
+	"github.com/tree-db/treedb-distributed/controlplane"
 )
 
 func TestControlPlaneMux_CreateAndMigrateTierAlias(t *testing.T) {

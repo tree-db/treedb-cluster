@@ -10,7 +10,7 @@ import (
 
 	"treedb.dev/objstore"
 
-	"github.com/tree-db/treedb-cluster/controlplane"
+	"github.com/tree-db/treedb-distributed/controlplane"
 )
 
 func runMetadataStoreContractSuite(t *testing.T, newStore func(t *testing.T) controlplane.MetadataStore) {

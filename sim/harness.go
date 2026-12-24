@@ -1,5 +1,5 @@
 // Package sim provides a seeded deterministic simulation and fault-injection
-// harness for github.com/tree-db/treedb-cluster.
+// harness for github.com/tree-db/treedb-distributed.
 package sim
 
 import (
