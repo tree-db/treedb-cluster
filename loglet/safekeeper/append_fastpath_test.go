@@ -750,6 +750,241 @@ func TestSafekeeper_AppendFastPath_NoDuplicateRetryWhileQueued(t *testing.T) {
 	})
 }
 
+func TestSafekeeper_AppendFastPath_FollowerProposeAndSealing(t *testing.T) {
+	t.Run("follower_propose_does_not_set_leader_grace_bit", func(t *testing.T) {
+		dsttest.Run(t, dsttest.Options{
+			Seeds: 2,
+		}, func(h *dsttest.Harness) {
+			w := h.World()
+			h.Sometimes("follower-propose-no-grace-bit")
+			h.Sometimes("leader-propose-sets-grace-bit")
+
+			ctx, cancel := dst.WithTimeout(w, context.Background(), 20*time.Second)
+			defer cancel()
+
+			tr := newDSTClusterTransport(w, h.Seed(), 0, 0, time.Millisecond)
+			sk, err := NewClusterLoglet(Config{
+				PartitionID:      "rp8-follower-grace",
+				Epoch:            1,
+				NodeIDs:          []uint64{1, 2, 3},
+				WorkerCount:      1,
+				TickInterval:     10 * time.Millisecond,
+				ElectionTick:     5,
+				HeartbeatTick:    1,
+				QuiesceIdleTicks: -1,
+				Transport:        tr,
+				World:            w,
+			})
+			if err != nil {
+				h.Failf("NewClusterLoglet: %v", err)
+				return
+			}
+			defer func() { _ = sk.Close() }()
+
+			leader, err := sk.WaitLeader(ctx)
+			if err != nil {
+				h.Failf("WaitLeader: %v", err)
+				return
+			}
+			follower := uint64(1)
+			if follower == leader {
+				follower = 2
+			}
+
+			rawFrame, err := encodeCommandFrame(sk.allocPropID(), replication.CommandEnvelope{
+				Watermark: replication.Watermark{PartitionID: "rp8-follower-grace", Epoch: 1},
+				Payload:   []byte("follower-check"),
+			})
+			if err != nil {
+				h.Failf("encodeCommandFrame: %v", err)
+				return
+			}
+
+			// Propose on follower: even when g.rn.Propose returns nil (forwarding
+			// MsgProp), proposedAsLeader must be false (bit 0 == 0) so Append
+			// does not delay retry by a leader grace interval.
+			var followerCounter atomic.Uint64
+			followerErrCh := dst.MakeChan[error](w, 1)
+			if !sk.getNode(follower).enqueue(skCmd{
+				kind:           skCmdPropose,
+				groupKey:       sk.groupKey,
+				data:           rawFrame,
+				propErrCh:      followerErrCh,
+				proposeHandled: &followerCounter,
+				proposeAttempt: 1,
+			}) {
+				h.Failf("follower enqueue failed")
+				return
+			}
+			if _, ok := followerErrCh.Recv(); !ok {
+				h.Failf("follower errCh closed")
+				return
+			}
+			fv := followerCounter.Load()
+			if (fv>>1) != 1 || (fv&1) != 0 {
+				h.Failf("follower propose must set seq=1, grace=0; got seq=%d grace=%d", fv>>1, fv&1)
+				return
+			}
+			h.Mark("follower-propose-no-grace-bit")
+
+			// Propose on leader: g.rn.Propose returns nil as StateLeader, setting
+			// grace bit == 1.
+			var leaderCounter atomic.Uint64
+			leaderErrCh := dst.MakeChan[error](w, 1)
+			if !sk.getNode(leader).enqueue(skCmd{
+				kind:           skCmdPropose,
+				groupKey:       sk.groupKey,
+				data:           rawFrame,
+				propErrCh:      leaderErrCh,
+				proposeHandled: &leaderCounter,
+				proposeAttempt: 1,
+			}) {
+				h.Failf("leader enqueue failed")
+				return
+			}
+			if err, _ := leaderErrCh.Recv(); err != nil {
+				h.Failf("leader propose err = %v", err)
+				return
+			}
+			lv := leaderCounter.Load()
+			if (lv>>1) != 1 || (lv&1) != 1 {
+				h.Failf("leader propose must set seq=1, grace=1; got seq=%d grace=%d", lv>>1, lv&1)
+				return
+			}
+			h.Mark("leader-propose-sets-grace-bit")
+		})
+	})
+
+	t.Run("in_flight_append_not_aborted_by_sealing", func(t *testing.T) {
+		dsttest.Run(t, dsttest.Options{
+			Seeds: 2,
+		}, func(h *dsttest.Harness) {
+			w := h.World()
+			h.Sometimes("new-append-rejected-while-sealing")
+			h.Sometimes("inflight-append-committed-while-sealing")
+
+			ctx, cancel := dst.WithTimeout(w, context.Background(), 10*time.Second)
+			defer cancel()
+
+			wk := &skWorker{
+				inbox:  dst.MakeChan[skCmd](w, 64),
+				tickCh: dst.MakeChan[struct{}](w, 1),
+				stopCh: dst.MakeChan[struct{}](w, 0),
+				doneCh: dst.MakeChan[struct{}](w, 0),
+			}
+			node := &skNode{
+				id:         1,
+				world:      w,
+				workers:    []*skWorker{wk},
+				stopTickCh: dst.MakeChan[struct{}](w, 0),
+				tickDoneCh: dst.MakeChan[struct{}](w, 0),
+				doneCh:     dst.MakeChan[struct{}](w, 0),
+			}
+			wk.node = node
+			binding := &skNodeBinding{
+				node:     node,
+				id:       1,
+				groupKey: "rp8-sealing/1",
+				doneCh:   dst.MakeChan[struct{}](w, 0),
+			}
+			binding.isLeader.Store(true)
+			binding.leadID.Store(1)
+
+			l := &Loglet{
+				partitionID:  "rp8-sealing",
+				epoch:        1,
+				groupKey:     "rp8-sealing/1",
+				nodeIDs:      []uint64{1},
+				tickInterval: 10 * time.Millisecond,
+				electionTick: 5,
+				world:        w,
+				nodes:        map[uint64]*skNodeBinding{1: binding},
+				waiters:      make(map[uint64]*propWaiter),
+				closedCh:     dst.MakeChan[struct{}](w, 0),
+				evictedCh:    dst.MakeChan[struct{}](w, 0),
+			}
+
+			type appendRes struct {
+				wm  replication.Watermark
+				err error
+			}
+			resCh := dst.MakeChan[appendRes](w, 1)
+			w.Go(func() {
+				wm, err := l.Append(ctx, replication.CommandEnvelope{
+					Watermark:      replication.Watermark{PartitionID: "rp8-sealing", Epoch: 1},
+					IdempotencyKey: "in-flight-before-seal",
+					Payload:        []byte("ordered-before-seal"),
+				})
+				resCh.Send(appendRes{wm: wm, err: err})
+			})
+
+			// Wait for the in-flight append to enqueue its proposal.
+			var firstCmd skCmd
+			for {
+				cmd, ok := wk.inbox.Recv()
+				if !ok {
+					h.Failf("inbox closed unexpectedly")
+					return
+				}
+				if cmd.kind == skCmdPropose {
+					firstCmd = cmd
+					break
+				}
+			}
+			propID, ok := peekCommandPropID(firstCmd.data)
+			if !ok {
+				h.Failf("failed to peek propID from command frame")
+				return
+			}
+			markProposeHandled(firstCmd.proposeHandled, firstCmd.proposeAttempt, true)
+
+			// Transition Loglet into l.sealing (Seal started, not yet committed).
+			l.stateMu.Lock()
+			l.sealing = true
+			l.stateMu.Unlock()
+
+			// A brand-new Append (attemptSeq == 0) must still be rejected immediately.
+			if _, err := l.Append(ctx, replication.CommandEnvelope{
+				Watermark: replication.Watermark{PartitionID: "rp8-sealing", Epoch: 1},
+				Payload:   []byte("new-during-sealing"),
+			}); !errors.Is(err, virtuallog.ErrEpochSealed) {
+				h.Failf("new Append while sealing = %v, want ErrEpochSealed", err)
+				return
+			}
+			h.Mark("new-append-rejected-while-sealing")
+
+			// Advance past 2 retry intervals: the already-enqueued Append must NOT
+			// abort with ErrEpochSealed and must NOT enqueue duplicate proposals.
+			w.Sleep(130 * time.Millisecond)
+			if got, _, received := resCh.TryRecv(); received {
+				h.Failf("already-enqueued Append exited prematurely while sealing: %+v", got)
+				return
+			}
+			for {
+				cmd, ok, received := wk.inbox.TryRecv()
+				if !received || !ok {
+					break
+				}
+				if cmd.kind == skCmdPropose {
+					h.Failf("unexpected duplicate skCmdPropose enqueued while sealing")
+					return
+				}
+			}
+
+			// Now commit the already-enqueued proposal (ordered before the seal barrier)
+			// and verify Append returns its committed watermark cleanly.
+			wantWM := replication.Watermark{PartitionID: "rp8-sealing", Epoch: 1, Term: 2, Index: 7}
+			l.notifyWaiter(propID, propOutcome{wm: wantWM})
+			got, _ := resCh.Recv()
+			if got.err != nil || got.wm != wantWM {
+				h.Failf("in-flight Append outcome = (%+v, %v), want (%+v, nil)", got.wm, got.err, wantWM)
+				return
+			}
+			h.Mark("inflight-append-committed-while-sealing")
+		})
+	})
+}
+
 func TestSafekeeper_AppendFastPath_EvictionAndFailover(t *testing.T) {
 	t.Run("dst_leader_failover_and_close", func(t *testing.T) {
 		dsttest.Run(t, dsttest.Options{

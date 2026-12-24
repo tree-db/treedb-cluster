@@ -1417,21 +1417,22 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 		}
 
 		l.stateMu.RLock()
-		if l.sealed || l.sealing {
-			l.stateMu.RUnlock()
+		sealed := l.sealed
+		sealing := l.sealing
+		closed := l.closed
+		l.stateMu.RUnlock()
+		if sealed || (sealing && attemptSeq == 0) {
 			if out, ok, received := waiter.ch.TryRecv(); received && ok {
 				return out.wm, out.err
 			}
 			return replication.Watermark{}, virtuallog.ErrEpochSealed
 		}
-		if l.closed {
-			l.stateMu.RUnlock()
+		if closed {
 			if out, ok, received := waiter.ch.TryRecv(); received && ok {
 				return out.wm, out.err
 			}
 			return replication.Watermark{}, virtuallog.ErrClosed
 		}
-		l.stateMu.RUnlock()
 		if l.allNodesEvicted() {
 			if out, ok, received := waiter.ch.TryRecv(); received && ok {
 				return out.wm, out.err
@@ -1440,15 +1441,15 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 		}
 
 		// Do not re-enqueue a duplicate proposal while a previous fire-and-forget
-		// attempt is still queued in attemptedNode's worker inbox, and once Raft
-		// accepts it (g.rn.Propose == nil), give it one full retry interval to
-		// commit before re-proposing.
-		skipEnqueue := false
+		// attempt is still queued in attemptedNode's worker inbox, while a Seal is
+		// in-flight for an already-enqueued attempt, or during the one-interval
+		// commit grace period after Raft accepts it on the leader.
+		skipEnqueue := sealing
 		if attemptedNode != nil {
 			if _, _, detached := attemptedNode.doneCh.TryRecv(); detached {
 				attemptedNode = nil
 				waitGraceAfterHandle = false
-			} else {
+			} else if !skipEnqueue {
 				handled := waiter.proposeHandled.Load()
 				handledSeq := handled >> 1
 				if handledSeq < attemptSeq {
@@ -3335,7 +3336,8 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		w.wakeGroup(g)
 		err := g.rn.Propose(cmd.data)
 		dirty[g.key] = g
-		markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt, err == nil)
+		proposedAsLeader := err == nil && g.rn.BasicStatus().RaftState == raft.StateLeader
+		markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt, proposedAsLeader)
 		if cmd.propErrCh != (dst.Chan[error]{}) {
 			cmd.propErrCh.Send(err)
 		}
