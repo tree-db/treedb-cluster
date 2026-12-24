@@ -879,6 +879,380 @@ func TestPartitionHost_ProposeCancelledHeadStillReplaysBeforeNextIndex(t *testin
 	}
 }
 
+func TestPartitionHost_PokedCancelledHeadHandsBatonToParkedSuccessor(t *testing.T) {
+	// Test both:
+	// 1. Direct deterministic interleaving where G1 finishes Apply(1) and pokes
+	//    G2 while ctx2 is cancelled before G2 reaches evictCancelledHeadReadyAppliesLocked.
+	// 2. Multi-seed race between G1 baton handoff and cancel2() so dst.Select3
+	//    exercises both OnRecv(req.poke) and OnDone(ctx).
+	for seed := uint64(1); seed <= 16; seed++ {
+		seed := seed
+		dbDir := filepath.Join(t.TempDir(), fmt.Sprintf("db-seed-%d", seed))
+		completed := false
+		res := dsttest.RunSeed(seed, dsttest.Options{
+			ExactTime:         true,
+			DeterminismChecks: -1,
+		}, func(h *dsttest.Harness) {
+			h.Host("poked-cancel-baton", func(w *dst.World) {
+				ctx := dst.WithWorld(context.Background(), w)
+				l := newBatchTestLoglet("p-rp5-poked-cancel", 1)
+
+				apply1Started := dst.MakeChan[struct{}](w, 1)
+				releaseApply1 := dst.MakeChan[struct{}](w, 0)
+				var releaseOnce sync.Once
+				release := func() { releaseOnce.Do(func() { releaseApply1.Close() }) }
+
+				host, err := OpenPartitionHost(ctx, PartitionHostConfig{
+					PartitionID:            "p-rp5-poked-cancel",
+					OwnerID:                "owner-1",
+					DBDir:                  dbDir,
+					Loglet:                 l,
+					AllowNoSnapshotBackend: true,
+					ApplyFuncFactory: func(db *treedb.DB) replication.ApplyFunc {
+						base := makeBatchTestApplyFunc(db)
+						return func(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
+							if env.Watermark.Index == 1 {
+								apply1Started.TrySend(struct{}{})
+								_, _ = releaseApply1.Recv()
+							}
+							return base(batch, env)
+						}
+					},
+					CanBatchApply: testCanBatchCmd,
+					World:         w,
+				})
+				if err != nil {
+					h.Failf("OpenPartitionHost: %v", err)
+					return
+				}
+				defer func() {
+					release()
+					_ = host.Close()
+				}()
+
+				type outcome struct {
+					res AppendResult
+					err error
+				}
+				out1 := dst.MakeChan[outcome](w, 0)
+				out2 := dst.MakeChan[outcome](w, 1)
+				out3 := dst.MakeChan[outcome](w, 1)
+
+				ctx2, cancel2 := dst.WithCancel(w, ctx)
+				defer cancel2()
+
+				// G1 holds Apply(1) (applyDrainerActive == true, inFlightAppends == 0).
+				w.Go(func() {
+					r, perr := host.Propose(ctx, "pcb-1", encodeBatchTestCmd(testBatchOpBlind, "x", "v1"), nil)
+					out1.Send(outcome{res: r, err: perr})
+				})
+				_, _ = apply1Started.Recv()
+
+				// G2 (idx=2) commits x=v2 and parks with needTimer == false.
+				w.Go(func() {
+					r, perr := host.Propose(ctx2, "pcb-2", encodeBatchTestCmd(testBatchOpBlind, "x", "v2"), nil)
+					out2.Send(outcome{res: r, err: perr})
+				})
+				if !waitForReadyAppliesDST(h, w, host, 1) {
+					return
+				}
+
+				// G3 (idx=3) commits RMW on x and parks with needTimer == false.
+				w.Go(func() {
+					r, perr := host.Propose(ctx, "pcb-3", encodeBatchTestCmd(testBatchOpRMW, "x", "after2"), nil)
+					out3.Send(outcome{res: r, err: perr})
+				})
+				if !waitForReadyAppliesDST(h, w, host, 2) {
+					return
+				}
+
+				// Release Apply(1). G1 hands off the baton by poking G2 while
+				// ctx2 is still live; cancel ctx2 concurrently as G1 completes
+				// so G2 wakes on req2.poke with ctx2.Err() != nil and evicts
+				// itself via evictCancelledHeadReadyAppliesLocked().
+				release()
+				o1, _ := out1.Recv()
+				cancel2()
+
+				if o1.err != nil || o1.res.Watermark.Index != 1 || string(o1.res.Response) != "blind:x=v1" {
+					h.Failf("seed=%d idx 1 unexpected: %+v", seed, o1)
+					return
+				}
+
+				// G3 MUST NOT hang; whether G2 applied before cancel2 or was
+				// cancelled and evicted, committed index 2 MUST be applied/replayed
+				// before index 3 executes its RMW on x.
+				o2, _ := out2.Recv()
+				o3, _ := out3.Recv()
+				if o2.err != nil && !errors.Is(o2.err, context.Canceled) {
+					h.Failf("seed=%d idx 2 unexpected err: %v", seed, o2.err)
+					return
+				}
+				if o3.err != nil || o3.res.Watermark.Index != 3 || string(o3.res.Response) != "rmw:v2->v2+after2" {
+					h.Failf("seed=%d idx 3 expected rmw:v2->v2+after2 at idx 3, got %+v", seed, o3)
+					return
+				}
+
+				if err := host.Read(ctx, ReadOptions{Consistency: ReadEventual}, func(db *treedb.DB) error {
+					got, gerr := db.Get([]byte("kv/x"))
+					if gerr != nil || string(got) != "v2+after2" {
+						return fmt.Errorf("kv/x = %q (err=%v), want v2+after2", string(got), gerr)
+					}
+					return nil
+				}); err != nil {
+					h.Failf("seed=%d Read verify: %v", seed, err)
+					return
+				}
+				completed = true
+			})
+		}, nil)
+		if res.Err != nil {
+			t.Fatalf("seed=%d dsttest.RunSeed failed (kind=%s): %v", seed, res.Kind, res.Err)
+		}
+		if !completed {
+			t.Fatalf("seed=%d host goroutine stalled/deadlocked (missed baton handoff from evicted cancelled head)", seed)
+		}
+	}
+}
+
+func TestPartitionHost_EvictedCancelledHeadReArmsFallbackTimerWithInFlightAppend(t *testing.T) {
+	dbDir := filepath.Join(t.TempDir(), "db")
+	completed := false
+	res := dsttest.RunSeed(1, dsttest.Options{
+		ExactTime:         true,
+		DeterminismChecks: -1,
+	}, func(h *dsttest.Harness) {
+		h.Host("evicted-head-rearm-timer", func(w *dst.World) {
+			ctx := dst.WithWorld(context.Background(), w)
+			l := newBatchTestLoglet("p-rp5-rearm-timer", 1)
+			l.holdIdx = 1
+			l.world = w
+			l.dstHoldCh = dst.MakeChan[struct{}](w, 0)
+			l.dstIdxCommitted = dst.MakeChan[struct{}](w, 1)
+
+			var releaseHoldOnce sync.Once
+			releaseHold := func() { releaseHoldOnce.Do(func() { l.dstHoldCh.Close() }) }
+
+			host, err := OpenPartitionHost(ctx, PartitionHostConfig{
+				PartitionID:            "p-rp5-rearm-timer",
+				OwnerID:                "owner-1",
+				DBDir:                  dbDir,
+				Loglet:                 l,
+				AllowNoSnapshotBackend: true,
+				ApplyFuncFactory:       makeBatchTestApplyFunc,
+				CanBatchApply:          testCanBatchCmd,
+				World:                  w,
+			})
+			if err != nil {
+				h.Failf("OpenPartitionHost: %v", err)
+				return
+			}
+			defer func() {
+				releaseHold()
+				_ = host.Close()
+			}()
+
+			type outcome struct {
+				res AppendResult
+				err error
+			}
+			out1 := dst.MakeChan[outcome](w, 1)
+			out3 := dst.MakeChan[outcome](w, 1)
+			out4 := dst.MakeChan[outcome](w, 1)
+
+			// G1 commits index 1 (x=v1) and stalls inside l.Append so
+			// host.inFlightAppends == 1 throughout the eviction sequence.
+			w.Go(func() {
+				r, perr := host.Propose(ctx, "rt-1", encodeBatchTestCmd(testBatchOpBlind, "x", "v1"), nil)
+				out1.Send(outcome{res: r, err: perr})
+			})
+			_, _ = l.dstIdxCommitted.Recv()
+
+			// Index 2 (x=v2) is committed in loglet and parked as the head waiter
+			// in readyApplies[2] (initially live so G3 and G4 park with
+			// needTimer == false behind head index 2).
+			env2 := replication.CommandEnvelope{
+				Version:        replication.EnvelopeVersionV1,
+				Watermark:      replication.Watermark{PartitionID: "p-rp5-rearm-timer", Epoch: 1},
+				IdempotencyKey: "rt-2",
+				Payload:        encodeBatchTestCmd(testBatchOpBlind, "x", "v2"),
+			}
+			wm2, err := l.appendDirect(env2)
+			if err != nil || wm2.Index != 2 {
+				h.Failf("appendDirect(2): wm=%+v err=%v", wm2, err)
+				return
+			}
+			env2.Watermark = wm2
+			ctx2, cancel2 := dst.WithCancel(w, ctx)
+			defer cancel2()
+			req2 := &proposeApplyReq{
+				ctx:  ctx2,
+				env:  env2,
+				fn:   host.applyFn,
+				done: dst.MakeChan[readyApplyOutcome](host.world, 1),
+				poke: dst.MakeChan[struct{}](host.world, 1),
+			}
+			host.opMu.Lock()
+			host.readyApplies[2] = req2
+			host.opMu.Unlock()
+
+			// G3 (idx=3) commits RMW on x and parks with needTimer == false.
+			w.Go(func() {
+				r, perr := host.Propose(ctx, "rt-3", encodeBatchTestCmd(testBatchOpRMW, "x", "after2"), nil)
+				out3.Send(outcome{res: r, err: perr})
+			})
+			if !waitForReadyAppliesDST(h, w, host, 2) {
+				return
+			}
+
+			// G4 (idx=4) commits blind write y=v4 and parks with needTimer == false.
+			w.Go(func() {
+				r, perr := host.Propose(ctx, "rt-4", encodeBatchTestCmd(testBatchOpBlind, "y", "v4"), nil)
+				out4.Send(outcome{res: r, err: perr})
+			})
+			if !waitForReadyAppliesDST(h, w, host, 3) {
+				return
+			}
+
+			host.opMu.Lock()
+			req4 := host.readyApplies[4]
+			inFlight := host.inFlightAppends
+			host.opMu.Unlock()
+			if req4 == nil || inFlight != 1 {
+				h.Failf("expected req4 parked with inFlightAppends=1, got req4=%v inFlight=%d", req4 != nil, inFlight)
+				return
+			}
+
+			// Cancel head idx=2 and wake higher waiter idx=4 via poke while
+			// inFlightAppends == 1. G4 evicts idx=2 and MUST poke the new head
+			// idx=3 so G3 arms its fallback timer and completes promptly even
+			// while idx=1 remains stalled in l.Append.
+			cancel2()
+			req4.poke.TrySend(struct{}{})
+
+			o2, _ := req2.done.Recv()
+			if !errors.Is(o2.err, context.Canceled) {
+				h.Failf("idx 2 expected context.Canceled, got %+v", o2)
+				return
+			}
+
+			o3, _ := out3.Recv()
+			if o3.err != nil || o3.res.Watermark.Index != 3 || string(o3.res.Response) != "rmw:v2->v2+after2" {
+				h.Failf("idx 3 expected rmw:v2->v2+after2 at idx 3, got %+v", o3)
+				return
+			}
+			o4, _ := out4.Recv()
+			if o4.err != nil || o4.res.Watermark.Index != 4 || string(o4.res.Response) != "blind:y=v4" {
+				h.Failf("idx 4 expected blind:y=v4 at idx 4, got %+v", o4)
+				return
+			}
+
+			// Release stalled idx=1 Append; it must receive its cached replay
+			// result cleanly.
+			releaseHold()
+			o1, _ := out1.Recv()
+			if o1.err != nil || o1.res.Watermark.Index != 1 || string(o1.res.Response) != "blind:x=v1" || o1.res.Duplicate {
+				h.Failf("idx 1 expected blind:x=v1 Duplicate=false at idx 1, got %+v", o1)
+				return
+			}
+
+			if err := host.Read(ctx, ReadOptions{Consistency: ReadEventual}, func(db *treedb.DB) error {
+				gx, gerr := db.Get([]byte("kv/x"))
+				if gerr != nil || string(gx) != "v2+after2" {
+					return fmt.Errorf("kv/x = %q (err=%v), want v2+after2", string(gx), gerr)
+				}
+				gy, gerr := db.Get([]byte("kv/y"))
+				if gerr != nil || string(gy) != "v4" {
+					return fmt.Errorf("kv/y = %q (err=%v), want v4", string(gy), gerr)
+				}
+				return nil
+			}); err != nil {
+				h.Failf("Read verify: %v", err)
+				return
+			}
+			completed = true
+		})
+	}, nil)
+	if res.Err != nil {
+		t.Fatalf("dsttest.RunSeed failed (kind=%s): %v", res.Kind, res.Err)
+	}
+	if !completed {
+		t.Fatalf("host goroutine stalled/deadlocked (lost fallback timer after head eviction with inFlightAppends > 0)")
+	}
+}
+
+func TestPartitionHost_RestoreOrAbortWaitersDuplicateSlotDoesNotLeak(t *testing.T) {
+	ctx := context.Background()
+	l := newBatchTestLoglet("p-rp5-dup-restore", 1)
+	host, err := OpenPartitionHost(ctx, PartitionHostConfig{
+		PartitionID:            "p-rp5-dup-restore",
+		OwnerID:                "owner-1",
+		DBDir:                  filepath.Join(t.TempDir(), "db"),
+		Loglet:                 l,
+		AllowNoSnapshotBackend: true,
+		ApplyFuncFactory:       makeBatchTestApplyFunc,
+		CanBatchApply:          testCanBatchCmd,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost: %v", err)
+	}
+	defer func() { _ = host.Close() }()
+
+	orig := &proposeApplyReq{
+		ctx:     ctx,
+		env:     replication.CommandEnvelope{Watermark: replication.Watermark{PartitionID: "p-rp5-dup-restore", Epoch: 1, Index: 5}},
+		claimed: true,
+		done:    dst.MakeChan[readyApplyOutcome](host.world, 1),
+		poke:    dst.MakeChan[struct{}](host.world, 1),
+	}
+	dup := &proposeApplyReq{
+		ctx:  ctx,
+		env:  replication.CommandEnvelope{Watermark: replication.Watermark{PartitionID: "p-rp5-dup-restore", Epoch: 1, Index: 5}},
+		done: dst.MakeChan[readyApplyOutcome](host.world, 1),
+		poke: dst.MakeChan[struct{}](host.world, 1),
+	}
+	staleEpoch := &proposeApplyReq{
+		ctx:     ctx,
+		env:     replication.CommandEnvelope{Watermark: replication.Watermark{PartitionID: "p-rp5-dup-restore", Epoch: 99, Index: 6}},
+		claimed: true,
+		done:    dst.MakeChan[readyApplyOutcome](host.world, 1),
+		poke:    dst.MakeChan[struct{}](host.world, 1),
+	}
+	otherEpochOccupant := &proposeApplyReq{
+		ctx:  ctx,
+		env:  replication.CommandEnvelope{Watermark: replication.Watermark{PartitionID: "p-rp5-dup-restore", Epoch: 1, Index: 6}},
+		done: dst.MakeChan[readyApplyOutcome](host.world, 1),
+		poke: dst.MakeChan[struct{}](host.world, 1),
+	}
+
+	host.opMu.Lock()
+	host.readyApplies[5] = dup
+	host.readyApplies[6] = otherEpochOccupant
+	host.restoreOrAbortWaitersLocked([]*proposeApplyReq{orig, staleEpoch}, false)
+	slot5 := host.readyApplies[5]
+	slot6 := host.readyApplies[6]
+	host.opMu.Unlock()
+
+	if slot5 != orig {
+		t.Fatalf("expected original waiter restored to slot 5, got %v", slot5)
+	}
+	if orig.claimed {
+		t.Fatalf("expected restored waiter claimed=false")
+	}
+	dupOut, _, gotDup := dup.done.TryRecv()
+	if !gotDup || !errors.Is(dupOut.err, replication.ErrWatermarkMismatch) {
+		t.Fatalf("expected duplicate slot occupant to receive ErrWatermarkMismatch, got got=%v out=%+v", gotDup, dupOut)
+	}
+
+	if slot6 != otherEpochOccupant {
+		t.Fatalf("expected current-epoch occupant at slot 6 preserved, got %v", slot6)
+	}
+	staleOut, _, gotStale := staleEpoch.done.TryRecv()
+	if !gotStale || !errors.Is(staleOut.err, ErrFenced) {
+		t.Fatalf("expected stale-epoch waiter to receive ErrFenced, got got=%v out=%+v", gotStale, staleOut)
+	}
+}
+
 type sparseIndexLoglet struct {
 	mu       sync.Mutex
 	partID   string

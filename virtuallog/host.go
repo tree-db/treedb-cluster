@@ -1145,6 +1145,9 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 			if cur, ok := h.readyApplies[idx]; ok && cur == req {
 				delete(h.readyApplies, idx)
 			}
+			if h.vlog != nil && !h.applyDrainerActive && len(h.readyApplies) > 0 {
+				h.pokeLowestReadyApplyLocked()
+			}
 			h.opMu.Unlock()
 			return AppendResult{}, ErrFenced
 		}
@@ -1194,8 +1197,11 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 			}, nil
 		}
 
-		h.evictCancelledHeadReadyAppliesLocked()
+		evicted := h.evictCancelledHeadReadyAppliesLocked()
 		if out, _, got := req.done.TryRecv(); got {
+			if !h.applyDrainerActive && len(h.readyApplies) > 0 {
+				h.pokeLowestReadyApplyLocked()
+			}
 			h.opMu.Unlock()
 			return out.res, out.err
 		}
@@ -1221,7 +1227,7 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 		if !h.applyDrainerActive {
 			if minIdx == idx {
 				needTimer = true
-			} else if minIdx > 0 && minIdx < idx && (h.inFlightAppends == 0 || timedOut) {
+			} else if minIdx > 0 && minIdx < idx && (h.inFlightAppends == 0 || timedOut || evicted) {
 				h.pokeReadyApplyLocked(minIdx)
 			}
 		}
@@ -1605,7 +1611,22 @@ func (h *PartitionHost) restoreOrAbortWaitersLocked(waiters []*proposeApplyReq, 
 			w.done.TrySend(readyApplyOutcome{err: w.ctx.Err()})
 			continue
 		}
-		h.readyApplies[w.env.Watermark.Index] = w
+		if h.vlog == nil || h.vlog.Epoch() != w.env.Watermark.Epoch {
+			w.done.TrySend(readyApplyOutcome{err: ErrFenced})
+			continue
+		}
+		wIdx := w.env.Watermark.Index
+		if existing, ok := h.readyApplies[wIdx]; ok && existing != w {
+			// A misbehaving loglet returned a duplicate index while w was
+			// claimed; abort the duplicate slot cleanly instead of silently
+			// overwriting and leaking an unresolved waiter.
+			dupErr := fmt.Errorf("%w: duplicate committed index %d", replication.ErrWatermarkMismatch, wIdx)
+			if existing.ctx != nil && existing.ctx.Err() != nil {
+				dupErr = existing.ctx.Err()
+			}
+			existing.done.TrySend(readyApplyOutcome{err: dupErr})
+		}
+		h.readyApplies[wIdx] = w
 	}
 }
 
@@ -1619,19 +1640,21 @@ func (h *PartitionHost) minReadyApplyIndexLocked() uint64 {
 	return minIdx
 }
 
-func (h *PartitionHost) evictCancelledHeadReadyAppliesLocked() {
+func (h *PartitionHost) evictCancelledHeadReadyAppliesLocked() bool {
+	evicted := false
 	for {
 		minIdx := h.minReadyApplyIndexLocked()
 		if minIdx == 0 {
-			return
+			return evicted
 		}
 		req := h.readyApplies[minIdx]
 		if req.ctx != nil && req.ctx.Err() != nil {
 			delete(h.readyApplies, minIdx)
 			req.done.TrySend(readyApplyOutcome{err: req.ctx.Err()})
+			evicted = true
 			continue
 		}
-		return
+		return evicted
 	}
 }
 
@@ -1642,7 +1665,7 @@ func (h *PartitionHost) pokeReadyApplyLocked(idx uint64) {
 }
 
 func (h *PartitionHost) pokeLowestReadyApplyLocked() {
-	h.evictCancelledHeadReadyAppliesLocked()
+	_ = h.evictCancelledHeadReadyAppliesLocked()
 	if minIdx := h.minReadyApplyIndexLocked(); minIdx > 0 {
 		h.pokeReadyApplyLocked(minIdx)
 	}

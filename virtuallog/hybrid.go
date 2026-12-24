@@ -1033,9 +1033,14 @@ func (h *PartitionHost) catchUpFromSnapshot(
 		h.dbClosed = false
 		h.dbMu.Unlock()
 
+		var restoredApplyFn replication.ApplyFunc
+		if h.applyFuncFactory != nil {
+			restoredApplyFn = h.applyFuncFactory(restoredDB)
+		}
+
 		h.opMu.Lock()
 		if h.applyFuncFactory != nil {
-			h.applyFn = h.applyFuncFactory(restoredDB)
+			h.applyFn = restoredApplyFn
 		}
 		if werr == nil {
 			h.setAppliedWMLocked(restoredWM)
@@ -1108,6 +1113,11 @@ func (h *PartitionHost) catchUpFromSnapshot(
 	h.applier = newApplier
 	h.dbMu.Unlock()
 
+	var newApplyFn replication.ApplyFunc
+	if h.applyFuncFactory != nil {
+		newApplyFn = h.applyFuncFactory(newDB)
+	}
+
 	h.opMu.Lock()
 	h.lastManifest = cloneSnapshotManifest(targetManifest)
 	h.setMountedSnapshotIDLocked(targetManifest.SnapshotID)
@@ -1131,7 +1141,7 @@ func (h *PartitionHost) catchUpFromSnapshot(
 		}
 	}
 	if h.applyFuncFactory != nil {
-		h.applyFn = h.applyFuncFactory(newDB)
+		h.applyFn = newApplyFn
 	}
 	h.setAppliedWMLocked(reopenedWM)
 	h.opMu.Unlock()
