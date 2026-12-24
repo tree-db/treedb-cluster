@@ -313,9 +313,9 @@ func (h *PartitionHost) awaitCutApply(ctx context.Context, target replication.Wa
 	defer h.opMu.Unlock()
 	last := h.nextAppendSeq
 	for !h.closed && h.role == RolePrimary && target.PartitionID == h.partitionID && h.vlog != nil && h.vlog.Epoch() == target.Epoch {
-		applied, err := h.applier.AppliedWatermark(h.partitionID)
-		if err != nil || (applied.Epoch == target.Epoch && applied.Index >= target.Index) {
-			return err
+		applied := h.appliedWM
+		if applied.Epoch == target.Epoch && applied.Index >= target.Index {
+			return nil
 		}
 		pending := false
 		for seq := range h.activeAppends {

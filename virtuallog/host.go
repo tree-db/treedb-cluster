@@ -121,11 +121,12 @@ type readyApplyOutcome struct {
 }
 
 type proposeApplyReq struct {
-	ctx  context.Context
-	env  replication.CommandEnvelope
-	fn   replication.ApplyFunc
-	done dst.Chan[readyApplyOutcome]
-	poke dst.Chan[struct{}]
+	ctx     context.Context
+	env     replication.CommandEnvelope
+	fn      replication.ApplyFunc
+	done    dst.Chan[readyApplyOutcome]
+	poke    dst.Chan[struct{}]
+	claimed bool
 }
 
 // PartitionHost mounts a single partition onto a local *treedb.DB, replays any
@@ -137,26 +138,39 @@ type PartitionHost struct {
 
 	// transitionMu serializes epoch/role lifecycle transitions
 	// (PromoteToPrimary, FollowEpoch, Promote, Demote, SwitchLoglet) strictly
-	// outside tailMu, appendMu, and opMu.
-	// Lock hierarchy: transitionMu -> tailMu -> appendMu -> opMu -> dbMu.
+	// outside tailMu, appendMu, applyMu, and opMu.
+	// Lock hierarchy: transitionMu -> tailMu -> appendMu -> applyMu -> opMu -> dbMu.
 	transitionMu dst.Mutex
 
 	// appendMu allows concurrent Propose Loglet.Append RPCs (RLock) while
 	// ensuring epoch/role/close lifecycle transitions (Lock) drain all
 	// in-flight Propose appends before sealing, switching epochs, or closing.
-	// Lock hierarchy: transitionMu -> tailMu -> appendMu -> opMu -> dbMu.
+	// Lock hierarchy: transitionMu -> tailMu -> appendMu -> applyMu -> opMu -> dbMu.
 	appendMu dst.RWMutex
 
+	// applyMu serializes all local DB applies, loglet replays, snapshot cuts,
+	// remote GC manifest coordination, and DB swaps strictly outside opMu so
+	// fast in-memory metadata & readyApplies handoff never blocks on disk I/O
+	// or remote RPCs.
+	// Lock hierarchy: transitionMu -> tailMu -> appendMu -> applyMu -> opMu -> dbMu.
+	applyMu dst.Mutex
+
+	// opMu is a fast in-memory lock only; it MUST NEVER be held across Apply,
+	// ApplyBatch, ReadRange, Append, ExportSnapshotCut, GarbageCollectRemote,
+	// GetWithETag, or db.Close.
 	opMu dst.Mutex
 
-	// Pipelined Propose local-apply coordination (guarded by opMu).
-	inFlightAppends int
-	nextAppendSeq   uint64
-	activeAppends   map[uint64]uint64
-	appendFinished  dst.Chan[struct{}] // allocated only while maintenance waits for local apply
-	readyApplies    map[uint64]*proposeApplyReq
-	recentEpoch     uint64
-	recentResults   map[uint64]AppendResult
+	// Pipelined Propose local-apply coordination & cached watermark (guarded by opMu).
+	inFlightAppends    int
+	nextAppendSeq      uint64
+	activeAppends      map[uint64]uint64
+	appendFinished     dst.Chan[struct{}] // allocated only while maintenance waits for local apply
+	readyApplies       map[uint64]*proposeApplyReq
+	applyDrainerActive bool
+	recentEpoch        uint64
+	recentResults      map[uint64]AppendResult
+	appliedWM          replication.Watermark
+	hasAppliedWM       bool
 
 	partitionID          string
 	ownerID              string
@@ -193,14 +207,15 @@ type PartitionHost struct {
 	closed            bool
 	closeDone         dst.Chan[struct{}]
 
-	// dbMu provides consistent point-in-time read views for Read callbacks
-	// (RLock) against StateApplier mutations (Lock) and Close/CloseLocalOnly
-	// (Lock). Strict global lock hierarchy: transitionMu -> tailMu -> appendMu -> opMu -> dbMu.
+	// dbMu provides consistent point-in-time read views for Read/Watermark
+	// callbacks (RLock) against StateApplier mutations (Lock) and
+	// Close/CloseLocalOnly (Lock).
+	// Strict global lock hierarchy: transitionMu -> tailMu -> appendMu -> applyMu -> opMu -> dbMu.
 	dbMu     dst.RWMutex
 	dbClosed bool
 
 	// tailMu guards background tailer lifecycle state and async tail error queue
-	// exclusively. Lock hierarchy: transitionMu -> tailMu -> appendMu -> opMu -> dbMu.
+	// exclusively. Lock hierarchy: transitionMu -> tailMu -> appendMu -> applyMu -> opMu -> dbMu.
 	tailMu        dst.Mutex
 	tailInterval  time.Duration
 	tailCancel    context.CancelFunc
@@ -484,7 +499,14 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		host.setMountedSnapshotIDLocked(lastManifest.SnapshotID)
 	}
 
-	if err := host.replayFromLogletLocked(ctx, cfg.Loglet, 0); err != nil {
+	initWM, err := applier.AppliedWatermark(cfg.PartitionID)
+	if err != nil {
+		closeOpened()
+		return nil, fmt.Errorf("virtuallog: read initial applied watermark: %w", err)
+	}
+	host.setAppliedWMLocked(initWM)
+
+	if err := host.replayFromLogletUnderApplyMu(ctx, cfg.Loglet, 0); err != nil {
 		closeOpened()
 		return nil, fmt.Errorf("virtuallog: replay committed tail on mount: %w", err)
 	}
@@ -605,9 +627,30 @@ func (h *PartitionHost) Role() Role {
 
 // Watermark returns the persisted applied watermark from TreeDB.
 func (h *PartitionHost) Watermark() (replication.Watermark, error) {
-	h.opMu.Lock()
-	defer h.opMu.Unlock()
-	if h.closed || h.db == nil {
+	h.dbMu.RLock()
+	defer h.dbMu.RUnlock()
+	if h.dbClosed || h.db == nil || h.applier == nil {
+		return replication.Watermark{}, ErrClosed
+	}
+	return h.applier.AppliedWatermark(h.partitionID)
+}
+
+func (h *PartitionHost) setAppliedWMLocked(wm replication.Watermark) {
+	h.appliedWM = wm
+	h.hasAppliedWM = true
+}
+
+func (h *PartitionHost) advanceAppliedWMLocked(wm replication.Watermark) {
+	if !h.hasAppliedWM || watermarkStrictlyAfter(wm, h.appliedWM) {
+		h.appliedWM = wm
+		h.hasAppliedWM = true
+	}
+}
+
+func (h *PartitionHost) appliedWatermarkUnderApplyMu() (replication.Watermark, error) {
+	h.dbMu.RLock()
+	defer h.dbMu.RUnlock()
+	if h.dbClosed || h.db == nil || h.applier == nil {
 		return replication.Watermark{}, ErrClosed
 	}
 	return h.applier.AppliedWatermark(h.partitionID)
@@ -646,8 +689,10 @@ func (h *PartitionHost) setMountedSnapshotIDLocked(id string) {
 // When applyFn is nil (using the host's deterministic ApplyFunc), concurrent
 // Propose calls on the same PartitionHost execute Loglet.Append concurrently
 // under appendMu.RLock() so Raft proposals pipeline and S3 CAS writers coalesce
-// into shared micro-batches, while local StateApplier mutations execute in
-// strict log order under opMu -> dbMu.
+// into shared micro-batches, enqueue committed results under brief opMu holds,
+// and execute local StateApplier mutations in strict log order under
+// applyMu -> dbMu with baton handoff so concurrent proposals never block on an
+// in-flight ApplyBatch.
 func (h *PartitionHost) Propose(
 	ctx context.Context,
 	idempotencyKey string,
@@ -691,14 +736,9 @@ func (h *PartitionHost) Propose(
 	vlog := h.vlog
 	activeLoglet := vlog.ActiveLoglet()
 	epoch := vlog.Epoch()
-	appliedWM, werr := h.applier.AppliedWatermark(h.partitionID)
-	if werr != nil {
-		h.opMu.Unlock()
-		return AppendResult{}, werr
-	}
 	startFloor := uint64(0)
-	if appliedWM.Epoch == epoch {
-		startFloor = appliedWM.Index
+	if h.appliedWM.Epoch == epoch {
+		startFloor = h.appliedWM.Index
 	}
 	h.nextAppendSeq++
 	callerSeq := h.nextAppendSeq
@@ -738,28 +778,28 @@ func (h *PartitionHost) Propose(
 	h.opMu.Lock()
 	h.inFlightAppends--
 	if err != nil {
-		if h.inFlightAppends == 0 {
+		if h.inFlightAppends == 0 && !h.applyDrainerActive {
 			h.pokeLowestReadyApplyLocked()
 		}
 		h.opMu.Unlock()
 		return AppendResult{}, err
 	}
 	if h.closed {
-		if h.inFlightAppends == 0 {
+		if h.inFlightAppends == 0 && !h.applyDrainerActive {
 			h.pokeLowestReadyApplyLocked()
 		}
 		h.opMu.Unlock()
 		return AppendResult{}, ErrClosed
 	}
 	if h.role != RolePrimary {
-		if h.inFlightAppends == 0 {
+		if h.inFlightAppends == 0 && !h.applyDrainerActive {
 			h.pokeLowestReadyApplyLocked()
 		}
 		h.opMu.Unlock()
 		return AppendResult{}, ErrReadOnlyReplica
 	}
 	if h.vlog == nil || h.vlog.Epoch() != committedWM.Epoch {
-		if h.inFlightAppends == 0 {
+		if h.inFlightAppends == 0 && !h.applyDrainerActive {
 			h.pokeLowestReadyApplyLocked()
 		}
 		h.opMu.Unlock()
@@ -781,19 +821,26 @@ func (h *PartitionHost) proposeSerialized(
 	h.appendMu.Lock()
 	defer h.appendMu.Unlock()
 
+	h.applyMu.Lock()
+	defer h.applyMu.Unlock()
+
 	h.opMu.Lock()
-	defer h.opMu.Unlock()
 	if h.closed {
+		h.opMu.Unlock()
 		return AppendResult{}, ErrClosed
 	}
 	if h.role != RolePrimary {
+		h.opMu.Unlock()
 		return AppendResult{}, ErrReadOnlyReplica
 	}
 	if h.vlog == nil {
+		h.opMu.Unlock()
 		return AppendResult{}, ErrNoActiveLoglet
 	}
+	vlog := h.vlog
+	epoch := vlog.Epoch()
+	h.opMu.Unlock()
 
-	epoch := h.vlog.Epoch()
 	payloadCopy := make([]byte, len(payload))
 	copy(payloadCopy, payload)
 
@@ -807,22 +854,33 @@ func (h *PartitionHost) proposeSerialized(
 		Payload:        payloadCopy,
 	}
 
-	committedWM, err := h.vlog.Append(ctx, env)
+	committedWM, err := vlog.Append(ctx, env)
 	if err != nil {
 		return AppendResult{}, err
 	}
 	env.Watermark = committedWM
 
+	h.opMu.Lock()
+	if h.closed {
+		h.opMu.Unlock()
+		return AppendResult{}, ErrClosed
+	}
+	activeLoglet := vlog.ActiveLoglet()
+	h.opMu.Unlock()
+
 	if committedWM.Index > 1 {
-		if err := h.replayFromLogletLocked(ctx, h.vlog.ActiveLoglet(), committedWM.Index-1); err != nil {
+		if err := h.replayFromLogletUnderApplyMu(ctx, activeLoglet, committedWM.Index-1); err != nil {
 			return AppendResult{}, err
 		}
 	}
 
-	res, err := h.applyEnvelopeLocked(ctx, env, applyFn)
+	res, err := h.applyEnvelopeUnderApplyMu(ctx, env, applyFn)
 	if err != nil {
 		return AppendResult{}, err
 	}
+	h.opMu.Lock()
+	h.advanceAppliedWMLocked(res.Watermark)
+	h.opMu.Unlock()
 	out := AppendResult{
 		Watermark: res.Watermark,
 		Response:  res.Response,
@@ -831,9 +889,10 @@ func (h *PartitionHost) proposeSerialized(
 	return out, nil
 }
 
-// applyCommittedProposeLocked applies a committed envelope in strict log order
-// for pipelined Propose callers. Caller MUST hold h.opMu; this method always
-// releases h.opMu before returning.
+// applyCommittedProposeLocked enqueues or drains a committed envelope in strict
+// log order for pipelined Propose callers. Caller MUST hold h.opMu; this method
+// always releases h.opMu before returning and never holds h.opMu across Apply,
+// ApplyBatch, or ReadRange.
 func (h *PartitionHost) applyCommittedProposeLocked(
 	ctx context.Context,
 	activeLoglet Loglet,
@@ -843,34 +902,33 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 	idx := env.Watermark.Index
 	epoch := env.Watermark.Epoch
 
-	appliedWM, err := h.applier.AppliedWatermark(h.partitionID)
-	if err != nil {
-		if h.inFlightAppends == 0 {
+	if h.appliedWM.Epoch > epoch {
+		if h.inFlightAppends == 0 && !h.applyDrainerActive {
 			h.pokeLowestReadyApplyLocked()
 		}
 		h.opMu.Unlock()
-		return AppendResult{}, err
+		return AppendResult{}, fmt.Errorf("%w: DB applied epoch %d > committed epoch %d", ErrStaleEpoch, h.appliedWM.Epoch, epoch)
 	}
-	if appliedWM.Epoch > epoch {
-		if h.inFlightAppends == 0 {
-			h.pokeLowestReadyApplyLocked()
-		}
-		h.opMu.Unlock()
-		return AppendResult{}, fmt.Errorf("%w: DB applied epoch %d > committed epoch %d", ErrStaleEpoch, appliedWM.Epoch, epoch)
-	}
-	if appliedWM.Epoch == epoch && idx <= appliedWM.Index {
+	if h.appliedWM.Epoch == epoch && idx <= h.appliedWM.Index {
 		if cached, ok := h.consumeRecentResultLocked(epoch, idx); ok {
-			if h.inFlightAppends == 0 {
+			if h.inFlightAppends == 0 && !h.applyDrainerActive {
 				h.pokeLowestReadyApplyLocked()
 			}
 			h.opMu.Unlock()
 			return cached, nil
 		}
-		res, aerr := h.applyEnvelopeLocked(ctx, env, fn)
-		if h.inFlightAppends == 0 {
+		h.opMu.Unlock()
+		h.applyMu.Lock()
+		res, aerr := h.applyEnvelopeUnderApplyMu(ctx, env, fn)
+		h.opMu.Lock()
+		if aerr == nil {
+			h.advanceAppliedWMLocked(res.Watermark)
+		}
+		if h.inFlightAppends == 0 && !h.applyDrainerActive {
 			h.pokeLowestReadyApplyLocked()
 		}
 		h.opMu.Unlock()
+		h.applyMu.Unlock()
 		if aerr != nil {
 			return AppendResult{}, aerr
 		}
@@ -881,30 +939,42 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 		}, nil
 	}
 
-	expectedNext := uint64(1)
-	if appliedWM.Epoch == epoch {
-		expectedNext = appliedWM.Index + 1
-	}
-
-	// Fast path: next contiguous index ready right now.
-	if idx == expectedNext {
-		return h.applyNowAndDrainLocked(ctx, env, fn)
-	}
-
-	// Gap with no other local Propose in flight or waiting: replay immediately.
-	_, duplicateSlot := h.readyApplies[idx]
-	if (h.inFlightAppends == 0 && len(h.readyApplies) == 0) || duplicateSlot {
+	// Duplicate-slot defensive guard: avoid overwriting an existing waiter in
+	// readyApplies by replaying/applying directly under applyMu.
+	if _, duplicateSlot := h.readyApplies[idx]; duplicateSlot {
+		h.opMu.Unlock()
+		h.applyMu.Lock()
 		if idx > 1 {
-			if rerr := h.replayFromLogletLocked(ctx, activeLoglet, idx-1); rerr != nil {
+			if rerr := h.replayFromLogletUnderApplyMu(ctx, activeLoglet, idx-1); rerr != nil {
+				h.opMu.Lock()
+				if h.inFlightAppends == 0 && !h.applyDrainerActive {
+					h.pokeLowestReadyApplyLocked()
+				}
 				h.opMu.Unlock()
+				h.applyMu.Unlock()
 				return AppendResult{}, rerr
 			}
 		}
-		return h.applyNowAndDrainLocked(ctx, env, fn)
+		res, aerr := h.applyEnvelopeUnderApplyMu(ctx, env, fn)
+		h.opMu.Lock()
+		if aerr == nil {
+			h.advanceAppliedWMLocked(res.Watermark)
+		}
+		if h.inFlightAppends == 0 && !h.applyDrainerActive {
+			h.pokeLowestReadyApplyLocked()
+		}
+		h.opMu.Unlock()
+		h.applyMu.Unlock()
+		if aerr != nil {
+			return AppendResult{}, aerr
+		}
+		return AppendResult{
+			Watermark: res.Watermark,
+			Response:  res.Response,
+			Duplicate: res.Duplicate,
+		}, nil
 	}
 
-	// Park in readyApplies so the lower-index peer (typically microseconds away
-	// from acquiring opMu) can apply us in-order with zero ReadRange RPCs.
 	req := &proposeApplyReq{
 		ctx:  ctx,
 		env:  env,
@@ -913,13 +983,68 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 		poke: dst.MakeChan[struct{}](h.world, 1),
 	}
 	h.readyApplies[idx] = req
-	if h.inFlightAppends == 0 {
-		h.pokeLowestReadyApplyLocked()
-	}
-	h.opMu.Unlock()
 
-	timer := h.world.NewTimer(proposeApplyFallbackTimeout)
-	defer timer.Stop()
+	expectedNext := uint64(1)
+	if h.appliedWM.Epoch == epoch {
+		expectedNext = h.appliedWM.Index + 1
+	}
+	shouldDrain := false
+	needTimer := false
+	if !h.applyDrainerActive {
+		if idx == expectedNext {
+			shouldDrain = true
+		} else {
+			minIdx := h.minReadyApplyIndexLocked()
+			if minIdx == idx {
+				if h.inFlightAppends == 0 {
+					shouldDrain = true
+				} else {
+					needTimer = true
+				}
+			} else if h.inFlightAppends == 0 && minIdx > 0 {
+				h.pokeLowestReadyApplyLocked()
+			}
+		}
+	}
+	if shouldDrain {
+		h.applyDrainerActive = true
+		h.opMu.Unlock()
+		h.drainReadyAppliesUnderApplyMu(req, activeLoglet, false)
+		if out, _, got := req.done.TryRecv(); got {
+			return out.res, out.err
+		}
+		h.opMu.Lock()
+		if !h.applyDrainerActive && h.minReadyApplyIndexLocked() == idx {
+			needTimer = true
+		}
+		h.opMu.Unlock()
+	} else {
+		h.opMu.Unlock()
+	}
+
+	var timer *dst.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	armTimer := func() {
+		if timer == nil {
+			timer = h.world.NewTimer(proposeApplyFallbackTimeout)
+		} else {
+			if !timer.Stop() {
+				_, _, _ = timer.C.TryRecv()
+			}
+			timer.Reset(proposeApplyFallbackTimeout)
+		}
+	}
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				_, _, _ = timer.C.TryRecv()
+			}
+		}
+	}
 
 	for {
 		var (
@@ -928,21 +1053,38 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 			doneOut  readyApplyOutcome
 			canceled bool
 		)
-		dst.Select(h.world,
-			dst.OnRecv(req.done, func(out readyApplyOutcome, _ bool) {
-				gotDone = true
-				doneOut = out
-			}),
-			dst.OnRecv(req.poke, func(struct{}, bool) {
-				timedOut = false
-			}),
-			dst.OnRecv(timer.C, func(time.Time, bool) {
-				timedOut = true
-			}),
-			dst.OnDone(ctx, func() {
-				canceled = true
-			}),
-		)
+		if needTimer {
+			armTimer()
+			dst.Select(h.world,
+				dst.OnRecv(req.done, func(out readyApplyOutcome, _ bool) {
+					gotDone = true
+					doneOut = out
+				}),
+				dst.OnRecv(req.poke, func(struct{}, bool) {
+					timedOut = false
+				}),
+				dst.OnRecv(timer.C, func(time.Time, bool) {
+					timedOut = true
+				}),
+				dst.OnDone(ctx, func() {
+					canceled = true
+				}),
+			)
+		} else {
+			stopTimer()
+			dst.Select3(h.world,
+				dst.OnRecv(req.done, func(out readyApplyOutcome, _ bool) {
+					gotDone = true
+					doneOut = out
+				}),
+				dst.OnRecv(req.poke, func(struct{}, bool) {
+					timedOut = false
+				}),
+				dst.OnDone(ctx, func() {
+					canceled = true
+				}),
+			)
+		}
 		if gotDone {
 			return doneOut.res, doneOut.err
 		}
@@ -954,11 +1096,24 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 			}
 			if cur, ok := h.readyApplies[idx]; ok && cur == req {
 				delete(h.readyApplies, idx)
-				if h.inFlightAppends == 0 {
+				if !h.applyDrainerActive && len(h.readyApplies) > 0 {
 					h.pokeLowestReadyApplyLocked()
 				}
+				h.opMu.Unlock()
+				return AppendResult{}, ctx.Err()
 			}
+			claimed := req.claimed
 			h.opMu.Unlock()
+			if claimed {
+				// Drainer has claimed req: block strictly on req.done (never
+				// selecting on req.poke) so we avoid stale-poke spin and return
+				// the exact batch result or cancellation error.
+				out, _ := req.done.Recv()
+				return out.res, out.err
+			}
+			if out, _, got := req.done.TryRecv(); got {
+				return out.res, out.err
+			}
 			return AppendResult{}, ctx.Err()
 		}
 
@@ -967,6 +1122,11 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 			h.opMu.Unlock()
 			return out.res, out.err
 		}
+		if req.claimed {
+			needTimer = false
+			h.opMu.Unlock()
+			continue
+		}
 		if h.closed {
 			if cur, ok := h.readyApplies[idx]; ok && cur == req {
 				delete(h.readyApplies, idx)
@@ -974,33 +1134,59 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 			h.opMu.Unlock()
 			return AppendResult{}, ErrClosed
 		}
-		curWM, werr := h.applier.AppliedWatermark(h.partitionID)
-		if werr != nil {
+		if h.role != RolePrimary {
 			if cur, ok := h.readyApplies[idx]; ok && cur == req {
 				delete(h.readyApplies, idx)
 			}
-			if h.inFlightAppends == 0 {
+			h.opMu.Unlock()
+			return AppendResult{}, ErrReadOnlyReplica
+		}
+		if h.vlog == nil || h.vlog.Epoch() != epoch {
+			if cur, ok := h.readyApplies[idx]; ok && cur == req {
+				delete(h.readyApplies, idx)
+			}
+			if h.vlog != nil && !h.applyDrainerActive && len(h.readyApplies) > 0 {
 				h.pokeLowestReadyApplyLocked()
 			}
 			h.opMu.Unlock()
-			return AppendResult{}, werr
+			return AppendResult{}, ErrFenced
 		}
-		if curWM.Epoch == epoch && idx <= curWM.Index {
+		if curActive := h.vlog.ActiveLoglet(); curActive != nil {
+			activeLoglet = curActive
+		}
+		if h.appliedWM.Epoch > epoch {
+			if cur, ok := h.readyApplies[idx]; ok && cur == req {
+				delete(h.readyApplies, idx)
+			}
+			if !h.applyDrainerActive && len(h.readyApplies) > 0 {
+				h.pokeLowestReadyApplyLocked()
+			}
+			h.opMu.Unlock()
+			return AppendResult{}, fmt.Errorf("%w: DB applied epoch %d > committed epoch %d", ErrStaleEpoch, h.appliedWM.Epoch, epoch)
+		}
+		if h.appliedWM.Epoch == epoch && idx <= h.appliedWM.Index {
 			if cur, ok := h.readyApplies[idx]; ok && cur == req {
 				delete(h.readyApplies, idx)
 			}
 			if cached, ok := h.consumeRecentResultLocked(epoch, idx); ok {
-				if h.inFlightAppends == 0 {
+				if !h.applyDrainerActive && len(h.readyApplies) > 0 {
 					h.pokeLowestReadyApplyLocked()
 				}
 				h.opMu.Unlock()
 				return cached, nil
 			}
-			res, aerr := h.applyEnvelopeLocked(ctx, env, fn)
-			if h.inFlightAppends == 0 {
+			h.opMu.Unlock()
+			h.applyMu.Lock()
+			res, aerr := h.applyEnvelopeUnderApplyMu(ctx, env, fn)
+			h.opMu.Lock()
+			if aerr == nil {
+				h.advanceAppliedWMLocked(res.Watermark)
+			}
+			if !h.applyDrainerActive && len(h.readyApplies) > 0 {
 				h.pokeLowestReadyApplyLocked()
 			}
 			h.opMu.Unlock()
+			h.applyMu.Unlock()
 			if aerr != nil {
 				return AppendResult{}, aerr
 			}
@@ -1010,220 +1196,152 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 				Duplicate: res.Duplicate,
 			}, nil
 		}
-		curExpected := uint64(1)
-		if curWM.Epoch == epoch {
-			curExpected = curWM.Index + 1
-		}
-		if idx == curExpected {
-			delete(h.readyApplies, idx)
-			return h.applyNowAndDrainLocked(ctx, env, fn)
-		}
 
-		minIdx := h.minReadyApplyIndexLocked()
-		if minIdx == idx && (h.inFlightAppends == 0 || timedOut) {
-			delete(h.readyApplies, idx)
-			if idx > 1 {
-				if rerr := h.replayFromLogletLocked(ctx, activeLoglet, idx-1); rerr != nil {
-					if h.inFlightAppends == 0 {
-						h.pokeLowestReadyApplyLocked()
-					}
-					h.opMu.Unlock()
-					return AppendResult{}, rerr
-				}
-			}
-			return h.applyNowAndDrainLocked(ctx, env, fn)
-		}
-		if minIdx > 0 && minIdx < idx && (h.inFlightAppends == 0 || timedOut) {
-			h.pokeReadyApplyLocked(minIdx)
-		}
-		h.opMu.Unlock()
-		if timedOut {
-			timer.Reset(proposeApplyFallbackTimeout)
-		}
-	}
-}
-
-// applyNowAndDrainLocked applies env, drains any strictly contiguous waiters in
-// h.readyApplies, pokes the next lowest waiter if no appends remain in flight,
-// and releases h.opMu before returning.
-func (h *PartitionHost) applyNowAndDrainLocked(
-	ctx context.Context,
-	env replication.CommandEnvelope,
-	fn replication.ApplyFunc,
-) (AppendResult, error) {
-	epoch := env.Watermark.Epoch
-	if h.canBatchEnvelopeLocked(env) && (ctx == nil || ctx.Err() == nil) {
-		var waiters []*proposeApplyReq
-		peekIdx := env.Watermark.Index + 1
-		for 1+len(waiters) < maxApplyBatch {
-			req, ok := h.readyApplies[peekIdx]
-			if !ok || req.env.Watermark.Epoch != epoch {
-				break
-			}
-			// Never delete a cancelled waiter while peeking; leave it for
-			// drainContiguousReadyAppliesLocked to handle in strict log order.
-			if req.ctx != nil && req.ctx.Err() != nil {
-				break
-			}
-			if !h.canBatchApply(req.env) {
-				break
-			}
-			waiters = append(waiters, req)
-			peekIdx++
-		}
-		if len(waiters) > 0 {
-			envs := make([]replication.CommandEnvelope, 1+len(waiters))
-			envs[0] = env
-			for i, w := range waiters {
-				delete(h.readyApplies, w.env.Watermark.Index)
-				envs[i+1] = w.env
-			}
-			results, err := h.applyBatchEnvelopesLocked(ctx, envs, fn)
-			if err == nil {
-				out := AppendResult{
-					Watermark: results[0].Watermark,
-					Response:  results[0].Response,
-					Duplicate: results[0].Duplicate,
-				}
-				for i, w := range waiters {
-					r := results[i+1]
-					w.done.Send(readyApplyOutcome{
-						res: AppendResult{
-							Watermark: r.Watermark,
-							Response:  r.Response,
-							Duplicate: r.Duplicate,
-						},
-					})
-				}
-				lastBatchIdx := waiters[len(waiters)-1].env.Watermark.Index
-				h.drainContiguousReadyAppliesLocked(epoch, lastBatchIdx)
-				if h.inFlightAppends == 0 {
-					h.pokeLowestReadyApplyLocked()
-				}
-				h.opMu.Unlock()
-				return out, nil
-			}
-
-			// Multi-item batch failed (nothing committed): fall back to strict
-			// sequential 1-by-1 apply using each item's own ctx so a cancelled
-			// or failing entry never fails healthy earlier or later waiters.
-			headRes, headErr := h.applyEnvelopeLocked(ctx, env, fn)
-			if headErr != nil {
-				h.restoreOrAbortWaitersLocked(waiters, errors.Is(headErr, ErrClosed))
-				if h.inFlightAppends == 0 {
-					h.pokeLowestReadyApplyLocked()
-				}
-				h.opMu.Unlock()
-				return AppendResult{}, headErr
-			}
-			out := AppendResult{
-				Watermark: headRes.Watermark,
-				Response:  headRes.Response,
-				Duplicate: headRes.Duplicate,
-			}
-			lastAppliedIdx := env.Watermark.Index
-			allApplied := true
-			for i, w := range waiters {
-				if w.ctx != nil && w.ctx.Err() != nil {
-					w.done.Send(readyApplyOutcome{err: w.ctx.Err()})
-					h.restoreOrAbortWaitersLocked(waiters[i+1:], false)
-					allApplied = false
-					break
-				}
-				wRes, wErr := h.applyEnvelopeLocked(w.ctx, w.env, w.fn)
-				if wErr != nil {
-					w.done.Send(readyApplyOutcome{err: wErr})
-					h.restoreOrAbortWaitersLocked(waiters[i+1:], errors.Is(wErr, ErrClosed))
-					allApplied = false
-					break
-				}
-				w.done.Send(readyApplyOutcome{
-					res: AppendResult{
-						Watermark: wRes.Watermark,
-						Response:  wRes.Response,
-						Duplicate: wRes.Duplicate,
-					},
-				})
-				lastAppliedIdx = w.env.Watermark.Index
-			}
-			if allApplied {
-				h.drainContiguousReadyAppliesLocked(epoch, lastAppliedIdx)
-			}
-			if h.inFlightAppends == 0 {
+		evicted := h.evictCancelledHeadReadyAppliesLocked()
+		if out, _, got := req.done.TryRecv(); got {
+			if !h.applyDrainerActive && len(h.readyApplies) > 0 {
 				h.pokeLowestReadyApplyLocked()
 			}
 			h.opMu.Unlock()
-			return out, nil
+			return out.res, out.err
 		}
-	}
 
-	res, err := h.applyEnvelopeLocked(ctx, env, fn)
-	if err != nil {
-		if h.inFlightAppends == 0 {
-			h.pokeLowestReadyApplyLocked()
+		curExpected := uint64(1)
+		if h.appliedWM.Epoch == epoch {
+			curExpected = h.appliedWM.Index + 1
+		}
+		minIdx := h.minReadyApplyIndexLocked()
+		if !h.applyDrainerActive && (idx == curExpected || (minIdx == idx && (h.inFlightAppends == 0 || timedOut))) {
+			h.applyDrainerActive = true
+			h.opMu.Unlock()
+			h.drainReadyAppliesUnderApplyMu(req, activeLoglet, timedOut)
+			if out, _, got := req.done.TryRecv(); got {
+				return out.res, out.err
+			}
+			h.opMu.Lock()
+			needTimer = !h.applyDrainerActive && h.minReadyApplyIndexLocked() == idx
+			h.opMu.Unlock()
+			continue
+		}
+		needTimer = false
+		if !h.applyDrainerActive {
+			if minIdx == idx {
+				needTimer = true
+			} else if minIdx > 0 && minIdx < idx && (h.inFlightAppends == 0 || timedOut || evicted) {
+				h.pokeReadyApplyLocked(minIdx)
+			}
 		}
 		h.opMu.Unlock()
-		return AppendResult{}, err
 	}
-	out := AppendResult{
-		Watermark: res.Watermark,
-		Response:  res.Response,
-		Duplicate: res.Duplicate,
-	}
-	h.drainContiguousReadyAppliesLocked(epoch, env.Watermark.Index)
-	if h.inFlightAppends == 0 {
-		h.pokeLowestReadyApplyLocked()
-	}
-	h.opMu.Unlock()
-	return out, nil
 }
 
-// drainContiguousReadyAppliesLocked applies strictly contiguous ready Propose
-// waiters starting at lastAppliedIdx+1 while holding h.opMu.
-func (h *PartitionHost) drainContiguousReadyAppliesLocked(epoch, lastAppliedIdx uint64) {
-	nextIdx := lastAppliedIdx + 1
+// drainReadyAppliesUnderApplyMu executes ready contiguous Propose applies (and
+// eligible gap replays) under h.applyMu -> h.dbMu with h.opMu unlocked across
+// all disk/loglet I/O. Once selfReq completes or aborts, it clears
+// applyDrainerActive and hands off the baton to the next parked waiter so the
+// drainer never starves under continuous load.
+//
+// Caller MUST have set h.applyDrainerActive = true under h.opMu and released
+// h.opMu before invoking this method.
+func (h *PartitionHost) drainReadyAppliesUnderApplyMu(
+	selfReq *proposeApplyReq,
+	activeLoglet Loglet,
+	forceGapReplay bool,
+) {
+	h.applyMu.Lock()
+	defer h.applyMu.Unlock()
+
+	selfDone := false
+	selfIdx := selfReq.env.Watermark.Index
+	var (
+		replayedEpoch uint64
+		replayedUpTo  uint64
+	)
+
 	for {
-		req, ok := h.readyApplies[nextIdx]
-		if !ok {
+		h.opMu.Lock()
+		if h.closed {
+			h.abortReadyAppliesLocked(ErrClosed)
+			h.applyDrainerActive = false
+			h.opMu.Unlock()
 			return
 		}
-		if req.env.Watermark.Epoch != epoch {
+		if h.role != RolePrimary {
+			h.abortReadyAppliesLocked(ErrReadOnlyReplica)
+			h.applyDrainerActive = false
+			h.opMu.Unlock()
 			return
 		}
-		if req.ctx != nil && req.ctx.Err() != nil {
-			delete(h.readyApplies, nextIdx)
-			req.done.Send(readyApplyOutcome{err: req.ctx.Err()})
+		if h.vlog == nil {
+			h.abortReadyAppliesLocked(ErrFenced)
+			h.applyDrainerActive = false
+			h.opMu.Unlock()
 			return
 		}
-		if h.canBatchEnvelopeLocked(req.env) {
-			batchReqs := []*proposeApplyReq{req}
-			peekIdx := nextIdx + 1
-			for len(batchReqs) < maxApplyBatch {
-				nextReq, exists := h.readyApplies[peekIdx]
-				if !exists || nextReq.env.Watermark.Epoch != epoch {
+
+		curEpoch := h.vlog.Epoch()
+		if len(h.readyApplies) > 0 {
+			hasStaleOrApplied := false
+			for _, w := range h.readyApplies {
+				if w.env.Watermark.Epoch != curEpoch ||
+					(curEpoch == h.appliedWM.Epoch && w.env.Watermark.Index <= h.appliedWM.Index) {
+					hasStaleOrApplied = true
 					break
 				}
-				// Never delete a cancelled waiter while peeking.
-				if nextReq.ctx != nil && nextReq.ctx.Err() != nil {
-					break
-				}
-				if !h.canBatchApply(nextReq.env) {
-					break
-				}
-				batchReqs = append(batchReqs, nextReq)
-				peekIdx++
 			}
-			if len(batchReqs) > 1 {
-				envs := make([]replication.CommandEnvelope, len(batchReqs))
-				for i, r := range batchReqs {
-					delete(h.readyApplies, r.env.Watermark.Index)
-					envs[i] = r.env
+			if hasStaleOrApplied {
+				indices := make([]uint64, 0, len(h.readyApplies))
+				for idx := range h.readyApplies {
+					indices = append(indices, idx)
 				}
-				results, err := h.applyBatchEnvelopesLocked(req.ctx, envs, req.fn)
-				if err == nil {
-					for i, r := range batchReqs {
-						res := results[i]
-						r.done.Send(readyApplyOutcome{
+				slices.Sort(indices)
+				var idempotentApply *proposeApplyReq
+				for _, idx := range indices {
+					w := h.readyApplies[idx]
+					if w.env.Watermark.Epoch != curEpoch {
+						delete(h.readyApplies, idx)
+						w.done.TrySend(readyApplyOutcome{err: ErrFenced})
+						if w == selfReq {
+							selfDone = true
+						}
+						continue
+					}
+					if curEpoch == h.appliedWM.Epoch && w.env.Watermark.Index <= h.appliedWM.Index {
+						if cached, ok := h.consumeRecentResultLocked(curEpoch, idx); ok {
+							delete(h.readyApplies, idx)
+							w.done.TrySend(readyApplyOutcome{res: cached})
+							if w == selfReq {
+								selfDone = true
+							}
+							continue
+						}
+						if w.ctx != nil && w.ctx.Err() != nil {
+							delete(h.readyApplies, idx)
+							w.done.TrySend(readyApplyOutcome{err: w.ctx.Err()})
+							if w == selfReq {
+								selfDone = true
+							}
+							continue
+						}
+						w.claimed = true
+						delete(h.readyApplies, idx)
+						idempotentApply = w
+						break
+					}
+				}
+				if idempotentApply != nil {
+					h.opMu.Unlock()
+					res, aerr := h.applyEnvelopeUnderApplyMu(idempotentApply.ctx, idempotentApply.env, idempotentApply.fn)
+					h.opMu.Lock()
+					idempotentApply.claimed = false
+					if aerr != nil {
+						idempotentApply.done.TrySend(readyApplyOutcome{err: aerr})
+						if errors.Is(aerr, ErrClosed) {
+							h.abortReadyAppliesLocked(ErrClosed)
+						}
+					} else {
+						h.advanceAppliedWMLocked(res.Watermark)
+						idempotentApply.done.TrySend(readyApplyOutcome{
 							res: AppendResult{
 								Watermark: res.Watermark,
 								Response:  res.Response,
@@ -1231,22 +1349,105 @@ func (h *PartitionHost) drainContiguousReadyAppliesLocked(epoch, lastAppliedIdx 
 							},
 						})
 					}
-					nextIdx = batchReqs[len(batchReqs)-1].env.Watermark.Index + 1
+					if idempotentApply == selfReq {
+						selfDone = true
+					}
+					h.opMu.Unlock()
 					continue
 				}
-				for i, r := range batchReqs {
-					if r.ctx != nil && r.ctx.Err() != nil {
-						r.done.Send(readyApplyOutcome{err: r.ctx.Err()})
-						h.restoreOrAbortWaitersLocked(batchReqs[i+1:], false)
-						return
+			}
+		}
+
+		if !selfDone {
+			if cur, ok := h.readyApplies[selfIdx]; !ok || cur != selfReq {
+				selfDone = true
+			}
+		}
+
+		// Baton handoff: once selfReq is resolved, release drainer ownership and
+		// poke the next parked waiter so this caller returns immediately instead
+		// of starving under continuous load.
+		if selfDone {
+			h.applyDrainerActive = false
+			if len(h.readyApplies) > 0 {
+				h.pokeLowestReadyApplyLocked()
+			}
+			h.opMu.Unlock()
+			return
+		}
+
+		expectedNext := uint64(1)
+		if h.appliedWM.Epoch == curEpoch {
+			expectedNext = h.appliedWM.Index + 1
+		}
+		startIdx := expectedNext
+		if replayedEpoch == curEpoch && replayedUpTo+1 > startIdx {
+			// Gap replay up to replayedUpTo already succeeded on curEpoch:
+			// any remaining indices <= replayedUpTo are non-command Raft
+			// entries (leader no-ops or conf-changes) safely skipped by
+			// ReadRange, so replayedUpTo+1 is ready to apply immediately.
+			startIdx = replayedUpTo + 1
+		}
+		replayedEpoch = 0
+		replayedUpTo = 0
+
+		// Contiguous ready path.
+		if req, ok := h.readyApplies[startIdx]; ok {
+			if req.ctx != nil && req.ctx.Err() != nil {
+				delete(h.readyApplies, startIdx)
+				req.done.TrySend(readyApplyOutcome{err: req.ctx.Err()})
+				if req == selfReq {
+					selfDone = true
+				}
+				h.opMu.Unlock()
+				continue
+			}
+
+			ba := h.activeBatchApplierLocked()
+			var waiters []*proposeApplyReq
+			if h.canBatchApply != nil && ba != nil && h.canBatchApply(req.env) {
+				waiters = append(waiters, req)
+				peekIdx := startIdx + 1
+				for len(waiters) < maxApplyBatch {
+					nextReq, exists := h.readyApplies[peekIdx]
+					if !exists || nextReq.env.Watermark.Epoch != curEpoch {
+						break
 					}
-					res, aerr := h.applyEnvelopeLocked(r.ctx, r.env, r.fn)
-					if aerr != nil {
-						r.done.Send(readyApplyOutcome{err: aerr})
-						h.restoreOrAbortWaitersLocked(batchReqs[i+1:], errors.Is(aerr, ErrClosed))
-						return
+					// Never delete a cancelled waiter while peeking; leave it to
+					// be handled in strict log order so committed records are
+					// never skipped.
+					if nextReq.ctx != nil && nextReq.ctx.Err() != nil {
+						break
 					}
-					r.done.Send(readyApplyOutcome{
+					if !h.canBatchApply(nextReq.env) {
+						break
+					}
+					waiters = append(waiters, nextReq)
+					peekIdx++
+				}
+			} else {
+				waiters = []*proposeApplyReq{req}
+			}
+
+			for _, w := range waiters {
+				w.claimed = true
+				delete(h.readyApplies, w.env.Watermark.Index)
+			}
+			h.opMu.Unlock()
+
+			if len(waiters) == 1 {
+				w := waiters[0]
+				res, err := h.applyEnvelopeUnderApplyMu(w.ctx, w.env, w.fn)
+				h.opMu.Lock()
+				w.claimed = false
+				if err != nil {
+					w.done.TrySend(readyApplyOutcome{err: err})
+					if errors.Is(err, ErrClosed) {
+						h.abortReadyAppliesLocked(ErrClosed)
+					}
+				} else {
+					h.advanceAppliedWMLocked(res.Watermark)
+					w.done.TrySend(readyApplyOutcome{
 						res: AppendResult{
 							Watermark: res.Watermark,
 							Response:  res.Response,
@@ -1254,24 +1455,142 @@ func (h *PartitionHost) drainContiguousReadyAppliesLocked(epoch, lastAppliedIdx 
 						},
 					})
 				}
-				nextIdx = batchReqs[len(batchReqs)-1].env.Watermark.Index + 1
+				if w == selfReq {
+					selfDone = true
+				}
+				h.opMu.Unlock()
 				continue
 			}
+
+			envs := make([]replication.CommandEnvelope, len(waiters))
+			for i, w := range waiters {
+				envs[i] = w.env
+			}
+			results, err := h.applyBatchEnvelopesUnderApplyMu(req.ctx, ba, envs, req.fn)
+			if err == nil {
+				h.opMu.Lock()
+				h.advanceAppliedWMLocked(results[len(results)-1].Watermark)
+				for i, w := range waiters {
+					w.claimed = false
+					r := results[i]
+					w.done.TrySend(readyApplyOutcome{
+						res: AppendResult{
+							Watermark: r.Watermark,
+							Response:  r.Response,
+							Duplicate: r.Duplicate,
+						},
+					})
+					if w == selfReq {
+						selfDone = true
+					}
+				}
+				h.opMu.Unlock()
+				continue
+			}
+
+			// Multi-item batch failed (nothing committed): fall back to strict
+			// sequential 1-by-1 apply using each waiter's own ctx so a cancelled
+			// or failing entry never fails healthy earlier or later waiters.
+			for i, w := range waiters {
+				if w.ctx != nil && w.ctx.Err() != nil {
+					h.opMu.Lock()
+					w.claimed = false
+					w.done.TrySend(readyApplyOutcome{err: w.ctx.Err()})
+					if w == selfReq {
+						selfDone = true
+					}
+					h.restoreOrAbortWaitersLocked(waiters[i+1:], false)
+					h.opMu.Unlock()
+					break
+				}
+				wRes, wErr := h.applyEnvelopeUnderApplyMu(w.ctx, w.env, w.fn)
+				if wErr != nil {
+					h.opMu.Lock()
+					w.claimed = false
+					w.done.TrySend(readyApplyOutcome{err: wErr})
+					if w == selfReq {
+						selfDone = true
+					}
+					h.restoreOrAbortWaitersLocked(waiters[i+1:], errors.Is(wErr, ErrClosed))
+					h.opMu.Unlock()
+					break
+				}
+				h.opMu.Lock()
+				w.claimed = false
+				h.advanceAppliedWMLocked(wRes.Watermark)
+				w.done.TrySend(readyApplyOutcome{
+					res: AppendResult{
+						Watermark: wRes.Watermark,
+						Response:  wRes.Response,
+						Duplicate: wRes.Duplicate,
+					},
+				})
+				if w == selfReq {
+					selfDone = true
+				}
+				h.opMu.Unlock()
+			}
+			continue
 		}
 
-		delete(h.readyApplies, nextIdx)
-		res, err := h.applyEnvelopeLocked(req.ctx, req.env, req.fn)
-		if err != nil {
-			req.done.Send(readyApplyOutcome{err: err})
-			return
+		// Gap replay path when eligible.
+		minIdx := h.minReadyApplyIndexLocked()
+		if minIdx > 0 && (h.inFlightAppends == 0 || forceGapReplay) {
+			minReq := h.readyApplies[minIdx]
+			if minReq.ctx != nil && minReq.ctx.Err() != nil {
+				delete(h.readyApplies, minIdx)
+				minReq.done.TrySend(readyApplyOutcome{err: minReq.ctx.Err()})
+				if minReq == selfReq {
+					selfDone = true
+				}
+				h.opMu.Unlock()
+				continue
+			}
+			replayCtx := minReq.ctx
+			if replayCtx == nil {
+				replayCtx = context.Background()
+			}
+			curLoglet := activeLoglet
+			if cur := h.vlog.ActiveLoglet(); cur != nil {
+				curLoglet = cur
+			}
+			h.opMu.Unlock()
+
+			var rerr error
+			if minIdx > 1 {
+				rerr = h.replayFromLogletUnderApplyMu(replayCtx, curLoglet, minIdx-1)
+			}
+			if rerr != nil {
+				h.opMu.Lock()
+				if cur, ok := h.readyApplies[minIdx]; ok && cur == minReq {
+					delete(h.readyApplies, minIdx)
+					minReq.done.TrySend(readyApplyOutcome{err: rerr})
+					if minReq == selfReq {
+						selfDone = true
+					}
+				}
+				h.applyDrainerActive = false
+				if len(h.readyApplies) > 0 {
+					h.pokeLowestReadyApplyLocked()
+				}
+				h.opMu.Unlock()
+				return
+			}
+			forceGapReplay = false
+			if minIdx > 1 {
+				replayedEpoch = curEpoch
+				replayedUpTo = minIdx - 1
+			}
+			continue
 		}
-		out := AppendResult{
-			Watermark: res.Watermark,
-			Response:  res.Response,
-			Duplicate: res.Duplicate,
+
+		// Idle exit: no contiguous waiter ready and not eligible for gap replay.
+		h.applyDrainerActive = false
+		if minIdx := h.minReadyApplyIndexLocked(); minIdx > 0 && minIdx != selfIdx {
+			h.pokeLowestReadyApplyLocked()
 		}
-		req.done.Send(readyApplyOutcome{res: out})
-		nextIdx++
+		h.opMu.Unlock()
+		return
 	}
 }
 
@@ -1281,12 +1600,33 @@ func (h *PartitionHost) restoreOrAbortWaitersLocked(waiters []*proposeApplyReq, 
 	}
 	if h.closed || closedErr {
 		for _, w := range waiters {
-			w.done.Send(readyApplyOutcome{err: ErrClosed})
+			w.claimed = false
+			w.done.TrySend(readyApplyOutcome{err: ErrClosed})
 		}
 		return
 	}
 	for _, w := range waiters {
-		h.readyApplies[w.env.Watermark.Index] = w
+		w.claimed = false
+		if w.ctx != nil && w.ctx.Err() != nil {
+			w.done.TrySend(readyApplyOutcome{err: w.ctx.Err()})
+			continue
+		}
+		if h.vlog == nil || h.vlog.Epoch() != w.env.Watermark.Epoch {
+			w.done.TrySend(readyApplyOutcome{err: ErrFenced})
+			continue
+		}
+		wIdx := w.env.Watermark.Index
+		if existing, ok := h.readyApplies[wIdx]; ok && existing != w {
+			// A misbehaving loglet returned a duplicate index while w was
+			// claimed; abort the duplicate slot cleanly instead of silently
+			// overwriting and leaking an unresolved waiter.
+			dupErr := fmt.Errorf("%w: duplicate committed index %d", replication.ErrWatermarkMismatch, wIdx)
+			if existing.ctx != nil && existing.ctx.Err() != nil {
+				dupErr = existing.ctx.Err()
+			}
+			existing.done.TrySend(readyApplyOutcome{err: dupErr})
+		}
+		h.readyApplies[wIdx] = w
 	}
 }
 
@@ -1300,6 +1640,24 @@ func (h *PartitionHost) minReadyApplyIndexLocked() uint64 {
 	return minIdx
 }
 
+func (h *PartitionHost) evictCancelledHeadReadyAppliesLocked() bool {
+	evicted := false
+	for {
+		minIdx := h.minReadyApplyIndexLocked()
+		if minIdx == 0 {
+			return evicted
+		}
+		req := h.readyApplies[minIdx]
+		if req.ctx != nil && req.ctx.Err() != nil {
+			delete(h.readyApplies, minIdx)
+			req.done.TrySend(readyApplyOutcome{err: req.ctx.Err()})
+			evicted = true
+			continue
+		}
+		return evicted
+	}
+}
+
 func (h *PartitionHost) pokeReadyApplyLocked(idx uint64) {
 	if req, ok := h.readyApplies[idx]; ok {
 		req.poke.TrySend(struct{}{})
@@ -1307,6 +1665,7 @@ func (h *PartitionHost) pokeReadyApplyLocked(idx uint64) {
 }
 
 func (h *PartitionHost) pokeLowestReadyApplyLocked() {
+	_ = h.evictCancelledHeadReadyAppliesLocked()
 	if minIdx := h.minReadyApplyIndexLocked(); minIdx > 0 {
 		h.pokeReadyApplyLocked(minIdx)
 	}
@@ -1408,9 +1767,10 @@ func (h *PartitionHost) pruneRecentResultsLocked() {
 	}
 }
 
-// applyEnvelopeLocked serializes StateApplier mutations against concurrent
-// Read callbacks via dbMu.Lock() so Read sees consistent point-in-time views.
-func (h *PartitionHost) applyEnvelopeLocked(
+// applyEnvelopeUnderApplyMu serializes a single StateApplier.Apply mutation
+// against concurrent Read/Watermark callbacks via dbMu.Lock() while the caller
+// holds applyMu (with opMu unlocked in production paths).
+func (h *PartitionHost) applyEnvelopeUnderApplyMu(
 	ctx context.Context,
 	env replication.CommandEnvelope,
 	fn replication.ApplyFunc,
@@ -1436,16 +1796,13 @@ func (h *PartitionHost) activeBatchApplierLocked() replication.BatchApplier {
 	return nil
 }
 
-func (h *PartitionHost) canBatchEnvelopeLocked(env replication.CommandEnvelope) bool {
-	return h.canBatchApply != nil && h.activeBatchApplierLocked() != nil && h.canBatchApply(env)
-}
-
-// applyBatchEnvelopesLocked serializes a multi-envelope StateApplier.ApplyBatch
-// mutation against concurrent Read callbacks via dbMu.Lock() (preserving the
-// strict opMu -> dbMu lock order) so Read sees consistent point-in-time views.
-// Caller MUST hold h.opMu.
-func (h *PartitionHost) applyBatchEnvelopesLocked(
+// applyBatchEnvelopesUnderApplyMu serializes a multi-envelope
+// StateApplier.ApplyBatch mutation against concurrent Read/Watermark callbacks
+// via dbMu.Lock() while the caller holds applyMu (with opMu unlocked in
+// production paths).
+func (h *PartitionHost) applyBatchEnvelopesUnderApplyMu(
 	ctx context.Context,
+	ba replication.BatchApplier,
 	envs []replication.CommandEnvelope,
 	fn replication.ApplyFunc,
 ) ([]replication.ApplyResult, error) {
@@ -1457,7 +1814,6 @@ func (h *PartitionHost) applyBatchEnvelopesLocked(
 	if h.dbClosed || h.db == nil {
 		return nil, ErrClosed
 	}
-	ba := h.activeBatchApplierLocked()
 	if ba == nil {
 		return nil, errors.ErrUnsupported
 	}
@@ -1471,45 +1827,45 @@ func (h *PartitionHost) applyBatchEnvelopesLocked(
 	return results, nil
 }
 
-// applyReplayRunLocked applies a contiguous run of batchable envelopes during
-// replay or follower drain while holding h.opMu. Multi-envelope runs use
-// applyBatchEnvelopesLocked and fall back to sequential applyEnvelopeLocked on
-// error, invoking onApplied in strict log order for every committed envelope.
-func (h *PartitionHost) applyReplayRunLocked(
+// applyReplayRunUnderApplyMu applies a contiguous run of batchable envelopes
+// during replay or follower drain under h.applyMu -> h.dbMu. Multi-envelope
+// runs use applyBatchEnvelopesUnderApplyMu and fall back to sequential
+// applyEnvelopeUnderApplyMu on error, invoking onBatch in strict log order for
+// every committed envelope or batch.
+func (h *PartitionHost) applyReplayRunUnderApplyMu(
 	ctx context.Context,
+	ba replication.BatchApplier,
 	envs []replication.CommandEnvelope,
 	fn replication.ApplyFunc,
-	onApplied func(env replication.CommandEnvelope, res replication.ApplyResult),
+	onBatch func(envs []replication.CommandEnvelope, results []replication.ApplyResult),
 ) error {
 	if len(envs) == 0 {
 		return nil
 	}
 	if len(envs) == 1 {
-		res, err := h.applyEnvelopeLocked(ctx, envs[0], fn)
+		res, err := h.applyEnvelopeUnderApplyMu(ctx, envs[0], fn)
 		if err != nil {
 			return fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", envs[0].Watermark.Epoch, envs[0].Watermark.Index, err)
 		}
-		if onApplied != nil {
-			onApplied(envs[0], res)
+		if onBatch != nil {
+			onBatch(envs, []replication.ApplyResult{res})
 		}
 		return nil
 	}
-	results, err := h.applyBatchEnvelopesLocked(ctx, envs, fn)
+	results, err := h.applyBatchEnvelopesUnderApplyMu(ctx, ba, envs, fn)
 	if err == nil {
-		if onApplied != nil {
-			for i, env := range envs {
-				onApplied(env, results[i])
-			}
+		if onBatch != nil {
+			onBatch(envs, results)
 		}
 		return nil
 	}
 	for _, env := range envs {
-		res, applyErr := h.applyEnvelopeLocked(ctx, env, fn)
+		res, applyErr := h.applyEnvelopeUnderApplyMu(ctx, env, fn)
 		if applyErr != nil {
 			return fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, applyErr)
 		}
-		if onApplied != nil {
-			onApplied(env, res)
+		if onBatch != nil {
+			onBatch([]replication.CommandEnvelope{env}, []replication.ApplyResult{res})
 		}
 	}
 	return nil
@@ -1526,30 +1882,40 @@ func (h *PartitionHost) CheckpointCut(ctx context.Context) (*objstore.SnapshotMa
 		return nil, "", err
 	}
 
+	h.applyMu.Lock()
+	defer h.applyMu.Unlock()
+
 	h.opMu.Lock()
-	defer h.opMu.Unlock()
 	if h.closed {
+		h.opMu.Unlock()
 		return nil, "", ErrClosed
 	}
 	if h.role != RolePrimary {
+		h.opMu.Unlock()
 		return nil, "", ErrReadOnlyReplica
 	}
-	return h.checkpointCutLocked(ctx)
+	h.opMu.Unlock()
+	return h.checkpointCutUnderApplyMu(ctx)
 }
 
-func (h *PartitionHost) checkpointCutLocked(ctx context.Context) (*objstore.SnapshotManifest, string, error) {
+func (h *PartitionHost) checkpointCutUnderApplyMu(ctx context.Context) (*objstore.SnapshotManifest, string, error) {
 	if !h.ownsDB {
 		return nil, "", fmt.Errorf("%w: %w: cannot export whole-DB snapshot cut on SharedDB host", ErrInvalidConfig, errors.ErrUnsupported)
 	}
 	if h.backend == nil {
 		return nil, "", fmt.Errorf("%w: objstore backend is nil", ErrInvalidConfig)
 	}
-	if h.pendingGCRefresh {
-		if err := h.reconcilePendingGCRefreshLocked(ctx); err != nil {
+
+	h.opMu.Lock()
+	pendingGC := h.pendingGCRefresh
+	h.opMu.Unlock()
+	if pendingGC {
+		if err := h.reconcilePendingGCRefreshUnderApplyMu(ctx); err != nil {
 			return nil, "", err
 		}
 	}
-	wm, err := h.applier.AppliedWatermark(h.partitionID)
+
+	wm, err := h.appliedWatermarkUnderApplyMu()
 	if err != nil {
 		return nil, "", err
 	}
@@ -1558,8 +1924,12 @@ func (h *PartitionHost) checkpointCutLocked(ctx context.Context) (*objstore.Snap
 	}
 
 	if h.remoteHandle != nil {
-		return h.checkpointCutHybridLocked(ctx, wm)
+		return h.checkpointCutHybridUnderApplyMu(ctx, wm)
 	}
+
+	h.opMu.Lock()
+	expectedETag := h.expectedETag
+	h.opMu.Unlock()
 
 	manifest, newETag, err := replication.ExportSnapshotCut(
 		ctx,
@@ -1569,7 +1939,7 @@ func (h *PartitionHost) checkpointCutLocked(ctx context.Context) (*objstore.Snap
 		h.prefix,
 		wm,
 		replication.SnapshotCutOptions{
-			ExpectedETag: h.expectedETag,
+			ExpectedETag: expectedETag,
 			KeyPrefix:    h.keyPrefix,
 			Applier:      h.applier,
 		},
@@ -1577,46 +1947,58 @@ func (h *PartitionHost) checkpointCutLocked(ctx context.Context) (*objstore.Snap
 	if err != nil {
 		return nil, "", err
 	}
+
+	h.opMu.Lock()
 	if objstore.SupportsConditional(h.backend) {
 		h.expectedETag = newETag
 		etagCopy := newETag
 		h.etagPtr.Store(&etagCopy)
-		h.vlog.UpdateManifestETag(newETag)
+		if h.vlog != nil {
+			h.vlog.UpdateManifestETag(newETag)
+		}
 	} else {
 		h.expectedETag = ""
 		empty := ""
 		h.etagPtr.Store(&empty)
-		h.vlog.UpdateManifestETag("")
+		if h.vlog != nil {
+			h.vlog.UpdateManifestETag("")
+		}
 	}
 	h.lastManifest = cloneSnapshotManifest(manifest)
 	h.setMountedSnapshotIDLocked(manifest.SnapshotID)
+	h.opMu.Unlock()
 	return cloneSnapshotManifest(manifest), newETag, nil
 }
 
-// reconcilePendingGCRefreshLocked atomically re-reads <prefix>/manifest.json
-// after a previous RunRemoteGC call may have mutated GCGeneration/ETag,
-// verifying that SnapshotID, MetaSHA256, PartitionID, and consensus watermark
-// still match the pre-GC manifest (failing closed with ErrFenced on any
-// competing publication) before refreshing h.expectedETag and clearing
-// h.pendingGCRefresh.
+// reconcilePendingGCRefreshUnderApplyMu atomically re-reads
+// <prefix>/manifest.json after a previous RunRemoteGC call may have mutated
+// GCGeneration/ETag, verifying that SnapshotID, MetaSHA256, PartitionID, and
+// consensus watermark still match the pre-GC manifest (failing closed with
+// ErrFenced on any competing publication) before refreshing h.expectedETag and
+// clearing h.pendingGCRefresh.
 //
-// Caller MUST hold h.opMu.
-func (h *PartitionHost) reconcilePendingGCRefreshLocked(ctx context.Context) error {
+// Caller MUST hold h.applyMu (with h.opMu unlocked).
+func (h *PartitionHost) reconcilePendingGCRefreshUnderApplyMu(ctx context.Context) error {
+	h.opMu.Lock()
 	if !h.pendingGCRefresh {
+		h.opMu.Unlock()
 		return nil
 	}
 	if h.backend == nil || !objstore.SupportsConditional(h.backend) {
 		h.pendingGCRefresh = false
 		h.pendingGCManifest = nil
+		h.opMu.Unlock()
 		return nil
 	}
+	expected := cloneSnapshotManifest(h.pendingGCManifest)
+	if expected == nil {
+		expected = cloneSnapshotManifest(h.lastManifest)
+	}
+	h.opMu.Unlock()
+
 	gwe, ok := h.backend.(objstore.GetWithETagBackend)
 	if !ok {
 		return fmt.Errorf("%w: %w: conditional backend does not implement GetWithETagBackend for atomic GC ETag refresh", ErrInvalidConfig, errors.ErrUnsupported)
-	}
-	expected := h.pendingGCManifest
-	if expected == nil {
-		expected = h.lastManifest
 	}
 	if expected == nil {
 		return fmt.Errorf("%w: missing baseline manifest for pending GC ETag reconciliation", ErrFenced)
@@ -1658,6 +2040,7 @@ func (h *PartitionHost) reconcilePendingGCRefreshLocked(ctx context.Context) err
 		}
 	}
 
+	h.opMu.Lock()
 	h.expectedETag = postETag
 	etagCopy := postETag
 	h.etagPtr.Store(&etagCopy)
@@ -1674,12 +2057,14 @@ func (h *PartitionHost) reconcilePendingGCRefreshLocked(ctx context.Context) err
 	h.setMountedSnapshotIDLocked(postManifest.SnapshotID)
 	h.pendingGCRefresh = false
 	h.pendingGCManifest = nil
+	h.opMu.Unlock()
 	return nil
 }
 
 // RunRemoteGC executes reachability-based remote garbage collection
-// (objstore.GarbageCollectRemote) serialized under PartitionHost's operation
-// lock so GC never races with CheckpointCut or epoch switches.
+// (objstore.GarbageCollectRemote) serialized under PartitionHost's applyMu
+// lock so GC never races with CheckpointCut or epoch switches while keeping
+// opMu unlocked across remote RPCs.
 //
 // Because objstore.GarbageCollectRemote monotonically bumps GCGeneration on
 // <prefix>/manifest.json (changing its ETag), RunRemoteGC atomically verifies
@@ -1696,26 +2081,39 @@ func (h *PartitionHost) RunRemoteGC(ctx context.Context, opts objstore.GCOptions
 		return objstore.GCStats{}, err
 	}
 
+	h.applyMu.Lock()
+	defer h.applyMu.Unlock()
+
 	h.opMu.Lock()
-	defer h.opMu.Unlock()
 	if h.closed {
+		h.opMu.Unlock()
 		return objstore.GCStats{}, ErrClosed
 	}
 	if h.role != RolePrimary {
+		h.opMu.Unlock()
 		return objstore.GCStats{}, ErrReadOnlyReplica
 	}
 	if h.backend == nil || strings.TrimSpace(h.prefix) == "" {
+		h.opMu.Unlock()
 		return objstore.GCStats{}, fmt.Errorf("%w: RunRemoteGC requires non-nil Backend and non-empty Prefix", ErrInvalidConfig)
 	}
 	if mk := strings.TrimSpace(opts.ManifestKey); mk != "" && mk != objstore.DefaultManifestFileName {
+		h.opMu.Unlock()
 		return objstore.GCStats{}, fmt.Errorf("%w: GCOptions.ManifestKey %q must be empty or %q", ErrInvalidConfig, mk, objstore.DefaultManifestFileName)
 	}
+	pendingGC := h.pendingGCRefresh
+	h.opMu.Unlock()
 
-	if h.pendingGCRefresh {
-		if err := h.reconcilePendingGCRefreshLocked(ctx); err != nil {
+	if pendingGC {
+		if err := h.reconcilePendingGCRefreshUnderApplyMu(ctx); err != nil {
 			return objstore.GCStats{}, err
 		}
 	}
+
+	h.opMu.Lock()
+	expectedETag := h.expectedETag
+	lastManifest := cloneSnapshotManifest(h.lastManifest)
+	h.opMu.Unlock()
 
 	manifestKey := joinObjstoreKey(h.prefix, objstore.DefaultManifestFileName)
 	supportsCond := objstore.SupportsConditional(h.backend)
@@ -1728,17 +2126,17 @@ func (h *PartitionHost) RunRemoteGC(ctx context.Context, opts objstore.GCOptions
 		}
 		preRaw, preETag, err := gwe.GetWithETag(ctx, manifestKey)
 		if errors.Is(err, objstore.ErrNotFound) {
-			if h.expectedETag == "" && h.lastManifest == nil {
+			if expectedETag == "" && lastManifest == nil {
 				return objstore.GCStats{}, nil
 			}
-			return objstore.GCStats{}, fmt.Errorf("%w: remote manifest %q missing while host tracks ETag %q: %w", ErrFenced, manifestKey, h.expectedETag, err)
+			return objstore.GCStats{}, fmt.Errorf("%w: remote manifest %q missing while host tracks ETag %q: %w", ErrFenced, manifestKey, expectedETag, err)
 		}
 		if err != nil {
 			return objstore.GCStats{}, fmt.Errorf("virtuallog: pre-GC fetch manifest %q: %w", manifestKey, err)
 		}
 		preETag = strings.TrimSpace(preETag)
-		if !etagsEqual(preETag, h.expectedETag) {
-			return objstore.GCStats{}, fmt.Errorf("%w: pre-GC manifest %q ETag %s != host expected %s", ErrFenced, manifestKey, preETag, h.expectedETag)
+		if !etagsEqual(preETag, expectedETag) {
+			return objstore.GCStats{}, fmt.Errorf("%w: pre-GC manifest %q ETag %s != host expected %s", ErrFenced, manifestKey, preETag, expectedETag)
 		}
 		var decoded objstore.SnapshotManifest
 		if err := json.Unmarshal(preRaw, &decoded); err != nil {
@@ -1748,11 +2146,13 @@ func (h *PartitionHost) RunRemoteGC(ctx context.Context, opts objstore.GCOptions
 			return objstore.GCStats{}, fmt.Errorf("%w: pre-GC manifest partition %q != host partition %q", ErrInvalidConfig, decoded.PartitionID, h.partitionID)
 		}
 		preManifest = &decoded
+		h.opMu.Lock()
 		h.pendingGCRefresh = true
 		h.pendingGCManifest = cloneSnapshotManifest(preManifest)
+		h.opMu.Unlock()
 	} else {
 		if _, err := h.backend.Stat(ctx, manifestKey); errors.Is(err, objstore.ErrNotFound) {
-			if h.expectedETag == "" && h.lastManifest == nil {
+			if expectedETag == "" && lastManifest == nil {
 				return objstore.GCStats{}, nil
 			}
 			return objstore.GCStats{}, fmt.Errorf("%w: remote manifest %q missing: %w", ErrFenced, manifestKey, err)
@@ -1766,8 +2166,8 @@ func (h *PartitionHost) RunRemoteGC(ctx context.Context, opts objstore.GCOptions
 	var selfPin []string
 	if preManifest != nil && strings.TrimSpace(preManifest.SnapshotID) != "" {
 		selfPin = []string{preManifest.SnapshotID}
-	} else if h.lastManifest != nil && strings.TrimSpace(h.lastManifest.SnapshotID) != "" {
-		selfPin = []string{h.lastManifest.SnapshotID}
+	} else if lastManifest != nil && strings.TrimSpace(lastManifest.SnapshotID) != "" {
+		selfPin = []string{lastManifest.SnapshotID}
 	}
 	gcOpts.PinnedSnapshotIDs = mergePinnedSnapshotIDs(opts.PinnedSnapshotIDs, selfPin)
 	stats, gcErr := objstore.GarbageCollectRemote(ctx, h.backend, h.prefix, gcOpts)
@@ -1775,7 +2175,7 @@ func (h *PartitionHost) RunRemoteGC(ctx context.Context, opts objstore.GCOptions
 	if supportsCond {
 		refreshCtx, cancel := dst.WithTimeout(h.world, context.WithoutCancel(ctx), defaultGCRefreshTimeout)
 		defer cancel()
-		refreshErr := h.reconcilePendingGCRefreshLocked(refreshCtx)
+		refreshErr := h.reconcilePendingGCRefreshUnderApplyMu(refreshCtx)
 		if gcErr != nil {
 			return stats, gcErr
 		}
@@ -1832,12 +2232,7 @@ func (h *PartitionHost) switchTier(ctx context.Context, targetTier Tier, nextFac
 	noBackend := h.backend == nil
 	var activeLoglet Loglet
 	if noBackend {
-		curWM, err := h.applier.AppliedWatermark(h.partitionID)
-		if err != nil {
-			h.opMu.Unlock()
-			return EpochDescriptor{}, err
-		}
-		if curWM.Index > 0 {
+		if h.appliedWM.Index > 0 {
 			h.opMu.Unlock()
 			return EpochDescriptor{}, fmt.Errorf("%w: cannot export snapshot cut during epoch switch without objstore backend", ErrInvalidConfig)
 		}
@@ -1857,37 +2252,41 @@ func (h *PartitionHost) switchTier(ctx context.Context, targetTier Tier, nextFac
 		}
 	}
 
+	h.applyMu.Lock()
+	defer h.applyMu.Unlock()
+
 	h.opMu.Lock()
-	defer h.opMu.Unlock()
 	if h.closed {
+		h.opMu.Unlock()
 		return EpochDescriptor{}, ErrClosed
 	}
 	if h.role != RolePrimary {
+		h.opMu.Unlock()
 		return EpochDescriptor{}, ErrReadOnlyReplica
 	}
-	if h.backend == nil {
-		curWM, err := h.applier.AppliedWatermark(h.partitionID)
-		if err != nil {
-			return EpochDescriptor{}, err
-		}
-		if curWM.Index > 0 {
-			return EpochDescriptor{}, fmt.Errorf("%w: cannot export snapshot cut during epoch switch without objstore backend", ErrInvalidConfig)
-		}
+	if h.backend == nil && h.appliedWM.Index > 0 {
+		h.opMu.Unlock()
+		return EpochDescriptor{}, fmt.Errorf("%w: cannot export snapshot cut during epoch switch without objstore backend", ErrInvalidConfig)
 	}
+	vlog := h.vlog
+	h.opMu.Unlock()
 
 	cutFn := func(cutCtx context.Context, sealedLoglet Loglet, sealedWM replication.Watermark) (string, error) {
-		if err := h.replayFromLogletLocked(cutCtx, sealedLoglet, sealedWM.Index); err != nil {
+		if err := h.replayFromLogletUnderApplyMu(cutCtx, sealedLoglet, sealedWM.Index); err != nil {
 			return "", err
 		}
-		curWM, err := h.applier.AppliedWatermark(h.partitionID)
+		curWM, err := h.appliedWatermarkUnderApplyMu()
 		if err != nil {
 			return "", err
 		}
 		if curWM.Index == 0 {
 			// Partition has no applied commands yet; nothing to snapshot.
-			return h.expectedETag, nil
+			h.opMu.Lock()
+			etag := h.expectedETag
+			h.opMu.Unlock()
+			return etag, nil
 		}
-		_, newETag, err := h.checkpointCutLocked(cutCtx)
+		_, newETag, err := h.checkpointCutUnderApplyMu(cutCtx)
 		if err != nil {
 			return "", err
 		}
@@ -1900,29 +2299,40 @@ func (h *PartitionHost) switchTier(ctx context.Context, targetTier Tier, nextFac
 	)
 	switch targetTier {
 	case TierHotSafekeeper:
-		desc, err = h.vlog.Promote(ctx, nextFactory, cutFn)
+		desc, err = vlog.Promote(ctx, nextFactory, cutFn)
 	case TierColdS3CAS:
-		desc, err = h.vlog.Demote(ctx, nextFactory, cutFn)
+		desc, err = vlog.Demote(ctx, nextFactory, cutFn)
 	default:
-		desc, err = h.vlog.Handoff(ctx, nextFactory, cutFn)
+		desc, err = vlog.Handoff(ctx, nextFactory, cutFn)
 	}
 	if err != nil {
 		return EpochDescriptor{}, err
 	}
 
-	if err := h.replayFromLogletLocked(ctx, h.vlog.ActiveLoglet(), 0); err != nil {
+	if err := h.replayFromLogletUnderApplyMu(ctx, vlog.ActiveLoglet(), 0); err != nil {
 		return EpochDescriptor{}, err
 	}
 	return desc, nil
 }
 
-// replayFromLogletLocked applies committed records from loglet above the DB's
-// currently persisted watermark up to maxIndex (0 means no upper bound).
+// replayFromLogletUnderApplyMu applies committed records from loglet above the
+// DB's currently persisted watermark up to maxIndex (0 means no upper bound)
+// under h.applyMu -> h.dbMu with h.opMu unlocked across ReadRange/Apply/ApplyBatch.
+func (h *PartitionHost) replayFromLogletUnderApplyMu(ctx context.Context, loglet Loglet, maxIndex uint64) error {
+	return h.replayFromLoglet(ctx, loglet, maxIndex, false)
+}
+
+// replayFromLogletLocked is a compatibility wrapper for internal unit tests
+// that invoke replay while already holding h.opMu.
 func (h *PartitionHost) replayFromLogletLocked(ctx context.Context, loglet Loglet, maxIndex uint64) error {
+	return h.replayFromLoglet(ctx, loglet, maxIndex, true)
+}
+
+func (h *PartitionHost) replayFromLoglet(ctx context.Context, loglet Loglet, maxIndex uint64, opMuHeld bool) error {
 	if loglet == nil {
 		return nil
 	}
-	appliedWM, err := h.applier.AppliedWatermark(h.partitionID)
+	appliedWM, err := h.appliedWatermarkUnderApplyMu()
 	if err != nil {
 		return err
 	}
@@ -1943,6 +2353,23 @@ func (h *PartitionHost) replayFromLogletLocked(ctx context.Context, loglet Logle
 		return nil
 	}
 
+	var (
+		applyFn       replication.ApplyFunc
+		canBatchApply func(replication.CommandEnvelope) bool
+		ba            replication.BatchApplier
+	)
+	if opMuHeld {
+		applyFn = h.applyFn
+		canBatchApply = h.canBatchApply
+		ba = h.activeBatchApplierLocked()
+	} else {
+		h.opMu.Lock()
+		applyFn = h.applyFn
+		canBatchApply = h.canBatchApply
+		ba = h.activeBatchApplierLocked()
+		h.opMu.Unlock()
+	}
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1958,19 +2385,32 @@ func (h *PartitionHost) replayFromLogletLocked(ctx context.Context, loglet Logle
 		progressed := false
 		reachedMax := false
 		var pending []replication.CommandEnvelope
-		onApplied := func(env replication.CommandEnvelope, res replication.ApplyResult) {
-			h.recordRecentResultLocked(env.Watermark.Epoch, env.Watermark.Index, AppendResult{
-				Watermark: res.Watermark,
-				Response:  res.Response,
-				Duplicate: res.Duplicate,
-			})
+		onBatch := func(envs []replication.CommandEnvelope, results []replication.ApplyResult) {
+			if len(envs) == 0 {
+				return
+			}
+			if !opMuHeld {
+				h.opMu.Lock()
+			}
+			for i, env := range envs {
+				res := results[i]
+				h.recordRecentResultLocked(env.Watermark.Epoch, env.Watermark.Index, AppendResult{
+					Watermark: res.Watermark,
+					Response:  res.Response,
+					Duplicate: res.Duplicate,
+				})
+			}
+			h.advanceAppliedWMLocked(results[len(results)-1].Watermark)
+			if !opMuHeld {
+				h.opMu.Unlock()
+			}
 			progressed = true
 		}
 		flushPending := func() error {
 			if len(pending) == 0 {
 				return nil
 			}
-			ferr := h.applyReplayRunLocked(ctx, pending, h.applyFn, onApplied)
+			ferr := h.applyReplayRunUnderApplyMu(ctx, ba, pending, applyFn, onBatch)
 			pending = pending[:0]
 			return ferr
 		}
@@ -1983,7 +2423,7 @@ func (h *PartitionHost) replayFromLogletLocked(ctx context.Context, loglet Logle
 				reachedMax = true
 				break
 			}
-			if h.applyFn == nil {
+			if applyFn == nil {
 				if ferr := flushPending(); ferr != nil {
 					return ferr
 				}
@@ -2004,7 +2444,7 @@ func (h *PartitionHost) replayFromLogletLocked(ctx context.Context, loglet Logle
 				return err
 			}
 
-			if h.canBatchEnvelopeLocked(env) {
+			if canBatchApply != nil && ba != nil && canBatchApply(env) {
 				pending = append(pending, env)
 				fromIndex = rec.Watermark.Index + 1
 				if len(pending) >= maxApplyBatch {
@@ -2018,11 +2458,11 @@ func (h *PartitionHost) replayFromLogletLocked(ctx context.Context, loglet Logle
 			if ferr := flushPending(); ferr != nil {
 				return ferr
 			}
-			res, err := h.applyEnvelopeLocked(ctx, env, h.applyFn)
+			res, err := h.applyEnvelopeUnderApplyMu(ctx, env, applyFn)
 			if err != nil {
 				return fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, err)
 			}
-			onApplied(env, res)
+			onBatch([]replication.CommandEnvelope{env}, []replication.ApplyResult{res})
 			fromIndex = rec.Watermark.Index + 1
 		}
 		if ferr := flushPending(); ferr != nil {
@@ -2086,16 +2526,20 @@ func (h *PartitionHost) closeHost(localOnly bool) error {
 	}
 
 	// Barrier: wait for all in-flight pipelined Propose appends (appendMu) and
-	// any in-flight opMu holder (SyncOnce/CheckpointCut) to finish before
-	// closing vlog/db. No new caller can proceed past h.closed == true.
+	// any in-flight applyMu holder (Propose drainer/SyncOnce/CheckpointCut/GC/
+	// catchUpFromSnapshot) to finish before closing vlog/db.
 	h.appendMu.Lock()
 	defer h.appendMu.Unlock()
 
+	h.applyMu.Lock()
+	defer h.applyMu.Unlock()
+
 	h.opMu.Lock()
+	h.abortReadyAppliesLocked(ErrClosed)
 	vlog := h.vlog
 	h.opMu.Unlock()
 
-	// Wait for any in-flight Read callbacks to finish before closing db.
+	// Wait for any in-flight Read/Watermark callbacks to finish before closing db.
 	h.dbMu.Lock()
 	h.dbClosed = true
 	var firstErr error
