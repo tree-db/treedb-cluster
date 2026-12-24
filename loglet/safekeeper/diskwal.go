@@ -713,18 +713,22 @@ func (s *DiskWALStore) Close() error {
 	s.closed = true
 
 	var firstErr error
-	if len(s.deferredCommitFrame) > 0 && s.poisoned == nil {
-		deferred := s.deferredCommitFrame
-		if s.activeFile == nil || (s.activeSize > 0 && s.activeSize+int64(len(deferred)) > s.maxSegmentBytes) {
-			if err := s.rotateLocked(); err != nil && firstErr == nil {
-				firstErr = err
+	if len(s.deferredCommitFrame) > 0 {
+		if s.poisoned != nil {
+			firstErr = s.poisoned
+		} else {
+			deferred := s.deferredCommitFrame
+			if s.activeFile == nil || (s.activeSize > 0 && s.activeSize+int64(len(deferred)) > s.maxSegmentBytes) {
+				if err := s.rotateLocked(); err != nil && firstErr == nil {
+					firstErr = err
+				}
 			}
-		}
-		if firstErr == nil && s.activeFile != nil {
-			if err := s.appendFrameLocked(deferred, true); err != nil && firstErr == nil {
-				firstErr = err
-			} else if err == nil {
-				s.deferredCommitFrame = nil
+			if firstErr == nil && s.activeFile != nil {
+				if err := s.appendFrameLocked(deferred, true); err != nil && firstErr == nil {
+					firstErr = err
+				} else if err == nil {
+					s.deferredCommitFrame = nil
+				}
 			}
 		}
 	}
@@ -798,13 +802,48 @@ func extendWALPrealloc(
 	disableSync bool,
 	st *walPreallocState,
 ) (poisonErr error, err error) {
-	if disableSync || st.preallocDisabled || f == nil {
+	if disableSync || f == nil {
+		return nil, nil
+	}
+	// For oversized appends exceeding maxSegmentBytes, truncate away any
+	// preallocated zero tail back to activeSize and sync before writing via
+	// full f.Sync(). Preserving physical EOF guarantees any partial/torn write
+	// (including after 0, 1, 2, or 3 CRC trailer bytes) ends short of total
+	// frame length and recovers cleanly while a complete corrupt frame at EOF
+	// still fails closed.
+	if endOffset > maxSegmentBytes {
+		if st.preallocSize > activeSize {
+			wasUnsynced := st.unsynced
+			if truncErr := f.Truncate(activeSize); truncErr != nil {
+				st.preallocSize = 0
+				st.useDSync = false
+				st.dsyncProbed = false
+				st.truncateUnsynced = true
+				pErr := fmt.Errorf("%s: poisoned after truncating prealloc tail before oversized write: %w", errPrefix, truncErr)
+				return pErr, pErr
+			}
+			st.preallocSize = 0
+			st.useDSync = false
+			st.dsyncProbed = false
+			st.truncateUnsynced = true
+			if syncErr := syncWALPreallocFn(f); syncErr != nil {
+				if wasUnsynced {
+					pErr := fmt.Errorf("%s: poisoned after syncing truncated segment with unsynced prefix before oversized write: %w", errPrefix, syncErr)
+					return pErr, pErr
+				}
+				return nil, fmt.Errorf("%s: sync truncated segment before oversized write: %w", errPrefix, syncErr)
+			}
+			st.truncateUnsynced = false
+			st.unsynced = false
+		}
+		return nil, nil
+	}
+	if st.preallocDisabled {
 		return nil, nil
 	}
 	// Reserve a non-empty zero guard past endOffset so torn-tail recovery
 	// (frameEnd < len(data) && isAllZero(data[frameEnd:])) always distinguishes
-	// a partial frame write into preallocated zeros from corruption at EOF,
-	// including when an oversized frame or batch exceeds maxSegmentBytes.
+	// a partial frame write into preallocated zeros from corruption at EOF.
 	if endOffset > math.MaxInt64-1 {
 		return nil, nil
 	}
@@ -819,8 +858,8 @@ func extendWALPrealloc(
 	var target int64
 	if required <= maxSegmentBytes {
 		target = nextWALZeroFillTarget(st.preallocSize, required, maxSegmentBytes)
-	} else if endOffset <= math.MaxInt64-walZeroGuardBytes {
-		target = endOffset + walZeroGuardBytes
+	} else if maxSegmentBytes <= math.MaxInt64-walZeroGuardBytes {
+		target = maxSegmentBytes + walZeroGuardBytes
 	} else {
 		target = required
 	}

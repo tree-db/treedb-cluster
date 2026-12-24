@@ -349,37 +349,41 @@ func (s *GroupWALStore) Close() error {
 	s.flushCond.Broadcast()
 
 	var firstErr error
-	if s.deferredCommitCount > 0 && s.poisoned == nil {
-		keys := make([]string, 0, s.deferredCommitCount)
-		for gk, gs := range s.groups {
-			if len(gs.deferredCommitFrame) > 0 {
-				keys = append(keys, gk)
-			}
-		}
-		slices.Sort(keys)
-		var totalDeferred int
-		for _, gk := range keys {
-			totalDeferred += len(s.groups[gk].deferredCommitFrame)
-		}
-		if totalDeferred > 0 {
-			if s.activeFile == nil || (s.activeSize > 0 && s.activeSize+int64(totalDeferred) > s.maxSegmentBytes) {
-				if err := s.rotateLocked(); err != nil && firstErr == nil {
-					firstErr = err
+	if s.deferredCommitCount > 0 {
+		if s.poisoned != nil {
+			firstErr = s.poisoned
+		} else {
+			keys := make([]string, 0, s.deferredCommitCount)
+			for gk, gs := range s.groups {
+				if len(gs.deferredCommitFrame) > 0 {
+					keys = append(keys, gk)
 				}
 			}
-			if firstErr == nil && s.activeFile != nil {
-				buf := make([]byte, totalDeferred)
-				pos := 0
-				for _, gk := range keys {
-					pos += copy(buf[pos:], s.groups[gk].deferredCommitFrame)
-				}
-				if err := s.appendFrameSyncLocked(buf); err != nil && firstErr == nil {
-					firstErr = err
-				} else if err == nil {
-					for _, gk := range keys {
-						s.groups[gk].deferredCommitFrame = nil
+			slices.Sort(keys)
+			var totalDeferred int
+			for _, gk := range keys {
+				totalDeferred += len(s.groups[gk].deferredCommitFrame)
+			}
+			if totalDeferred > 0 {
+				if s.activeFile == nil || (s.activeSize > 0 && s.activeSize+int64(totalDeferred) > s.maxSegmentBytes) {
+					if err := s.rotateLocked(); err != nil && firstErr == nil {
+						firstErr = err
 					}
-					s.deferredCommitCount = 0
+				}
+				if firstErr == nil && s.activeFile != nil {
+					buf := make([]byte, totalDeferred)
+					pos := 0
+					for _, gk := range keys {
+						pos += copy(buf[pos:], s.groups[gk].deferredCommitFrame)
+					}
+					if err := s.appendFrameSyncLocked(buf); err != nil && firstErr == nil {
+						firstErr = err
+					} else if err == nil {
+						for _, gk := range keys {
+							s.groups[gk].deferredCommitFrame = nil
+						}
+						s.deferredCommitCount = 0
+					}
 				}
 			}
 		}
