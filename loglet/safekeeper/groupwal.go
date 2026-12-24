@@ -385,33 +385,34 @@ func (s *GroupWALStore) Close() error {
 				}
 			}
 		}
-		f := s.activeFile
-		activeSize := s.activeSize
-		preallocSize := s.activePreallocSize
-		truncateUnsynced := s.activeTruncateUnsynced
-		s.activeFile = nil
-		s.activePreallocSize = 0
-		s.activePreallocDisabled = false
-		s.activeUseDSync = false
-		s.activeDSyncProbed = false
-		s.activeTruncateUnsynced = false
-		if preallocSize > activeSize {
-			if err := f.Truncate(activeSize); err != nil && firstErr == nil {
-				firstErr = err
-			}
-		}
-		if !s.disableSync && (s.unsynced || truncateUnsynced) {
-			if err := f.Sync(); err != nil && firstErr == nil {
-				firstErr = err
-			} else if err == nil {
-				if s.unsynced {
-					s.fsyncCount.Add(1)
-					s.unsynced = false
+		if f := s.activeFile; f != nil {
+			activeSize := s.activeSize
+			preallocSize := s.activePreallocSize
+			truncateUnsynced := s.activeTruncateUnsynced
+			s.activeFile = nil
+			s.activePreallocSize = 0
+			s.activePreallocDisabled = false
+			s.activeUseDSync = false
+			s.activeDSyncProbed = false
+			s.activeTruncateUnsynced = false
+			if preallocSize > activeSize {
+				if err := f.Truncate(activeSize); err != nil && firstErr == nil {
+					firstErr = err
 				}
 			}
-		}
-		if err := f.Close(); err != nil && firstErr == nil {
-			firstErr = err
+			if !s.disableSync && (s.unsynced || truncateUnsynced) {
+				if err := f.Sync(); err != nil && firstErr == nil {
+					firstErr = err
+				} else if err == nil {
+					if s.unsynced {
+						s.fsyncCount.Add(1)
+						s.unsynced = false
+					}
+				}
+			}
+			if err := f.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 	if s.lockFile != nil {

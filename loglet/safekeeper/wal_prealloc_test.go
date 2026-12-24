@@ -3507,3 +3507,245 @@ func TestWALStore_ReopenPrefixSyncSafetyAndDSyncFastPath(t *testing.T) {
 		}
 	})
 }
+
+func TestWALStore_CloseDeferredCommitRotateAndErrorSafety(t *testing.T) {
+	const maxSegBytes = int64(4096)
+
+	t.Run("disk_wal_close_rotates_and_handles_rotate_failure", func(t *testing.T) {
+		// Case 1: deferredCommitFrame exceeds maxSegmentBytes -> Close() rotates
+		// cleanly to segment 2 and persists the deferred commit index.
+		dir := t.TempDir()
+		ds, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore: %v", err)
+		}
+		if err := ds.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{
+			makePreallocTestEntry(1, 1, []byte("e1")),
+			makePreallocTestEntry(1, 2, bytes.Repeat([]byte("a"), 3600)),
+		}); err != nil {
+			_ = ds.Close()
+			t.Fatalf("Save 1: %v", err)
+		}
+		ds.mu.Lock()
+		rem := maxSegBytes - ds.activeSize
+		ds.mu.Unlock()
+		pad := buildExactSizeEntryPayload(t, "", makePreallocTestHS(1, 1, 1), 3, rem-10)
+		if err := ds.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 3, pad)}); err != nil {
+			_ = ds.Close()
+			t.Fatalf("Save pad: %v", err)
+		}
+		if err := ds.Save(makePreallocTestHS(1, 1, 2), nil, nil); err != nil {
+			_ = ds.Close()
+			t.Fatalf("deferred commit-only Save: %v", err)
+		}
+		ds.mu.Lock()
+		hasDef := len(ds.deferredCommitFrame) > 0
+		ds.mu.Unlock()
+		if !hasDef {
+			_ = ds.Close()
+			t.Fatalf("expected deferredCommitFrame to be populated")
+		}
+		if err := ds.Close(); err != nil {
+			t.Fatalf("Close with rotating deferredCommitFrame: %v", err)
+		}
+		reopened, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("reopen after rotating Close: %v", err)
+		}
+		st, err := reopened.Load()
+		reopened.mu.Lock()
+		segCount := len(reopened.segments)
+		reopened.mu.Unlock()
+		_ = reopened.Close()
+		if err != nil || st.HardState.GetCommit() != 2 || len(st.Entries) != 3 || segCount != 2 {
+			t.Fatalf("unexpected reopened state: err=%v commit=%d entries=%d segs=%d", err, st.HardState.GetCommit(), len(st.Entries), segCount)
+		}
+
+		// Case 2: Close() flushes deferredCommitFrame and rotateLocked() fails
+		// after setting activeFile=nil -> must NOT panic, must return error, and
+		// must release lockFile so immediate reopen succeeds.
+		dir2 := t.TempDir()
+		ds2, err := OpenDiskWALStore(dir2, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore 2: %v", err)
+		}
+		if err := ds2.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{
+			makePreallocTestEntry(1, 1, []byte("e1")),
+			makePreallocTestEntry(1, 2, bytes.Repeat([]byte("b"), 3600)),
+		}); err != nil {
+			_ = ds2.Close()
+			t.Fatalf("Save 1 (dir2): %v", err)
+		}
+		ds2.mu.Lock()
+		rem2 := maxSegBytes - ds2.activeSize
+		ds2.mu.Unlock()
+		pad2 := buildExactSizeEntryPayload(t, "", makePreallocTestHS(1, 1, 1), 3, rem2-10)
+		if err := ds2.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 3, pad2)}); err != nil {
+			_ = ds2.Close()
+			t.Fatalf("Save pad (dir2): %v", err)
+		}
+		if err := ds2.Save(makePreallocTestHS(1, 1, 2), nil, nil); err != nil {
+			_ = ds2.Close()
+			t.Fatalf("deferred commit-only Save (dir2): %v", err)
+		}
+
+		injected := errors.New("injected close rotate failure")
+		origSync := syncWALPreallocFn
+		origProbe := probeWALPwritev2DSyncFn
+		t.Cleanup(func() {
+			syncWALPreallocFn = origSync
+			probeWALPwritev2DSyncFn = origProbe
+		})
+		if runtime.GOOS == "linux" {
+			probeWALPwritev2DSyncFn = func(_ *dst.World, _ dst.File, _ int64) (bool, error) {
+				return false, injected
+			}
+		} else {
+			// On non-Linux, force rotateLocked to fail on segment creation by making dir read-only.
+			if err := os.Chmod(dir2, 0o555); err != nil {
+				t.Fatalf("Chmod dir2: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(dir2, 0o755) })
+		}
+		closeErr := ds2.Close()
+		probeWALPwritev2DSyncFn = origProbe
+		if runtime.GOOS != "linux" {
+			_ = os.Chmod(dir2, 0o755)
+		}
+		if closeErr == nil {
+			t.Fatalf("expected Close() to return rotation error")
+		}
+		if runtime.GOOS == "linux" && !errors.Is(closeErr, injected) {
+			t.Fatalf("expected Close() error to wrap %v, got %v", injected, closeErr)
+		}
+		// Lock file must have been released cleanly so immediate reopen succeeds.
+		reopened2, err := OpenDiskWALStore(dir2, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("reopen after failed Close() rotate (lockFile must be released): %v", err)
+		}
+		st2, err := reopened2.Load()
+		_ = reopened2.Close()
+		if err != nil || len(st2.Entries) != 3 {
+			t.Fatalf("reopen2 Load mismatch: err=%v entries=%d", err, len(st2.Entries))
+		}
+	})
+
+	t.Run("group_wal_close_rotates_and_handles_rotate_failure", func(t *testing.T) {
+		const gk = "close-rot#1"
+
+		// Case 1: clean rotation on Close() persists deferredCommitFrame.
+		dir := t.TempDir()
+		gs, err := OpenGroupWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenGroupWALStore: %v", err)
+		}
+		gh := gs.ForGroup(gk)
+		if err := gh.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{
+			makePreallocTestEntry(1, 1, []byte("ge1")),
+			makePreallocTestEntry(1, 2, bytes.Repeat([]byte("a"), 3500)),
+		}); err != nil {
+			_ = gs.Close()
+			t.Fatalf("group Save 1: %v", err)
+		}
+		gs.mu.Lock()
+		rem := maxSegBytes - gs.activeSize
+		gs.mu.Unlock()
+		pad := buildExactSizeEntryPayload(t, gk, makePreallocTestHS(1, 1, 1), 3, rem-10)
+		if err := gh.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 3, pad)}); err != nil {
+			_ = gs.Close()
+			t.Fatalf("group Save pad: %v", err)
+		}
+		if err := gh.Save(makePreallocTestHS(1, 1, 2), nil, nil); err != nil {
+			_ = gs.Close()
+			t.Fatalf("group deferred commit-only Save: %v", err)
+		}
+		gs.mu.Lock()
+		defCount := gs.deferredCommitCount
+		gs.mu.Unlock()
+		if defCount != 1 {
+			_ = gs.Close()
+			t.Fatalf("expected group deferredCommitCount=1, got %d", defCount)
+		}
+		if err := gs.Close(); err != nil {
+			t.Fatalf("GroupWALStore Close with rotating deferredCommitFrame: %v", err)
+		}
+		reopened, err := OpenGroupWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("reopen group after rotating Close: %v", err)
+		}
+		st, err := reopened.ForGroup(gk).Load()
+		segCount := reopened.SegmentCount()
+		_ = reopened.Close()
+		if err != nil || st.HardState.GetCommit() != 2 || len(st.Entries) != 3 || segCount != 2 {
+			t.Fatalf("unexpected reopened group state: err=%v commit=%d entries=%d segs=%d", err, st.HardState.GetCommit(), len(st.Entries), segCount)
+		}
+
+		// Case 2: Close() flushes deferredCommitFrame and rotateLocked() fails
+		// after setting activeFile=nil -> must NOT panic, must unlock s.mu,
+		// must return error, and must release lockFile.
+		dir2 := t.TempDir()
+		gs2, err := OpenGroupWALStore(dir2, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenGroupWALStore 2: %v", err)
+		}
+		gh2 := gs2.ForGroup(gk)
+		if err := gh2.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{
+			makePreallocTestEntry(1, 1, []byte("ge1")),
+			makePreallocTestEntry(1, 2, bytes.Repeat([]byte("b"), 3500)),
+		}); err != nil {
+			_ = gs2.Close()
+			t.Fatalf("group Save 1 (dir2): %v", err)
+		}
+		gs2.mu.Lock()
+		rem2 := maxSegBytes - gs2.activeSize
+		gs2.mu.Unlock()
+		pad2 := buildExactSizeEntryPayload(t, gk, makePreallocTestHS(1, 1, 1), 3, rem2-10)
+		if err := gh2.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 3, pad2)}); err != nil {
+			_ = gs2.Close()
+			t.Fatalf("group Save pad (dir2): %v", err)
+		}
+		if err := gh2.Save(makePreallocTestHS(1, 1, 2), nil, nil); err != nil {
+			_ = gs2.Close()
+			t.Fatalf("group deferred commit-only Save (dir2): %v", err)
+		}
+
+		injected := errors.New("injected group close rotate failure")
+		origProbe := probeWALPwritev2DSyncFn
+		t.Cleanup(func() { probeWALPwritev2DSyncFn = origProbe })
+		if runtime.GOOS == "linux" {
+			probeWALPwritev2DSyncFn = func(_ *dst.World, _ dst.File, _ int64) (bool, error) {
+				return false, injected
+			}
+		} else {
+			if err := os.Chmod(dir2, 0o555); err != nil {
+				t.Fatalf("Chmod group dir2: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(dir2, 0o755) })
+		}
+		closeErr := gs2.Close()
+		probeWALPwritev2DSyncFn = origProbe
+		if runtime.GOOS != "linux" {
+			_ = os.Chmod(dir2, 0o755)
+		}
+		if closeErr == nil {
+			t.Fatalf("expected GroupWALStore Close() to return rotation error")
+		}
+		if runtime.GOOS == "linux" && !errors.Is(closeErr, injected) {
+			t.Fatalf("expected GroupWALStore Close() error to wrap %v, got %v", injected, closeErr)
+		}
+		// Verify s.mu is unlocked (idempotent Close returns nil without deadlock)
+		// and lockFile was released (immediate reopen succeeds).
+		if err := gs2.Close(); err != nil {
+			t.Fatalf("second idempotent GroupWALStore Close() failed: %v", err)
+		}
+		reopened2, err := OpenGroupWALStore(dir2, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("reopen group after failed Close() rotate (lockFile must be released): %v", err)
+		}
+		st2, err := reopened2.ForGroup(gk).Load()
+		_ = reopened2.Close()
+		if err != nil || len(st2.Entries) != 3 {
+			t.Fatalf("reopen2 group Load mismatch: err=%v entries=%d", err, len(st2.Entries))
+		}
+	})
+}
