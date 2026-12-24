@@ -558,7 +558,7 @@ func TestSafekeeper_AppendFastPath_NoDuplicateRetryWhileQueued(t *testing.T) {
 			groupKey:     "rp8-queued-dedup/1",
 			nodeIDs:      []uint64{1, 2},
 			tickInterval: 10 * time.Millisecond,
-			electionTick: 5, // retryInterval = 50ms
+			electionTick: 10, // retryInterval = 100ms (well above DST step jitter)
 			world:        w,
 			nodes:        map[uint64]*skNodeBinding{1: binding1, 2: binding2},
 			waiters:      make(map[uint64]*propWaiter),
@@ -604,7 +604,7 @@ func TestSafekeeper_AppendFastPath_NoDuplicateRetryWhileQueued(t *testing.T) {
 		// are STILL queued on node 1:
 		// - node 1 must receive ZERO duplicate skCmdPropose AND ZERO skCmdWake
 		// - peer node 2 must receive exactly ONE coalesced skCmdWake (not 6!)
-		w.Sleep(180 * time.Millisecond)
+		w.Sleep(350 * time.Millisecond)
 		for {
 			cmd, ok, received := wk1.inbox.TryRecv()
 			if !received || !ok {
@@ -638,7 +638,7 @@ func TestSafekeeper_AppendFastPath_NoDuplicateRetryWhileQueued(t *testing.T) {
 		// Simulate peer worker handling the coalesced wake, clearing wakePending,
 		// so a subsequent retry tick can issue a fresh coalesced wake.
 		peerWakes[0].wakeFlag.Store(false)
-		w.Sleep(80 * time.Millisecond)
+		w.Sleep(150 * time.Millisecond)
 		reWakeCount := 0
 		for {
 			cmd, ok, received := wk2.inbox.TryRecv()
@@ -663,9 +663,9 @@ func TestSafekeeper_AppendFastPath_NoDuplicateRetryWhileQueued(t *testing.T) {
 		// interval (NO immediate duplicate skCmdPropose), and only the following
 		// retry interval should enqueue attempt 2.
 		markProposeHandled(firstCmds[0].proposeHandled, firstCmds[0].proposeAttempt, true)
-		// Sleep ~1 retryInterval (50ms): the first post-handle tick consumes
-		// waitGraceAfterHandle without enqueuing attempt 2.
-		w.Sleep(45 * time.Millisecond)
+		// Sleep ~1 retryInterval (100ms < 2*retryInterval): the first
+		// post-handle tick consumes waitGraceAfterHandle without enqueuing attempt 2.
+		w.Sleep(95 * time.Millisecond)
 		for {
 			cmd, ok, received := wk1.inbox.TryRecv()
 			if !received || !ok {
@@ -678,8 +678,9 @@ func TestSafekeeper_AppendFastPath_NoDuplicateRetryWhileQueued(t *testing.T) {
 		}
 		h.Mark("grace-interval-after-propose")
 
-		// Advance one more full retry interval: now attempt 2 MUST be enqueued.
-		w.Sleep(60 * time.Millisecond)
+		// Advance past the post-Propose grace interval (with margin for DST step
+		// jitter): now attempt 2 MUST be enqueued.
+		w.Sleep(180 * time.Millisecond)
 		var secondCmd skCmd
 		foundSecond := false
 		for {
@@ -704,7 +705,7 @@ func TestSafekeeper_AppendFastPath_NoDuplicateRetryWhileQueued(t *testing.T) {
 		// very next single retry tick MUST immediately enqueue attempt 2
 		// without consuming a grace interval.
 		markProposeHandled(firstCmds[1].proposeHandled, firstCmds[1].proposeAttempt, false)
-		w.Sleep(60 * time.Millisecond)
+		w.Sleep(140 * time.Millisecond)
 		var rejectedRetryCmd skCmd
 		foundRejectedRetry := false
 		for {
@@ -981,6 +982,78 @@ func TestSafekeeper_AppendFastPath_FollowerProposeAndSealing(t *testing.T) {
 				return
 			}
 			h.Mark("inflight-append-committed-while-sealing")
+		})
+	})
+
+	t.Run("ctx_cancelled_while_inbox_full", func(t *testing.T) {
+		dsttest.Run(t, dsttest.Options{
+			Seeds: 2,
+		}, func(h *dsttest.Harness) {
+			w := h.World()
+			h.Sometimes("ctx-canceled-on-full-inbox")
+
+			ctx, cancel := dst.WithCancel(w, context.Background())
+			defer cancel()
+
+			wk := &skWorker{
+				inbox:  dst.MakeChan[skCmd](w, 1),
+				tickCh: dst.MakeChan[struct{}](w, 1),
+				stopCh: dst.MakeChan[struct{}](w, 0),
+				doneCh: dst.MakeChan[struct{}](w, 0),
+			}
+			// Fill inbox completely so enqueueContext blocks until ctx cancels.
+			wk.inbox.Send(skCmd{kind: skCmdWake, groupKey: "rp8-full-inbox/1"})
+
+			node := &skNode{
+				id:         1,
+				world:      w,
+				workers:    []*skWorker{wk},
+				stopTickCh: dst.MakeChan[struct{}](w, 0),
+				tickDoneCh: dst.MakeChan[struct{}](w, 0),
+				doneCh:     dst.MakeChan[struct{}](w, 0),
+			}
+			wk.node = node
+			binding := &skNodeBinding{
+				node:     node,
+				id:       1,
+				groupKey: "rp8-full-inbox/1",
+				doneCh:   dst.MakeChan[struct{}](w, 0),
+			}
+			binding.isLeader.Store(true)
+			binding.leadID.Store(1)
+
+			l := &Loglet{
+				partitionID:  "rp8-full-inbox",
+				epoch:        1,
+				groupKey:     "rp8-full-inbox/1",
+				nodeIDs:      []uint64{1},
+				tickInterval: 10 * time.Millisecond,
+				electionTick: 5,
+				world:        w,
+				nodes:        map[uint64]*skNodeBinding{1: binding},
+				waiters:      make(map[uint64]*propWaiter),
+				closedCh:     dst.MakeChan[struct{}](w, 0),
+				evictedCh:    dst.MakeChan[struct{}](w, 0),
+			}
+
+			errCh := dst.MakeChan[error](w, 1)
+			w.Go(func() {
+				_, err := l.Append(ctx, replication.CommandEnvelope{
+					Watermark: replication.Watermark{PartitionID: "rp8-full-inbox", Epoch: 1},
+					Payload:   []byte("blocked-on-full-inbox"),
+				})
+				errCh.Send(err)
+			})
+
+			w.Sleep(15 * time.Millisecond)
+			cancel()
+
+			gotErr, _ := errCh.Recv()
+			if !errors.Is(gotErr, context.Canceled) {
+				h.Failf("Append on full inbox after cancel = %v, want context.Canceled", gotErr)
+				return
+			}
+			h.Mark("ctx-canceled-on-full-inbox")
 		})
 	})
 }

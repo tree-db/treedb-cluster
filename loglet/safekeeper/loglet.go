@@ -1399,6 +1399,7 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 
 	var attemptedNode *skNodeBinding
 	var attemptSeq uint64
+	var everEnqueued bool
 	var waitGraceAfterHandle bool
 	retryWake := func() {
 		if attemptedNode != nil && (waiter.proposeHandled.Load()>>1) < attemptSeq {
@@ -1421,7 +1422,7 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 		sealing := l.sealing
 		closed := l.closed
 		l.stateMu.RUnlock()
-		if sealed || (sealing && attemptSeq == 0) {
+		if sealed || (sealing && !everEnqueued) {
 			if out, ok, received := waiter.ch.TryRecv(); received && ok {
 				return out.wm, out.err
 			}
@@ -1456,7 +1457,9 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 					skipEnqueue = true
 				} else if handledSeq == attemptSeq && (handled&1) != 0 && waitGraceAfterHandle {
 					waitGraceAfterHandle = false
-					skipEnqueue = true
+					if curLeader := l.LeaderID(); curLeader == 0 || curLeader == attemptedNode.id {
+						skipEnqueue = true
+					}
 				}
 			}
 		}
@@ -1468,19 +1471,26 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 				// channel and waiting for a synchronous skWorker round-trip when
 				// targetNodeID == 0; commit outcomes arrive on waiter.ch while
 				// failover, eviction, and closure are handled by the select below.
-				if node.enqueue(skCmd{
+				if err := node.enqueueContext(ctx, skCmd{
 					kind:           skCmdPropose,
 					groupKey:       l.groupKey,
 					data:           rawFrame,
 					proposeHandled: &waiter.proposeHandled,
 					proposeAttempt: attemptSeq,
-				}) {
+				}); err == nil {
 					attemptedNode = node
+					everEnqueued = true
 					waitGraceAfterHandle = true
 				} else {
 					markProposeHandled(&waiter.proposeHandled, attemptSeq, false)
 					attemptedNode = nil
 					waitGraceAfterHandle = false
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						if out, ok, received := waiter.ch.TryRecv(); received && ok {
+							return out.wm, out.err
+						}
+						return replication.Watermark{}, ctxErr
+					}
 				}
 			}
 		}
