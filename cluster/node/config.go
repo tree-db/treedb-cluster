@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	treedb "treedb.dev"
 	"treedb.dev/replication"
 
 	"github.com/tree-db/treedb-cluster/virtuallog"
@@ -120,6 +121,18 @@ func ParseRole(raw string) (virtuallog.Role, error) {
 	default:
 		return "", fmt.Errorf("%w: unsupported role %q (want primary or follower)", virtuallog.ErrInvalidConfig, raw)
 	}
+}
+
+// ParseDBProfile parses a canonical public TreeDB durability profile string
+// (command_wal_relaxed, command_wal_durable, or no_wal_fast). Empty input
+// defaults to treedb.ProfileCommandWALRelaxed. Deprecated aliases and
+// bench_unsafe are rejected with virtuallog.ErrInvalidConfig.
+func ParseDBProfile(raw string) (treedb.Profile, error) {
+	prof, ok := treedb.ParsePublicProfile(raw, treedb.ProfileCommandWALRelaxed)
+	if !ok {
+		return "", fmt.Errorf("%w: unsupported db_profile %q (want command_wal_relaxed, command_wal_durable, or no_wal_fast)", virtuallog.ErrInvalidConfig, raw)
+	}
+	return prof, nil
 }
 
 // ValidatePartitionID enforces strict path- and URL-safe partition identifiers
@@ -313,6 +326,7 @@ type NodeConfig struct {
 	ElectionTick       int               `json:"election_tick,omitempty"`
 	HeartbeatTick      int               `json:"heartbeat_tick,omitempty"`
 	DisableWALSync     bool              `json:"disable_wal_sync,omitempty"`
+	DBProfile          string            `json:"db_profile,omitempty"`
 	ReadHeaderTimeout  time.Duration     `json:"read_header_timeout,omitempty"`
 	MaxBodyBytes       int64             `json:"max_body_bytes,omitempty"`
 }
@@ -375,6 +389,12 @@ func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 		return NodeConfig{}, err
 	}
 	out.Role = role
+
+	dbProfile, err := ParseDBProfile(out.DBProfile)
+	if err != nil {
+		return NodeConfig{}, err
+	}
+	out.DBProfile = string(dbProfile)
 
 	if strings.TrimSpace(out.DataDir) == "" {
 		return NodeConfig{}, fmt.Errorf("%w: data_dir is empty", virtuallog.ErrInvalidConfig)

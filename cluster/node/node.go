@@ -1209,6 +1209,17 @@ func (n *Node) openRecoveryLoglet(ctx context.Context, epoch uint64) (virtuallog
 	return n.openLoglet(ctx, epoch, true)
 }
 
+func (n *Node) dbProfile() treedb.Profile {
+	if n == nil {
+		return treedb.ProfileCommandWALRelaxed
+	}
+	prof, ok := treedb.ParsePublicProfile(n.cfg.DBProfile, treedb.ProfileCommandWALRelaxed)
+	if !ok {
+		return treedb.ProfileCommandWALRelaxed
+	}
+	return prof
+}
+
 func (n *Node) openHostWithRecovery(
 	ctx context.Context,
 	normCfg NodeConfig,
@@ -1232,6 +1243,7 @@ func (n *Node) openHostWithRecovery(
 			Loglet:                 initialLoglet,
 			ApplyFuncFactory:       makeKVApplyFunc,
 			CanBatchApply:          canBatchKVCommand,
+			DefaultDBProfile:       n.dbProfile(),
 			AllowNoSnapshotBackend: allowNoSnap,
 		}
 		var host *virtuallog.PartitionHost
@@ -1266,6 +1278,7 @@ func (n *Node) openHostWithRecovery(
 		Loglet:                 baseLoglet,
 		ApplyFuncFactory:       makeKVApplyFunc,
 		CanBatchApply:          canBatchKVCommand,
+		DefaultDBProfile:       n.dbProfile(),
 		AllowNoSnapshotBackend: allowNoSnap,
 	}
 	host, err := virtuallog.OpenReplicaHost(ctx, hostCfg, virtuallog.ReplicaOptions{
