@@ -438,6 +438,7 @@ func (n *Node) AdminMount(ctx context.Context, req AdminMountRequest) (AdminPart
 		Loglet:                 loglet,
 		ApplyFuncFactory:       makeKVApplyFunc,
 		CanBatchApply:          canBatchKVCommand,
+		DefaultDBProfile:       n.dbProfile(),
 		AllowNoSnapshotBackend: n.objBackend == nil,
 	}
 
@@ -783,6 +784,7 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 		Loglet:                 nextLoglet,
 		ApplyFuncFactory:       makeKVApplyFunc,
 		CanBatchApply:          canBatchKVCommand,
+		DefaultDBProfile:       n.dbProfile(),
 		AllowNoSnapshotBackend: n.objBackend == nil,
 	})
 	if err != nil {
@@ -863,6 +865,7 @@ func (n *Node) exportSealedRecoverySnapshot(
 		Loglet:           sealedLoglet,
 		ApplyFuncFactory: makeKVApplyFunc,
 		CanBatchApply:    canBatchKVCommand,
+		DefaultDBProfile: n.dbProfile(),
 	})
 	if err != nil {
 		n.reclaimPartitionDir(recDir)

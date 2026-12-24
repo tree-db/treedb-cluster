@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"time"
 
+	treedb "treedb.dev"
+
 	"github.com/tree-db/treedb-cluster/cluster/node"
 )
 
@@ -63,6 +65,7 @@ func run(args []string) error {
 		electionTick       = fs.Int("election-tick", 10, "Raft election timeout in ticks")
 		heartbeatTick      = fs.Int("heartbeat-tick", 1, "Raft heartbeat interval in ticks")
 		disableWALSync     = fs.Bool("disable-wal-sync", false, "disable per-batch WAL fsync (testing only)")
+		dbProfileFlag      = fs.String("db-profile", string(treedb.ProfileCommandWALRelaxed), "local TreeDB durability profile for fresh DB dirs: command_wal_relaxed, command_wal_durable, or no_wal_fast")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -205,6 +208,15 @@ func run(args []string) error {
 	}
 	if setFlags["disable-wal-sync"] {
 		cfg.DisableWALSync = *disableWALSync
+	}
+	if setFlags["db-profile"] {
+		prof, err := node.ParseDBProfile(*dbProfileFlag)
+		if err != nil {
+			return err
+		}
+		cfg.DBProfile = string(prof)
+	} else if cfg.DBProfile == "" {
+		cfg.DBProfile = *dbProfileFlag
 	}
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
