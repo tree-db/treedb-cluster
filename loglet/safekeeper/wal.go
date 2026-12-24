@@ -213,6 +213,14 @@ func (s *MemoryWALStore) maybeShrinkEntriesLocked() {
 	}
 }
 
+func releaseDiscardedEntries(discarded []*raftpb.Entry) {
+	for _, e := range discarded {
+		if e != nil {
+			*e = raftpb.Entry{}
+		}
+	}
+}
+
 func (s *MemoryWALStore) pruneEntriesUpToLocked(cutoff uint64) {
 	if len(s.entries) == 0 {
 		return
@@ -223,20 +231,39 @@ func (s *MemoryWALStore) pruneEntriesUpToLocked(cutoff uint64) {
 	if keep == 0 {
 		return
 	}
+	releaseDiscardedEntries(s.entries[:keep])
 	rem := copy(s.entries, s.entries[keep:])
 	clear(s.entries[rem:])
 	s.entries = s.entries[:rem]
 	s.maybeShrinkEntriesLocked()
 }
 
+func isLargeEntryForSlab(e *raftpb.Entry) bool {
+	return len(e.Data) > memWALMaxSlabPayloadBytes || len(e.ProtoReflect().GetUnknown()) > memWALMaxSlabPayloadBytes
+}
+
+func nextSmallEntrySlabCount(entries []*raftpb.Entry) int {
+	count := 0
+	for _, e := range entries {
+		if e == nil || isLargeEntryForSlab(e) {
+			continue
+		}
+		count++
+		if count == memWALMaxSlabEntries {
+			break
+		}
+	}
+	return count
+}
+
 func nextSmallPayloadSlabSize(entries []*raftpb.Entry) int {
 	total := 0
 	for _, e := range entries {
-		if e == nil {
+		if e == nil || isLargeEntryForSlab(e) {
 			continue
 		}
 		n := len(e.Data)
-		if n == 0 || n > memWALMaxSlabPayloadBytes {
+		if n == 0 {
 			continue
 		}
 		if total+n > memWALMaxSlabBytes {
@@ -264,9 +291,12 @@ func (s *MemoryWALStore) appendClonedEntriesLocked(entries []*raftpb.Entry) {
 			s.entries = append(s.entries, nil)
 			continue
 		}
+		if isLargeEntryForSlab(e) {
+			s.entries = append(s.entries, cloneRaftEntry(e))
+			continue
+		}
 		if allocIdx == len(allocs) {
-			chunk := min(len(entries)-i, memWALMaxSlabEntries)
-			allocs = make([]clonedEntryAlloc, chunk)
+			allocs = make([]clonedEntryAlloc, nextSmallEntrySlabCount(entries[i:]))
 			allocIdx = 0
 		}
 		dst := &allocs[allocIdx]
@@ -274,16 +304,12 @@ func (s *MemoryWALStore) appendClonedEntriesLocked(entries []*raftpb.Entry) {
 
 		var d []byte
 		if n := len(e.Data); n > 0 {
-			if n > memWALMaxSlabPayloadBytes {
-				d = make([]byte, n)
-			} else {
-				if slabOff+n > len(slab) {
-					slab = make([]byte, nextSmallPayloadSlabSize(entries[i:]))
-					slabOff = 0
-				}
-				d = slab[slabOff : slabOff+n : slabOff+n]
-				slabOff += n
+			if slabOff+n > len(slab) {
+				slab = make([]byte, nextSmallPayloadSlabSize(entries[i:]))
+				slabOff = 0
 			}
+			d = slab[slabOff : slabOff+n : slabOff+n]
+			slabOff += n
 		}
 		s.entries = append(s.entries, cloneRaftEntryInto(dst, e, d))
 	}
@@ -301,6 +327,7 @@ func (s *MemoryWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entri
 	if !raft.IsEmptySnap(snap) {
 		s.snap = cloneSnapshot(snap)
 		s.latestSnapIndex = snap.GetMetadata().GetIndex()
+		releaseDiscardedEntries(s.entries)
 		clear(s.entries)
 		s.entries = s.entries[:0]
 		s.maybeShrinkEntriesLocked()
@@ -316,6 +343,7 @@ func (s *MemoryWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entri
 				return s.entries[i].GetIndex() >= first
 			})
 			if cut < len(s.entries) {
+				releaseDiscardedEntries(s.entries[cut:])
 				clear(s.entries[cut:])
 				s.entries = s.entries[:cut]
 			}
@@ -334,6 +362,9 @@ func (s *MemoryWALStore) Save(hs *raftpb.HardState, snap *raftpb.Snapshot, entri
 						return s.entries[i].GetIndex() >= idx
 					})
 					if pos < n && s.entries[pos].GetIndex() == idx {
+						if prev := s.entries[pos]; prev != nil {
+							*prev = raftpb.Entry{}
+						}
 						s.entries[pos] = cloned
 					} else {
 						s.entries = slices.Insert(s.entries, pos, cloned)

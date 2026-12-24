@@ -326,43 +326,74 @@ func TestMemoryWALStore_SliceIsolationTruncationCompactionAndSparse(t *testing.T
 func TestMemoryWALStore_BoundedPayloadSlabAndLargePayloadIsolation(t *testing.T) {
 	mem := NewMemoryWALStore()
 
-	// 1. Multi-entry batch mixing a large (>4 KiB) payload and a tiny (16 B) sibling:
-	// large payload must NOT share backing storage with the tiny sibling so
-	// compacting away the large entry releases its buffer immediately.
+	// 1. Multi-entry batch mixing small (16 B) and large (>256 B) siblings:
+	// large entry must NOT share either the Data buffer OR the clonedEntryAlloc
+	// struct slab with small siblings, so compacting away the large entry releases
+	// both its struct and payload buffer immediately.
+	smallPayload1 := []byte("0123456789abcdef")
 	largePayload := bytes.Repeat([]byte("L"), 16*1024)
-	tinyPayload := []byte("0123456789abcdef")
-	if err := mem.Save(makeFastPathTestHS(1, 1, 2), nil, []*raftpb.Entry{
-		makeFastPathTestEntry(1, 1, largePayload),
-		makeFastPathTestEntry(1, 2, tinyPayload),
+	smallPayload2 := []byte("fedcba9876543210")
+	if err := mem.Save(makeFastPathTestHS(1, 1, 3), nil, []*raftpb.Entry{
+		makeFastPathTestEntry(1, 1, smallPayload1),
+		makeFastPathTestEntry(1, 2, largePayload),
+		makeFastPathTestEntry(1, 3, smallPayload2),
 	}); err != nil {
-		t.Fatalf("Save mixed large+tiny batch: %v", err)
+		t.Fatalf("Save mixed small+large+small batch: %v", err)
 	}
 
 	mem.mu.Lock()
-	largeStart := uintptr(unsafe.Pointer(unsafe.SliceData(mem.entries[0].Data)))
-	largeEnd := largeStart + uintptr(cap(mem.entries[0].Data))
-	tinyStart := uintptr(unsafe.Pointer(unsafe.SliceData(mem.entries[1].Data)))
+	smallEntry1 := mem.entries[0]
+	largeEntry := mem.entries[1]
+	smallEntry2 := mem.entries[2]
+
+	// Small siblings 1 and 3 are packed consecutively in a 2-element clonedEntryAlloc slab.
+	smallStruct1 := uintptr(unsafe.Pointer(smallEntry1))
+	smallStruct2 := uintptr(unsafe.Pointer(smallEntry2))
+	largeStruct := uintptr(unsafe.Pointer(largeEntry))
+	allocStride := unsafe.Sizeof(clonedEntryAlloc{})
+	if smallStruct2 != smallStruct1+allocStride {
+		mem.mu.Unlock()
+		t.Fatalf("expected small siblings packed consecutively in clonedEntryAlloc slab: s1=0x%x s2=0x%x stride=%d",
+			smallStruct1, smallStruct2, allocStride)
+	}
+	slabStructEnd := smallStruct1 + 2*allocStride
+	if largeStruct >= smallStruct1 && largeStruct < slabStructEnd {
+		mem.mu.Unlock()
+		t.Fatalf("large entry shares small clonedEntryAlloc struct slab: slab=[0x%x, 0x%x) large=0x%x",
+			smallStruct1, slabStructEnd, largeStruct)
+	}
+
+	// Verify Data backing arrays are also disjoint.
+	largeDataStart := uintptr(unsafe.Pointer(unsafe.SliceData(largeEntry.Data)))
+	largeDataEnd := largeDataStart + uintptr(cap(largeEntry.Data))
+	tinyDataStart := uintptr(unsafe.Pointer(unsafe.SliceData(smallEntry2.Data)))
 	mem.mu.Unlock()
-	if tinyStart >= largeStart && tinyStart < largeEnd {
+	if tinyDataStart >= largeDataStart && tinyDataStart < largeDataEnd {
 		t.Fatalf("tiny sibling shares large payload backing array: large=[0x%x, 0x%x) tiny=0x%x",
-			largeStart, largeEnd, tinyStart)
+			largeDataStart, largeDataEnd, tinyDataStart)
 	}
 
-	if err := mem.SaveCompactSnapshot(makeFastPathTestHS(1, 1, 2), makeFastPathTestSnap(1, 1, nil, []uint64{1})); err != nil {
-		t.Fatalf("SaveCompactSnapshot(1): %v", err)
+	// Compact entries 1..2; discarded internal entries must have Data zeroed
+	// (defense-in-depth) and surviving entry 3 must remain intact.
+	if err := mem.SaveCompactSnapshot(makeFastPathTestHS(1, 1, 3), makeFastPathTestSnap(1, 2, nil, []uint64{1})); err != nil {
+		t.Fatalf("SaveCompactSnapshot(2): %v", err)
+	}
+	if smallEntry1.Data != nil || largeEntry.Data != nil {
+		t.Fatalf("expected discarded internal entries zeroed on compaction: small1=%v large=%v",
+			smallEntry1.Data != nil, largeEntry.Data != nil)
 	}
 	mem.mu.Lock()
-	if len(mem.entries) != 1 || cap(mem.entries[0].Data) != len(tinyPayload) {
+	if len(mem.entries) != 1 || cap(mem.entries[0].Data) != len(smallPayload2) {
 		mem.mu.Unlock()
 		t.Fatalf("expected surviving tiny entry with exact cap=%d, got len(entries)=%d cap=%d",
-			len(tinyPayload), len(mem.entries), cap(mem.entries[0].Data))
+			len(smallPayload2), len(mem.entries), cap(mem.entries[0].Data))
 	}
 	mem.mu.Unlock()
 	st, err := mem.Load()
 	if err != nil {
 		t.Fatalf("Load after compacting large entry: %v", err)
 	}
-	if len(st.Entries) != 1 || !bytes.Equal(st.Entries[0].Data, tinyPayload) {
+	if len(st.Entries) != 1 || !bytes.Equal(st.Entries[0].Data, smallPayload2) {
 		t.Fatalf("surviving tiny entry mismatch: %+v", st.Entries)
 	}
 
