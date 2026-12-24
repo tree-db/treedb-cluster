@@ -150,16 +150,25 @@ type propWaiter struct {
 	proposeHandled atomic.Uint64
 }
 
-func markProposeHandled(counter *atomic.Uint64, attempt uint64) {
-	if counter == nil {
+func encodeProposeHandled(attempt uint64, proposed bool) uint64 {
+	v := attempt << 1
+	if proposed {
+		v |= 1
+	}
+	return v
+}
+
+func markProposeHandled(counter *atomic.Uint64, attempt uint64, proposed bool) {
+	if counter == nil || attempt == 0 {
 		return
 	}
+	val := encodeProposeHandled(attempt, proposed)
 	for {
 		cur := counter.Load()
-		if cur >= attempt {
+		if cur >= val {
 			return
 		}
-		if counter.CompareAndSwap(cur, attempt) {
+		if counter.CompareAndSwap(cur, val) {
 			return
 		}
 	}
@@ -1390,8 +1399,9 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 
 	var attemptedNode *skNodeBinding
 	var attemptSeq uint64
+	var waitGraceAfterHandle bool
 	retryWake := func() {
-		if attemptedNode != nil && waiter.proposeHandled.Load() < attemptSeq {
+		if attemptedNode != nil && (waiter.proposeHandled.Load()>>1) < attemptSeq {
 			if _, _, detached := attemptedNode.doneCh.TryRecv(); !detached {
 				l.wakeAllExcept(attemptedNode)
 				return
@@ -1430,15 +1440,26 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 		}
 
 		// Do not re-enqueue a duplicate proposal while a previous fire-and-forget
-		// attempt is still queued in attemptedNode's worker inbox.
-		inFlight := attemptedNode != nil && waiter.proposeHandled.Load() < attemptSeq
-		if inFlight {
+		// attempt is still queued in attemptedNode's worker inbox, and once Raft
+		// accepts it (g.rn.Propose == nil), give it one full retry interval to
+		// commit before re-proposing.
+		skipEnqueue := false
+		if attemptedNode != nil {
 			if _, _, detached := attemptedNode.doneCh.TryRecv(); detached {
-				inFlight = false
 				attemptedNode = nil
+				waitGraceAfterHandle = false
+			} else {
+				handled := waiter.proposeHandled.Load()
+				handledSeq := handled >> 1
+				if handledSeq < attemptSeq {
+					skipEnqueue = true
+				} else if handledSeq == attemptSeq && (handled&1) != 0 && waitGraceAfterHandle {
+					waitGraceAfterHandle = false
+					skipEnqueue = true
+				}
 			}
 		}
-		if !inFlight {
+		if !skipEnqueue {
 			node := l.pickProposalNode()
 			if node != nil {
 				attemptSeq++
@@ -1454,9 +1475,11 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 					proposeAttempt: attemptSeq,
 				}) {
 					attemptedNode = node
+					waitGraceAfterHandle = true
 				} else {
-					markProposeHandled(&waiter.proposeHandled, attemptSeq)
+					markProposeHandled(&waiter.proposeHandled, attemptSeq, false)
 					attemptedNode = nil
+					waitGraceAfterHandle = false
 				}
 			}
 		}
@@ -2938,7 +2961,7 @@ func shardForKey(key string, shards int) int {
 }
 
 func failCmdClosed(cmd skCmd) {
-	markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt)
+	markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt, false)
 	if cmd.wakeFlag != nil {
 		cmd.wakeFlag.Store(false)
 	}
@@ -3210,7 +3233,7 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 				cmd.wakeFlag.Store(false)
 			}
 		case skCmdPropose, skCmdProposeConfChange:
-			markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt)
+			markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt, false)
 			if cmd.propErrCh != (dst.Chan[error]{}) {
 				cmd.propErrCh.Send(virtuallog.ErrNoActiveLoglet)
 			}
@@ -3296,14 +3319,14 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		}
 	case skCmdPropose:
 		if g.evicted {
-			markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt)
+			markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt, false)
 			if cmd.propErrCh != (dst.Chan[error]{}) {
 				cmd.propErrCh.Send(ErrNodeEvicted)
 			}
 			return
 		}
 		if g.walErr != nil {
-			markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt)
+			markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt, false)
 			if cmd.propErrCh != (dst.Chan[error]{}) {
 				cmd.propErrCh.Send(g.walErr)
 			}
@@ -3312,7 +3335,7 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		w.wakeGroup(g)
 		err := g.rn.Propose(cmd.data)
 		dirty[g.key] = g
-		markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt)
+		markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt, err == nil)
 		if cmd.propErrCh != (dst.Chan[error]{}) {
 			cmd.propErrCh.Send(err)
 		}

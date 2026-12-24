@@ -511,6 +511,7 @@ func TestSafekeeper_AppendFastPath_NoDuplicateRetryWhileQueued(t *testing.T) {
 		w := h.World()
 		h.Sometimes("no-dup-while-queued")
 		h.Sometimes("peer-wake-coalesced")
+		h.Sometimes("grace-interval-after-propose")
 		h.Sometimes("retry-after-handled")
 		h.Sometimes("retry-after-node-stop")
 
@@ -656,12 +657,28 @@ func TestSafekeeper_AppendFastPath_NoDuplicateRetryWhileQueued(t *testing.T) {
 		}
 		h.Mark("peer-wake-coalesced")
 
-		// 3. Mark attempt 1 handled for the first appender (simulating worker
-		// dequeue + g.rn.Propose). On the next retry interval, appendInternal
-		// MUST enqueue attempt 2.
-		markProposeHandled(firstCmds[0].proposeHandled, firstCmds[0].proposeAttempt)
-		w.Sleep(100 * time.Millisecond)
+		// 3. Mark attempt 1 accepted by Raft (proposed=true) just before a retry
+		// tick. The first retry tick must honor the full post-Propose grace
+		// interval (NO immediate duplicate skCmdPropose), and only the following
+		// retry interval should enqueue attempt 2.
+		markProposeHandled(firstCmds[0].proposeHandled, firstCmds[0].proposeAttempt, true)
+		// Sleep ~1 retryInterval (50ms): the first post-handle tick consumes
+		// waitGraceAfterHandle without enqueuing attempt 2.
+		w.Sleep(45 * time.Millisecond)
+		for {
+			cmd, ok, received := wk1.inbox.TryRecv()
+			if !received || !ok {
+				break
+			}
+			if cmd.kind == skCmdPropose {
+				h.Failf("unexpected immediate retry before full post-Propose grace interval (attempt=%d)", cmd.proposeAttempt)
+				return
+			}
+		}
+		h.Mark("grace-interval-after-propose")
 
+		// Advance one more full retry interval: now attempt 2 MUST be enqueued.
+		w.Sleep(60 * time.Millisecond)
 		var secondCmd skCmd
 		foundSecond := false
 		for {
@@ -676,7 +693,7 @@ func TestSafekeeper_AppendFastPath_NoDuplicateRetryWhileQueued(t *testing.T) {
 			}
 		}
 		if !foundSecond {
-			h.Failf("expected retry attempt 2 after attempt 1 handled")
+			h.Failf("expected retry attempt 2 after post-Propose grace interval")
 			return
 		}
 		h.Mark("retry-after-handled")
@@ -686,8 +703,8 @@ func TestSafekeeper_AppendFastPath_NoDuplicateRetryWhileQueued(t *testing.T) {
 		failCmdClosed(secondCmd)
 		failCmdClosed(firstCmds[1])
 		binding1.markDetached()
-		if secondCmd.proposeHandled.Load() < 2 {
-			h.Failf("failCmdClosed did not mark attempt 2 handled: got %d", secondCmd.proposeHandled.Load())
+		if (secondCmd.proposeHandled.Load() >> 1) < 2 {
+			h.Failf("failCmdClosed did not mark attempt 2 handled: got seq=%d", secondCmd.proposeHandled.Load()>>1)
 			return
 		}
 		h.Mark("retry-after-node-stop")
@@ -911,6 +928,14 @@ func TestSafekeeper_AppendFastPath_EvictionAndFailover(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 
+		marker := []byte("barrier-failover-append")
+		baseTr := NewMemoryTransport(101)
+		intercept := &failoverInterceptTransport{
+			base:         baseTr,
+			marker:       marker,
+			interceptedC: make(chan struct{}),
+		}
+
 		sk, err := NewClusterLoglet(Config{
 			PartitionID:   "rp8-real-failover",
 			Epoch:         1,
@@ -918,7 +943,7 @@ func TestSafekeeper_AppendFastPath_EvictionAndFailover(t *testing.T) {
 			TickInterval:  10 * time.Millisecond,
 			ElectionTick:  6,
 			HeartbeatTick: 1,
-			Transport:     NewMemoryTransport(101),
+			Transport:     intercept,
 		})
 		if err != nil {
 			t.Fatalf("NewClusterLoglet: %v", err)
@@ -930,7 +955,46 @@ func TestSafekeeper_AppendFastPath_EvictionAndFailover(t *testing.T) {
 			t.Fatalf("WaitLeader: %v", err)
 		}
 
-		// Launch concurrent writers while killing the leader mid-flight to
+		// Record the initial leader term via a warmup write.
+		warmWM, err := sk.Append(ctx, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: "rp8-real-failover", Epoch: 1},
+			IdempotencyKey: "warmup",
+			Payload:        []byte("warmup-payload"),
+		})
+		if err != nil {
+			t.Fatalf("warmup Append: %v", err)
+		}
+
+		// Arm the transport interceptor on the initial leader so the barrier
+		// append's MsgApp is deterministically held uncommitted on that leader
+		// until KillNode(leader) triggers election + pooled retryTimer retry.
+		intercept.armLeader(leader)
+
+		barrierDone := make(chan struct {
+			wm  replication.Watermark
+			err error
+		}, 1)
+		go func() {
+			wm, err := sk.Append(ctx, replication.CommandEnvelope{
+				Watermark:      replication.Watermark{PartitionID: "rp8-real-failover", Epoch: 1},
+				IdempotencyKey: "barrier-key",
+				Payload:        marker,
+			})
+			barrierDone <- struct {
+				wm  replication.Watermark
+				err error
+			}{wm: wm, err: err}
+		}()
+
+		// Deterministically wait until the barrier append is proposed on the
+		// old leader and its MsgApp is intercepted (zero wall-clock sleep).
+		select {
+		case <-intercept.interceptedC:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for barrier append MsgApp on leader %d", leader)
+		}
+
+		// Launch concurrent writers right as we kill the initial leader to
 		// exercise lazy pooled retryTimer acquisition, reset, and release.
 		const workers = 16
 		const perWorker = 8
@@ -952,10 +1016,21 @@ func TestSafekeeper_AppendFastPath_EvictionAndFailover(t *testing.T) {
 				}
 			}(g)
 		}
-		time.Sleep(15 * time.Millisecond)
 		if err := sk.KillNode(leader); err != nil {
 			t.Fatalf("KillNode(%d): %v", leader, err)
 		}
+
+		// Verify the exact barrier append retried via the pooled retryTimer
+		// and committed in a strictly higher Raft term on the new leader.
+		barrierRes := <-barrierDone
+		if barrierRes.err != nil {
+			t.Fatalf("barrier Append across failover failed: %v", barrierRes.err)
+		}
+		if barrierRes.wm.Term <= warmWM.Term {
+			t.Fatalf("expected barrier Append to commit in a higher term after failover: got term %d <= initial term %d",
+				barrierRes.wm.Term, warmWM.Term)
+		}
+
 		wg.Wait()
 		close(errCh)
 		for err := range errCh {
@@ -972,6 +1047,38 @@ func TestSafekeeper_AppendFastPath_EvictionAndFailover(t *testing.T) {
 			t.Fatalf("Append after Close = %v, want ErrClosed", err)
 		}
 	})
+}
+
+type failoverInterceptTransport struct {
+	base         *MemoryTransport
+	marker       []byte
+	armedLeader  atomic.Uint64
+	intercepted  sync.Once
+	interceptedC chan struct{}
+}
+
+func (f *failoverInterceptTransport) armLeader(id uint64) {
+	f.armedLeader.Store(id)
+}
+
+func (f *failoverInterceptTransport) Register(nodeID uint64, handler MessageHandler) {
+	f.base.Register(nodeID, handler)
+}
+
+func (f *failoverInterceptTransport) Unregister(nodeID uint64) {
+	f.base.Unregister(nodeID)
+}
+
+func (f *failoverInterceptTransport) Send(ctx context.Context, msg *raftpb.Message) error {
+	if armed := f.armedLeader.Load(); armed != 0 && msg != nil && msg.GetFrom() == armed && msg.GetType() == raftpb.MsgApp {
+		for _, e := range msg.Entries {
+			if bytes.Contains(e.Data, f.marker) {
+				f.intercepted.Do(func() { close(f.interceptedC) })
+				return nil
+			}
+		}
+	}
+	return f.base.Send(ctx, msg)
 }
 
 func BenchmarkSafekeeper_Append_MemWAL_c64(b *testing.B) {
