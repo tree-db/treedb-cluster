@@ -1,6 +1,7 @@
 package safekeeper
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -66,6 +67,17 @@ type CompactableWALStore interface {
 	Compact(upToIndex uint64) error
 }
 
+const (
+	// memWALMaxSlabPayloadBytes is the maximum individual entry payload size
+	// packed into a shared batch slab. Larger payloads are cloned independently
+	// so partial compaction or rollback never pins a large discarded payload.
+	memWALMaxSlabPayloadBytes = 256
+	// memWALMaxSlabBytes bounds worst-case small-payload retention per slab.
+	memWALMaxSlabBytes = 4096
+	// memWALMaxSlabEntries bounds clonedEntryAlloc slab retention per batch.
+	memWALMaxSlabEntries = 64
+)
+
 type clonedEntryAlloc struct {
 	entry raftpb.Entry
 	term  uint64
@@ -95,11 +107,14 @@ func cloneRaftEntryInto(dst *clonedEntryAlloc, src *raftpb.Entry, data []byte) *
 	} else if src.Data != nil {
 		dst.entry.Data = []byte{}
 	}
+	if u := src.ProtoReflect().GetUnknown(); len(u) > 0 {
+		dst.entry.ProtoReflect().SetUnknown(bytes.Clone(u))
+	}
 	return &dst.entry
 }
 
 // cloneRaftEntry returns a deep copy of e, isolating all proto2 pointer scalar
-// fields (Term, Index, Type) and payload bytes without protobuf reflection.
+// fields (Term, Index, Type), payload bytes, and unknown protobuf fields.
 func cloneRaftEntry(e *raftpb.Entry) *raftpb.Entry {
 	if e == nil {
 		return nil
@@ -133,6 +148,11 @@ func copyHardStateInto(dst *clonedHardStateAlloc, src *raftpb.HardState) *raftpb
 	if src.Commit != nil {
 		dst.commit = *src.Commit
 		dst.hs.Commit = &dst.commit
+	}
+	if u := src.ProtoReflect().GetUnknown(); len(u) > 0 {
+		dst.hs.ProtoReflect().SetUnknown(bytes.Clone(u))
+	} else if len(dst.hs.ProtoReflect().GetUnknown()) > 0 {
+		dst.hs.ProtoReflect().SetUnknown(nil)
 	}
 	return &dst.hs
 }
@@ -209,32 +229,63 @@ func (s *MemoryWALStore) pruneEntriesUpToLocked(cutoff uint64) {
 	s.maybeShrinkEntriesLocked()
 }
 
+func nextSmallPayloadSlabSize(entries []*raftpb.Entry) int {
+	total := 0
+	for _, e := range entries {
+		if e == nil {
+			continue
+		}
+		n := len(e.Data)
+		if n == 0 || n > memWALMaxSlabPayloadBytes {
+			continue
+		}
+		if total+n > memWALMaxSlabBytes {
+			break
+		}
+		total += n
+	}
+	return total
+}
+
 func (s *MemoryWALStore) appendClonedEntriesLocked(entries []*raftpb.Entry) {
 	if len(entries) == 1 {
 		s.entries = append(s.entries, cloneRaftEntry(entries[0]))
 		return
 	}
-	totalData := 0
-	for _, e := range entries {
-		if e != nil {
-			totalData += len(e.Data)
-		}
-	}
-	allocs := make([]clonedEntryAlloc, len(entries))
-	var dataBuf []byte
-	if totalData > 0 {
-		dataBuf = make([]byte, totalData)
-	}
 	s.entries = slices.Grow(s.entries, len(entries))
-	off := 0
+	var (
+		allocs   []clonedEntryAlloc
+		allocIdx int
+		slab     []byte
+		slabOff  int
+	)
 	for i, e := range entries {
-		var d []byte
-		if e != nil && len(e.Data) > 0 {
-			n := len(e.Data)
-			d = dataBuf[off : off+n : off+n]
-			off += n
+		if e == nil {
+			s.entries = append(s.entries, nil)
+			continue
 		}
-		s.entries = append(s.entries, cloneRaftEntryInto(&allocs[i], e, d))
+		if allocIdx == len(allocs) {
+			chunk := min(len(entries)-i, memWALMaxSlabEntries)
+			allocs = make([]clonedEntryAlloc, chunk)
+			allocIdx = 0
+		}
+		dst := &allocs[allocIdx]
+		allocIdx++
+
+		var d []byte
+		if n := len(e.Data); n > 0 {
+			if n > memWALMaxSlabPayloadBytes {
+				d = make([]byte, n)
+			} else {
+				if slabOff+n > len(slab) {
+					slab = make([]byte, nextSmallPayloadSlabSize(entries[i:]))
+					slabOff = 0
+				}
+				d = slab[slabOff : slabOff+n : slabOff+n]
+				slabOff += n
+			}
+		}
+		s.entries = append(s.entries, cloneRaftEntryInto(dst, e, d))
 	}
 }
 

@@ -10,10 +10,12 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/prince776/go-dst-kit/dst"
 	"github.com/prince776/go-dst-kit/dsttest"
 	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"treedb.dev/replication"
 
@@ -319,6 +321,298 @@ func TestMemoryWALStore_SliceIsolationTruncationCompactionAndSparse(t *testing.T
 				i, st.Entries[i].GetIndex(), string(st.Entries[i].Data), w.idx, w.data)
 		}
 	}
+}
+
+func TestMemoryWALStore_BoundedPayloadSlabAndLargePayloadIsolation(t *testing.T) {
+	mem := NewMemoryWALStore()
+
+	// 1. Multi-entry batch mixing a large (>4 KiB) payload and a tiny (16 B) sibling:
+	// large payload must NOT share backing storage with the tiny sibling so
+	// compacting away the large entry releases its buffer immediately.
+	largePayload := bytes.Repeat([]byte("L"), 16*1024)
+	tinyPayload := []byte("0123456789abcdef")
+	if err := mem.Save(makeFastPathTestHS(1, 1, 2), nil, []*raftpb.Entry{
+		makeFastPathTestEntry(1, 1, largePayload),
+		makeFastPathTestEntry(1, 2, tinyPayload),
+	}); err != nil {
+		t.Fatalf("Save mixed large+tiny batch: %v", err)
+	}
+
+	mem.mu.Lock()
+	largeStart := uintptr(unsafe.Pointer(unsafe.SliceData(mem.entries[0].Data)))
+	largeEnd := largeStart + uintptr(cap(mem.entries[0].Data))
+	tinyStart := uintptr(unsafe.Pointer(unsafe.SliceData(mem.entries[1].Data)))
+	mem.mu.Unlock()
+	if tinyStart >= largeStart && tinyStart < largeEnd {
+		t.Fatalf("tiny sibling shares large payload backing array: large=[0x%x, 0x%x) tiny=0x%x",
+			largeStart, largeEnd, tinyStart)
+	}
+
+	if err := mem.SaveCompactSnapshot(makeFastPathTestHS(1, 1, 2), makeFastPathTestSnap(1, 1, nil, []uint64{1})); err != nil {
+		t.Fatalf("SaveCompactSnapshot(1): %v", err)
+	}
+	mem.mu.Lock()
+	if len(mem.entries) != 1 || cap(mem.entries[0].Data) != len(tinyPayload) {
+		mem.mu.Unlock()
+		t.Fatalf("expected surviving tiny entry with exact cap=%d, got len(entries)=%d cap=%d",
+			len(tinyPayload), len(mem.entries), cap(mem.entries[0].Data))
+	}
+	mem.mu.Unlock()
+	st, err := mem.Load()
+	if err != nil {
+		t.Fatalf("Load after compacting large entry: %v", err)
+	}
+	if len(st.Entries) != 1 || !bytes.Equal(st.Entries[0].Data, tinyPayload) {
+		t.Fatalf("surviving tiny entry mismatch: %+v", st.Entries)
+	}
+
+	// 2. Large batch of 40 x 256 B small payloads (> memWALMaxSlabBytes):
+	// small payloads must be split across <= 4 KiB slabs (16 entries per slab).
+	slabMem := NewMemoryWALStore()
+	const count = 40
+	batch := make([]*raftpb.Entry, count)
+	for i := 0; i < count; i++ {
+		batch[i] = makeFastPathTestEntry(1, uint64(i+1), bytes.Repeat([]byte{byte(i + 1)}, memWALMaxSlabPayloadBytes))
+	}
+	if err := slabMem.Save(makeFastPathTestHS(1, 1, count), nil, batch); err != nil {
+		t.Fatalf("Save 40x256B batch: %v", err)
+	}
+	slabMem.mu.Lock()
+	s0 := uintptr(unsafe.Pointer(unsafe.SliceData(slabMem.entries[0].Data)))
+	s15 := uintptr(unsafe.Pointer(unsafe.SliceData(slabMem.entries[15].Data)))
+	s16 := uintptr(unsafe.Pointer(unsafe.SliceData(slabMem.entries[16].Data)))
+	slabMem.mu.Unlock()
+
+	if span := s15 - s0 + memWALMaxSlabPayloadBytes; span != memWALMaxSlabBytes {
+		t.Fatalf("expected first 16x256B entries packed in one 4 KiB slab, got span=%d", span)
+	}
+	if s16 >= s0 && s16 < s0+memWALMaxSlabBytes {
+		t.Fatalf("entry 16 unexpectedly overlapped first 4 KiB slab: s0=0x%x s16=0x%x", s0, s16)
+	}
+}
+
+func TestMemoryWALStore_PreservesUnknownProtobufFields(t *testing.T) {
+	mem := NewMemoryWALStore()
+
+	// Build valid raw protobuf unknown fields (field 99 bytes, field 100 varint).
+	var entryUnknown []byte
+	entryUnknown = protowire.AppendTag(entryUnknown, 99, protowire.BytesType)
+	entryUnknown = protowire.AppendString(entryUnknown, "unknown-entry-meta")
+	wantEntryUnknown := bytes.Clone(entryUnknown)
+
+	var hsUnknown []byte
+	hsUnknown = protowire.AppendTag(hsUnknown, 100, protowire.VarintType)
+	hsUnknown = protowire.AppendVarint(hsUnknown, 123456789)
+	wantHSUnknown := bytes.Clone(hsUnknown)
+
+	hs := makeFastPathTestHS(2, 1, 2)
+	hs.ProtoReflect().SetUnknown(hsUnknown)
+
+	e1 := makeFastPathTestEntry(2, 1, []byte("e1"))
+	e1.ProtoReflect().SetUnknown(entryUnknown)
+	e2 := makeFastPathTestEntry(2, 2, []byte("e2"))
+	e2.ProtoReflect().SetUnknown(bytes.Clone(entryUnknown))
+
+	// Save a multi-entry batch (exercises appendClonedEntriesLocked + copyHardStateInto).
+	if err := mem.Save(hs, nil, []*raftpb.Entry{e1, e2}); err != nil {
+		t.Fatalf("Save with unknown fields: %v", err)
+	}
+	// Mutate caller's unknown byte buffers to prove deep isolation on Save.
+	entryUnknown[len(entryUnknown)-1] ^= 0xff
+	hsUnknown[len(hsUnknown)-1] ^= 0xff
+
+	st, err := mem.Load()
+	if err != nil {
+		t.Fatalf("Load #1: %v", err)
+	}
+	if got := st.HardState.ProtoReflect().GetUnknown(); !bytes.Equal(got, wantHSUnknown) {
+		t.Fatalf("HardState unknown fields = %x, want %x", got, wantHSUnknown)
+	}
+	if len(st.Entries) != 2 {
+		t.Fatalf("len(Entries) = %d, want 2", len(st.Entries))
+	}
+	for i, e := range st.Entries {
+		if got := e.ProtoReflect().GetUnknown(); !bytes.Equal(got, wantEntryUnknown) {
+			t.Fatalf("Entry[%d] unknown fields = %x, want %x", i, got, wantEntryUnknown)
+		}
+	}
+
+	// Mutate loaded unknown byte slices to prove deep isolation on Load.
+	loadedHSU := st.HardState.ProtoReflect().GetUnknown()
+	loadedHSU[len(loadedHSU)-1] ^= 0xff
+	loadedE0U := st.Entries[0].ProtoReflect().GetUnknown()
+	loadedE0U[len(loadedE0U)-1] ^= 0xff
+
+	st2, err := mem.Load()
+	if err != nil {
+		t.Fatalf("Load #2: %v", err)
+	}
+	if got := st2.HardState.ProtoReflect().GetUnknown(); !bytes.Equal(got, wantHSUnknown) {
+		t.Fatalf("HardState unknown fields leaked Load mutation: %x vs %x", got, wantHSUnknown)
+	}
+	if got := st2.Entries[0].ProtoReflect().GetUnknown(); !bytes.Equal(got, wantEntryUnknown) {
+		t.Fatalf("Entry[0] unknown fields leaked Load mutation: %x vs %x", got, wantEntryUnknown)
+	}
+
+	// Single-entry Save (exercises cloneRaftEntry directly) + HardState overwrite
+	// WITHOUT unknown fields must clear stale unknown bytes from HardState.
+	e3 := makeFastPathTestEntry(2, 3, []byte("e3"))
+	e3.ProtoReflect().SetUnknown(bytes.Clone(wantEntryUnknown))
+	if err := mem.Save(makeFastPathTestHS(2, 1, 3), nil, []*raftpb.Entry{e3}); err != nil {
+		t.Fatalf("Save overwrite HS without unknown fields: %v", err)
+	}
+	st3, err := mem.Load()
+	if err != nil {
+		t.Fatalf("Load #3: %v", err)
+	}
+	if got := st3.HardState.ProtoReflect().GetUnknown(); len(got) != 0 {
+		t.Fatalf("expected stale HardState unknown fields cleared, got %x", got)
+	}
+	if got := st3.Entries[2].ProtoReflect().GetUnknown(); !bytes.Equal(got, wantEntryUnknown) {
+		t.Fatalf("Entry[2] single-entry unknown fields = %x, want %x", got, wantEntryUnknown)
+	}
+}
+
+func TestSafekeeper_AppendFastPath_NoDuplicateRetryWhileQueued(t *testing.T) {
+	dsttest.Run(t, dsttest.Options{
+		Seeds: 2,
+	}, func(h *dsttest.Harness) {
+		w := h.World()
+		h.Sometimes("no-dup-while-queued")
+		h.Sometimes("retry-after-handled")
+		h.Sometimes("retry-after-node-stop")
+
+		ctx, cancel := dst.WithTimeout(w, context.Background(), 10*time.Second)
+		defer cancel()
+
+		// Build a minimal Loglet wired to a stub worker inbox we drain manually,
+		// simulating a stalled skWorker (e.g. blocked in WAL flush) without races.
+		wk := &skWorker{
+			inbox:  dst.MakeChan[skCmd](w, 64),
+			tickCh: dst.MakeChan[struct{}](w, 1),
+			stopCh: dst.MakeChan[struct{}](w, 0),
+			doneCh: dst.MakeChan[struct{}](w, 0),
+		}
+		node := &skNode{
+			id:         1,
+			world:      w,
+			workers:    []*skWorker{wk},
+			stopTickCh: dst.MakeChan[struct{}](w, 0),
+			tickDoneCh: dst.MakeChan[struct{}](w, 0),
+			doneCh:     dst.MakeChan[struct{}](w, 0),
+		}
+		wk.node = node
+		binding := &skNodeBinding{
+			node:     node,
+			id:       1,
+			groupKey: "rp8-queued-dedup/1",
+			doneCh:   dst.MakeChan[struct{}](w, 0),
+		}
+		binding.isLeader.Store(true)
+		binding.leadID.Store(1)
+
+		l := &Loglet{
+			partitionID:  "rp8-queued-dedup",
+			epoch:        1,
+			groupKey:     "rp8-queued-dedup/1",
+			nodeIDs:      []uint64{1},
+			tickInterval: 10 * time.Millisecond,
+			electionTick: 5, // retryInterval = 50ms
+			world:        w,
+			nodes:        map[uint64]*skNodeBinding{1: binding},
+			waiters:      make(map[uint64]*propWaiter),
+			closedCh:     dst.MakeChan[struct{}](w, 0),
+			evictedCh:    dst.MakeChan[struct{}](w, 0),
+		}
+
+		resCh := dst.MakeChan[error](w, 1)
+		w.Go(func() {
+			_, err := l.Append(ctx, replication.CommandEnvelope{
+				Watermark:      replication.Watermark{PartitionID: "rp8-queued-dedup", Epoch: 1},
+				IdempotencyKey: "k-dedup",
+				Payload:        []byte("payload"),
+			})
+			resCh.Send(err)
+		})
+
+		// 1. Wait for the initial skCmdPropose to land in wk.inbox.
+		var firstCmd skCmd
+		for {
+			cmd, ok := wk.inbox.Recv()
+			if !ok {
+				h.Failf("inbox closed unexpectedly before first propose")
+				return
+			}
+			if cmd.kind == skCmdPropose {
+				firstCmd = cmd
+				break
+			}
+		}
+		if firstCmd.proposeHandled == nil || firstCmd.proposeAttempt != 1 {
+			h.Failf("unexpected first propose tracking: ptr=%v attempt=%d", firstCmd.proposeHandled, firstCmd.proposeAttempt)
+			return
+		}
+
+		// 2. Advance simulated time past 3 retry intervals while firstCmd is STILL
+		// queued (not marked handled). Verify ZERO duplicate skCmdPropose arrive.
+		w.Sleep(180 * time.Millisecond)
+		for {
+			cmd, ok, received := wk.inbox.TryRecv()
+			if !received || !ok {
+				break
+			}
+			if cmd.kind == skCmdPropose {
+				h.Failf("duplicate skCmdPropose enqueued while attempt 1 still queued (attempt=%d)", cmd.proposeAttempt)
+				return
+			}
+		}
+		h.Mark("no-dup-while-queued")
+
+		// 3. Mark attempt 1 handled (simulating worker dequeue + g.rn.Propose).
+		// On the next retry interval, appendInternal MUST enqueue attempt 2.
+		markProposeHandled(firstCmd.proposeHandled, firstCmd.proposeAttempt)
+		w.Sleep(100 * time.Millisecond)
+
+		var secondCmd skCmd
+		foundSecond := false
+		for {
+			cmd, ok, received := wk.inbox.TryRecv()
+			if !received || !ok {
+				break
+			}
+			if cmd.kind == skCmdPropose {
+				secondCmd = cmd
+				foundSecond = true
+				break
+			}
+		}
+		if !foundSecond || secondCmd.proposeAttempt != 2 {
+			h.Failf("expected retry attempt 2 after attempt 1 handled, got found=%v attempt=%d", foundSecond, secondCmd.proposeAttempt)
+			return
+		}
+		h.Mark("retry-after-handled")
+
+		// 4. Simulate worker shutdown draining attempt 2 via failCmdClosed + node
+		// detachment; verify Append can proceed to retry or exit cleanly on Close.
+		failCmdClosed(secondCmd)
+		binding.markDetached()
+		if secondCmd.proposeHandled.Load() < 2 {
+			h.Failf("failCmdClosed did not mark attempt 2 handled: got %d", secondCmd.proposeHandled.Load())
+			return
+		}
+		h.Mark("retry-after-node-stop")
+
+		l.stateMu.Lock()
+		l.closed = true
+		l.stateMu.Unlock()
+		l.closedCh.Close()
+
+		gotErr, _ := resCh.Recv()
+		if !errors.Is(gotErr, virtuallog.ErrClosed) {
+			h.Failf("Append exit err = %v, want ErrClosed", gotErr)
+			return
+		}
+	})
 }
 
 func TestSafekeeper_AppendFastPath_EvictionAndFailover(t *testing.T) {

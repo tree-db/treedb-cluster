@@ -144,9 +144,25 @@ type propOutcome struct {
 }
 
 type propWaiter struct {
-	once   dst.Once
-	ch     dst.Chan[propOutcome]
-	isSeal bool
+	once           dst.Once
+	ch             dst.Chan[propOutcome]
+	isSeal         bool
+	proposeHandled atomic.Uint64
+}
+
+func markProposeHandled(counter *atomic.Uint64, attempt uint64) {
+	if counter == nil {
+		return
+	}
+	for {
+		cur := counter.Load()
+		if cur >= attempt {
+			return
+		}
+		if counter.CompareAndSwap(cur, attempt) {
+			return
+		}
+	}
 }
 
 func (w *propWaiter) resolve(out propOutcome) {
@@ -210,25 +226,27 @@ const (
 type readCtxKey [16]byte
 
 type skCmd struct {
-	kind         skCmdKind
-	groupKey     string
-	ctx          context.Context
-	group        *skGroup
-	msg          *raftpb.Message
-	data         []byte
-	confChange   *raftpb.ConfChangeV2
-	fromIndex    uint64
-	limit        int
-	readCtx      readCtxKey
-	compactIndex uint64
-	propErrCh    dst.Chan[error]
-	readIdxCh    dst.Chan[readIndexReply]
-	rangeCh      dst.Chan[readRangeReply]
-	wmCh         dst.Chan[wmReply]
-	membersCh    dst.Chan[membersReply]
-	compactErrCh dst.Chan[error]
-	addErrCh     dst.Chan[error]
-	removeDoneCh dst.Chan[struct{}]
+	kind           skCmdKind
+	groupKey       string
+	ctx            context.Context
+	group          *skGroup
+	msg            *raftpb.Message
+	data           []byte
+	confChange     *raftpb.ConfChangeV2
+	fromIndex      uint64
+	limit          int
+	readCtx        readCtxKey
+	compactIndex   uint64
+	propErrCh      dst.Chan[error]
+	proposeHandled *atomic.Uint64
+	proposeAttempt uint64
+	readIdxCh      dst.Chan[readIndexReply]
+	rangeCh        dst.Chan[readRangeReply]
+	wmCh           dst.Chan[wmReply]
+	membersCh      dst.Chan[membersReply]
+	compactErrCh   dst.Chan[error]
+	addErrCh       dst.Chan[error]
+	removeDoneCh   dst.Chan[struct{}]
 }
 
 type pendingRead struct {
@@ -1346,6 +1364,8 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 		}()
 	}
 
+	var attemptedNode *skNodeBinding
+	var attemptSeq uint64
 	for {
 		// Check waiter.ch BEFORE l.sealed/l.closed so an already-committed
 		// append whose outcome is buffered never falsely returns ErrEpochSealed.
@@ -1376,17 +1396,36 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 			return replication.Watermark{}, ErrNodeEvicted
 		}
 
-		node := l.pickProposalNode()
-		if node != nil {
-			// Fire-and-forget enqueue avoids allocating a per-Append reply
-			// channel and waiting for a synchronous skWorker round-trip when
-			// targetNodeID == 0; commit outcomes arrive on waiter.ch while
-			// failover, eviction, and closure are handled by the select below.
-			_ = node.enqueue(skCmd{
-				kind:     skCmdPropose,
-				groupKey: l.groupKey,
-				data:     rawFrame,
-			})
+		// Do not re-enqueue a duplicate proposal while a previous fire-and-forget
+		// attempt is still queued in attemptedNode's worker inbox.
+		inFlight := attemptedNode != nil && waiter.proposeHandled.Load() < attemptSeq
+		if inFlight {
+			if _, _, detached := attemptedNode.doneCh.TryRecv(); detached {
+				inFlight = false
+				attemptedNode = nil
+			}
+		}
+		if !inFlight {
+			node := l.pickProposalNode()
+			if node != nil {
+				attemptSeq++
+				// Fire-and-forget enqueue avoids allocating a per-Append reply
+				// channel and waiting for a synchronous skWorker round-trip when
+				// targetNodeID == 0; commit outcomes arrive on waiter.ch while
+				// failover, eviction, and closure are handled by the select below.
+				if node.enqueue(skCmd{
+					kind:           skCmdPropose,
+					groupKey:       l.groupKey,
+					data:           rawFrame,
+					proposeHandled: &waiter.proposeHandled,
+					proposeAttempt: attemptSeq,
+				}) {
+					attemptedNode = node
+				} else {
+					markProposeHandled(&waiter.proposeHandled, attemptSeq)
+					attemptedNode = nil
+				}
+			}
 		}
 
 		if simWorld {
@@ -2865,6 +2904,7 @@ func shardForKey(key string, shards int) int {
 }
 
 func failCmdClosed(cmd skCmd) {
+	markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt)
 	if cmd.propErrCh != (dst.Chan[error]{}) {
 		cmd.propErrCh.Send(virtuallog.ErrClosed)
 	}
@@ -3129,6 +3169,7 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 	if !ok {
 		switch cmd.kind {
 		case skCmdPropose, skCmdProposeConfChange:
+			markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt)
 			if cmd.propErrCh != (dst.Chan[error]{}) {
 				cmd.propErrCh.Send(virtuallog.ErrNoActiveLoglet)
 			}
@@ -3211,12 +3252,14 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		}
 	case skCmdPropose:
 		if g.evicted {
+			markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt)
 			if cmd.propErrCh != (dst.Chan[error]{}) {
 				cmd.propErrCh.Send(ErrNodeEvicted)
 			}
 			return
 		}
 		if g.walErr != nil {
+			markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt)
 			if cmd.propErrCh != (dst.Chan[error]{}) {
 				cmd.propErrCh.Send(g.walErr)
 			}
@@ -3225,6 +3268,7 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		w.wakeGroup(g)
 		err := g.rn.Propose(cmd.data)
 		dirty[g.key] = g
+		markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt)
 		if cmd.propErrCh != (dst.Chan[error]{}) {
 			cmd.propErrCh.Send(err)
 		}
