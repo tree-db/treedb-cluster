@@ -19,7 +19,9 @@ import (
 )
 
 const (
-	defaultSendQueueSize    = 256
+	defaultSendQueueSize    = 1024
+	maxCoalesceFrames       = 64
+	maxCoalesceBytes        = 256 << 10
 	defaultDialTimeout      = 2 * time.Second
 	defaultWriteTimeout     = 5 * time.Second
 	defaultHandshakeTimeout = 5 * time.Second
@@ -729,8 +731,10 @@ func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 	defer ps.closeConn()
 
 	var (
-		conn    net.Conn
-		backoff = minReconnectBackoff
+		conn         net.Conn
+		backoff      = minReconnectBackoff
+		pendingFrame []byte
+		coalesceBuf  []byte
 	)
 	closeConn := func() {
 		if conn != nil {
@@ -764,23 +768,31 @@ func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 			frame []byte
 			stop  bool
 		)
-		dst.Select3(t.world,
-			dst.OnRecv(t.doneCh, func(struct{}, bool) { stop = true }),
-			dst.OnDone(ps.ctx, func() { stop = true }),
-			dst.OnRecv(ps.ch, func(f []byte, ok bool) {
-				if !ok {
-					stop = true
-					return
-				}
-				frame = f
-			}),
-		)
-		if stop {
-			return
+		if pendingFrame != nil {
+			frame = pendingFrame
+			pendingFrame = nil
+		} else {
+			dst.Select3(t.world,
+				dst.OnRecv(t.doneCh, func(struct{}, bool) { stop = true }),
+				dst.OnDone(ps.ctx, func() { stop = true }),
+				dst.OnRecv(ps.ch, func(f []byte, ok bool) {
+					if !ok {
+						stop = true
+						return
+					}
+					frame = f
+				}),
+			)
+			if stop {
+				return
+			}
+			if ps.ctx.Err() != nil {
+				return
+			}
 		}
-		if ps.ctx.Err() != nil {
-			return
-		}
+
+		// Establish connection BEFORE coalescing additional queued frames so a
+		// failed dial drops/accounts only the single dequeued frame.
 		if conn == nil {
 			c, err := t.dialPeer(ps.ctx, ps.addr)
 			if err != nil {
@@ -817,29 +829,103 @@ func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 			backoff = minReconnectBackoff
 		}
 
-		if err := writeAll(conn, frame); err != nil {
+		// Non-blockingly coalesce already-queued frames into one contiguous
+		// write. Oversized single frames (> maxCoalesceBytes, up to
+		// maxFrameBytes) bypass coalescing and write directly with zero copy.
+		frameCount := 1
+		totalBytes := len(frame)
+		payload := frame
+		chClosed := false
+		if totalBytes <= maxCoalesceBytes {
+			if cap(coalesceBuf) > maxCoalesceBytes {
+				coalesceBuf = nil
+			}
+			coalesceBuf = coalesceBuf[:0]
+			for frameCount < maxCoalesceFrames {
+				next, ok, received := ps.ch.TryRecv()
+				if !received {
+					break
+				}
+				if !ok {
+					if ps.ctx.Err() != nil || t.isClosed() {
+						return
+					}
+					chClosed = true
+					break
+				}
+				if totalBytes+len(next) > maxCoalesceBytes {
+					pendingFrame = next
+					break
+				}
+				if frameCount == 1 {
+					need := totalBytes + len(next)
+					if cap(coalesceBuf) < need {
+						newCap := cap(coalesceBuf) * 2
+						if newCap < need {
+							newCap = need
+						}
+						if newCap > maxCoalesceBytes {
+							newCap = maxCoalesceBytes
+						}
+						coalesceBuf = make([]byte, 0, newCap)
+					}
+					coalesceBuf = append(coalesceBuf, frame...)
+				} else if need := totalBytes + len(next); cap(coalesceBuf) < need {
+					newCap := cap(coalesceBuf) * 2
+					if newCap < need {
+						newCap = need
+					}
+					if newCap > maxCoalesceBytes {
+						newCap = maxCoalesceBytes
+					}
+					grown := make([]byte, len(coalesceBuf), newCap)
+					copy(grown, coalesceBuf)
+					coalesceBuf = grown
+				}
+				coalesceBuf = append(coalesceBuf, next...)
+				totalBytes += len(next)
+				frameCount++
+			}
+			if frameCount > 1 {
+				payload = coalesceBuf
+			}
+		}
+
+		if err := writeAll(conn, payload); err != nil {
 			closeConn()
 			if ps.ctx.Err() != nil {
 				return
 			}
 			t.reconnects.Add(1)
-			// One immediate reconnect attempt for the current frame before dropping.
+			// One immediate reconnect attempt for the current batch before dropping.
 			c, dialErr := t.dialPeer(ps.ctx, ps.addr)
 			if dialErr != nil {
 				if ps.ctx.Err() != nil {
 					return
 				}
-				t.dropped.Add(1)
-				continue
+				t.dropped.Add(uint64(frameCount))
+			} else {
+				if !ps.setConn(c) {
+					return
+				}
+				conn = c
+				if retryErr := writeAll(conn, payload); retryErr != nil {
+					closeConn()
+					if ps.ctx.Err() != nil {
+						return
+					}
+					t.dropped.Add(uint64(frameCount))
+				}
 			}
-			if !ps.setConn(c) {
-				return
-			}
-			conn = c
-			if retryErr := writeAll(conn, frame); retryErr != nil {
-				closeConn()
-				t.dropped.Add(1)
-			}
+		}
+
+		if cap(coalesceBuf) > maxCoalesceBytes {
+			coalesceBuf = nil
+		} else {
+			coalesceBuf = coalesceBuf[:0]
+		}
+		if chClosed && pendingFrame == nil {
+			return
 		}
 	}
 }
