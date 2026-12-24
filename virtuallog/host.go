@@ -24,6 +24,7 @@ const (
 	defaultReplicationKeyPrefix = "__treedb_repl/"
 	defaultGCRefreshTimeout     = 15 * time.Second
 	proposeApplyFallbackTimeout = 2 * time.Millisecond
+	maxApplyBatch               = 128
 )
 
 // PartitionHostConfig configures a Phase 0 single-owner PartitionHost.
@@ -62,6 +63,14 @@ type PartitionHostConfig struct {
 	// before cold-mount tail replay begins, taking precedence over ApplyFunc.
 	// Use this when read-modify-write ApplyFuncs need to read from the opened DB.
 	ApplyFuncFactory func(db *treedb.DB) replication.ApplyFunc
+
+	// CanBatchApply optionally reports whether env is safe to coalesce with
+	// adjacent batchable envelopes into a single replication.BatchApplier
+	// ApplyBatch commit. Callers MUST return false for read-modify-write
+	// commands whose ApplyFunc reads mutations written by earlier commands in
+	// the same batch, as well as malformed payloads. Nil disables batching and
+	// applies every envelope individually.
+	CanBatchApply func(env replication.CommandEnvelope) bool
 
 	// ApplierOpts configures the underlying replication.StateApplier.
 	ApplierOpts replication.Options
@@ -136,19 +145,21 @@ type PartitionHost struct {
 	recentEpoch     uint64
 	recentResults   map[uint64]AppendResult
 
-	partitionID      string
-	ownerID          string
-	dbDir            string
-	backend          objstore.Backend
-	prefix           string
-	keyPrefix        string
-	applyFn          replication.ApplyFunc
-	applyFuncFactory func(db *treedb.DB) replication.ApplyFunc
-	applierOpts      replication.Options
-	dbOpts           *treedb.Options
-	hybridMount      bool
-	hybridOpenOpts   objstore.OpenOptions
-	ownsDB           bool
+	partitionID          string
+	ownerID              string
+	dbDir                string
+	backend              objstore.Backend
+	prefix               string
+	keyPrefix            string
+	applyFn              replication.ApplyFunc
+	applyFuncFactory     func(db *treedb.DB) replication.ApplyFunc
+	canBatchApply        func(env replication.CommandEnvelope) bool
+	batchApplierOverride replication.BatchApplier
+	applierOpts          replication.Options
+	dbOpts               *treedb.Options
+	hybridMount          bool
+	hybridOpenOpts       objstore.OpenOptions
+	ownsDB               bool
 
 	db                *treedb.DB
 	remoteHandle      *objstore.RemoteHandle
@@ -409,6 +420,7 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		keyPrefix:         cfg.ApplierOpts.KeyPrefix,
 		applyFn:           applyFn,
 		applyFuncFactory:  cfg.ApplyFuncFactory,
+		canBatchApply:     cfg.CanBatchApply,
 		applierOpts:       cfg.ApplierOpts,
 		dbOpts:            dbOptsCopy,
 		hybridMount:       cfg.HybridMount,
@@ -993,6 +1005,112 @@ func (h *PartitionHost) applyNowAndDrainLocked(
 	env replication.CommandEnvelope,
 	fn replication.ApplyFunc,
 ) (AppendResult, error) {
+	epoch := env.Watermark.Epoch
+	if h.canBatchEnvelopeLocked(env) && (ctx == nil || ctx.Err() == nil) {
+		var waiters []*proposeApplyReq
+		peekIdx := env.Watermark.Index + 1
+		for 1+len(waiters) < maxApplyBatch {
+			req, ok := h.readyApplies[peekIdx]
+			if !ok || req.env.Watermark.Epoch != epoch {
+				break
+			}
+			// Never delete a cancelled waiter while peeking; leave it for
+			// drainContiguousReadyAppliesLocked to handle in strict log order.
+			if req.ctx != nil && req.ctx.Err() != nil {
+				break
+			}
+			if !h.canBatchApply(req.env) {
+				break
+			}
+			waiters = append(waiters, req)
+			peekIdx++
+		}
+		if len(waiters) > 0 {
+			envs := make([]replication.CommandEnvelope, 1+len(waiters))
+			envs[0] = env
+			for i, w := range waiters {
+				delete(h.readyApplies, w.env.Watermark.Index)
+				envs[i+1] = w.env
+			}
+			results, err := h.applyBatchEnvelopesLocked(ctx, envs, fn)
+			if err == nil {
+				out := AppendResult{
+					Watermark: results[0].Watermark,
+					Response:  results[0].Response,
+					Duplicate: results[0].Duplicate,
+				}
+				for i, w := range waiters {
+					r := results[i+1]
+					w.done.Send(readyApplyOutcome{
+						res: AppendResult{
+							Watermark: r.Watermark,
+							Response:  r.Response,
+							Duplicate: r.Duplicate,
+						},
+					})
+				}
+				lastBatchIdx := waiters[len(waiters)-1].env.Watermark.Index
+				h.drainContiguousReadyAppliesLocked(epoch, lastBatchIdx)
+				if h.inFlightAppends == 0 {
+					h.pokeLowestReadyApplyLocked()
+				}
+				h.opMu.Unlock()
+				return out, nil
+			}
+
+			// Multi-item batch failed (nothing committed): fall back to strict
+			// sequential 1-by-1 apply using each item's own ctx so a cancelled
+			// or failing entry never fails healthy earlier or later waiters.
+			headRes, headErr := h.applyEnvelopeLocked(ctx, env, fn)
+			if headErr != nil {
+				h.restoreOrAbortWaitersLocked(waiters, errors.Is(headErr, ErrClosed))
+				if h.inFlightAppends == 0 {
+					h.pokeLowestReadyApplyLocked()
+				}
+				h.opMu.Unlock()
+				return AppendResult{}, headErr
+			}
+			out := AppendResult{
+				Watermark: headRes.Watermark,
+				Response:  headRes.Response,
+				Duplicate: headRes.Duplicate,
+			}
+			lastAppliedIdx := env.Watermark.Index
+			allApplied := true
+			for i, w := range waiters {
+				if w.ctx != nil && w.ctx.Err() != nil {
+					w.done.Send(readyApplyOutcome{err: w.ctx.Err()})
+					h.restoreOrAbortWaitersLocked(waiters[i+1:], false)
+					allApplied = false
+					break
+				}
+				wRes, wErr := h.applyEnvelopeLocked(w.ctx, w.env, w.fn)
+				if wErr != nil {
+					w.done.Send(readyApplyOutcome{err: wErr})
+					h.restoreOrAbortWaitersLocked(waiters[i+1:], errors.Is(wErr, ErrClosed))
+					allApplied = false
+					break
+				}
+				w.done.Send(readyApplyOutcome{
+					res: AppendResult{
+						Watermark: wRes.Watermark,
+						Response:  wRes.Response,
+						Duplicate: wRes.Duplicate,
+					},
+				})
+				lastAppliedIdx = w.env.Watermark.Index
+			}
+			if allApplied {
+				h.drainContiguousReadyAppliesLocked(epoch, lastAppliedIdx)
+			}
+			if h.inFlightAppends == 0 {
+				h.pokeLowestReadyApplyLocked()
+			}
+			h.opMu.Unlock()
+			return out, nil
+		}
+	}
+
 	res, err := h.applyEnvelopeLocked(ctx, env, fn)
 	if err != nil {
 		if h.inFlightAppends == 0 {
@@ -1006,7 +1124,7 @@ func (h *PartitionHost) applyNowAndDrainLocked(
 		Response:  res.Response,
 		Duplicate: res.Duplicate,
 	}
-	h.drainContiguousReadyAppliesLocked(env.Watermark.Epoch, env.Watermark.Index)
+	h.drainContiguousReadyAppliesLocked(epoch, env.Watermark.Index)
 	if h.inFlightAppends == 0 {
 		h.pokeLowestReadyApplyLocked()
 	}
@@ -1026,11 +1144,76 @@ func (h *PartitionHost) drainContiguousReadyAppliesLocked(epoch, lastAppliedIdx 
 		if req.env.Watermark.Epoch != epoch {
 			return
 		}
-		delete(h.readyApplies, nextIdx)
 		if req.ctx != nil && req.ctx.Err() != nil {
+			delete(h.readyApplies, nextIdx)
 			req.done.Send(readyApplyOutcome{err: req.ctx.Err()})
 			return
 		}
+		if h.canBatchEnvelopeLocked(req.env) {
+			batchReqs := []*proposeApplyReq{req}
+			peekIdx := nextIdx + 1
+			for len(batchReqs) < maxApplyBatch {
+				nextReq, exists := h.readyApplies[peekIdx]
+				if !exists || nextReq.env.Watermark.Epoch != epoch {
+					break
+				}
+				// Never delete a cancelled waiter while peeking.
+				if nextReq.ctx != nil && nextReq.ctx.Err() != nil {
+					break
+				}
+				if !h.canBatchApply(nextReq.env) {
+					break
+				}
+				batchReqs = append(batchReqs, nextReq)
+				peekIdx++
+			}
+			if len(batchReqs) > 1 {
+				envs := make([]replication.CommandEnvelope, len(batchReqs))
+				for i, r := range batchReqs {
+					delete(h.readyApplies, r.env.Watermark.Index)
+					envs[i] = r.env
+				}
+				results, err := h.applyBatchEnvelopesLocked(req.ctx, envs, req.fn)
+				if err == nil {
+					for i, r := range batchReqs {
+						res := results[i]
+						r.done.Send(readyApplyOutcome{
+							res: AppendResult{
+								Watermark: res.Watermark,
+								Response:  res.Response,
+								Duplicate: res.Duplicate,
+							},
+						})
+					}
+					nextIdx = batchReqs[len(batchReqs)-1].env.Watermark.Index + 1
+					continue
+				}
+				for i, r := range batchReqs {
+					if r.ctx != nil && r.ctx.Err() != nil {
+						r.done.Send(readyApplyOutcome{err: r.ctx.Err()})
+						h.restoreOrAbortWaitersLocked(batchReqs[i+1:], false)
+						return
+					}
+					res, aerr := h.applyEnvelopeLocked(r.ctx, r.env, r.fn)
+					if aerr != nil {
+						r.done.Send(readyApplyOutcome{err: aerr})
+						h.restoreOrAbortWaitersLocked(batchReqs[i+1:], errors.Is(aerr, ErrClosed))
+						return
+					}
+					r.done.Send(readyApplyOutcome{
+						res: AppendResult{
+							Watermark: res.Watermark,
+							Response:  res.Response,
+							Duplicate: res.Duplicate,
+						},
+					})
+				}
+				nextIdx = batchReqs[len(batchReqs)-1].env.Watermark.Index + 1
+				continue
+			}
+		}
+
+		delete(h.readyApplies, nextIdx)
 		res, err := h.applyEnvelopeLocked(req.ctx, req.env, req.fn)
 		if err != nil {
 			req.done.Send(readyApplyOutcome{err: err})
@@ -1043,6 +1226,21 @@ func (h *PartitionHost) drainContiguousReadyAppliesLocked(epoch, lastAppliedIdx 
 		}
 		req.done.Send(readyApplyOutcome{res: out})
 		nextIdx++
+	}
+}
+
+func (h *PartitionHost) restoreOrAbortWaitersLocked(waiters []*proposeApplyReq, closedErr bool) {
+	if len(waiters) == 0 {
+		return
+	}
+	if h.closed || closedErr {
+		for _, w := range waiters {
+			w.done.Send(readyApplyOutcome{err: ErrClosed})
+		}
+		return
+	}
+	for _, w := range waiters {
+		h.readyApplies[w.env.Watermark.Index] = w
 	}
 }
 
@@ -1177,6 +1375,98 @@ func (h *PartitionHost) applyEnvelopeLocked(
 		return replication.ApplyResult{}, ErrClosed
 	}
 	return h.applier.Apply(ctx, env, fn)
+}
+
+func (h *PartitionHost) activeBatchApplierLocked() replication.BatchApplier {
+	if h.batchApplierOverride != nil {
+		return h.batchApplierOverride
+	}
+	if h.applier == nil {
+		return nil
+	}
+	if ba, ok := any(h.applier).(replication.BatchApplier); ok {
+		return ba
+	}
+	return nil
+}
+
+func (h *PartitionHost) canBatchEnvelopeLocked(env replication.CommandEnvelope) bool {
+	return h.canBatchApply != nil && h.activeBatchApplierLocked() != nil && h.canBatchApply(env)
+}
+
+// applyBatchEnvelopesLocked serializes a multi-envelope StateApplier.ApplyBatch
+// mutation against concurrent Read callbacks via dbMu.Lock() (preserving the
+// strict opMu -> dbMu lock order) so Read sees consistent point-in-time views.
+// Caller MUST hold h.opMu.
+func (h *PartitionHost) applyBatchEnvelopesLocked(
+	ctx context.Context,
+	envs []replication.CommandEnvelope,
+	fn replication.ApplyFunc,
+) ([]replication.ApplyResult, error) {
+	if len(envs) == 0 {
+		return nil, nil
+	}
+	h.dbMu.Lock()
+	defer h.dbMu.Unlock()
+	if h.dbClosed || h.db == nil {
+		return nil, ErrClosed
+	}
+	ba := h.activeBatchApplierLocked()
+	if ba == nil {
+		return nil, errors.ErrUnsupported
+	}
+	results, err := ba.ApplyBatch(ctx, envs, fn)
+	if err != nil {
+		return nil, err
+	}
+	if len(results) != len(envs) {
+		return nil, fmt.Errorf("virtuallog: batch applier returned %d results for %d envelopes", len(results), len(envs))
+	}
+	return results, nil
+}
+
+// applyReplayRunLocked applies a contiguous run of batchable envelopes during
+// replay or follower drain while holding h.opMu. Multi-envelope runs use
+// applyBatchEnvelopesLocked and fall back to sequential applyEnvelopeLocked on
+// error, invoking onApplied in strict log order for every committed envelope.
+func (h *PartitionHost) applyReplayRunLocked(
+	ctx context.Context,
+	envs []replication.CommandEnvelope,
+	fn replication.ApplyFunc,
+	onApplied func(env replication.CommandEnvelope, res replication.ApplyResult),
+) error {
+	if len(envs) == 0 {
+		return nil
+	}
+	if len(envs) == 1 {
+		res, err := h.applyEnvelopeLocked(ctx, envs[0], fn)
+		if err != nil {
+			return fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", envs[0].Watermark.Epoch, envs[0].Watermark.Index, err)
+		}
+		if onApplied != nil {
+			onApplied(envs[0], res)
+		}
+		return nil
+	}
+	results, err := h.applyBatchEnvelopesLocked(ctx, envs, fn)
+	if err == nil {
+		if onApplied != nil {
+			for i, env := range envs {
+				onApplied(env, results[i])
+			}
+		}
+		return nil
+	}
+	for _, env := range envs {
+		res, applyErr := h.applyEnvelopeLocked(ctx, env, fn)
+		if applyErr != nil {
+			return fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, applyErr)
+		}
+		if onApplied != nil {
+			onApplied(env, res)
+		}
+	}
+	return nil
 }
 
 // CheckpointCut exports a consensus-watermarked whole-dbDir snapshot cut via
@@ -1620,36 +1910,80 @@ func (h *PartitionHost) replayFromLogletLocked(ctx context.Context, loglet Logle
 		}
 
 		progressed := false
-		for _, rec := range recs {
-			if rec.Watermark.Index < fromIndex {
-				continue
-			}
-			if maxIndex > 0 && rec.Watermark.Index > maxIndex {
-				return nil
-			}
-			if h.applyFn == nil {
-				return fmt.Errorf("%w: cannot replay record at index %d without ApplyFunc", ErrInvalidConfig, rec.Watermark.Index)
-			}
-
-			env, decErr := envelopeFromRecord(rec)
-			if decErr != nil {
-				return decErr
-			}
-			if err := validateRecordEnvelope(env, h.partitionID, logletEpoch); err != nil {
-				return err
-			}
-
-			res, err := h.applyEnvelopeLocked(ctx, env, h.applyFn)
-			if err != nil {
-				return fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, err)
-			}
+		reachedMax := false
+		var pending []replication.CommandEnvelope
+		onApplied := func(env replication.CommandEnvelope, res replication.ApplyResult) {
 			h.recordRecentResultLocked(env.Watermark.Epoch, env.Watermark.Index, AppendResult{
 				Watermark: res.Watermark,
 				Response:  res.Response,
 				Duplicate: res.Duplicate,
 			})
-			fromIndex = rec.Watermark.Index + 1
 			progressed = true
+		}
+		flushPending := func() error {
+			if len(pending) == 0 {
+				return nil
+			}
+			ferr := h.applyReplayRunLocked(ctx, pending, h.applyFn, onApplied)
+			pending = pending[:0]
+			return ferr
+		}
+
+		for _, rec := range recs {
+			if rec.Watermark.Index < fromIndex {
+				continue
+			}
+			if maxIndex > 0 && rec.Watermark.Index > maxIndex {
+				reachedMax = true
+				break
+			}
+			if h.applyFn == nil {
+				if ferr := flushPending(); ferr != nil {
+					return ferr
+				}
+				return fmt.Errorf("%w: cannot replay record at index %d without ApplyFunc", ErrInvalidConfig, rec.Watermark.Index)
+			}
+
+			env, decErr := envelopeFromRecord(rec)
+			if decErr != nil {
+				if ferr := flushPending(); ferr != nil {
+					return ferr
+				}
+				return decErr
+			}
+			if err := validateRecordEnvelope(env, h.partitionID, logletEpoch); err != nil {
+				if ferr := flushPending(); ferr != nil {
+					return ferr
+				}
+				return err
+			}
+
+			if h.canBatchEnvelopeLocked(env) {
+				pending = append(pending, env)
+				fromIndex = rec.Watermark.Index + 1
+				if len(pending) >= maxApplyBatch {
+					if ferr := flushPending(); ferr != nil {
+						return ferr
+					}
+				}
+				continue
+			}
+
+			if ferr := flushPending(); ferr != nil {
+				return ferr
+			}
+			res, err := h.applyEnvelopeLocked(ctx, env, h.applyFn)
+			if err != nil {
+				return fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, err)
+			}
+			onApplied(env, res)
+			fromIndex = rec.Watermark.Index + 1
+		}
+		if ferr := flushPending(); ferr != nil {
+			return ferr
+		}
+		if reachedMax {
+			return nil
 		}
 		if !progressed {
 			return nil

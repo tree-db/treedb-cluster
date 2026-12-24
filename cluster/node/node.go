@@ -1231,6 +1231,7 @@ func (n *Node) openHostWithRecovery(
 			Prefix:                 normCfg.S3.Prefix,
 			Loglet:                 initialLoglet,
 			ApplyFuncFactory:       makeKVApplyFunc,
+			CanBatchApply:          canBatchKVCommand,
 			AllowNoSnapshotBackend: allowNoSnap,
 		}
 		var host *virtuallog.PartitionHost
@@ -1264,6 +1265,7 @@ func (n *Node) openHostWithRecovery(
 		Prefix:                 normCfg.S3.Prefix,
 		Loglet:                 baseLoglet,
 		ApplyFuncFactory:       makeKVApplyFunc,
+		CanBatchApply:          canBatchKVCommand,
 		AllowNoSnapshotBackend: allowNoSnap,
 	}
 	host, err := virtuallog.OpenReplicaHost(ctx, hostCfg, virtuallog.ReplicaOptions{

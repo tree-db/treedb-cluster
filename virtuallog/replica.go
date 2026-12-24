@@ -1347,17 +1347,47 @@ func (h *PartitionHost) fetchLogletEnvelopes(ctx context.Context, loglet Loglet,
 }
 
 func (h *PartitionHost) applyPreFetchedEnvelopesLocked(ctx context.Context, envs []replication.CommandEnvelope, targetEpoch uint64) (appliedAny bool, err error) {
+	onApplied := func(_ replication.CommandEnvelope, res replication.ApplyResult) {
+		if res.Applied || res.Watermark.Epoch == targetEpoch {
+			appliedAny = true
+		}
+	}
+	var pending []replication.CommandEnvelope
+	flushPending := func() error {
+		if len(pending) == 0 {
+			return nil
+		}
+		ferr := h.applyReplayRunLocked(ctx, pending, h.applyFn, onApplied)
+		pending = pending[:0]
+		return ferr
+	}
 	for _, env := range envs {
 		if h.applyFn == nil {
+			if ferr := flushPending(); ferr != nil {
+				return appliedAny, ferr
+			}
 			return appliedAny, fmt.Errorf("%w: cannot replay record at index %d without ApplyFunc", ErrInvalidConfig, env.Watermark.Index)
+		}
+		if h.canBatchEnvelopeLocked(env) {
+			pending = append(pending, env)
+			if len(pending) >= maxApplyBatch {
+				if ferr := flushPending(); ferr != nil {
+					return appliedAny, ferr
+				}
+			}
+			continue
+		}
+		if ferr := flushPending(); ferr != nil {
+			return appliedAny, ferr
 		}
 		res, applyErr := h.applyEnvelopeLocked(ctx, env, h.applyFn)
 		if applyErr != nil {
 			return appliedAny, fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, applyErr)
 		}
-		if res.Applied || res.Watermark.Epoch == targetEpoch {
-			appliedAny = true
-		}
+		onApplied(env, res)
+	}
+	if ferr := flushPending(); ferr != nil {
+		return appliedAny, ferr
 	}
 	return appliedAny, nil
 }
@@ -1510,6 +1540,24 @@ func (h *PartitionHost) drainLogletUnlocked(
 
 		progressed := false
 		reachedMax := false
+		var pending []replication.CommandEnvelope
+		onApplied := func(env replication.CommandEnvelope, res replication.ApplyResult) {
+			h.recordRecentResultLocked(env.Watermark.Epoch, env.Watermark.Index, AppendResult{
+				Watermark: res.Watermark,
+				Response:  res.Response,
+				Duplicate: res.Duplicate,
+			})
+			progressed = true
+		}
+		flushPending := func() error {
+			if len(pending) == 0 {
+				return nil
+			}
+			ferr := h.applyReplayRunLocked(ctx, pending, h.applyFn, onApplied)
+			pending = pending[:0]
+			return ferr
+		}
+
 		for _, rec := range recs {
 			if rec.Watermark.Index < fromIndex {
 				continue
@@ -1519,30 +1567,56 @@ func (h *PartitionHost) drainLogletUnlocked(
 				break
 			}
 			if h.applyFn == nil {
+				if ferr := flushPending(); ferr != nil {
+					h.opMu.Unlock()
+					return curWM, ferr
+				}
 				h.opMu.Unlock()
 				return curWM, fmt.Errorf("%w: cannot replay record at index %d without ApplyFunc", ErrInvalidConfig, rec.Watermark.Index)
 			}
 			env, decErr := envelopeFromRecord(rec)
 			if decErr != nil {
+				if ferr := flushPending(); ferr != nil {
+					h.opMu.Unlock()
+					return curWM, ferr
+				}
 				h.opMu.Unlock()
 				return curWM, decErr
 			}
 			if valErr := validateRecordEnvelope(env, h.partitionID, logletEpoch); valErr != nil {
+				if ferr := flushPending(); ferr != nil {
+					h.opMu.Unlock()
+					return curWM, ferr
+				}
 				h.opMu.Unlock()
 				return curWM, valErr
+			}
+			if h.canBatchEnvelopeLocked(env) {
+				pending = append(pending, env)
+				fromIndex = rec.Watermark.Index + 1
+				if len(pending) >= maxApplyBatch {
+					if ferr := flushPending(); ferr != nil {
+						h.opMu.Unlock()
+						return curWM, ferr
+					}
+				}
+				continue
+			}
+			if ferr := flushPending(); ferr != nil {
+				h.opMu.Unlock()
+				return curWM, ferr
 			}
 			res, applyErr := h.applyEnvelopeLocked(ctx, env, h.applyFn)
 			if applyErr != nil {
 				h.opMu.Unlock()
 				return curWM, fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, applyErr)
 			}
-			h.recordRecentResultLocked(env.Watermark.Epoch, env.Watermark.Index, AppendResult{
-				Watermark: res.Watermark,
-				Response:  res.Response,
-				Duplicate: res.Duplicate,
-			})
+			onApplied(env, res)
 			fromIndex = rec.Watermark.Index + 1
-			progressed = true
+		}
+		if ferr := flushPending(); ferr != nil {
+			h.opMu.Unlock()
+			return curWM, ferr
 		}
 
 		if progressed {

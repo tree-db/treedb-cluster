@@ -93,6 +93,23 @@ func decodeKVCommand(raw []byte) (kvOp, string, []byte, error) {
 	return op, key, val, nil
 }
 
+// canBatchKVCommand reports whether env carries a well-formed blind-write KV
+// command (kvOpPut or kvOpDelete) that is safe to coalesce into a single
+// replication.BatchApplier ApplyBatch commit. RMW commands (kvOpCAS,
+// kvOpTxnAppend) and any truncated or malformed payload return false.
+func canBatchKVCommand(env replication.CommandEnvelope) bool {
+	raw := env.Payload
+	if len(raw) < kvCommandHeaderLen || raw[0] != kvCommandVersionV1 {
+		return false
+	}
+	op := kvOp(raw[1])
+	if op != kvOpPut && op != kvOpDelete {
+		return false
+	}
+	keyLen := uint64(binary.BigEndian.Uint32(raw[2:6]))
+	return keyLen > 0 && keyLen <= uint64(len(raw)-kvCommandHeaderLen)
+}
+
 func encodeCASCommand(key string, expectedExists bool, expectedVal, newVal []byte) ([]byte, error) {
 	if key == "" {
 		return nil, fmt.Errorf("%w: cas key is empty", virtuallog.ErrInvalidConfig)
