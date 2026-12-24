@@ -3045,15 +3045,16 @@ func TestWALStore_CommitOnlyBoundaryCrossingSkipsPreallocSync(t *testing.T) {
 
 	const maxSegBytes = int64(2 << 20)
 
-	t.Run("disk_wal", func(t *testing.T) {
+	t.Run("disk_wal_defer_flush_on_nil_hs_save_and_close_and_crash", func(t *testing.T) {
+		// Case 1: commit-only crossing 256 KiB skips prealloc sync, preserves
+		// zero guard on disk, serves consistent live Load(), and flushes on a
+		// subsequent synced Save(nil, nil, entry2) with hs == nil.
 		dir := t.TempDir()
 		ds, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
 		if err != nil {
 			t.Fatalf("OpenDiskWALStore: %v", err)
 		}
 
-		// Fill segment to 10 bytes short of 256 KiB so the next commit-only
-		// HardState frame (~36 bytes) crosses 256 KiB without rotating.
 		hs1 := makePreallocTestHS(1, 1, 1)
 		payload1 := buildExactSizeEntryPayload(t, "", hs1, 1, initialWALZeroFillBytes-10)
 		if err := ds.Save(hs1, nil, []*raftpb.Entry{makePreallocTestEntry(1, 1, payload1)}); err != nil {
@@ -3063,6 +3064,7 @@ func TestWALStore_CommitOnlyBoundaryCrossingSkipsPreallocSync(t *testing.T) {
 		ds.mu.Lock()
 		preBefore := ds.activePreallocSize
 		sizeBefore := ds.activeSize
+		segPath := ds.segments[0].path
 		ds.mu.Unlock()
 		if preBefore != initialWALZeroFillBytes || sizeBefore != initialWALZeroFillBytes-10 {
 			_ = ds.Close()
@@ -3077,7 +3079,6 @@ func TestWALStore_CommitOnlyBoundaryCrossingSkipsPreallocSync(t *testing.T) {
 			return origSync(f)
 		}
 
-		// Commit-only HardState update crossing 256 KiB must NOT trigger prealloc sync.
 		if err := ds.Save(makePreallocTestHS(1, 1, 2), nil, nil); err != nil {
 			_ = ds.Close()
 			t.Fatalf("commit-only Save crossing 256 KiB: %v", err)
@@ -3088,20 +3089,29 @@ func TestWALStore_CommitOnlyBoundaryCrossingSkipsPreallocSync(t *testing.T) {
 		}
 		ds.mu.Lock()
 		sizeAfterCommitOnly := ds.activeSize
-		unsyncedAfter := ds.unsynced
-		truncUnsyncedAfter := ds.activeTruncateUnsynced
+		hasDeferred := len(ds.deferredCommitFrame) > 0
 		ds.mu.Unlock()
-		if sizeAfterCommitOnly <= initialWALZeroFillBytes || !unsyncedAfter || !truncUnsyncedAfter {
+		if sizeAfterCommitOnly != initialWALZeroFillBytes-10 || !hasDeferred {
 			_ = ds.Close()
-			t.Fatalf("post commit-only state mismatch: size=%d unsynced=%v truncUnsynced=%v",
-				sizeAfterCommitOnly, unsyncedAfter, truncUnsyncedAfter)
+			t.Fatalf("expected deferred commit frame preserving zero guard: size=%d hasDeferred=%v", sizeAfterCommitOnly, hasDeferred)
+		}
+		fi, err := os.Stat(segPath)
+		if err != nil || fi.Size() != initialWALZeroFillBytes {
+			_ = ds.Close()
+			t.Fatalf("zero guard altered on disk: size=%v err=%v, want %d", fi, err, initialWALZeroFillBytes)
 		}
 
-		// Subsequent synced Save triggers prealloc growth (starting at activeSize,
-		// preserving the commit-only frame) and syncs [0, 1 MiB).
-		if err := ds.Save(makePreallocTestHS(1, 1, 2), nil, []*raftpb.Entry{makePreallocTestEntry(1, 2, []byte("post-commit-only"))}); err != nil {
+		// Live Load() must reflect the deferred HardState commit index (2).
+		liveSt, err := ds.Load()
+		if err != nil || liveSt.HardState.GetCommit() != 2 || len(liveSt.Entries) != 1 {
 			_ = ds.Close()
-			t.Fatalf("synced Save 2: %v", err)
+			t.Fatalf("live Load mismatch with deferred commit: err=%v commit=%d entries=%d", err, liveSt.HardState.GetCommit(), len(liveSt.Entries))
+		}
+
+		// Subsequent synced Save with hs == nil MUST prepend and flush the deferred commit frame.
+		if err := ds.Save(nil, nil, []*raftpb.Entry{makePreallocTestEntry(1, 2, []byte("post-commit-only"))}); err != nil {
+			_ = ds.Close()
+			t.Fatalf("synced Save 2 (hs==nil): %v", err)
 		}
 		if got := preallocSyncCalls.Load(); got != 1 {
 			_ = ds.Close()
@@ -3109,13 +3119,11 @@ func TestWALStore_CommitOnlyBoundaryCrossingSkipsPreallocSync(t *testing.T) {
 		}
 		ds.mu.Lock()
 		preAfter := ds.activePreallocSize
-		unsyncedFinal := ds.unsynced
-		truncUnsyncedFinal := ds.activeTruncateUnsynced
+		deferredAfter := len(ds.deferredCommitFrame)
 		ds.mu.Unlock()
-		if preAfter != 1<<20 || unsyncedFinal || truncUnsyncedFinal {
+		if preAfter != 1<<20 || deferredAfter != 0 {
 			_ = ds.Close()
-			t.Fatalf("post synced Save state mismatch: prealloc=%d unsynced=%v truncUnsynced=%v",
-				preAfter, unsyncedFinal, truncUnsyncedFinal)
+			t.Fatalf("post synced Save state mismatch: prealloc=%d deferredLen=%d", preAfter, deferredAfter)
 		}
 
 		if err := ds.Close(); err != nil {
@@ -3130,9 +3138,82 @@ func TestWALStore_CommitOnlyBoundaryCrossingSkipsPreallocSync(t *testing.T) {
 		if err != nil || len(st.Entries) != 2 || st.HardState.GetCommit() != 2 || string(st.Entries[1].GetData()) != "post-commit-only" {
 			t.Fatalf("reopen state mismatch: err=%v entries=%d commit=%d", err, len(st.Entries), st.HardState.GetCommit())
 		}
+
+		// Case 2: sudden crash immediately after boundary-crossing commit-only Save
+		// (abandon without Close) must reopen cleanly with zero ErrCorruptWAL.
+		crashDir := t.TempDir()
+		dsCrash, err := OpenDiskWALStore(crashDir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore crash: %v", err)
+		}
+		if err := dsCrash.Save(hs1, nil, []*raftpb.Entry{makePreallocTestEntry(1, 1, payload1)}); err != nil {
+			_ = dsCrash.Close()
+			t.Fatalf("crash Save 1: %v", err)
+		}
+		if err := dsCrash.Save(makePreallocTestHS(1, 1, 2), nil, nil); err != nil {
+			_ = dsCrash.Close()
+			t.Fatalf("crash commit-only Save: %v", err)
+		}
+		dsCrash.mu.Lock()
+		af, lf := dsCrash.activeFile, dsCrash.lockFile
+		dsCrash.activeFile, dsCrash.lockFile, dsCrash.closed = nil, nil, true
+		dsCrash.mu.Unlock()
+		_ = af.Close()
+		_ = unlockWALDir(lf)
+
+		recCrash, err := OpenDiskWALStore(crashDir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("reopen after crash with deferred commit-only Save failed: %v", err)
+		}
+		recSt, err := recCrash.Load()
+		_ = recCrash.Close()
+		if err != nil || len(recSt.Entries) != 1 || recSt.HardState.GetCommit() != 1 {
+			t.Fatalf("unexpected crash recovery state: err=%v entries=%d commit=%d", err, len(recSt.Entries), recSt.HardState.GetCommit())
+		}
+
+		// Case 3: clean Close() immediately after deferred commit-only Save flushes it durably.
+		closeDir := t.TempDir()
+		dsClose, err := OpenDiskWALStore(closeDir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore close: %v", err)
+		}
+		// Seed 2 entries whose total is just below 256 KiB so commit=2 is valid after Close().
+		if err := dsClose.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{
+			makePreallocTestEntry(1, 1, []byte("e1")),
+			makePreallocTestEntry(1, 2, bytes.Repeat([]byte("e"), int(initialWALZeroFillBytes)-256)),
+		}); err != nil {
+			_ = dsClose.Close()
+			t.Fatalf("close Save 1: %v", err)
+		}
+		dsClose.mu.Lock()
+		remToBound := initialWALZeroFillBytes - dsClose.activeSize
+		dsClose.mu.Unlock()
+		if remToBound > 10 {
+			pPad := buildExactSizeEntryPayload(t, "", makePreallocTestHS(1, 1, 1), 3, remToBound-10)
+			if err := dsClose.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 3, pPad)}); err != nil {
+				_ = dsClose.Close()
+				t.Fatalf("close Save pad: %v", err)
+			}
+		}
+		if err := dsClose.Save(makePreallocTestHS(1, 1, 2), nil, nil); err != nil {
+			_ = dsClose.Close()
+			t.Fatalf("close deferred commit-only Save: %v", err)
+		}
+		if err := dsClose.Close(); err != nil {
+			t.Fatalf("clean Close with deferred commit-only Save: %v", err)
+		}
+		recClose, err := OpenDiskWALStore(closeDir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("reopen after clean Close: %v", err)
+		}
+		rcSt, err := recClose.Load()
+		_ = recClose.Close()
+		if err != nil || rcSt.HardState.GetCommit() != 2 {
+			t.Fatalf("deferred commit-only Save not persisted on clean Close: err=%v commit=%d", err, rcSt.HardState.GetCommit())
+		}
 	})
 
-	t.Run("group_wal", func(t *testing.T) {
+	t.Run("group_wal_defer_flush_on_nil_hs_save_and_close_and_crash", func(t *testing.T) {
 		const gk = "commit-only-bound#1"
 		dir := t.TempDir()
 		gs, err := OpenGroupWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
@@ -3150,6 +3231,7 @@ func TestWALStore_CommitOnlyBoundaryCrossingSkipsPreallocSync(t *testing.T) {
 		gs.mu.Lock()
 		preBefore := gs.activePreallocSize
 		sizeBefore := gs.activeSize
+		segPath := gs.segments[0].path
 		gs.mu.Unlock()
 		if preBefore != initialWALZeroFillBytes || sizeBefore != initialWALZeroFillBytes-10 {
 			_ = gs.Close()
@@ -3174,18 +3256,28 @@ func TestWALStore_CommitOnlyBoundaryCrossingSkipsPreallocSync(t *testing.T) {
 		}
 		gs.mu.Lock()
 		sizeAfterCommitOnly := gs.activeSize
-		unsyncedAfter := gs.unsynced
-		truncUnsyncedAfter := gs.activeTruncateUnsynced
+		defCount := gs.deferredCommitCount
 		gs.mu.Unlock()
-		if sizeAfterCommitOnly <= initialWALZeroFillBytes || !unsyncedAfter || !truncUnsyncedAfter {
+		if sizeAfterCommitOnly != initialWALZeroFillBytes-10 || defCount != 1 {
 			_ = gs.Close()
-			t.Fatalf("group post commit-only state mismatch: size=%d unsynced=%v truncUnsynced=%v",
-				sizeAfterCommitOnly, unsyncedAfter, truncUnsyncedAfter)
+			t.Fatalf("group expected deferred commit preserving zero guard: size=%d defCount=%d", sizeAfterCommitOnly, defCount)
+		}
+		fi, err := os.Stat(segPath)
+		if err != nil || fi.Size() != initialWALZeroFillBytes {
+			_ = gs.Close()
+			t.Fatalf("group zero guard altered on disk: size=%v err=%v, want %d", fi, err, initialWALZeroFillBytes)
 		}
 
-		if err := gh.Save(makePreallocTestHS(1, 1, 2), nil, []*raftpb.Entry{makePreallocTestEntry(1, 2, []byte("gpost-commit-only"))}); err != nil {
+		liveSt, err := gh.Load()
+		if err != nil || liveSt.HardState.GetCommit() != 2 || len(liveSt.Entries) != 1 {
 			_ = gs.Close()
-			t.Fatalf("group synced Save 2: %v", err)
+			t.Fatalf("group live Load mismatch: err=%v commit=%d entries=%d", err, liveSt.HardState.GetCommit(), len(liveSt.Entries))
+		}
+
+		// Synced Save with hs == nil MUST prepend and flush the deferred commit frame.
+		if err := gh.Save(nil, nil, []*raftpb.Entry{makePreallocTestEntry(1, 2, []byte("gpost-commit-only"))}); err != nil {
+			_ = gs.Close()
+			t.Fatalf("group synced Save 2 (hs==nil): %v", err)
 		}
 		if got := preallocSyncCalls.Load(); got != 1 {
 			_ = gs.Close()
@@ -3193,13 +3285,11 @@ func TestWALStore_CommitOnlyBoundaryCrossingSkipsPreallocSync(t *testing.T) {
 		}
 		gs.mu.Lock()
 		preAfter := gs.activePreallocSize
-		unsyncedFinal := gs.unsynced
-		truncUnsyncedFinal := gs.activeTruncateUnsynced
+		defCountAfter := gs.deferredCommitCount
 		gs.mu.Unlock()
-		if preAfter != 1<<20 || unsyncedFinal || truncUnsyncedFinal {
+		if preAfter != 1<<20 || defCountAfter != 0 {
 			_ = gs.Close()
-			t.Fatalf("group post synced Save state mismatch: prealloc=%d unsynced=%v truncUnsynced=%v",
-				preAfter, unsyncedFinal, truncUnsyncedFinal)
+			t.Fatalf("group post synced Save state mismatch: prealloc=%d defCount=%d", preAfter, defCountAfter)
 		}
 
 		if err := gs.Close(); err != nil {
@@ -3213,6 +3303,207 @@ func TestWALStore_CommitOnlyBoundaryCrossingSkipsPreallocSync(t *testing.T) {
 		_ = reopened.Close()
 		if err != nil || len(st.Entries) != 2 || st.HardState.GetCommit() != 2 || string(st.Entries[1].GetData()) != "gpost-commit-only" {
 			t.Fatalf("reopen group state mismatch: err=%v entries=%d commit=%d", err, len(st.Entries), st.HardState.GetCommit())
+		}
+
+		// Sudden crash immediately after deferred commit-only Save -> clean reopen.
+		crashDir := t.TempDir()
+		gsCrash, err := OpenGroupWALStore(crashDir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenGroupWALStore crash: %v", err)
+		}
+		ghCrash := gsCrash.ForGroup(gk)
+		if err := ghCrash.Save(hs1, nil, []*raftpb.Entry{makePreallocTestEntry(1, 1, payload1)}); err != nil {
+			_ = gsCrash.Close()
+			t.Fatalf("group crash Save 1: %v", err)
+		}
+		if err := ghCrash.Save(makePreallocTestHS(1, 1, 2), nil, nil); err != nil {
+			_ = gsCrash.Close()
+			t.Fatalf("group crash commit-only Save: %v", err)
+		}
+		gsCrash.mu.Lock()
+		af, lf := gsCrash.activeFile, gsCrash.lockFile
+		gsCrash.activeFile, gsCrash.lockFile, gsCrash.closed = nil, nil, true
+		gsCrash.mu.Unlock()
+		_ = af.Close()
+		_ = unlockWALDir(lf)
+
+		recCrash, err := OpenGroupWALStore(crashDir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("reopen group after crash with deferred commit-only Save failed: %v", err)
+		}
+		recSt, err := recCrash.ForGroup(gk).Load()
+		_ = recCrash.Close()
+		if err != nil || len(recSt.Entries) != 1 || recSt.HardState.GetCommit() != 1 {
+			t.Fatalf("unexpected group crash recovery state: err=%v entries=%d commit=%d", err, len(recSt.Entries), recSt.HardState.GetCommit())
+		}
+
+		// Clean Close() immediately after deferred commit-only Save persists Commit=2.
+		closeDir := t.TempDir()
+		gsClose, err := OpenGroupWALStore(closeDir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenGroupWALStore close: %v", err)
+		}
+		ghClose := gsClose.ForGroup(gk)
+		if err := ghClose.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{
+			makePreallocTestEntry(1, 1, []byte("ge1")),
+			makePreallocTestEntry(1, 2, bytes.Repeat([]byte("g"), int(initialWALZeroFillBytes)-256)),
+		}); err != nil {
+			_ = gsClose.Close()
+			t.Fatalf("group close Save 1: %v", err)
+		}
+		gsClose.mu.Lock()
+		remToBound := initialWALZeroFillBytes - gsClose.activeSize
+		gsClose.mu.Unlock()
+		if remToBound > 10 {
+			pPad := buildExactSizeEntryPayload(t, gk, makePreallocTestHS(1, 1, 1), 3, remToBound-10)
+			if err := ghClose.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 3, pPad)}); err != nil {
+				_ = gsClose.Close()
+				t.Fatalf("group close Save pad: %v", err)
+			}
+		}
+		if err := ghClose.Save(makePreallocTestHS(1, 1, 2), nil, nil); err != nil {
+			_ = gsClose.Close()
+			t.Fatalf("group close deferred commit-only Save: %v", err)
+		}
+		if err := gsClose.Close(); err != nil {
+			t.Fatalf("group clean Close with deferred commit-only Save: %v", err)
+		}
+		recClose, err := OpenGroupWALStore(closeDir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("reopen group after clean Close: %v", err)
+		}
+		rcSt, err := recClose.ForGroup(gk).Load()
+		_ = recClose.Close()
+		if err != nil || rcSt.HardState.GetCommit() != 2 {
+			t.Fatalf("group deferred commit-only Save not persisted on clean Close: err=%v commit=%d", err, rcSt.HardState.GetCommit())
+		}
+	})
+}
+
+func TestWALStore_ReopenPrefixSyncSafetyAndDSyncFastPath(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only reopen prealloc sync and RWF_DSYNC fast-path test")
+	}
+
+	const maxSegBytes = int64(64 << 10)
+
+	t.Run("disk_wal", func(t *testing.T) {
+		dir := t.TempDir()
+		ds, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore seed: %v", err)
+		}
+		if err := ds.Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 1, []byte("reopen-1"))}); err != nil {
+			_ = ds.Close()
+			t.Fatalf("seed Save: %v", err)
+		}
+		if err := ds.Close(); err != nil {
+			t.Fatalf("seed Close: %v", err)
+		}
+
+		// (a) Reopening a clean non-empty segment (scanSynced == false) where
+		// reopen syncWALPreallocFn fails with ENOSPC MUST fail OpenDiskWALStore
+		// (must NOT swallow the writeback error).
+		origSync := syncWALPreallocFn
+		t.Cleanup(func() { syncWALPreallocFn = origSync })
+		var openErr error
+		func() {
+			syncWALPreallocFn = func(_ dst.File) error { return syscall.ENOSPC }
+			defer func() { syncWALPreallocFn = origSync }()
+			_, openErr = OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		}()
+		if !errors.Is(openErr, syscall.ENOSPC) {
+			t.Fatalf("OpenDiskWALStore must surface ENOSPC when unsynced prefix reopen sync fails, got %v", openErr)
+		}
+
+		// (b) Normal reopen where syncWALPreallocFn succeeds MUST clear unsynced
+		// so the very first fitting synced write uses RWF_DSYNC directly.
+		var dsyncCalls, fdatasyncCalls atomic.Int64
+		origObs := onLinuxWALSyncMode
+		t.Cleanup(func() { onLinuxWALSyncMode = origObs })
+		onLinuxWALSyncMode = func(usedDSync bool) {
+			if usedDSync {
+				dsyncCalls.Add(1)
+			} else {
+				fdatasyncCalls.Add(1)
+			}
+		}
+
+		reopened, err := OpenDiskWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore normal reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		reopened.mu.Lock()
+		gotUnsynced := reopened.unsynced
+		supportsDSync := reopened.activeUseDSync
+		reopened.mu.Unlock()
+		if gotUnsynced {
+			t.Fatalf("expected reopened.unsynced=false after successful reopen prealloc sync")
+		}
+		if err := reopened.Save(makePreallocTestHS(1, 1, 2), nil, []*raftpb.Entry{makePreallocTestEntry(1, 2, []byte("reopen-2"))}); err != nil {
+			t.Fatalf("first Save after reopen: %v", err)
+		}
+		if supportsDSync && (dsyncCalls.Load() != 1 || fdatasyncCalls.Load() != 0) {
+			t.Fatalf("first synced write after clean reopen should use RWF_DSYNC: dsync=%d fdatasync=%d", dsyncCalls.Load(), fdatasyncCalls.Load())
+		}
+	})
+
+	t.Run("group_wal", func(t *testing.T) {
+		const gk = "reopen-sync#1"
+		dir := t.TempDir()
+		gs, err := OpenGroupWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenGroupWALStore seed: %v", err)
+		}
+		if err := gs.ForGroup(gk).Save(makePreallocTestHS(1, 1, 1), nil, []*raftpb.Entry{makePreallocTestEntry(1, 1, []byte("greopen-1"))}); err != nil {
+			_ = gs.Close()
+			t.Fatalf("group seed Save: %v", err)
+		}
+		if err := gs.Close(); err != nil {
+			t.Fatalf("group seed Close: %v", err)
+		}
+
+		origSync := syncWALPreallocFn
+		t.Cleanup(func() { syncWALPreallocFn = origSync })
+		var openErr error
+		func() {
+			syncWALPreallocFn = func(_ dst.File) error { return syscall.ENOSPC }
+			defer func() { syncWALPreallocFn = origSync }()
+			_, openErr = OpenGroupWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		}()
+		if !errors.Is(openErr, syscall.ENOSPC) {
+			t.Fatalf("OpenGroupWALStore must surface ENOSPC when unsynced prefix reopen sync fails, got %v", openErr)
+		}
+
+		var dsyncCalls, fdatasyncCalls atomic.Int64
+		origObs := onLinuxWALSyncMode
+		t.Cleanup(func() { onLinuxWALSyncMode = origObs })
+		onLinuxWALSyncMode = func(usedDSync bool) {
+			if usedDSync {
+				dsyncCalls.Add(1)
+			} else {
+				fdatasyncCalls.Add(1)
+			}
+		}
+
+		reopened, err := OpenGroupWALStore(dir, DiskWALOptions{MaxSegmentBytes: maxSegBytes})
+		if err != nil {
+			t.Fatalf("OpenGroupWALStore normal reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		reopened.mu.Lock()
+		gotUnsynced := reopened.unsynced
+		supportsDSync := reopened.activeUseDSync
+		reopened.mu.Unlock()
+		if gotUnsynced {
+			t.Fatalf("expected group reopened.unsynced=false after successful reopen prealloc sync")
+		}
+		if err := reopened.ForGroup(gk).Save(makePreallocTestHS(1, 1, 2), nil, []*raftpb.Entry{makePreallocTestEntry(1, 2, []byte("greopen-2"))}); err != nil {
+			t.Fatalf("group first Save after reopen: %v", err)
+		}
+		if supportsDSync && (dsyncCalls.Load() != 1 || fdatasyncCalls.Load() != 0) {
+			t.Fatalf("group first synced write after clean reopen should use RWF_DSYNC: dsync=%d fdatasync=%d", dsyncCalls.Load(), fdatasyncCalls.Load())
 		}
 	})
 }

@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -51,6 +52,7 @@ type groupWALState struct {
 	lastCheckpointHS    []byte
 	lastCheckpointSnap  []byte
 	frameLocs           []groupFrameLoc
+	deferredCommitFrame []byte
 	recovered           *WALState
 	inflight            int
 }
@@ -106,6 +108,7 @@ type GroupWALStore struct {
 	activeUseDSync         bool
 	activeDSyncProbed      bool
 	activeTruncateUnsynced bool
+	deferredCommitCount    int
 	unsynced               bool
 	pendingCompactDirSync  bool
 	groups                 map[string]*groupWALState
@@ -170,16 +173,18 @@ func OpenGroupWALStore(dir string, opts DiskWALOptions) (*GroupWALStore, error) 
 
 	accs := make(map[string]*walReplayAcc)
 	var lastValidSize int64
+	var scanSynced bool
 	for i, seg := range segs {
 		isFirst := i == 0
 		isLast := i == len(segs)-1
-		validSize, maxIdx, err := scanGroupSegmentFile(fsys, seg.path, seg.seq, isFirst, isLast, isLast, s.disableSync, accs, s.groups)
+		validSize, maxIdx, didSync, err := scanGroupSegmentFileWithSync(fsys, seg.path, seg.seq, isFirst, isLast, isLast, s.disableSync, accs, s.groups)
 		if err != nil {
 			return nil, err
 		}
 		seg.maxEntryIndex = maxIdx
 		if isLast {
 			lastValidSize = validSize
+			scanSynced = didSync
 		}
 	}
 	if len(segs) > 0 && segs[0].seq > 1 && len(accs) == 0 {
@@ -215,6 +220,7 @@ func OpenGroupWALStore(dir string, opts DiskWALOptions) (*GroupWALStore, error) 
 	if err != nil {
 		return nil, fmt.Errorf("safekeeper groupwal: open active segment %q: %w", lastSeg.path, err)
 	}
+	prefixSynced := lastValidSize == 0 || scanSynced
 	var preallocSize int64
 	var preallocDisabled bool
 	var useDSync bool
@@ -222,12 +228,9 @@ func OpenGroupWALStore(dir string, opts DiskWALOptions) (*GroupWALStore, error) 
 	var truncUnsynced bool
 	if !s.disableSync && lastValidSize < s.maxSegmentBytes {
 		target := reopenWALZeroFillTarget(lastValidSize, s.maxSegmentBytes)
-		written, err := zeroFillWALRangeFn(s.world, f, lastValidSize, target)
-		if err == nil && written {
-			err = syncWALPreallocFn(f)
-		}
-		if err != nil {
-			if isWALSpaceExhaustedErr(err) {
+		written, zErr := zeroFillWALRangeFn(s.world, f, lastValidSize, target)
+		if zErr != nil {
+			if isWALSpaceExhaustedErr(zErr) {
 				if truncErr := f.Truncate(lastValidSize); truncErr != nil {
 					_ = f.Close()
 					return nil, fmt.Errorf("safekeeper groupwal: rollback preallocated active segment %q: %w", lastSeg.path, truncErr)
@@ -237,18 +240,41 @@ func OpenGroupWALStore(dir string, opts DiskWALOptions) (*GroupWALStore, error) 
 			} else {
 				_ = f.Truncate(lastValidSize)
 				_ = f.Close()
-				return nil, fmt.Errorf("safekeeper groupwal: preallocate active segment %q: %w", lastSeg.path, err)
+				return nil, fmt.Errorf("safekeeper groupwal: preallocate active segment %q: %w", lastSeg.path, zErr)
 			}
 		} else if written {
-			preallocSize = target
-			if target > lastValidSize {
-				supported, probeErr := probeWALPwritev2DSyncFn(s.world, f, lastValidSize)
-				if probeErr != nil {
+			if syncErr := syncWALPreallocFn(f); syncErr != nil {
+				if !prefixSynced {
+					// Whole-file f.Sync() failed while the reopened non-empty
+					// segment prefix was not yet synced; never swallow ENOSPC/EDQUOT.
+					_ = f.Truncate(lastValidSize)
 					_ = f.Close()
-					return nil, fmt.Errorf("safekeeper groupwal: probe RWF_DSYNC active segment %q: %w", lastSeg.path, probeErr)
+					return nil, fmt.Errorf("safekeeper groupwal: sync preallocated active segment %q: %w", lastSeg.path, syncErr)
 				}
-				useDSync = supported
-				dsyncProbed = true
+				if isWALSpaceExhaustedErr(syncErr) {
+					if truncErr := f.Truncate(lastValidSize); truncErr != nil {
+						_ = f.Close()
+						return nil, fmt.Errorf("safekeeper groupwal: rollback preallocated active segment %q: %w", lastSeg.path, truncErr)
+					}
+					preallocDisabled = true
+					truncUnsynced = true
+				} else {
+					_ = f.Truncate(lastValidSize)
+					_ = f.Close()
+					return nil, fmt.Errorf("safekeeper groupwal: sync preallocated active segment %q: %w", lastSeg.path, syncErr)
+				}
+			} else {
+				prefixSynced = true
+				preallocSize = target
+				if target > lastValidSize {
+					supported, probeErr := probeWALPwritev2DSyncFn(s.world, f, lastValidSize)
+					if probeErr != nil {
+						_ = f.Close()
+						return nil, fmt.Errorf("safekeeper groupwal: probe RWF_DSYNC active segment %q: %w", lastSeg.path, probeErr)
+					}
+					useDSync = supported
+					dsyncProbed = true
+				}
 			}
 		}
 	}
@@ -269,11 +295,7 @@ func OpenGroupWALStore(dir string, opts DiskWALOptions) (*GroupWALStore, error) 
 	s.activeUseDSync = useDSync
 	s.activeDSyncProbed = dsyncProbed
 	s.activeTruncateUnsynced = truncUnsynced
-	if lastValidSize > 0 && !s.disableSync {
-		// Mark reopened non-empty active segment unsynced so a clean Close or
-		// rotation flushes any previously unsynced commit-only tail frame.
-		s.unsynced = true
-	}
+	s.unsynced = !s.disableSync && lastValidSize > 0 && !prefixSynced
 	releaseLockOnErr = false
 	return s, nil
 }
@@ -328,6 +350,41 @@ func (s *GroupWALStore) Close() error {
 
 	var firstErr error
 	if s.activeFile != nil {
+		if s.deferredCommitCount > 0 && s.poisoned == nil {
+			keys := make([]string, 0, s.deferredCommitCount)
+			for gk, gs := range s.groups {
+				if len(gs.deferredCommitFrame) > 0 {
+					keys = append(keys, gk)
+				}
+			}
+			slices.Sort(keys)
+			var totalDeferred int
+			for _, gk := range keys {
+				totalDeferred += len(s.groups[gk].deferredCommitFrame)
+			}
+			if totalDeferred > 0 {
+				if s.activeSize > 0 && s.activeSize+int64(totalDeferred) > s.maxSegmentBytes {
+					if err := s.rotateLocked(); err != nil && firstErr == nil {
+						firstErr = err
+					}
+				}
+				if firstErr == nil && s.activeFile != nil {
+					buf := make([]byte, totalDeferred)
+					pos := 0
+					for _, gk := range keys {
+						pos += copy(buf[pos:], s.groups[gk].deferredCommitFrame)
+					}
+					if err := s.appendFrameSyncLocked(buf); err != nil && firstErr == nil {
+						firstErr = err
+					} else if err == nil {
+						for _, gk := range keys {
+							s.groups[gk].deferredCommitFrame = nil
+						}
+						s.deferredCommitCount = 0
+					}
+				}
+			}
+		}
 		f := s.activeFile
 		activeSize := s.activeSize
 		preallocSize := s.activePreallocSize
@@ -628,6 +685,71 @@ func (s *GroupWALStore) flushOneBatchLocked() {
 		}
 	}
 
+	// Never let an unsynced commit-only batch consume the trailing zero guard
+	// of a preallocated segment or force a synchronous rotation/growth. Defer
+	// each group's commit-only HardState frame in memory until the next synced
+	// batch, compaction, or Close().
+	if !needSync && !s.disableSync &&
+		((s.activePreallocSize > 0 && s.activeSize+totalBytes >= s.activePreallocSize) ||
+			(s.activeSize > 0 && s.activeSize+totalBytes > s.maxSegmentBytes)) {
+		for _, req := range batch {
+			gs := s.groups[req.groupKey]
+			if gs != nil {
+				gs.inflight--
+				gs.recovered = nil
+				if len(gs.deferredCommitFrame) == 0 {
+					s.deferredCommitCount++
+				}
+				gs.deferredCommitFrame = req.frame
+				if req.hasHS {
+					gs.latestHS = req.hsRaw
+					gs.hasHS = true
+					gs.lastHSTerm = req.hsTerm
+					gs.lastHSVote = req.hsVote
+					gs.lastHSCommit = req.hsCommit
+				}
+				gs.lastCheckpointValid = false
+			}
+			req.err = nil
+			req.finished = true
+		}
+		return
+	}
+
+	type deferredGroupFrame struct {
+		state *groupWALState
+		frame []byte
+	}
+	var deferredToWrite []deferredGroupFrame
+	var deferredSuperseded []*groupWALState
+	if needSync && s.deferredCommitCount > 0 {
+		batchHasHS := make(map[string]struct{}, len(batch))
+		for _, req := range batch {
+			if req.hasHS {
+				batchHasHS[req.groupKey] = struct{}{}
+			}
+		}
+		keys := make([]string, 0, s.deferredCommitCount)
+		for gk, gs := range s.groups {
+			if len(gs.deferredCommitFrame) > 0 {
+				keys = append(keys, gk)
+			}
+		}
+		slices.Sort(keys)
+		for _, gk := range keys {
+			gs := s.groups[gk]
+			if _, ok := batchHasHS[gk]; ok {
+				deferredSuperseded = append(deferredSuperseded, gs)
+				continue
+			}
+			deferredToWrite = append(deferredToWrite, deferredGroupFrame{
+				state: gs,
+				frame: gs.deferredCommitFrame,
+			})
+			totalBytes += int64(len(gs.deferredCommitFrame))
+		}
+	}
+
 	if s.activeFile == nil || (s.activeSize > 0 && s.activeSize+totalBytes > s.maxSegmentBytes) {
 		if err := s.rotateLocked(); err != nil {
 			s.failBatchLocked(batch, err)
@@ -692,11 +814,14 @@ func (s *GroupWALStore) flushOneBatchLocked() {
 	useDSync := useDataSync && preallocState.useDSync && !preallocState.unsynced
 
 	var batchBuf []byte
-	if len(batch) == 1 {
+	if len(deferredToWrite) == 0 && len(batch) == 1 {
 		batchBuf = batch[0].frame
 	} else {
 		batchBuf = make([]byte, int(totalBytes))
 		pos := 0
+		for _, d := range deferredToWrite {
+			pos += copy(batchBuf[pos:], d.frame)
+		}
 		for _, req := range batch {
 			pos += copy(batchBuf[pos:], req.frame)
 		}
@@ -749,6 +874,27 @@ func (s *GroupWALStore) flushOneBatchLocked() {
 
 	activeSeg := s.segments[len(s.segments)-1]
 	relOff := startOff
+	for _, d := range deferredToWrite {
+		og := d.state
+		og.recovered = nil
+		og.frameLocs = append(og.frameLocs, groupFrameLoc{
+			segSeq: segSeq,
+			offset: relOff,
+			length: uint32(len(d.frame)),
+			hasHS:  true,
+		})
+		if len(og.deferredCommitFrame) > 0 {
+			og.deferredCommitFrame = nil
+			s.deferredCommitCount--
+		}
+		relOff += int64(len(d.frame))
+	}
+	for _, og := range deferredSuperseded {
+		if len(og.deferredCommitFrame) > 0 {
+			og.deferredCommitFrame = nil
+			s.deferredCommitCount--
+		}
+	}
 	for _, req := range batch {
 		gs := s.groups[req.groupKey]
 		if gs != nil {
@@ -776,6 +922,10 @@ func (s *GroupWALStore) flushOneBatchLocked() {
 				gs.lastHSTerm = req.hsTerm
 				gs.lastHSVote = req.hsVote
 				gs.lastHSCommit = req.hsCommit
+				if len(gs.deferredCommitFrame) > 0 {
+					gs.deferredCommitFrame = nil
+					s.deferredCommitCount--
+				}
 			}
 			if req.isCompactSnap && req.compactUpTo > gs.compactedUpTo {
 				gs.compactedUpTo = req.compactUpTo
@@ -826,7 +976,7 @@ func (s *GroupWALStore) loadGroup(groupKey string) (WALState, error) {
 		gs.recovered = nil
 		return st, nil
 	}
-	if len(gs.frameLocs) == 0 {
+	if len(gs.frameLocs) == 0 && len(gs.deferredCommitFrame) == 0 {
 		return WALState{}, nil
 	}
 
@@ -874,12 +1024,20 @@ func (s *GroupWALStore) loadGroup(groupKey string) (WALState, error) {
 	if err != nil {
 		return WALState{}, fmt.Errorf("%w: group %q: %v", ErrCorruptWAL, groupKey, err)
 	}
-	gs.latestHS = append([]byte(nil), acc.hsRaw...)
-	if acc.hs != nil && !raft.IsEmptyHardState(acc.hs) {
-		gs.hasHS = true
-		gs.lastHSTerm = acc.hs.GetTerm()
-		gs.lastHSVote = acc.hs.GetVote()
-		gs.lastHSCommit = acc.hs.GetCommit()
+	if len(gs.deferredCommitFrame) > 0 && len(gs.latestHS) > 0 {
+		hs := &raftpb.HardState{}
+		if err := proto.Unmarshal(gs.latestHS, hs); err != nil {
+			return WALState{}, fmt.Errorf("%w: group %q unmarshal deferred hardstate: %v", ErrCorruptWAL, groupKey, err)
+		}
+		st.HardState = hs
+	} else {
+		gs.latestHS = append([]byte(nil), acc.hsRaw...)
+		if acc.hs != nil && !raft.IsEmptyHardState(acc.hs) {
+			gs.hasHS = true
+			gs.lastHSTerm = acc.hs.GetTerm()
+			gs.lastHSVote = acc.hs.GetVote()
+			gs.lastHSCommit = acc.hs.GetCommit()
+		}
 	}
 	gs.latestSnap = append([]byte(nil), acc.snapRaw...)
 	if acc.snap != nil {
@@ -976,6 +1134,10 @@ func (s *GroupWALStore) compactGroup(groupKey string, upToIndex uint64) error {
 		gs.lastCheckpointUpTo = upToIndex
 		gs.lastCheckpointHS = append([]byte(nil), gs.latestHS...)
 		gs.lastCheckpointSnap = append([]byte(nil), gs.latestSnap...)
+		if len(gs.deferredCommitFrame) > 0 {
+			gs.deferredCommitFrame = nil
+			s.deferredCommitCount--
+		}
 	}
 
 	if upToIndex > gs.compactedUpTo {
@@ -1049,6 +1211,10 @@ func (s *GroupWALStore) compactGroup(groupKey string, upToIndex uint64) error {
 				og.lastCheckpointUpTo = og.compactedUpTo
 				og.lastCheckpointHS = append([]byte(nil), og.latestHS...)
 				og.lastCheckpointSnap = append([]byte(nil), og.latestSnap...)
+				if len(og.deferredCommitFrame) > 0 {
+					og.deferredCommitFrame = nil
+					s.deferredCommitCount--
+				}
 				relOff += int64(len(c.frame))
 			}
 		}
@@ -1442,15 +1608,30 @@ func scanGroupSegmentFile(
 	accs map[string]*walReplayAcc,
 	groups map[string]*groupWALState,
 ) (int64, uint64, error) {
+	validSize, maxIdx, _, err := scanGroupSegmentFileWithSync(fsys, path, seq, isFirst, isLast, allowTruncate, disableSync, accs, groups)
+	return validSize, maxIdx, err
+}
+
+func scanGroupSegmentFileWithSync(
+	fsys dst.FS,
+	path string,
+	seq uint64,
+	isFirst bool,
+	isLast bool,
+	allowTruncate bool,
+	disableSync bool,
+	accs map[string]*walReplayAcc,
+	groups map[string]*groupWALState,
+) (int64, uint64, bool, error) {
 	data, err := readFileFS(fsys, path)
 	if err != nil {
-		return 0, 0, fmt.Errorf("safekeeper groupwal: read segment %q: %w", path, err)
+		return 0, 0, false, fmt.Errorf("safekeeper groupwal: read segment %q: %w", path, err)
 	}
 	if len(data) == 0 {
 		if !isLast {
-			return 0, 0, fmt.Errorf("%w: empty non-final group WAL segment %q", ErrCorruptWAL, path)
+			return 0, 0, false, fmt.Errorf("%w: empty non-final group WAL segment %q", ErrCorruptWAL, path)
 		}
-		return 0, 0, nil
+		return 0, 0, false, nil
 	}
 
 	allowZeroTailAt := func(off int) bool {
@@ -1480,7 +1661,7 @@ func scanGroupSegmentFile(
 				break
 			}
 			if !canTruncateTailAt(off) {
-				return 0, 0, fmt.Errorf("%w: truncated header in group WAL segment %q at offset %d", ErrCorruptWAL, path, off)
+				return 0, 0, false, fmt.Errorf("%w: truncated header in group WAL segment %q at offset %d", ErrCorruptWAL, path, off)
 			}
 			truncated = true
 			break
@@ -1504,7 +1685,7 @@ func scanGroupSegmentFile(
 				truncated = true
 				break
 			}
-			return 0, 0, fmt.Errorf("%w: invalid frame header in group WAL segment %q at offset %d", ErrCorruptWAL, path, off)
+			return 0, 0, false, fmt.Errorf("%w: invalid frame header in group WAL segment %q at offset %d", ErrCorruptWAL, path, off)
 		}
 
 		wantHdrCRC := binary.BigEndian.Uint32(data[off+walFrameHeaderPrefixBytes : off+walFrameHeaderBytes])
@@ -1517,7 +1698,7 @@ func scanGroupSegmentFile(
 				truncated = true
 				break
 			}
-			return 0, 0, fmt.Errorf("%w: header crc32 mismatch in group WAL segment %q at offset %d (got 0x%08x, want 0x%08x)", ErrCorruptWAL, path, off, gotHdrCRC, wantHdrCRC)
+			return 0, 0, false, fmt.Errorf("%w: header crc32 mismatch in group WAL segment %q at offset %d (got 0x%08x, want 0x%08x)", ErrCorruptWAL, path, off, gotHdrCRC, wantHdrCRC)
 		}
 
 		kind := data[off+5]
@@ -1526,10 +1707,10 @@ func scanGroupSegmentFile(
 
 		if total > uint64(rem) {
 			if !canTruncateTailAt(off) {
-				return 0, 0, fmt.Errorf("%w: truncated frame in group WAL segment %q at offset %d (need %d bytes, have %d)", ErrCorruptWAL, path, off, total, rem)
+				return 0, 0, false, fmt.Errorf("%w: truncated frame in group WAL segment %q at offset %d (need %d bytes, have %d)", ErrCorruptWAL, path, off, total, rem)
 			}
 			if hasSubsequentValidGroupFrame(data, off+4) {
-				return 0, 0, fmt.Errorf("%w: corrupt frame length followed by valid frame in group WAL segment %q at offset %d", ErrCorruptWAL, path, off)
+				return 0, 0, false, fmt.Errorf("%w: corrupt frame length followed by valid frame in group WAL segment %q at offset %d", ErrCorruptWAL, path, off)
 			}
 			truncated = true
 			break
@@ -1548,12 +1729,12 @@ func scanGroupSegmentFile(
 				truncated = true
 				break
 			}
-			return 0, 0, fmt.Errorf("%w: crc32c mismatch in group WAL segment %q at offset %d (got 0x%08x, want 0x%08x)", ErrCorruptWAL, path, off, gotCRC, wantCRC)
+			return 0, 0, false, fmt.Errorf("%w: crc32c mismatch in group WAL segment %q at offset %d (got 0x%08x, want 0x%08x)", ErrCorruptWAL, path, off, gotCRC, wantCRC)
 		}
 
 		groupKey, decoded, err := decodeGroupWALPayload(kind, data[payloadStart:payloadEnd])
 		if err != nil {
-			return 0, 0, fmt.Errorf("%w: decode frame in group WAL segment %q at offset %d: %v", ErrCorruptWAL, path, off, err)
+			return 0, 0, false, fmt.Errorf("%w: decode frame in group WAL segment %q at offset %d: %v", ErrCorruptWAL, path, off, err)
 		}
 
 		acc := accs[groupKey]
@@ -1594,29 +1775,33 @@ func scanGroupSegmentFile(
 		off = frameEnd
 	}
 
+	didSync := false
 	if truncated && allowTruncate {
 		f, err := fsys.OpenFile(path, os.O_WRONLY, 0o644)
 		if err != nil {
-			return 0, 0, fmt.Errorf("safekeeper groupwal: open %q for torn-tail truncate: %w", path, err)
+			return 0, 0, false, fmt.Errorf("safekeeper groupwal: open %q for torn-tail truncate: %w", path, err)
 		}
 		truncErr := f.Truncate(int64(off))
 		var syncErr error
 		if truncErr == nil && !disableSync {
 			syncErr = f.Sync()
+			if syncErr == nil {
+				didSync = true
+			}
 		}
 		closeErr := f.Close()
 		if truncErr != nil {
-			return 0, 0, fmt.Errorf("safekeeper groupwal: truncate torn tail %q: %w", path, truncErr)
+			return 0, 0, false, fmt.Errorf("safekeeper groupwal: truncate torn tail %q: %w", path, truncErr)
 		}
 		if syncErr != nil {
-			return 0, 0, fmt.Errorf("safekeeper groupwal: sync torn-tail truncate %q: %w", path, syncErr)
+			return 0, 0, false, fmt.Errorf("safekeeper groupwal: sync torn-tail truncate %q: %w", path, syncErr)
 		}
 		if closeErr != nil {
-			return 0, 0, fmt.Errorf("safekeeper groupwal: close after torn-tail truncate %q: %w", path, closeErr)
+			return 0, 0, false, fmt.Errorf("safekeeper groupwal: close after torn-tail truncate %q: %w", path, closeErr)
 		}
 	}
 
-	return int64(off), segMaxEntryIdx, nil
+	return int64(off), segMaxEntryIdx, didSync, nil
 }
 
 func hasSubsequentValidGroupFrame(data []byte, start int) bool {
