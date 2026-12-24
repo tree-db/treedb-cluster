@@ -217,6 +217,9 @@ func TestDiskWALStore_TornTailTruncationAtEOF(t *testing.T) {
 			); err != nil {
 				t.Fatalf("Save 1: %v", err)
 			}
+			if err := wal.Close(); err != nil {
+				t.Fatalf("Close after frame 1: %v", err)
+			}
 			segs := listSegFiles(t, dir)
 			if len(segs) != 1 {
 				t.Fatalf("expected 1 segment, got %v", segs)
@@ -228,6 +231,10 @@ func TestDiskWALStore_TornTailTruncationAtEOF(t *testing.T) {
 			}
 			frame2Start := int(fi1.Size())
 
+			wal, err = safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{})
+			if err != nil {
+				t.Fatalf("reopen before frame 2: %v", err)
+			}
 			if err := wal.Save(
 				makeHS(1, 1, 2),
 				nil,
@@ -252,7 +259,19 @@ func TestDiskWALStore_TornTailTruncationAtEOF(t *testing.T) {
 			if err != nil {
 				t.Fatalf("OpenDiskWALStore after torn tail: %v", err)
 			}
-			defer func() { _ = reopened.Close() }()
+
+			st, err := reopened.Load()
+			if err != nil {
+				_ = reopened.Close()
+				t.Fatalf("Load after torn tail: %v", err)
+			}
+			if st.HardState.GetCommit() != 1 || len(st.Entries) != 1 || string(st.Entries[0].GetData()) != "valid-1" {
+				_ = reopened.Close()
+				t.Fatalf("unexpected state after torn-tail recovery: hs=%+v entries=%+v", st.HardState, st.Entries)
+			}
+			if err := reopened.Close(); err != nil {
+				t.Fatalf("Close after torn-tail recovery: %v", err)
+			}
 
 			// Segment file must be truncated back to exact end of frame 1.
 			fiAfter, err := os.Stat(segPath)
@@ -263,23 +282,21 @@ func TestDiskWALStore_TornTailTruncationAtEOF(t *testing.T) {
 				t.Fatalf("segment size after torn-tail recovery = %d, want %d", fiAfter.Size(), frame2Start)
 			}
 
-			st, err := reopened.Load()
+			reopened2, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{})
 			if err != nil {
-				t.Fatalf("Load after torn tail: %v", err)
+				t.Fatalf("reopen2 after torn-tail recovery: %v", err)
 			}
-			if st.HardState.GetCommit() != 1 || len(st.Entries) != 1 || string(st.Entries[0].GetData()) != "valid-1" {
-				t.Fatalf("unexpected state after torn-tail recovery: hs=%+v entries=%+v", st.HardState, st.Entries)
-			}
+			defer func() { _ = reopened2.Close() }()
 
 			// Appending new frames after torn-tail truncation must work cleanly.
-			if err := reopened.Save(
+			if err := reopened2.Save(
 				makeHS(1, 1, 2),
 				nil,
 				[]*raftpb.Entry{makeEntry(1, 2, []byte("valid-2-after-recover"))},
 			); err != nil {
 				t.Fatalf("Save after recovery: %v", err)
 			}
-			st2, err := reopened.Load()
+			st2, err := reopened2.Load()
 			if err != nil {
 				t.Fatalf("Load after post-recovery Save: %v", err)
 			}
@@ -614,6 +631,9 @@ func TestDiskWALStore_MidFileAndEarlierSegmentCorruptionFailsClosed(t *testing.T
 		if err := wal.Save(makeHS(1, 1, 1), nil, []*raftpb.Entry{makeEntry(1, 1, []byte("e1"))}); err != nil {
 			t.Fatalf("Save 1: %v", err)
 		}
+		if err := wal.Close(); err != nil {
+			t.Fatalf("Close after Save 1: %v", err)
+		}
 		segPath := filepath.Join(dir, listSegFiles(t, dir)[0])
 		fi1, err := os.Stat(segPath)
 		if err != nil {
@@ -621,6 +641,10 @@ func TestDiskWALStore_MidFileAndEarlierSegmentCorruptionFailsClosed(t *testing.T
 		}
 		frame2Start := int(fi1.Size())
 
+		wal, err = safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{})
+		if err != nil {
+			t.Fatalf("reopen before Save 2: %v", err)
+		}
 		if err := wal.Save(makeHS(2, 2, 1), nil, nil); err != nil {
 			t.Fatalf("Save 2 (HardState vote): %v", err)
 		}
