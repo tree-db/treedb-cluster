@@ -12,6 +12,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -143,9 +144,34 @@ type propOutcome struct {
 }
 
 type propWaiter struct {
-	once   dst.Once
-	ch     dst.Chan[propOutcome]
-	isSeal bool
+	once           dst.Once
+	ch             dst.Chan[propOutcome]
+	isSeal         bool
+	proposeHandled atomic.Uint64
+}
+
+func encodeProposeHandled(attempt uint64, proposed bool) uint64 {
+	v := attempt << 1
+	if proposed {
+		v |= 1
+	}
+	return v
+}
+
+func markProposeHandled(counter *atomic.Uint64, attempt uint64, proposed bool) {
+	if counter == nil || attempt == 0 {
+		return
+	}
+	val := encodeProposeHandled(attempt, proposed)
+	for {
+		cur := counter.Load()
+		if cur >= val {
+			return
+		}
+		if counter.CompareAndSwap(cur, val) {
+			return
+		}
+	}
 }
 
 func (w *propWaiter) resolve(out propOutcome) {
@@ -209,25 +235,28 @@ const (
 type readCtxKey [16]byte
 
 type skCmd struct {
-	kind         skCmdKind
-	groupKey     string
-	ctx          context.Context
-	group        *skGroup
-	msg          *raftpb.Message
-	data         []byte
-	confChange   *raftpb.ConfChangeV2
-	fromIndex    uint64
-	limit        int
-	readCtx      readCtxKey
-	compactIndex uint64
-	propErrCh    dst.Chan[error]
-	readIdxCh    dst.Chan[readIndexReply]
-	rangeCh      dst.Chan[readRangeReply]
-	wmCh         dst.Chan[wmReply]
-	membersCh    dst.Chan[membersReply]
-	compactErrCh dst.Chan[error]
-	addErrCh     dst.Chan[error]
-	removeDoneCh dst.Chan[struct{}]
+	kind           skCmdKind
+	groupKey       string
+	ctx            context.Context
+	group          *skGroup
+	msg            *raftpb.Message
+	data           []byte
+	confChange     *raftpb.ConfChangeV2
+	fromIndex      uint64
+	limit          int
+	readCtx        readCtxKey
+	compactIndex   uint64
+	propErrCh      dst.Chan[error]
+	proposeHandled *atomic.Uint64
+	proposeAttempt uint64
+	wakeFlag       *atomic.Bool
+	readIdxCh      dst.Chan[readIndexReply]
+	rangeCh        dst.Chan[readRangeReply]
+	wmCh           dst.Chan[wmReply]
+	membersCh      dst.Chan[membersReply]
+	compactErrCh   dst.Chan[error]
+	addErrCh       dst.Chan[error]
+	removeDoneCh   dst.Chan[struct{}]
 }
 
 type pendingRead struct {
@@ -638,6 +667,7 @@ type skNodeBinding struct {
 	leadID       atomic.Uint64
 	quiescent    atomic.Bool
 	evicted      atomic.Bool
+	wakePending  atomic.Bool
 	commitIndex  atomic.Uint64
 	appliedIndex atomic.Uint64
 }
@@ -661,9 +691,25 @@ func (b *skNodeBinding) markDetached() {
 	b.isLeader.Store(false)
 	b.leadID.Store(0)
 	b.quiescent.Store(false)
+	b.wakePending.Store(false)
 	b.detachOnce.Do(func() {
 		b.doneCh.Close()
 	})
+}
+
+func (b *skNodeBinding) tryWake(groupKey string) bool {
+	if !b.wakePending.CompareAndSwap(false, true) {
+		return false
+	}
+	if !b.tryEnqueue(skCmd{
+		kind:     skCmdWake,
+		groupKey: groupKey,
+		wakeFlag: &b.wakePending,
+	}) {
+		b.wakePending.Store(false)
+		return false
+	}
+	return true
 }
 
 func (b *skNodeBinding) tryEnqueue(cmd skCmd) bool {
@@ -1182,12 +1228,18 @@ func (l *Loglet) QuiescentNodes() int {
 
 // WakeAll wakes all live Safekeeper nodes out of quiescence without blocking
 // (a full worker inbox already guarantees the worker is awake and active).
+// Outstanding wake commands per node binding are coalesced so concurrent
+// retry timers cannot flood worker inboxes under backlog.
 func (l *Loglet) WakeAll() {
+	l.wakeAllExcept(nil)
+}
+
+func (l *Loglet) wakeAllExcept(skip *skNodeBinding) {
 	l.nodesMu.RLock()
 	defer l.nodesMu.RUnlock()
 	for _, id := range slices.Sorted(maps.Keys(l.nodes)) {
-		if n := l.nodes[id]; n != nil {
-			n.tryEnqueue(skCmd{kind: skCmdWake, groupKey: l.groupKey})
+		if n := l.nodes[id]; n != nil && n != skip {
+			n.tryWake(l.groupKey)
 		}
 	}
 }
@@ -1338,10 +1390,26 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 		simRetryTimer = w.NewTimer(retryInterval)
 		defer simRetryTimer.Stop()
 	} else {
-		retryTimer = time.NewTimer(retryInterval)
-		defer retryTimer.Stop()
+		defer func() {
+			if retryTimer != nil {
+				releaseRetryTimer(retryTimer)
+			}
+		}()
 	}
 
+	var attemptedNode *skNodeBinding
+	var attemptSeq uint64
+	var everEnqueued bool
+	var waitGraceAfterHandle bool
+	retryWake := func() {
+		if attemptedNode != nil && (waiter.proposeHandled.Load()>>1) < attemptSeq {
+			if _, _, detached := attemptedNode.doneCh.TryRecv(); !detached {
+				l.wakeAllExcept(attemptedNode)
+				return
+			}
+		}
+		l.WakeAll()
+	}
 	for {
 		// Check waiter.ch BEFORE l.sealed/l.closed so an already-committed
 		// append whose outcome is buffered never falsely returns ErrEpochSealed.
@@ -1350,21 +1418,22 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 		}
 
 		l.stateMu.RLock()
-		if l.sealed || l.sealing {
-			l.stateMu.RUnlock()
+		sealed := l.sealed
+		sealing := l.sealing
+		closed := l.closed
+		l.stateMu.RUnlock()
+		if sealed || (sealing && !everEnqueued) {
 			if out, ok, received := waiter.ch.TryRecv(); received && ok {
 				return out.wm, out.err
 			}
 			return replication.Watermark{}, virtuallog.ErrEpochSealed
 		}
-		if l.closed {
-			l.stateMu.RUnlock()
+		if closed {
 			if out, ok, received := waiter.ch.TryRecv(); received && ok {
 				return out.wm, out.err
 			}
 			return replication.Watermark{}, virtuallog.ErrClosed
 		}
-		l.stateMu.RUnlock()
 		if l.allNodesEvicted() {
 			if out, ok, received := waiter.ch.TryRecv(); received && ok {
 				return out.wm, out.err
@@ -1372,9 +1441,58 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 			return replication.Watermark{}, ErrNodeEvicted
 		}
 
-		node := l.pickProposalNode()
-		if node != nil {
-			_ = l.submitProposalToNode(ctx, node, rawFrame)
+		// Do not re-enqueue a duplicate proposal while a previous fire-and-forget
+		// attempt is still queued in attemptedNode's worker inbox, while a Seal is
+		// in-flight for an already-enqueued attempt, or during the one-interval
+		// commit grace period after Raft accepts it on the leader.
+		skipEnqueue := sealing
+		if attemptedNode != nil {
+			if _, _, detached := attemptedNode.doneCh.TryRecv(); detached {
+				attemptedNode = nil
+				waitGraceAfterHandle = false
+			} else if !skipEnqueue {
+				handled := waiter.proposeHandled.Load()
+				handledSeq := handled >> 1
+				if handledSeq < attemptSeq {
+					skipEnqueue = true
+				} else if handledSeq == attemptSeq && (handled&1) != 0 && waitGraceAfterHandle {
+					waitGraceAfterHandle = false
+					if curLeader := l.LeaderID(); curLeader == 0 || curLeader == attemptedNode.id {
+						skipEnqueue = true
+					}
+				}
+			}
+		}
+		if !skipEnqueue {
+			node := l.pickProposalNode()
+			if node != nil {
+				attemptSeq++
+				// Fire-and-forget enqueue avoids allocating a per-Append reply
+				// channel and waiting for a synchronous skWorker round-trip when
+				// targetNodeID == 0; commit outcomes arrive on waiter.ch while
+				// failover, eviction, and closure are handled by the select below.
+				if err := node.enqueueContext(ctx, skCmd{
+					kind:           skCmdPropose,
+					groupKey:       l.groupKey,
+					data:           rawFrame,
+					proposeHandled: &waiter.proposeHandled,
+					proposeAttempt: attemptSeq,
+				}); err == nil {
+					attemptedNode = node
+					everEnqueued = true
+					waitGraceAfterHandle = true
+				} else {
+					markProposeHandled(&waiter.proposeHandled, attemptSeq, false)
+					attemptedNode = nil
+					waitGraceAfterHandle = false
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						if out, ok, received := waiter.ch.TryRecv(); received && ok {
+							return out.wm, out.err
+						}
+						return replication.Watermark{}, ctxErr
+					}
+				}
+			}
 		}
 
 		if simWorld {
@@ -1404,7 +1522,7 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 					retErr = ctx.Err()
 				}),
 				dst.OnRecv(simRetryTimer.C, func(_ time.Time, _ bool) {
-					l.WakeAll()
+					retryWake()
 				}),
 			)
 			if gotOut {
@@ -1416,7 +1534,11 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 			continue
 		}
 
-		retryTimer.Reset(retryInterval)
+		if retryTimer == nil {
+			retryTimer = acquireRetryTimer(retryInterval)
+		} else {
+			retryTimer.Reset(retryInterval)
+		}
 		select {
 		case out := <-waiter.ch.Raw():
 			return out.wm, out.err
@@ -1430,8 +1552,9 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 		case <-ctx.Done():
 			return replication.Watermark{}, ctx.Err()
 		case <-retryTimer.C:
-			// Wake all nodes in case quorum is quiescent or leader changed.
-			l.WakeAll()
+			// Wake peers (skipping attemptedNode while its proposal is still queued)
+			// in case quorum is quiescent or leader changed.
+			retryWake()
 		}
 	}
 }
@@ -2271,6 +2394,29 @@ func (l *Loglet) pickProposalNode() *skNodeBinding {
 	return nil
 }
 
+// retryTimerPool recycles real-world *time.Timer instances for appendInternal
+// retry waits. It is never touched when dst.Simulated(w) is true.
+var retryTimerPool sync.Pool
+
+func acquireRetryTimer(d time.Duration) *time.Timer {
+	if v := retryTimerPool.Get(); v != nil {
+		t := v.(*time.Timer)
+		t.Reset(d)
+		return t
+	}
+	return time.NewTimer(d)
+}
+
+func releaseRetryTimer(t *time.Timer) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	retryTimerPool.Put(t)
+}
+
 func (l *Loglet) submitProposalToNode(ctx context.Context, node *skNodeBinding, rawFrame []byte) error {
 	errCh := dst.MakeChan[error](l.world, 1)
 	if !node.enqueue(skCmd{
@@ -2826,6 +2972,10 @@ func shardForKey(key string, shards int) int {
 }
 
 func failCmdClosed(cmd skCmd) {
+	markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt, false)
+	if cmd.wakeFlag != nil {
+		cmd.wakeFlag.Store(false)
+	}
 	if cmd.propErrCh != (dst.Chan[error]{}) {
 		cmd.propErrCh.Send(virtuallog.ErrClosed)
 	}
@@ -3089,8 +3239,15 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 	g, ok := w.groups[cmd.groupKey]
 	if !ok {
 		switch cmd.kind {
+		case skCmdWake:
+			if cmd.wakeFlag != nil {
+				cmd.wakeFlag.Store(false)
+			}
 		case skCmdPropose, skCmdProposeConfChange:
-			cmd.propErrCh.Send(virtuallog.ErrNoActiveLoglet)
+			markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt, false)
+			if cmd.propErrCh != (dst.Chan[error]{}) {
+				cmd.propErrCh.Send(virtuallog.ErrNoActiveLoglet)
+			}
 		case skCmdReadIndex:
 			cmd.readIdxCh.Send(readIndexReply{err: virtuallog.ErrNoActiveLoglet})
 		case skCmdReadRange:
@@ -3157,6 +3314,9 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 			dirty[g.key] = g
 		}
 	case skCmdWake:
+		if cmd.wakeFlag != nil {
+			cmd.wakeFlag.Store(false)
+		}
 		if g.evicted {
 			return
 		}
@@ -3170,17 +3330,27 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		}
 	case skCmdPropose:
 		if g.evicted {
-			cmd.propErrCh.Send(ErrNodeEvicted)
+			markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt, false)
+			if cmd.propErrCh != (dst.Chan[error]{}) {
+				cmd.propErrCh.Send(ErrNodeEvicted)
+			}
 			return
 		}
 		if g.walErr != nil {
-			cmd.propErrCh.Send(g.walErr)
+			markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt, false)
+			if cmd.propErrCh != (dst.Chan[error]{}) {
+				cmd.propErrCh.Send(g.walErr)
+			}
 			return
 		}
 		w.wakeGroup(g)
 		err := g.rn.Propose(cmd.data)
 		dirty[g.key] = g
-		cmd.propErrCh.Send(err)
+		proposedAsLeader := err == nil && g.rn.BasicStatus().RaftState == raft.StateLeader
+		markProposeHandled(cmd.proposeHandled, cmd.proposeAttempt, proposedAsLeader)
+		if cmd.propErrCh != (dst.Chan[error]{}) {
+			cmd.propErrCh.Send(err)
+		}
 	case skCmdProposeConfChange:
 		if g.evicted {
 			cmd.propErrCh.Send(ErrNodeEvicted)
