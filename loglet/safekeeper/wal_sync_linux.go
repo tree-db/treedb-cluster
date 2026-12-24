@@ -38,7 +38,11 @@ func preallocateWALFile(w *dst.World, f dst.File, size int64) (bool, error) {
 		return false, err
 	}
 	if sysErr != nil {
-		if errors.Is(sysErr, unix.EOPNOTSUPP) || errors.Is(sysErr, unix.ENOSYS) || errors.Is(sysErr, unix.EINVAL) {
+		if errors.Is(sysErr, unix.EOPNOTSUPP) ||
+			errors.Is(sysErr, unix.ENOSYS) ||
+			errors.Is(sysErr, unix.EINVAL) ||
+			errors.Is(sysErr, unix.ENOSPC) ||
+			errors.Is(sysErr, unix.EDQUOT) {
 			return false, nil
 		}
 		return false, sysErr
