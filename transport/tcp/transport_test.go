@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -704,5 +706,949 @@ func TestTCPTransport_ScopedPeersAndAuthorizerAndInboundLimit(t *testing.T) {
 	}
 	if et := resp.Header.Get("ETag"); et != "" {
 		t.Fatalf("PUT response ETag = %q, want empty", et)
+	}
+}
+
+func TestTCPTransport_DefaultSendQueueSizeSupports1024(t *testing.T) {
+	caPool, certs := mustGenerateEd25519MTLS(t, []string{"cli", "srv"})
+
+	// Raw TCP listener that accepts and stalls before TLS ServerHello so
+	// peerWriteLoop stays blocked inside dialPeer for the first dequeued frame.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+	defer func() {
+		for {
+			select {
+			case c := <-accepted:
+				_ = c.Close()
+			default:
+				return
+			}
+		}
+	}()
+
+	cli, err := tcp.NewTCPTransport(tcp.TCPConfig{
+		ListenAddr: "127.0.0.1:0",
+		ClientTLSConfig: &tls.Config{
+			Certificates: []tls.Certificate{certs["cli"]},
+			RootCAs:      caPool,
+			ServerName:   "srv",
+			MinVersion:   tls.VersionTLS13,
+		},
+		// SendQueueSize intentionally omitted (0) to test defaultSendQueueSize.
+		DialTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewTCPTransport(cli): %v", err)
+	}
+	cli.AddPeer(2, ln.Addr().String())
+	scoped := cli.ScopedTransport("qsize")
+
+	// Frame 0 triggers dialPeer and blocks in TLS handshake once accepted.
+	if err := scoped.Send(context.Background(), &raftpb.Message{
+		Type:  raftpb.MsgHeartbeat.Enum(),
+		From:  proto.Uint64(1),
+		To:    proto.Uint64(2),
+		Term:  proto.Uint64(1),
+		Index: proto.Uint64(0),
+	}); err != nil {
+		_ = cli.Close()
+		t.Fatalf("Send(0): %v", err)
+	}
+
+	var stalledConn net.Conn
+	select {
+	case stalledConn = <-accepted:
+	case <-time.After(3 * time.Second):
+		_ = cli.Close()
+		t.Fatal("timed out waiting for peer dial accept")
+	}
+	defer func() { _ = stalledConn.Close() }()
+
+	// With peerWriteLoop blocked inside dialPeer, ps.ch must buffer all 1024
+	// additional frames without dropping any, and drop the 1025th.
+	for i := 1; i <= 1024; i++ {
+		if err := scoped.Send(context.Background(), &raftpb.Message{
+			Type:  raftpb.MsgHeartbeat.Enum(),
+			From:  proto.Uint64(1),
+			To:    proto.Uint64(2),
+			Term:  proto.Uint64(1),
+			Index: proto.Uint64(uint64(i)),
+		}); err != nil {
+			_ = cli.Close()
+			t.Fatalf("Send(%d): %v", i, err)
+		}
+	}
+	if got := cli.Stats().Dropped; got != 0 {
+		_ = cli.Close()
+		t.Fatalf("Dropped after 1024 queued frames = %d, want 0", got)
+	}
+
+	// 1025th queued frame overflows defaultSendQueueSize (1024) and drops once.
+	if err := scoped.Send(context.Background(), &raftpb.Message{
+		Type:  raftpb.MsgHeartbeat.Enum(),
+		From:  proto.Uint64(1),
+		To:    proto.Uint64(2),
+		Term:  proto.Uint64(1),
+		Index: proto.Uint64(1025),
+	}); err != nil {
+		_ = cli.Close()
+		t.Fatalf("Send(1025): %v", err)
+	}
+	if got := cli.Stats().Dropped; got != 1 {
+		_ = cli.Close()
+		t.Fatalf("Dropped after 1025th queued frame = %d, want 1", got)
+	}
+
+	closeStart := time.Now()
+	if err := cli.Close(); err != nil {
+		t.Fatalf("cli.Close: %v", err)
+	}
+	if elapsed := time.Since(closeStart); elapsed > 2*time.Second {
+		t.Fatalf("cli.Close took %v while canceling stalled dial", elapsed)
+	}
+}
+
+func TestTCPTransport_CoalesceBurstFIFOAndWireCoalescing(t *testing.T) {
+	caPool, certs := mustGenerateEd25519MTLS(t, []string{"cli", "srv"})
+
+	t.Run("WireCoalescing", func(t *testing.T) {
+		handshakeStarted := make(chan struct{}, 1)
+		releaseHandshake := make(chan struct{})
+		baseSrvTLS := &tls.Config{
+			Certificates: []tls.Certificate{certs["srv"]},
+			ClientCAs:    caPool,
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+			MinVersion:   tls.VersionTLS13,
+		}
+		srvTLS := &tls.Config{
+			GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+				select {
+				case handshakeStarted <- struct{}{}:
+				default:
+				}
+				<-releaseHandshake
+				return baseSrvTLS, nil
+			},
+		}
+
+		rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		defer func() { _ = rawLn.Close() }()
+		tlsLn := tls.NewListener(rawLn, srvTLS)
+
+		const burst = 64
+		type readResult struct {
+			readCalls int
+			frames    int
+			err       error
+		}
+		resCh := make(chan readResult, 1)
+		go func() {
+			conn, err := tlsLn.Accept()
+			if err != nil {
+				resCh <- readResult{err: err}
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+
+			// Each tls.Conn.Read returns at most one TLS application-data
+			// record. Coalescing 64 small frames (~4 KiB total) into one
+			// writeAll emits a single TLS record, so readCalls must be <= 2.
+			var (
+				acc       []byte
+				tmp       = make([]byte, 32*1024)
+				readCalls int
+				parsed    int
+			)
+			for parsed < burst {
+				n, rerr := conn.Read(tmp)
+				if n > 0 {
+					readCalls++
+					acc = append(acc, tmp[:n]...)
+					for len(acc) >= 11 {
+						gkLen := int(binary.BigEndian.Uint16(acc[5:7]))
+						pLen := int(binary.BigEndian.Uint32(acc[7:11]))
+						frameLen := 11 + gkLen + pLen + 4
+						if len(acc) < frameLen {
+							break
+						}
+						acc = acc[frameLen:]
+						parsed++
+					}
+				}
+				if rerr != nil {
+					resCh <- readResult{readCalls: readCalls, frames: parsed, err: rerr}
+					return
+				}
+			}
+			resCh <- readResult{readCalls: readCalls, frames: parsed}
+		}()
+
+		cli, err := tcp.NewTCPTransport(tcp.TCPConfig{
+			ListenAddr: "127.0.0.1:0",
+			ClientTLSConfig: &tls.Config{
+				Certificates: []tls.Certificate{certs["cli"]},
+				RootCAs:      caPool,
+				ServerName:   "srv",
+				MinVersion:   tls.VersionTLS13,
+			},
+			SendQueueSize: 256,
+		})
+		if err != nil {
+			close(releaseHandshake)
+			t.Fatalf("NewTCPTransport(cli): %v", err)
+		}
+		defer func() { _ = cli.Close() }()
+		cli.AddPeer(2, rawLn.Addr().String())
+		scoped := cli.ScopedTransport("coal")
+
+		// Send frame 1 to start TLS handshake, wait until peerWriteLoop is
+		// paused inside dialPeer, then queue the remaining 63 frames.
+		sendFrame := func(idx uint64) {
+			if err := scoped.Send(context.Background(), &raftpb.Message{
+				Type:    raftpb.MsgHeartbeat.Enum(),
+				From:    proto.Uint64(1),
+				To:      proto.Uint64(2),
+				Term:    proto.Uint64(1),
+				Index:   proto.Uint64(idx),
+				Context: []byte(fmt.Sprintf("m-%03d", idx)),
+			}); err != nil {
+				t.Fatalf("Send(%d): %v", idx, err)
+			}
+		}
+		sendFrame(1)
+		select {
+		case <-handshakeStarted:
+		case <-time.After(3 * time.Second):
+			close(releaseHandshake)
+			t.Fatal("timed out waiting for TLS handshake start")
+		}
+		for i := uint64(2); i <= burst; i++ {
+			sendFrame(i)
+		}
+		close(releaseHandshake)
+
+		res := <-resCh
+		if res.err != nil {
+			t.Fatalf("server read error: %v (frames=%d readCalls=%d)", res.err, res.frames, res.readCalls)
+		}
+		if res.frames != burst {
+			t.Fatalf("parsed frames = %d, want %d", res.frames, burst)
+		}
+		if res.readCalls > 2 {
+			t.Fatalf("expected coalesced burst in <=2 TLS reads, got %d reads for %d frames", res.readCalls, burst)
+		}
+	})
+
+	t.Run("MultiBatchFIFO", func(t *testing.T) {
+		handshakeStarted := make(chan struct{}, 1)
+		releaseHandshake := make(chan struct{})
+		baseSrvTLS := &tls.Config{
+			Certificates: []tls.Certificate{certs["srv"]},
+			ClientCAs:    caPool,
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+			MinVersion:   tls.VersionTLS13,
+		}
+		srv, err := tcp.NewTCPTransport(tcp.TCPConfig{
+			ListenAddr: "127.0.0.1:0",
+			TLSConfig: &tls.Config{
+				GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+					select {
+					case handshakeStarted <- struct{}{}:
+					default:
+					}
+					<-releaseHandshake
+					return baseSrvTLS, nil
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewTCPTransport(srv): %v", err)
+		}
+		defer func() { _ = srv.Close() }()
+
+		const total = 160 // > 2 * maxCoalesceFrames (64)
+		var (
+			mu   sync.Mutex
+			got  = make([]uint64, 0, total)
+			done = make(chan struct{})
+		)
+		srv.ScopedTransport("fifo").Register(2, func(_ context.Context, msg *raftpb.Message) error {
+			mu.Lock()
+			got = append(got, msg.GetIndex())
+			if len(got) == total {
+				close(done)
+			}
+			mu.Unlock()
+			return nil
+		})
+
+		cli, err := tcp.NewTCPTransport(tcp.TCPConfig{
+			ListenAddr: "127.0.0.1:0",
+			ClientTLSConfig: &tls.Config{
+				Certificates: []tls.Certificate{certs["cli"]},
+				RootCAs:      caPool,
+				ServerName:   "srv",
+				MinVersion:   tls.VersionTLS13,
+			},
+		})
+		if err != nil {
+			close(releaseHandshake)
+			t.Fatalf("NewTCPTransport(cli): %v", err)
+		}
+		defer func() { _ = cli.Close() }()
+		cli.AddPeer(2, srv.Addr())
+		scoped := cli.ScopedTransport("fifo")
+
+		sendIdx := func(idx uint64) {
+			if err := scoped.Send(context.Background(), &raftpb.Message{
+				Type:    raftpb.MsgApp.Enum(),
+				From:    proto.Uint64(1),
+				To:      proto.Uint64(2),
+				Term:    proto.Uint64(1),
+				Index:   proto.Uint64(idx),
+				Context: bytes.Repeat([]byte{byte(idx)}, 256),
+			}); err != nil {
+				t.Fatalf("Send(%d): %v", idx, err)
+			}
+		}
+
+		sendIdx(1)
+		select {
+		case <-handshakeStarted:
+		case <-time.After(3 * time.Second):
+			close(releaseHandshake)
+			t.Fatal("timed out waiting for handshake start")
+		}
+		for i := uint64(2); i <= total; i++ {
+			sendIdx(i)
+		}
+		close(releaseHandshake)
+
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			mu.Lock()
+			n := len(got)
+			mu.Unlock()
+			t.Fatalf("timed out waiting for FIFO burst: got %d/%d frames (cli=%+v srv=%+v)", n, total, cli.Stats(), srv.Stats())
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		for i, idx := range got {
+			want := uint64(i + 1)
+			if idx != want {
+				t.Fatalf("FIFO mismatch at pos %d: got index %d, want %d", i, idx, want)
+			}
+		}
+		if st := cli.Stats(); st.Dropped != 0 {
+			t.Fatalf("cli Dropped = %d, want 0", st.Dropped)
+		}
+		if st := srv.Stats(); st.DecodeErrors != 0 {
+			t.Fatalf("srv DecodeErrors = %d, want 0", st.DecodeErrors)
+		}
+	})
+}
+
+func TestTCPTransport_CoalesceCarryoverAndOversizedFrame(t *testing.T) {
+	caPool, certs := mustGenerateEd25519MTLS(t, []string{"cli", "srv"})
+
+	handshakeStarted := make(chan struct{}, 1)
+	releaseHandshake := make(chan struct{})
+	baseSrvTLS := &tls.Config{
+		Certificates: []tls.Certificate{certs["srv"]},
+		ClientCAs:    caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		MinVersion:   tls.VersionTLS13,
+	}
+	srv, err := tcp.NewTCPTransport(tcp.TCPConfig{
+		ListenAddr: "127.0.0.1:0",
+		TLSConfig: &tls.Config{
+			GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+				select {
+				case handshakeStarted <- struct{}{}:
+				default:
+				}
+				<-releaseHandshake
+				return baseSrvTLS, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTCPTransport(srv): %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	type gotFrame struct {
+		index uint64
+		body  []byte
+	}
+	var (
+		mu       sync.Mutex
+		received []gotFrame
+		notifyCh = make(chan int, 32)
+	)
+	srv.ScopedTransport("carry").Register(2, func(_ context.Context, msg *raftpb.Message) error {
+		cp := append([]byte(nil), msg.Context...)
+		mu.Lock()
+		received = append(received, gotFrame{index: msg.GetIndex(), body: cp})
+		n := len(received)
+		mu.Unlock()
+		notifyCh <- n
+		return nil
+	})
+
+	cli, err := tcp.NewTCPTransport(tcp.TCPConfig{
+		ListenAddr: "127.0.0.1:0",
+		ClientTLSConfig: &tls.Config{
+			Certificates: []tls.Certificate{certs["cli"]},
+			RootCAs:      caPool,
+			ServerName:   "srv",
+			MinVersion:   tls.VersionTLS13,
+		},
+	})
+	if err != nil {
+		close(releaseHandshake)
+		t.Fatalf("NewTCPTransport(cli): %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+	cli.AddPeer(2, srv.Addr())
+	scoped := cli.ScopedTransport("carry")
+
+	// Payload sizes chosen around maxCoalesceBytes (256 KiB):
+	// - Frames 1+2 (~200 KiB) coalesce; Frame 3 (+100 KiB > 256 KiB) carries over.
+	// - Frame 5 (320 KiB > 256 KiB) carries over after Frame 4, then writes
+	//   directly with zero copy bypassing coalescing.
+	// - Frame 6 (320 KiB) tests consecutive oversized frames.
+	// - Frames 7-8 verify normal coalescing resumes after oversized frames.
+	burstSizes := []int{
+		100 << 10, // 1
+		100 << 10, // 2
+		100 << 10, // 3 (carryover)
+		100 << 10, // 4
+		320 << 10, // 5 (oversized via carryover)
+		320 << 10, // 6 (consecutive oversized)
+		64 << 10,  // 7
+		100 << 10, // 8
+	}
+	makePayload := func(idx uint64, sz int) []byte {
+		b := bytes.Repeat([]byte{byte(idx + 17)}, sz)
+		if len(b) >= 8 {
+			binary.BigEndian.PutUint64(b[:8], idx)
+		}
+		return b
+	}
+	sendOne := func(idx uint64, sz int) {
+		if err := scoped.Send(context.Background(), &raftpb.Message{
+			Type:    raftpb.MsgApp.Enum(),
+			From:    proto.Uint64(1),
+			To:      proto.Uint64(2),
+			Term:    proto.Uint64(1),
+			Index:   proto.Uint64(idx),
+			Context: makePayload(idx, sz),
+		}); err != nil {
+			t.Fatalf("Send(%d, %d bytes): %v", idx, sz, err)
+		}
+	}
+
+	sendOne(1, burstSizes[0])
+	select {
+	case <-handshakeStarted:
+	case <-time.After(3 * time.Second):
+		close(releaseHandshake)
+		t.Fatal("timed out waiting for handshake start")
+	}
+	for i := 1; i < len(burstSizes); i++ {
+		sendOne(uint64(i+1), burstSizes[i])
+	}
+	close(releaseHandshake)
+
+	waitForCount := func(want int) {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case n := <-notifyCh:
+				if n >= want {
+					return
+				}
+			case <-deadline:
+				mu.Lock()
+				cur := len(received)
+				mu.Unlock()
+				t.Fatalf("timed out waiting for %d frames, got %d (cli=%+v srv=%+v)", want, cur, cli.Stats(), srv.Stats())
+			}
+		}
+	}
+	waitForCount(len(burstSizes))
+
+	// Also test a standalone oversized frame arriving directly via Select3
+	// (when pendingFrame == nil), followed by a normal frame.
+	standaloneSizes := []int{400 << 10, 1024}
+	allSizes := append(append([]int(nil), burstSizes...), standaloneSizes...)
+	sendOne(9, standaloneSizes[0])
+	sendOne(10, standaloneSizes[1])
+	waitForCount(len(allSizes))
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != len(allSizes) {
+		t.Fatalf("received %d frames, want %d", len(received), len(allSizes))
+	}
+	for i, sz := range allSizes {
+		wantIdx := uint64(i + 1)
+		if received[i].index != wantIdx {
+			t.Fatalf("frame[%d].index = %d, want %d", i, received[i].index, wantIdx)
+		}
+		wantBody := makePayload(wantIdx, sz)
+		if !bytes.Equal(received[i].body, wantBody) {
+			t.Fatalf("frame[%d] payload mismatch (got %d bytes, want %d bytes)", i, len(received[i].body), len(wantBody))
+		}
+	}
+	if st := cli.Stats(); st.Dropped != 0 {
+		t.Fatalf("cli Dropped = %d, want 0", st.Dropped)
+	}
+	if st := srv.Stats(); st.DecodeErrors != 0 {
+		t.Fatalf("srv DecodeErrors = %d, want 0", st.DecodeErrors)
+	}
+}
+
+func TestTCPTransport_CoalescedBatchReconnectRetry(t *testing.T) {
+	srv, err := tcp.NewTCPTransport(tcp.TCPConfig{
+		ListenAddr: "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("NewTCPTransport(srv): %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	var (
+		mu       sync.Mutex
+		gotIdx   []uint64
+		notifyCh = make(chan int, 256)
+	)
+	srv.ScopedTransport("retry").Register(2, func(_ context.Context, msg *raftpb.Message) error {
+		mu.Lock()
+		gotIdx = append(gotIdx, msg.GetIndex())
+		n := len(gotIdx)
+		mu.Unlock()
+		notifyCh <- n
+		return nil
+	})
+
+	// Loopback TCP proxy that forwards to srv and lets the test force an
+	// abrupt TCP RST (SetLinger(0)) on the client-facing connection.
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("proxy Listen: %v", err)
+	}
+	defer func() { _ = proxyLn.Close() }()
+
+	var (
+		proxyMu     sync.Mutex
+		activeFront net.Conn
+		activeBack  net.Conn
+		proxyConns  []net.Conn
+	)
+	resetFrontConn := func() {
+		proxyMu.Lock()
+		f, b := activeFront, activeBack
+		activeFront, activeBack = nil, nil
+		proxyMu.Unlock()
+		if tc, ok := f.(*net.TCPConn); ok {
+			_ = tc.SetLinger(0)
+		}
+		if f != nil {
+			_ = f.Close()
+		}
+		if b != nil {
+			_ = b.Close()
+		}
+	}
+	var proxyWG sync.WaitGroup
+	proxyWG.Add(1)
+	go func() {
+		defer proxyWG.Done()
+		for {
+			front, err := proxyLn.Accept()
+			if err != nil {
+				return
+			}
+			back, err := net.DialTimeout("tcp", srv.Addr(), 2*time.Second)
+			if err != nil {
+				_ = front.Close()
+				continue
+			}
+			proxyMu.Lock()
+			activeFront = front
+			activeBack = back
+			proxyConns = append(proxyConns, front, back)
+			proxyMu.Unlock()
+
+			proxyWG.Add(2)
+			go func(f, b net.Conn) {
+				defer proxyWG.Done()
+				_, _ = io.Copy(b, f)
+				_ = b.Close()
+			}(front, back)
+			go func(f, b net.Conn) {
+				defer proxyWG.Done()
+				_, _ = io.Copy(f, b)
+				_ = f.Close()
+			}(front, back)
+		}
+	}()
+	defer func() {
+		_ = proxyLn.Close()
+		proxyMu.Lock()
+		conns := append([]net.Conn(nil), proxyConns...)
+		proxyMu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		proxyWG.Wait()
+	}()
+
+	cli, err := tcp.NewTCPTransport(tcp.TCPConfig{
+		ListenAddr:   "127.0.0.1:0",
+		DialTimeout:  time.Second,
+		WriteTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewTCPTransport(cli): %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+	cli.AddPeer(2, proxyLn.Addr().String())
+	scoped := cli.ScopedTransport("retry")
+
+	waitForCount := func(want int) {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case n := <-notifyCh:
+				if n >= want {
+					return
+				}
+			case <-deadline:
+				mu.Lock()
+				cur := len(gotIdx)
+				mu.Unlock()
+				t.Fatalf("timed out waiting for %d frames, got %d (cli=%+v srv=%+v)", want, cur, cli.Stats(), srv.Stats())
+			}
+		}
+	}
+
+	// Warm up connection 1 with frame 0.
+	if err := scoped.Send(context.Background(), &raftpb.Message{
+		Type:  raftpb.MsgHeartbeat.Enum(),
+		From:  proto.Uint64(1),
+		To:    proto.Uint64(2),
+		Term:  proto.Uint64(1),
+		Index: proto.Uint64(0),
+	}); err != nil {
+		t.Fatalf("Send(warmup): %v", err)
+	}
+	waitForCount(1)
+
+	const (
+		rounds    = 3
+		perRound  = 32
+		payloadSz = 4 << 10
+	)
+	nextIdx := uint64(1)
+	body := bytes.Repeat([]byte("r"), payloadSz)
+	for round := 0; round < rounds; round++ {
+		resetFrontConn()
+		// Allow loopback TCP RST to settle in the client socket before burst.
+		time.Sleep(25 * time.Millisecond)
+
+		for j := 0; j < perRound; j++ {
+			if err := scoped.Send(context.Background(), &raftpb.Message{
+				Type:    raftpb.MsgApp.Enum(),
+				From:    proto.Uint64(1),
+				To:      proto.Uint64(2),
+				Term:    proto.Uint64(1),
+				Index:   proto.Uint64(nextIdx),
+				Context: body,
+			}); err != nil {
+				t.Fatalf("Send(round=%d idx=%d): %v", round, nextIdx, err)
+			}
+			nextIdx++
+		}
+		waitForCount(int(nextIdx))
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotIdx) != int(nextIdx) {
+		t.Fatalf("delivered count = %d, want %d", len(gotIdx), nextIdx)
+	}
+	for i, idx := range gotIdx {
+		if idx != uint64(i) {
+			t.Fatalf("FIFO mismatch after reconnect retry at pos %d: got %d, want %d", i, idx, i)
+		}
+	}
+	st := cli.Stats()
+	if st.Reconnects < rounds {
+		t.Fatalf("cli Reconnects = %d, want >= %d", st.Reconnects, rounds)
+	}
+	if st.Dropped != 0 {
+		t.Fatalf("cli Dropped = %d, want 0", st.Dropped)
+	}
+	if srv.Stats().DecodeErrors != 0 {
+		t.Fatalf("srv DecodeErrors = %d, want 0", srv.Stats().DecodeErrors)
+	}
+}
+
+func TestTCPTransport_DroppedAccountingDialAndDisconnect(t *testing.T) {
+	t.Run("DialFailureDropsSingleFrameEach", func(t *testing.T) {
+		// Reserve and immediately close a loopback port for fast ECONNREFUSED.
+		closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		closedAddr := closedLn.Addr().String()
+		_ = closedLn.Close()
+
+		cli, err := tcp.NewTCPTransport(tcp.TCPConfig{
+			ListenAddr:    "127.0.0.1:0",
+			SendQueueSize: 64,
+			DialTimeout:   50 * time.Millisecond,
+			WriteTimeout:  50 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewTCPTransport(cli): %v", err)
+		}
+		defer func() { _ = cli.Close() }()
+		cli.AddPeer(2, closedAddr)
+		scoped := cli.ScopedTransport("drop-dial")
+
+		const wantFrames = 4
+		for i := uint64(1); i <= wantFrames; i++ {
+			if err := scoped.Send(context.Background(), &raftpb.Message{
+				Type:  raftpb.MsgHeartbeat.Enum(),
+				From:  proto.Uint64(1),
+				To:    proto.Uint64(2),
+				Term:  proto.Uint64(1),
+				Index: proto.Uint64(i),
+			}); err != nil {
+				t.Fatalf("Send(%d): %v", i, err)
+			}
+		}
+
+		deadline := time.Now().Add(5 * time.Second)
+		for cli.Stats().Reconnects < wantFrames {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %d dial failures: stats=%+v", wantFrames, cli.Stats())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		st := cli.Stats()
+		if st.Sent != wantFrames || st.Dropped != wantFrames || st.Reconnects != wantFrames {
+			t.Fatalf("dial failure stats = %+v, want Sent=%d Dropped=%d Reconnects=%d", st, wantFrames, wantFrames, wantFrames)
+		}
+	})
+
+	t.Run("DisconnectedPeerDropsExactFrameCountWithCarryover", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		addr := ln.Addr().String()
+
+		warmupRead := make(chan struct{})
+		connClosed := make(chan struct{})
+		go func() {
+			defer close(connClosed)
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			// Read warmup frame header + body so peerWriteLoop has an
+			// established connection.
+			_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+			var hdr [11]byte
+			if _, err := io.ReadFull(c, hdr[:]); err == nil {
+				gkLen := int(binary.BigEndian.Uint16(hdr[5:7]))
+				pLen := int(binary.BigEndian.Uint32(hdr[7:11]))
+				rest := make([]byte, gkLen+pLen+4)
+				_, _ = io.ReadFull(c, rest)
+			}
+			close(warmupRead)
+			// Close listener first so reconnect fails fast with ECONNREFUSED,
+			// then send TCP RST on the established socket.
+			_ = ln.Close()
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetLinger(0)
+			}
+			_ = c.Close()
+		}()
+
+		cli, err := tcp.NewTCPTransport(tcp.TCPConfig{
+			ListenAddr:    "127.0.0.1:0",
+			SendQueueSize: 64,
+			DialTimeout:   50 * time.Millisecond,
+			WriteTimeout:  50 * time.Millisecond,
+		})
+		if err != nil {
+			_ = ln.Close()
+			t.Fatalf("NewTCPTransport(cli): %v", err)
+		}
+		defer func() { _ = cli.Close() }()
+		cli.AddPeer(2, addr)
+		scoped := cli.ScopedTransport("drop-disc")
+
+		if err := scoped.Send(context.Background(), &raftpb.Message{
+			Type:  raftpb.MsgHeartbeat.Enum(),
+			From:  proto.Uint64(1),
+			To:    proto.Uint64(2),
+			Term:  proto.Uint64(1),
+			Index: proto.Uint64(0),
+		}); err != nil {
+			t.Fatalf("Send(warmup): %v", err)
+		}
+		select {
+		case <-warmupRead:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for warmup frame")
+		}
+		<-connClosed
+		// Allow loopback TCP RST to settle in the client socket.
+		time.Sleep(25 * time.Millisecond)
+
+		// Send 4 frames of 100 KiB each (> maxCoalesceBytes = 256 KiB total)
+		// so coalescing + carryover + write/reconnect failure accounting are
+		// all exercised when the peer is gone.
+		const burst = 4
+		payload := bytes.Repeat([]byte("d"), 100<<10)
+		for i := uint64(1); i <= burst; i++ {
+			if err := scoped.Send(context.Background(), &raftpb.Message{
+				Type:    raftpb.MsgApp.Enum(),
+				From:    proto.Uint64(1),
+				To:      proto.Uint64(2),
+				Term:    proto.Uint64(1),
+				Index:   proto.Uint64(i),
+				Context: payload,
+			}); err != nil {
+				t.Fatalf("Send(%d): %v", i, err)
+			}
+		}
+
+		deadline := time.Now().Add(5 * time.Second)
+		for cli.Stats().Dropped < burst {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %d dropped frames: stats=%+v", burst, cli.Stats())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		// Give peerWriteLoop a moment to confirm no extra phantom drops occur.
+		time.Sleep(30 * time.Millisecond)
+		st := cli.Stats()
+		if st.Sent != burst+1 {
+			t.Fatalf("Sent = %d, want %d", st.Sent, burst+1)
+		}
+		if st.Dropped != burst {
+			t.Fatalf("Dropped = %d, want exact %d (stats=%+v)", st.Dropped, burst, st)
+		}
+		if st.Reconnects == 0 {
+			t.Fatalf("Reconnects = 0, want >= 1")
+		}
+	})
+}
+
+func BenchmarkTCPTransport_SendBurst(b *testing.B) {
+	const payloadBytes = 1024
+	payload := bytes.Repeat([]byte("x"), payloadBytes)
+	msg := &raftpb.Message{
+		Type:    raftpb.MsgApp.Enum(),
+		From:    proto.Uint64(1),
+		To:      proto.Uint64(2),
+		Term:    proto.Uint64(1),
+		Index:   proto.Uint64(1),
+		Context: payload,
+	}
+
+	for _, burstSize := range []int{1, 16, 64} {
+		b.Run(fmt.Sprintf("burst=%d", burstSize), func(b *testing.B) {
+			var (
+				delivered  atomic.Int64
+				wantTarget atomic.Int64
+				burstDone  = make(chan struct{}, 1)
+			)
+
+			dst, err := tcp.NewTCPTransport(tcp.TCPConfig{
+				ListenAddr: "127.0.0.1:0",
+			})
+			if err != nil {
+				b.Fatalf("NewTCPTransport(dst): %v", err)
+			}
+			defer func() { _ = dst.Close() }()
+			dst.ScopedTransport("bench").Register(2, func(_ context.Context, _ *raftpb.Message) error {
+				if delivered.Add(1) == wantTarget.Load() {
+					burstDone <- struct{}{}
+				}
+				return nil
+			})
+
+			src, err := tcp.NewTCPTransport(tcp.TCPConfig{
+				ListenAddr: "127.0.0.1:0",
+			})
+			if err != nil {
+				b.Fatalf("NewTCPTransport(src): %v", err)
+			}
+			defer func() { _ = src.Close() }()
+			src.AddPeer(2, dst.Addr())
+			scoped := src.ScopedTransport("bench")
+			ctx := context.Background()
+
+			// Warm up persistent TCP connection before timing.
+			wantTarget.Store(1)
+			if err := scoped.Send(ctx, msg); err != nil {
+				b.Fatalf("warmup Send: %v", err)
+			}
+			<-burstDone
+
+			b.ReportAllocs()
+			b.SetBytes(int64(burstSize * payloadBytes))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				target := delivered.Load() + int64(burstSize)
+				wantTarget.Store(target)
+				for j := 0; j < burstSize; j++ {
+					if err := scoped.Send(ctx, msg); err != nil {
+						b.Fatalf("Send: %v", err)
+					}
+				}
+				<-burstDone
+			}
+			b.StopTimer()
+
+			if elapsed := b.Elapsed().Seconds(); elapsed > 0 {
+				b.ReportMetric(float64(int64(burstSize)*int64(b.N))/elapsed, "frames/s")
+			}
+			if dropped := src.Stats().Dropped; dropped != 0 {
+				b.Fatalf("unexpected dropped frames during benchmark: %d", dropped)
+			}
+		})
 	}
 }
