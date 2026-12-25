@@ -9,6 +9,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"unicode"
 
 	"github.com/prince776/go-dst-kit/dst"
@@ -207,6 +208,9 @@ func DistributedHybridSearch(ctx context.Context, cfg HybridSearchConfig) (Hybri
 	if cfg.RangeCache == nil || cfg.Searcher == nil {
 		return HybridSearchOutput{}, fmt.Errorf("%w: RangeCache and Searcher required", ErrInvalidPlan)
 	}
+	if len(cfg.EndKey) > 0 && bytes.Compare(cfg.StartKey, cfg.EndKey) >= 0 {
+		return HybridSearchOutput{}, fmt.Errorf("%w: StartKey >= EndKey", ErrInvalidPlan)
+	}
 	if cfg.ReadTS.IsZero() {
 		return HybridSearchOutput{}, fmt.Errorf("%w: ReadTS must be non-zero", ErrInvalidPlan)
 	}
@@ -218,6 +222,11 @@ func DistributedHybridSearch(ctx context.Context, cfg HybridSearchConfig) (Hybri
 	hasVec := len(cfg.QueryVector) > 0
 	if !hasText && !hasVec {
 		return HybridSearchOutput{}, fmt.Errorf("%w: QueryText or QueryVector required", ErrInvalidPlan)
+	}
+	if hasVec {
+		if err := validateVectorMetric(cfg.VectorMetric); err != nil {
+			return HybridSearchOutput{}, err
+		}
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -264,8 +273,11 @@ func DistributedHybridSearch(ctx context.Context, cfg HybridSearchConfig) (Hybri
 		p1Ctx, p1Cancel := dst.WithCancel(w, ctx)
 		outcomes := make([]statsOutcome, len(spans))
 		sem := dst.MakeChan[struct{}](w, maxConc)
-		var wg dst.WaitGroup
-		var dispatchErr error
+		var (
+			wg          dst.WaitGroup
+			firstErr    atomic.Pointer[error]
+			dispatchErr error
+		)
 		for i, sp := range spans {
 			i, sp := i, sp
 			var aborted bool
@@ -283,13 +295,22 @@ func DistributedHybridSearch(ctx context.Context, cfg HybridSearchConfig) (Hybri
 				defer func() { _, _ = sem.Recv() }()
 				res, retries, rerr := collectStatsWithSplitRetry(p1Ctx, cfg.RangeCache, cfg.Searcher, cfg, textField, queryTerms, sp)
 				if rerr != nil {
-					p1Cancel()
+					errCopy := rerr
+					if firstErr.CompareAndSwap(nil, &errCopy) {
+						p1Cancel()
+					}
 				}
 				outcomes[i] = statsOutcome{shards: res, retries: retries, err: rerr}
 			})
 		}
 		wg.Wait()
 		p1Cancel()
+		if ep := firstErr.Load(); ep != nil {
+			return HybridSearchOutput{}, *ep
+		}
+		if dispatchErr != nil {
+			return HybridSearchOutput{}, dispatchErr
+		}
 		for _, o := range outcomes {
 			if o.err != nil {
 				return HybridSearchOutput{}, o.err
@@ -303,9 +324,6 @@ func DistributedHybridSearch(ctx context.Context, cfg HybridSearchConfig) (Hybri
 				}
 				stats.WireBytesTransferred += s.WireBytes
 			}
-		}
-		if dispatchErr != nil {
-			return HybridSearchOutput{}, dispatchErr
 		}
 	}
 
@@ -325,8 +343,11 @@ func DistributedHybridSearch(ctx context.Context, cfg HybridSearchConfig) (Hybri
 	p2Ctx, p2Cancel := dst.WithCancel(w, ctx)
 	searchOutcomes := make([]searchOutcome, len(spans))
 	sem := dst.MakeChan[struct{}](w, maxConc)
-	var wg dst.WaitGroup
-	var dispatchErr error
+	var (
+		wg          dst.WaitGroup
+		firstErr    atomic.Pointer[error]
+		dispatchErr error
+	)
 	for i, sp := range spans {
 		i, sp := i, sp
 		var aborted bool
@@ -344,13 +365,23 @@ func DistributedHybridSearch(ctx context.Context, cfg HybridSearchConfig) (Hybri
 			defer func() { _, _ = sem.Recv() }()
 			resps, retries, rcnt, rerr := searchShardWithSplitRetry(p2Ctx, cfg.RangeCache, cfg.Searcher, cfg, textField, vecField, metric, queryTerms, globalStats, candK, sp)
 			if rerr != nil {
-				p2Cancel()
+				errCopy := rerr
+				if firstErr.CompareAndSwap(nil, &errCopy) {
+					p2Cancel()
+				}
 			}
 			searchOutcomes[i] = searchOutcome{resps: resps, retries: retries, ranges: rcnt, err: rerr}
 		})
 	}
 	wg.Wait()
 	p2Cancel()
+
+	if ep := firstErr.Load(); ep != nil {
+		return HybridSearchOutput{}, *ep
+	}
+	if dispatchErr != nil {
+		return HybridSearchOutput{}, dispatchErr
+	}
 
 	var allText, allVec []ScoredHit
 	for _, o := range searchOutcomes {
@@ -370,9 +401,6 @@ func DistributedHybridSearch(ctx context.Context, cfg HybridSearchConfig) (Hybri
 			allText = append(allText, r.TextHits...)
 			allVec = append(allVec, r.VectorHits...)
 		}
-	}
-	if dispatchErr != nil {
-		return HybridSearchOutput{}, dispatchErr
 	}
 
 	// Phase 3: Trim globally merged BM25 & vector candidate lists to candK and fuse via MergeTopKRRF.
@@ -638,6 +666,11 @@ func (s *ScannerHybridSearcher) SearchShard(ctx context.Context, req HybridShard
 	)
 	wantText := req.TextTopK > 0 && len(req.QueryTerms) > 0
 	wantVec := req.VectorTopK > 0 && len(req.QueryVector) > 0
+	if wantVec {
+		if err := validateVectorMetric(req.VectorMetric); err != nil {
+			return HybridShardResponse{}, err
+		}
+	}
 	termSet := make(map[string]struct{}, len(req.QueryTerms))
 	for _, t := range req.QueryTerms {
 		termSet[t] = struct{}{}
@@ -778,6 +811,15 @@ func uniqueTokens(tokens []string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func validateVectorMetric(metric collections.VectorMetric) error {
+	switch metric {
+	case collections.VectorMetricCosine, collections.VectorMetricL2, collections.VectorMetricInnerProduct:
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported vector metric %d", ErrInvalidPlan, metric)
+	}
 }
 
 // VectorSimilarity computes higher-is-better similarity for cosine, L2, or inner product.

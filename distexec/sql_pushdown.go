@@ -9,6 +9,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/prince776/go-dst-kit/dst"
 
@@ -468,8 +469,11 @@ func (p *DistributedPlan) Execute(ctx context.Context, cache *rangedir.RangeCach
 
 	outcomes := make([]shardOutcome, len(spans))
 	sem := dst.MakeChan[struct{}](w, maxConc)
-	var wg dst.WaitGroup
-	var dispatchErr error
+	var (
+		wg          dst.WaitGroup
+		firstErr    atomic.Pointer[error]
+		dispatchErr error
+	)
 
 	for i, sp := range spans {
 		i, sp := i, sp
@@ -488,12 +492,22 @@ func (p *DistributedPlan) Execute(ctx context.Context, cache *rangedir.RangeCach
 			defer func() { _, _ = sem.Recv() }()
 			partials, retries, rcnt, rerr := p.executeSubSpanWithSplitRetry(execCtx, cache, exec, sp)
 			if rerr != nil {
-				cancel()
+				errCopy := rerr
+				if firstErr.CompareAndSwap(nil, &errCopy) {
+					cancel()
+				}
 			}
 			outcomes[i] = shardOutcome{partials: partials, retries: retries, ranges: rcnt, err: rerr}
 		})
 	}
 	wg.Wait()
+
+	if ep := firstErr.Load(); ep != nil {
+		return PlanResult{}, *ep
+	}
+	if dispatchErr != nil {
+		return PlanResult{}, dispatchErr
+	}
 
 	var stats ExecutionStats
 	for _, o := range outcomes {
@@ -508,9 +522,6 @@ func (p *DistributedPlan) Execute(ctx context.Context, cache *rangedir.RangeCach
 			stats.RowsMatched += pr.RowsMatched
 			stats.RowsTransferred += pr.RowsTransferred
 		}
-	}
-	if dispatchErr != nil {
-		return PlanResult{}, dispatchErr
 	}
 
 	var rows []map[string]any

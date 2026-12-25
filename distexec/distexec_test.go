@@ -1485,6 +1485,158 @@ func TestDistExec_VectorMetricInnerProductAndUnknownMetric(t *testing.T) {
 			t.Fatalf("InnerProduct rank[%d]=%q want %q (all=%+v)", i, out.Results[i].ID, wantID, out.Results)
 		}
 	}
+
+	// End-to-end unknown VectorMetric MUST fail closed with ErrInvalidPlan
+	// in both DistributedHybridSearch and ScannerHybridSearcher.SearchShard!
+	searcher := distexec.NewScannerHybridSearcher(scanner)
+	_, err = distexec.DistributedHybridSearch(ctx, distexec.HybridSearchConfig{
+		RangeCache:     cluster.cache,
+		Searcher:       searcher,
+		StartKey:       []byte("v/"),
+		EndKey:         []byte("v0"),
+		ReadTS:         readTS,
+		Isolation:      txn.IsolationSnapshot,
+		AsOfSystemTime: true,
+		QueryVector:    []float32{1, 2},
+		VectorField:    "vector",
+		VectorMetric:   collections.VectorMetric(99),
+		TopK:           3,
+	})
+	if !errors.Is(err, distexec.ErrInvalidPlan) {
+		t.Fatalf("DistributedHybridSearch unknown metric: got err=%v, want ErrInvalidPlan", err)
+	}
+
+	desc, _ := cluster.cache.Lookup([]byte("v/1"))
+	_, err = searcher.SearchShard(ctx, distexec.HybridShardRequest{
+		Range:        desc,
+		StartKey:     []byte("v/"),
+		EndKey:       []byte("v0"),
+		ReadTS:       readTS,
+		QueryVector:  []float32{1, 2},
+		VectorField:  "vector",
+		VectorMetric: collections.VectorMetric(99),
+		VectorTopK:   3,
+	})
+	if !errors.Is(err, distexec.ErrInvalidPlan) {
+		t.Fatalf("SearchShard unknown metric: got err=%v, want ErrInvalidPlan", err)
+	}
+
+	// StartKey >= EndKey MUST fail closed with ErrInvalidPlan upfront.
+	_, err = distexec.DistributedHybridSearch(ctx, distexec.HybridSearchConfig{
+		RangeCache:   cluster.cache,
+		Searcher:     searcher,
+		StartKey:     []byte("v9"),
+		EndKey:       []byte("v1"),
+		ReadTS:       readTS,
+		QueryVector:  []float32{1, 2},
+		VectorMetric: collections.VectorMetricCosine,
+		TopK:         3,
+	})
+	if !errors.Is(err, distexec.ErrInvalidPlan) {
+		t.Fatalf("DistributedHybridSearch StartKey>=EndKey: got err=%v, want ErrInvalidPlan", err)
+	}
+}
+
+type blockingThenFailPushdownExec struct {
+	shard0Canceled atomic.Bool
+	sentinelErr    error
+}
+
+func (e *blockingThenFailPushdownExec) ExecuteRange(ctx context.Context, req distexec.PushdownRangeRequest) (distexec.PartialRangeResult, error) {
+	if req.Range.RangeID == 1 {
+		<-ctx.Done()
+		e.shard0Canceled.Store(true)
+		return distexec.PartialRangeResult{}, ctx.Err()
+	}
+	return distexec.PartialRangeResult{}, e.sentinelErr
+}
+
+type blockingThenFailHybridSearcher struct {
+	failPhase      int // 1 = CollectBM25Stats, 2 = SearchShard
+	shard0Canceled atomic.Bool
+	sentinelErr    error
+}
+
+func (s *blockingThenFailHybridSearcher) CollectBM25Stats(ctx context.Context, req distexec.BM25StatsRequest) (distexec.ShardBM25Stats, error) {
+	if s.failPhase != 1 {
+		return distexec.ShardBM25Stats{DocCount: 1, TotalDocLen: 1, TermDF: map[string]uint64{"raft": 1}}, nil
+	}
+	if req.Range.RangeID == 1 {
+		<-ctx.Done()
+		s.shard0Canceled.Store(true)
+		return distexec.ShardBM25Stats{}, ctx.Err()
+	}
+	return distexec.ShardBM25Stats{}, s.sentinelErr
+}
+
+func (s *blockingThenFailHybridSearcher) SearchShard(ctx context.Context, req distexec.HybridShardRequest) (distexec.HybridShardResponse, error) {
+	if s.failPhase != 2 {
+		return distexec.HybridShardResponse{}, nil
+	}
+	if req.Range.RangeID == 1 {
+		<-ctx.Done()
+		s.shard0Canceled.Store(true)
+		return distexec.HybridShardResponse{}, ctx.Err()
+	}
+	return distexec.HybridShardResponse{}, s.sentinelErr
+}
+
+func TestDistExec_SiblingCancelPreservesRootCauseError(t *testing.T) {
+	ctx := context.Background()
+	cluster := newTestRangeCluster(t, [][]byte{[]byte("m")})
+	readTS := cluster.clock.Now()
+
+	t.Run("PushdownPlan", func(t *testing.T) {
+		exec := &blockingThenFailPushdownExec{sentinelErr: distexec.ErrSafeTimeExceeded}
+		plan := &distexec.DistributedPlan{
+			ReadTS:         readTS,
+			Aggregates:     []distexec.AggregateSpec{{Op: distexec.AggCount, Field: "*", Alias: "cnt"}},
+			MaxConcurrency: 2,
+		}
+		_, err := plan.Execute(ctx, cluster.cache, exec)
+		if !errors.Is(err, distexec.ErrSafeTimeExceeded) {
+			t.Fatalf("expected root-cause ErrSafeTimeExceeded (not context.Canceled), got %v", err)
+		}
+		if !exec.shard0Canceled.Load() {
+			t.Fatalf("expected sibling shard 0 to be promptly canceled via ctx.Done()")
+		}
+	})
+
+	t.Run("HybridPhase1Stats", func(t *testing.T) {
+		s := &blockingThenFailHybridSearcher{failPhase: 1, sentinelErr: distexec.ErrSafeTimeExceeded}
+		_, err := distexec.DistributedHybridSearch(ctx, distexec.HybridSearchConfig{
+			RangeCache:     cluster.cache,
+			Searcher:       s,
+			ReadTS:         readTS,
+			QueryText:      "raft",
+			TopK:           5,
+			MaxConcurrency: 2,
+		})
+		if !errors.Is(err, distexec.ErrSafeTimeExceeded) {
+			t.Fatalf("Phase 1 expected root-cause ErrSafeTimeExceeded, got %v", err)
+		}
+		if !s.shard0Canceled.Load() {
+			t.Fatalf("Phase 1 expected sibling shard 0 to be promptly canceled")
+		}
+	})
+
+	t.Run("HybridPhase2Search", func(t *testing.T) {
+		s := &blockingThenFailHybridSearcher{failPhase: 2, sentinelErr: distexec.ErrSafeTimeExceeded}
+		_, err := distexec.DistributedHybridSearch(ctx, distexec.HybridSearchConfig{
+			RangeCache:     cluster.cache,
+			Searcher:       s,
+			ReadTS:         readTS,
+			QueryText:      "raft",
+			TopK:           5,
+			MaxConcurrency: 2,
+		})
+		if !errors.Is(err, distexec.ErrSafeTimeExceeded) {
+			t.Fatalf("Phase 2 expected root-cause ErrSafeTimeExceeded, got %v", err)
+		}
+		if !s.shard0Canceled.Load() {
+			t.Fatalf("Phase 2 expected sibling shard 0 to be promptly canceled")
+		}
+	})
 }
 
 func TestDistExec_GroupByNullByteKeyCollisionAndDeterministicTieBreak(t *testing.T) {
