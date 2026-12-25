@@ -203,6 +203,9 @@ type PartitionHost struct {
 	etagPtr           atomic.Pointer[string]
 	role              Role
 	roleCode          atomic.Int32
+	steppedDown       bool
+	leaderHint        string
+	leaderNodeID      uint64
 	partialTransition partialTransitionKind
 	closed            bool
 	closeDone         dst.Chan[struct{}]
@@ -721,8 +724,9 @@ func (h *PartitionHost) Propose(
 		return AppendResult{}, ErrClosed
 	}
 	if h.role != RolePrimary {
+		err := h.notPrimaryErrorLocked()
 		h.opMu.Unlock()
-		return AppendResult{}, ErrReadOnlyReplica
+		return AppendResult{}, err
 	}
 	if h.vlog == nil {
 		h.opMu.Unlock()
@@ -795,8 +799,9 @@ func (h *PartitionHost) Propose(
 		if h.inFlightAppends == 0 && !h.applyDrainerActive {
 			h.pokeLowestReadyApplyLocked()
 		}
+		err := h.notPrimaryErrorLocked()
 		h.opMu.Unlock()
-		return AppendResult{}, ErrReadOnlyReplica
+		return AppendResult{}, err
 	}
 	if h.vlog == nil || h.vlog.Epoch() != committedWM.Epoch {
 		if h.inFlightAppends == 0 && !h.applyDrainerActive {
@@ -830,8 +835,9 @@ func (h *PartitionHost) proposeSerialized(
 		return AppendResult{}, ErrClosed
 	}
 	if h.role != RolePrimary {
+		err := h.notPrimaryErrorLocked()
 		h.opMu.Unlock()
-		return AppendResult{}, ErrReadOnlyReplica
+		return AppendResult{}, err
 	}
 	if h.vlog == nil {
 		h.opMu.Unlock()
@@ -1138,8 +1144,9 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 			if cur, ok := h.readyApplies[idx]; ok && cur == req {
 				delete(h.readyApplies, idx)
 			}
+			err := h.notPrimaryErrorLocked()
 			h.opMu.Unlock()
-			return AppendResult{}, ErrReadOnlyReplica
+			return AppendResult{}, err
 		}
 		if h.vlog == nil || h.vlog.Epoch() != epoch {
 			if cur, ok := h.readyApplies[idx]; ok && cur == req {
@@ -1267,7 +1274,7 @@ func (h *PartitionHost) drainReadyAppliesUnderApplyMu(
 			return
 		}
 		if h.role != RolePrimary {
-			h.abortReadyAppliesLocked(ErrReadOnlyReplica)
+			h.abortReadyAppliesLocked(h.notPrimaryErrorLocked())
 			h.applyDrainerActive = false
 			h.opMu.Unlock()
 			return

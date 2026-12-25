@@ -227,6 +227,7 @@ const (
 	skCmdWake
 	skCmdCampaign
 	skCmdCompact
+	skCmdTransferLeader
 	skCmdCancelRead
 	skCmdAddGroup
 	skCmdRemoveGroup
@@ -246,6 +247,7 @@ type skCmd struct {
 	limit          int
 	readCtx        readCtxKey
 	compactIndex   uint64
+	targetNodeID   uint64
 	propErrCh      dst.Chan[error]
 	proposeHandled *atomic.Uint64
 	proposeAttempt uint64
@@ -255,6 +257,7 @@ type skCmd struct {
 	wmCh           dst.Chan[wmReply]
 	membersCh      dst.Chan[membersReply]
 	compactErrCh   dst.Chan[error]
+	transferCh     dst.Chan[transferCmdReply]
 	addErrCh       dst.Chan[error]
 	removeDoneCh   dst.Chan[struct{}]
 }
@@ -665,6 +668,7 @@ type skNodeBinding struct {
 
 	isLeader     atomic.Bool
 	leadID       atomic.Uint64
+	leadTerm     atomic.Uint64
 	quiescent    atomic.Bool
 	evicted      atomic.Bool
 	wakePending  atomic.Bool
@@ -676,6 +680,7 @@ func (b *skNodeBinding) markEvicted() {
 	b.evicted.Store(true)
 	b.isLeader.Store(false)
 	b.leadID.Store(0)
+	b.leadTerm.Store(0)
 	b.quiescent.Store(false)
 }
 
@@ -690,6 +695,7 @@ func (b *skNodeBinding) unregisterTransport() {
 func (b *skNodeBinding) markDetached() {
 	b.isLeader.Store(false)
 	b.leadID.Store(0)
+	b.leadTerm.Store(0)
 	b.quiescent.Store(false)
 	b.wakePending.Store(false)
 	b.detachOnce.Do(func() {
@@ -782,6 +788,14 @@ type Loglet struct {
 	propIDMask uint64
 	nextPropID atomic.Uint64
 	nextReadID atomic.Uint64
+
+	transferWaitersMu    dst.Mutex
+	transferWaiters      map[uint64]*transferWaiter
+	transferWaiterCount  atomic.Int32
+	nextTransferWaiterID atomic.Uint64
+
+	leadNotifyMu dst.Mutex
+	leadNotifyCh dst.Chan[struct{}]
 }
 
 var (
@@ -1021,6 +1035,8 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 		propIDMask:               propIDMask,
 		closedCh:                 dst.MakeChan[struct{}](w, 0),
 		evictedCh:                dst.MakeChan[struct{}](w, 0),
+		transferWaiters:          make(map[uint64]*transferWaiter),
+		leadNotifyCh:             dst.MakeChan[struct{}](w, 0),
 	}
 
 	for _, id := range startIDs {
@@ -1126,22 +1142,37 @@ func (l *Loglet) LiveNodeIDs() []uint64 {
 func (l *Loglet) LeaderID() uint64 {
 	l.nodesMu.RLock()
 	defer l.nodesMu.RUnlock()
+	var (
+		bestID   uint64
+		bestTerm uint64
+	)
 	for _, id := range l.nodeIDs {
 		if n := l.nodes[id]; n != nil && !n.evicted.Load() && n.isLeader.Load() {
-			return id
+			term := n.leadTerm.Load()
+			if bestID == 0 || term > bestTerm {
+				bestID = id
+				bestTerm = term
+			}
 		}
+	}
+	if bestID != 0 {
+		return bestID
 	}
 	for _, id := range l.nodeIDs {
 		if n := l.nodes[id]; n != nil && !n.evicted.Load() {
 			if lead := n.leadID.Load(); lead != 0 {
 				_, isLocal := l.wals[lead]
 				if l.localNodeID != 0 || !isLocal || (l.nodes[lead] != nil && !l.nodes[lead].evicted.Load()) {
-					return lead
+					term := n.leadTerm.Load()
+					if bestID == 0 || term > bestTerm {
+						bestID = lead
+						bestTerm = term
+					}
 				}
 			}
 		}
 	}
-	return 0
+	return bestID
 }
 
 // WaitLeader blocks until a quorum leader is elected, the Loglet closes or is
@@ -1441,6 +1472,11 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 			return replication.Watermark{}, ErrNodeEvicted
 		}
 
+		// Capture leadership notification channel BEFORE picking/submitting a
+		// proposal so we never miss a fast TransferLeader transition that
+		// finishes before we enter select below.
+		leadCh := l.leaderChangeChan()
+
 		// Do not re-enqueue a duplicate proposal while a previous fire-and-forget
 		// attempt is still queued in attemptedNode's worker inbox, while a Seal is
 		// in-flight for an already-enqueued attempt, or during the one-interval
@@ -1454,7 +1490,9 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 				handled := waiter.proposeHandled.Load()
 				handledSeq := handled >> 1
 				if handledSeq < attemptSeq {
-					skipEnqueue = true
+					if curLeader := l.LeaderID(); curLeader == 0 || curLeader == attemptedNode.id {
+						skipEnqueue = true
+					}
 				} else if handledSeq == attemptSeq && (handled&1) != 0 && waitGraceAfterHandle {
 					waitGraceAfterHandle = false
 					if curLeader := l.LeaderID(); curLeader == 0 || curLeader == attemptedNode.id {
@@ -1521,6 +1559,7 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 				dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) {
 					retErr = ctx.Err()
 				}),
+				dst.OnRecv(leadCh, nil),
 				dst.OnRecv(simRetryTimer.C, func(_ time.Time, _ bool) {
 					retryWake()
 				}),
@@ -1551,6 +1590,10 @@ func (l *Loglet) appendInternal(ctx context.Context, targetNodeID uint64, env re
 			return replication.Watermark{}, ErrNodeEvicted
 		case <-ctx.Done():
 			return replication.Watermark{}, ctx.Err()
+		case <-leadCh.Raw():
+			// Fast wakeup on leadership change (e.g., TransferLeader) so
+			// in-flight proposals dropped during leadTransferee re-submit to
+			// the new leader in <1ms instead of waiting for retryTimer.
 		case <-retryTimer.C:
 			// Wake peers (skipping attemptedNode while its proposal is still queued)
 			// in case quorum is quiescent or leader changed.
@@ -2022,6 +2065,8 @@ func (l *Loglet) Close() error {
 		delete(l.confWaiters, id)
 	}
 	l.confWaitersMu.Unlock()
+
+	l.failAllTransferWaiters(virtuallog.ErrClosed)
 
 	l.nodesMu.Lock()
 	for _, id := range slices.Sorted(maps.Keys(l.wals)) {
@@ -2994,6 +3039,9 @@ func failCmdClosed(cmd skCmd) {
 	if cmd.compactErrCh != (dst.Chan[error]{}) {
 		cmd.compactErrCh.Send(virtuallog.ErrClosed)
 	}
+	if cmd.transferCh != (dst.Chan[transferCmdReply]{}) {
+		cmd.transferCh.Send(transferCmdReply{err: virtuallog.ErrClosed})
+	}
 	if cmd.addErrCh != (dst.Chan[error]{}) {
 		cmd.addErrCh.Send(virtuallog.ErrClosed)
 	}
@@ -3258,6 +3306,8 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 			cmd.membersCh.Send(membersReply{err: virtuallog.ErrNoActiveLoglet})
 		case skCmdCompact:
 			cmd.compactErrCh.Send(virtuallog.ErrNoActiveLoglet)
+		case skCmdTransferLeader:
+			cmd.transferCh.Send(transferCmdReply{err: virtuallog.ErrNoActiveLoglet})
 		}
 		return
 	}
@@ -3466,6 +3516,8 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 			w.flushDirty(dirty)
 		}
 		cmd.compactErrCh.Send(w.handleCompact(g, cmd.compactIndex))
+	case skCmdTransferLeader:
+		w.handleTransferLeaderCmd(g, cmd, dirty)
 	case skCmdCancelRead:
 		delete(g.pendingReads, cmd.readCtx)
 	}
@@ -4985,10 +5037,16 @@ func (w *skWorker) updateStatus(g *skGroup) {
 	if lead != 0 && len(g.confState.GetVoters()) > 0 && !isMemberInConfState(g.confState, lead) {
 		lead = 0
 	}
-	g.binding.isLeader.Store(st.RaftState == raft.StateLeader)
-	g.binding.leadID.Store(lead)
+	isLeader := st.RaftState == raft.StateLeader
+	term := st.GetTerm()
+	g.binding.leadTerm.Store(term)
+	prevIsLeader := g.binding.isLeader.Swap(isLeader)
+	prevLead := g.binding.leadID.Swap(lead)
 	g.binding.commitIndex.Store(g.commitIndex)
 	g.binding.appliedIndex.Store(g.appliedIndex)
+	if lead != 0 && (lead != prevLead || (isLeader && !prevIsLeader)) {
+		g.loglet.onLeadershipUpdated(g.nodeID, lead, term, isLeader)
+	}
 }
 
 func (l *Loglet) applyCommittedEntries(g *skGroup, entries []*raftpb.Entry, notify bool) applySummary {

@@ -398,6 +398,8 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	mux.HandleFunc("/admin/follow-epoch", n.handleAdminFollowEpoch)
 	mux.HandleFunc("/admin/checkpoint", n.handleAdminCheckpoint)
 	mux.HandleFunc("/admin/status", n.handleAdminStatus)
+	mux.HandleFunc("/admin/transfer-leader", n.handleTransferLeader)
+	mux.HandleFunc("/admin/drain", n.handleDrainNode)
 
 	// Phase 2 Jepsen-wire-compatible HTTP/JSON data API
 	mux.HandleFunc("/v1/health", n.handleV1Health)
@@ -416,6 +418,8 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	mux.HandleFunc("/v1/admin/remove-replica", n.handleV1AdminRemoveReplica)
 	mux.HandleFunc("/v1/admin/checkpoint-cut", n.handleV1AdminCheckpointCut)
 	mux.HandleFunc("/v1/admin/update-safekeepers", n.handleV1AdminUpdateSafekeepers)
+	mux.HandleFunc("/v1/admin/transfer-leader", n.handleV1AdminTransferLeader)
+	mux.HandleFunc("/v1/admin/drain", n.handleV1AdminDrain)
 
 	n.httpSrv = &http.Server{
 		Handler:           mux,
