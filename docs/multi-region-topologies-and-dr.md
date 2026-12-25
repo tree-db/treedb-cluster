@@ -14,10 +14,10 @@ Nodes carry ordered `key=value` locality tiers parsed by `controlplane.ParseLoca
 
 | Placement mode | Voter / replica topology | Commit latency | Survives | Primary use case |
 |---|---|---|---|---|
-| `REGIONAL` (`SURVIVE ZONE`) | `3` voters + leaseholder across `3` distinct zones in `PrimaryRegion` | `0` WAN RTTs (local AZ RTT) | Single AZ failure | Region-local tables and tenants |
+| `REGIONAL` (`SURVIVE ZONE`) | `3` voters (including the leaseholder) across `3` distinct zones in `PrimaryRegion` | `0` WAN RTTs (local AZ RTT) | Single AZ failure | Region-local tables and tenants |
 | `REGIONAL BY ROW` | Automatic `O(1)` range splits on `<tablePrefix>/<region>/`; each region slice pins `3` local voters | `0` WAN RTTs per user's home region | Single AZ failure (or `REGION` with `2+2+1`) | GDPR/data-residency and geo-partitioned global user tables |
 | `GLOBAL` | `3` voters in home region + `1` non-voting learner/follower per remote region | Local home-region commit; local `SafeTime` follower reads everywhere | Single AZ failure | Low-write global reference/config tables read worldwide |
-| `MULTI REGION` (`SURVIVE REGION`) | `2` voters + leaseholder in `PrimaryRegion`, `2` voters in nearest `SecondaryRegion`, `1` WAL-only witness voter in `WitnessRegion` (`2+2+1 = 5` voters) | `1` shortest-WAN RTT (primary + secondary = `3/5` quorum) | Entire region loss with `RPO = 0` | Financial ledgers and payments requiring zero-data-loss region survival |
+| `MULTI REGION` (`SURVIVE REGION`) | `2` voters (including the leaseholder) in `PrimaryRegion`, `2` voters in nearest `SecondaryRegion`, `1` WAL-only witness voter in `WitnessRegion` (`2+2+1 = 5` voters) | `1` shortest-WAN RTT (primary + secondary = `3/5` quorum) | Entire region loss with `RPO = 0` | Financial ledgers and payments requiring zero-data-loss region survival |
 
 Attempting to persist a `SURVIVE REGION` policy onto a cluster with fewer than `3` healthy distinct regions fails closed with `controlplane.ErrInsufficientRegions`.
 
@@ -57,15 +57,15 @@ An equivalent persisted `controlplane.PlacementPolicy` for a `2+2+1` `SURVIVE RE
 
 ## Dual-Lane WAN Priority Transport and RTT-Aware Bulk Pacing
 
-Setting `EnableWANLanes: true` on `tcp.TCPConfig` activates `tcp.MultiLanePeerPool` and `tcp.BulkPacer` per remote peer so heavy background traffic cannot starve Raft liveness:
+Setting `EnableWANLanes: true` on `transport/tcp` (`tcp.TCPConfig`) activates `tcp.MultiLanePeerPool` and `tcp.BulkPacer` per remote peer so heavy background traffic cannot starve Raft liveness:
 
 - **Express socket (`ClassControl` > `ClassOLTP`, default `512 KiB` `SO_SNDBUF`):** Carries `ClassControl` frames (Raft heartbeats, `ReadIndex`, elections, `TransferLeader`, `SafeTime` probes) in a non-droppable priority ring (`DefaultControlQueueSize = 2048`) ahead of `ClassOLTP` frames (small Raft proposals and appends `<= 64 KiB`).
-- **Bulk socket (`ClassBulk`, default `4 MiB` `SO_SNDBUF`/`SO_RCVBUF`):** Isolates Raft `MsgSnap`, large appends (`> 64 KiB`), and `P2PRangeStreamServer` range snapshot streams onto a separate TCP connection paced in `<= 64 KiB` chunks (`DefaultBulkChunkBytes`).
+- **Bulk socket (`ClassBulk`, default `4 MiB` `SO_SNDBUF`/`SO_RCVBUF`):** Isolates Raft `MsgSnap` and large appends (`> 64 KiB`) onto a separate TCP connection paced in `<= 64 KiB` chunks (`DefaultBulkChunkBytes`). `P2PRangeStreamServer` runs over its own dedicated P2P stream and can share the same `*tcp.BulkPacer` (`TCPTransport.BulkPacer()`) so range snapshot streaming backs off alongside Raft `ClassBulk` frames.
 - **Dynamic congestion backoff (`tcp.BulkPacer`):** Observes live `ClassControl` heartbeat RTT against an RFC 6298 EWMA baseline (`EWMAAlpha = 0.125`). Whenever control RTT exceeds `2.0×` baseline (`DefaultPacerCongestionRatio`), the pacer halves bulk bandwidth (`BackoffFactor = 0.5`) down to a `12.5%` liveness floor (`DefaultPacerMinRateFraction = 0.125`). Once control RTT recovers to `<= 1.5×` baseline (`DefaultPacerRecoveryRatio`), bandwidth ramps back smoothly by `+12.5%` per healthy sample.
 
 ## Opt-In S3/R2 Cross-Region Disaster Recovery (`dr-recover`)
 
-Clusters that choose `SURVIVE ZONE` (`0` WAN RTTs) instead of `2+2+1` synchronous cross-region Raft can still survive total primary-region loss via opt-in asynchronous WAL and snapshot mirroring (`dr.AsyncWALShipper`) to a second region's object-store bucket:
+Clusters that choose `SURVIVE ZONE` (`0` WAN write RTTs) instead of `2+2+1` synchronous cross-region Raft trade synchronous `RPO = 0` for local-region write latency and asynchronous RPO bounded by WAL shipping and `T_safe` lag, while still surviving total primary-region loss via opt-in asynchronous WAL and snapshot mirroring (`dr.AsyncWALShipper`) to a second region's object-store bucket:
 
 - **Zero foreground lock overhead:** `AsyncWALShipper` ingests committed range entries through a lock-free bounded Vyukov MPSC ring (`defaultRingCapacity = 4096`), flushing micro-batched CRC32C/SHA-256 WAL segments under `<prefix>/wal/<RangeID>/g<gen>/...` and mirroring range snapshots via `objstore.MirrorSnapshot`.
 - **Global consistent recovery frontier (`T_safe`):** Every range updates `<prefix>/wal/<RangeID>/dr_manifest.json` with its `ShippedClosedTimestamp`. During failover, `dr.ComputeConsistentDRFrontier` computes `T_safe = min_{r in ActiveRanges}(r.ShippedClosedTimestamp)` across all active ranges so restored cross-shard 1-RTT transactions never exhibit torn state.
@@ -75,14 +75,16 @@ Clusters that choose `SURVIVE ZONE` (`0` WAN RTTs) instead of `2+2+1` synchronou
 
 `treedb-controlplane dr-recover` accepts `-objstore` (optional primary bucket probed via `objstore.FailoverBackend` up to `-primary-timeout`, default `2s`), `-objstore-dr-mirror` (required DR bucket), `-prefix` (or alias `-objstore-prefix`), `-region`, `-restore-dir` (required unless `-dry-run`), `-concurrency` (default `16`), and `-dry-run`.
 
-*URI syntax and credential note:* Unlike `treedb-node -objstore` (which uses `r2://<bucket>?account=<id>` and `-config` JSON credentials), `treedb-controlplane dr-recover` parses `s3://<bucket>[/<prefix>]` and `r2://<account-id>/<bucket>[/<prefix>]`, and accepts optional `-s3-region`, `-s3-access-key`, `-s3-secret-key`, `-dr-s3-region`, `-dr-s3-access-key`, and `-dr-s3-secret-key` flags. Avoid embedding static secret keys in shell history on shared hosts; for automated production DR pipelines, invoke `dr.ExecuteDRRecover` from Go loading credentials from a mode `0600` secret file or KMS.
+*URI syntax and required S3/R2 credential flags:* Unlike `treedb-node -objstore` (which accepts `r2://<bucket>?account=<id>` or `r2://<account>.r2.cloudflarestorage.com/<bucket>[/<prefix>]` and reads `-config` JSON credentials), `treedb-controlplane dr-recover` parses `s3://<bucket>[/<prefix>]` and `r2://<account-id>/<bucket>[/<prefix>]` via `objstore.NewS3Backend` and `objstore.NewR2Backend`. Neither constructor reads ambient AWS environment variables or IAM roles: `-s3-region`, `-s3-access-key`, and `-s3-secret-key` are **required** for `s3://` on `-objstore`, and `-dr-s3-region`, `-dr-s3-access-key`, and `-dr-s3-secret-key` are **required** for `s3://` on `-objstore-dr-mirror` (`r2://` requires the corresponding access/secret key flags and signs with region `"auto"`; only `file://` and `http(s)://` require no credential flags). Pass secrets via exported shell variables rather than literal command arguments on shared hosts, or invoke `dr.ExecuteDRRecover` from Go loading credentials from a mode `0600` secret file or KMS.
 
 Inspect the consistent `T_safe` frontier without mutating or fencing the DR bucket:
 
 ```sh
 treedb-controlplane dr-recover \
   -objstore="s3://prod-primary-us-east/cluster-a" \
+  -s3-region=us-east-1 -s3-access-key="$S3_ACCESS_KEY" -s3-secret-key="$S3_SECRET_KEY" \
   -objstore-dr-mirror="s3://prod-dr-eu-central/cluster-a" \
+  -dr-s3-region=eu-central-1 -dr-s3-access-key="$DR_S3_ACCESS_KEY" -dr-s3-secret-key="$DR_S3_SECRET_KEY" \
   -region=eu-central -primary-timeout=2s -dry-run
 ```
 
@@ -91,7 +93,9 @@ Execute fenced disaster-recovery cutover and materialize recovered ranges locall
 ```sh
 treedb-controlplane dr-recover \
   -objstore="s3://prod-primary-us-east/cluster-a" \
+  -s3-region=us-east-1 -s3-access-key="$S3_ACCESS_KEY" -s3-secret-key="$S3_SECRET_KEY" \
   -objstore-dr-mirror="s3://prod-dr-eu-central/cluster-a" \
+  -dr-s3-region=eu-central-1 -dr-s3-access-key="$DR_S3_ACCESS_KEY" -dr-s3-secret-key="$DR_S3_SECRET_KEY" \
   -region=eu-central -restore-dir=/var/lib/treedb/dr-recovered \
   -concurrency=16 -primary-timeout=2s
 ```

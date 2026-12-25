@@ -1,8 +1,8 @@
 # Opt-In Asynchronous Active-Active Replication and CRDTs
 
-Synchronous multi-region consensus (`SURVIVE REGION`) guarantees zero data loss (`RPO = 0`) at the cost of one cross-region WAN round-trip per write and write unavailability during wide-area network partitions. For workloads that prioritize local sub-millisecond writes in every region and continued write availability during inter-region partitions (such as user profiles, shopping carts, feature flags, and distributed counters), `treedb-distributed` provides opt-in, per-table asynchronous active-active replication backed by mathematically convergent CRDTs (`crdt` and `asyncmm`).
+Synchronous multi-region consensus (`SURVIVE REGION`) guarantees zero data loss (`RPO = 0`) at the cost of one cross-region WAN round-trip per write and write unavailability during wide-area network partitions. For workloads that prioritize local sub-millisecond writes in every region and continued write availability during inter-region partitions (such as user profiles, shopping carts, feature flags, and distributed counters), `treedb-distributed` provides opt-in, per-table asynchronous active-active replication backed by Conflict-Free Replicated Data Types (CRDTs) in packages `crdt` and `asyncmm`.
 
-> **Default consistency and API boundary:** Every table and collection defaults to synchronous ACID (`SERIALIZABLE` or `SNAPSHOT`) replication (`gateway.IsAsyncActiveActive` returns `false`). Asynchronous active-active replication is opt-in per table or collection via Go library APIs (`gateway.ParseAsyncConflictPolicyDDL`, `gateway.ApplyAsyncConflictPolicyDDL`, `gateway.ApplyCollectionConflictPolicy`, `crdt`, and `asyncmm.PeerReplicationShipper`).
+> **Default consistency and API boundary:** Every table and collection defaults to synchronous ACID (`SERIALIZABLE` or `SNAPSHOT`) replication (`gateway.IsAsyncActiveActive` returns `false`). Asynchronous active-active replication is opt-in per table or collection via Go library APIs (`gateway.ParseAsyncConflictPolicyDDL`, `gateway.ApplyAsyncConflictPolicyDDL`, `gateway.ApplyCollectionConflictPolicy`, `crdt`, and `asyncmm.PeerReplicationShipper`). The standalone `treedb-node` binary does not yet expose CLI flags for async active-active replication.
 
 ## Fail-Closed Guardrails and Conflict Policy DDL
 
@@ -45,7 +45,7 @@ For hot merge loops, `crdt.MergeScratch` provides double-buffered scratch banks 
 
 ## Loop-Free Cross-Region Shipping (`asyncmm.PeerReplicationShipper`)
 
-Each participating region commits writes locally with zero WAN round-trips (`ApplyLocalWrite`), then ships local-origin mutations asynchronously to peer regions over `ClassBulk` WAN transport:
+Each participating region commits writes locally with zero WAN round-trips (`ApplyLocalWrite`), then ships local-origin mutations asynchronously to peer regions over `ClassBulk` WAN transport (see [Multi-region topologies, WAN transport, and DR](multi-region-topologies-and-dr.md)):
 
 1. **Zero-WAN local commit:** `ApplyLocalWrite` stamps the mutation with `(LocalRegion, LocalNodeID, HLC)` and commits it through the region's local `CommitHook` (`0` WAN hops).
 2. **Loop-free origin filtering:** `PeerReplicationShipper` only ships mutations whose `OriginRegion == LocalRegion`. When a peer receives a `ReplicationBatch` via `ApplyRemoteMergeBatch`, it merges each mutation idempotently via `asyncmm.MergeEncoded`, commits locally with `IsRemote: true` and the original `OriginRegion`, and never re-broadcasts it. This prevents replication echoes in 3+ region full-mesh topologies.

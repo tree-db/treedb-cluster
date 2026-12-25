@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/tree-db/treedb-distributed/actions/workflows/ci.yml/badge.svg)](https://github.com/tree-db/treedb-distributed/actions/workflows/ci.yml)
 
-`github.com/tree-db/treedb-distributed` turns embedded TreeDB instances into a replicated, sharded, pure-Go database cluster (`CGO_ENABLED=0`) without requiring external consensus services or proprietary dependencies. Nodes speak HTTP KV, TreeDB native wire (`nativewire`), PostgreSQL v3 (`pgwire`), and MongoDB wire (`mongo_gateway`) over one shared Raft durability layer, and can optionally add multi-range ACID transactions (`SSI`/`SI`), S3/R2 cold tiering, zero-copy database branching, stateless read offload, multi-region locality pinning with cross-region DR, and opt-in CRDT active-active replication.
+`github.com/tree-db/treedb-distributed` turns embedded TreeDB instances into a replicated, sharded, pure-Go database cluster (`CGO_ENABLED=0`) without requiring external consensus services or proprietary dependencies. Nodes speak HTTP KV, TreeDB native wire (`nativewire`), PostgreSQL v3 (`pgwire`), and MongoDB wire (`mongo_gateway`) over one shared Raft durability layer. Optional layers add multi-range ACID transactions (Serializable Snapshot Isolation `SSI` and Snapshot Isolation `SI`), S3/R2 cold tiering, Point-in-Time Recovery (`PITR`) and zero-copy database branching, stateless read offload, multi-region locality pinning with cross-region disaster recovery, and opt-in Conflict-Free Replicated Data Type (`CRDT`) active-active replication.
 
 ## Documentation Map
 
@@ -21,12 +21,12 @@
 
 | Workload requirement | Recommended topology / policy | Consistency / failure guarantee | Starting guide |
 |---|---|---|---|
-| Bare-metal 3-node cluster with zero object storage | `selfhosted` (`treedb-node`) | Linearizable single-partition Raft + optional `SafeTime` follower reads | [Architecture](docs/architecture.md), [HA & mTLS](docs/multi-protocol-ha-mtls.md) |
-| Elastic compute + idle tenant cost savings on S3/R2 | `cloud-hot` + `cloud-cold` + `NodeColdCache` | Hot Raft epochs with automatic Cold `s3cas` demotion | [S3/R2 cold tiering](docs/s3-r2-cold-tiering.md) |
-| Cross-shard ledgers, inventory, or multi-table SQL/Mongo/Native ACID | `SharedDB` ranges + `txn.TxnCoordinator` (`SERIALIZABLE` or `SNAPSHOT`) | 1-RTT Parallel Commit (`SSI` default, opt-in `SI`) over standard NTP HLC | [Distributed transactions](docs/distributed-transactions-ssi-si.md) |
-| Instant staging branches, PITR, or isolated `GROUP BY` / hybrid search | S3/R2 + `PITRBranchManager` + `-role=query-only` workers | Zero-copy metadata branching; zero OLTP primary RPCs or Raft votes | [Branching & query workers](docs/s3-r2-branching-and-query-workers.md) |
-| Multi-region compliance, low-RTT local writes, or `RPO = 0` region survival | `REGIONAL BY ROW`, `GLOBAL`, `SURVIVE REGION` (`2+2+1`), or `SURVIVE ZONE` + `dr-recover` | Geo-pinned quorums, dual-lane WAN pacing, or CAS-fenced S3/R2 DR cutover | [Multi-region & DR](docs/multi-region-topologies-and-dr.md) |
-| Multi-region local writes surviving inter-region network partitions | Opt-in `ASYNC ACTIVE_ACTIVE` (`LWW_ROW`, `LWW_FIELD`, `CRDT`) | Eventual bit-identical convergence with Range Merkle anti-entropy | [Async active-active & CRDTs](docs/async-active-active-crdts.md) |
+| Bare-metal 3-node cluster with zero object storage | `selfhosted` (`treedb-node`, binary) | Linearizable single-partition Raft + optional `SafeTime` follower reads | [Architecture](docs/architecture.md), [HA & mTLS](docs/multi-protocol-ha-mtls.md) |
+| Elastic compute + idle tenant cost savings on S3/R2 | `cloud-hot` + `cloud-cold` + `NodeColdCache` (binary + Go library) | Hot Raft epochs with automatic Cold `s3cas` demotion | [S3/R2 cold tiering](docs/s3-r2-cold-tiering.md) |
+| Cross-shard ledgers, inventory, or multi-table SQL/Mongo/Native ACID | `SharedDB` ranges + `txn.TxnCoordinator` (Go library) | 1-RTT Parallel Commit (`SSI` default, opt-in `SI`) over standard NTP HLC | [Distributed transactions](docs/distributed-transactions-ssi-si.md) |
+| Instant staging branches, PITR, or isolated `GROUP BY` / hybrid search | S3/R2 + `PITRBranchManager` (Go library) + `-role=query-only` workers (binary + Go library) | Zero-copy metadata branching; zero OLTP primary RPCs or Raft votes | [Branching & query workers](docs/s3-r2-branching-and-query-workers.md) |
+| Multi-region compliance, low-RTT local writes, or `RPO = 0` region survival | `REGIONAL BY ROW`, `GLOBAL`, `SURVIVE REGION` `2+2+1` (Go library), or `SURVIVE ZONE` + `dr-recover` (binary) | Geo-pinned quorums, dual-lane WAN pacing, or CAS-fenced S3/R2 DR cutover | [Multi-region & DR](docs/multi-region-topologies-and-dr.md) |
+| Multi-region local writes surviving inter-region network partitions | Opt-in `ASYNC ACTIVE_ACTIVE` (`LWW_ROW`, `LWW_FIELD`, `CRDT`, Go library) | Eventual bit-identical convergence with Range Merkle anti-entropy | [Async active-active & CRDTs](docs/async-active-active-crdts.md) |
 
 ## Deployment Modes at a Glance
 

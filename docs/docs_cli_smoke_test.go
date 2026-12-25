@@ -13,6 +13,7 @@ import (
 	"go/token"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1152,6 +1153,32 @@ func TestSmokeTestHelpers_StrictValidation(t *testing.T) {
 	if !drFlags["objstore-dr-mirror"] || !drFlags["dry-run"] || !drFlags["restore-dir"] {
 		t.Fatalf("missing core dr-recover flags: %v", drFlags)
 	}
+	if _, err := validateDRRecoverURI("r2://only-account"); err == nil {
+		t.Fatalf("expected malformed r2:// URI without bucket to fail")
+	}
+	if _, err := validateDRRecoverURI("s3://my-bucket/prefix"); err != nil {
+		t.Fatalf("expected valid s3:// URI to pass, got: %v", err)
+	}
+	if _, err := validateDRRecoverURI("r2://acct123/my-bucket/prefix"); err != nil {
+		t.Fatalf("expected valid r2:// URI to pass, got: %v", err)
+	}
+	if err := validateDRRecoverCommandSemantics(map[string]string{
+		"objstore-dr-mirror": "s3://dr-bucket/p",
+		"dry-run":            "true",
+	}, nil); err == nil {
+		t.Fatalf("expected s3:// dr-recover without -dr-s3-region/-dr-s3-access-key/-dr-s3-secret-key to fail")
+	}
+	if err := validateDRRecoverCommandSemantics(map[string]string{
+		"objstore-dr-mirror": "file:///tmp/dr",
+	}, nil); err == nil {
+		t.Fatalf("expected dr-recover without -dry-run and without -restore-dir to fail")
+	}
+	if err := validateDRRecoverCommandSemantics(map[string]string{
+		"objstore-dr-mirror": "file:///tmp/dr",
+		"dry-run":            "true",
+	}, []string{"extra-pos"}); err == nil {
+		t.Fatalf("expected dr-recover with unexpected positional arg to fail")
+	}
 }
 
 func TestDocs_SQLDDLAndDRCommandsParseCleanly(t *testing.T) {
@@ -1194,6 +1221,7 @@ func TestDocs_SQLDDLAndDRCommandsParseCleanly(t *testing.T) {
 		drRecoverFlags    int
 		localityDDLs      int
 		asyncConflictDDLs int
+		guardrailChecks   int
 		sqlTxnStmts       int
 		beginIsoStmts     int
 		asOfQueries       int
@@ -1250,6 +1278,20 @@ func TestDocs_SQLDDLAndDRCommandsParseCleanly(t *testing.T) {
 							if constraints.TableName == "" {
 								t.Errorf("%s:%d: ExtractTableConstraintsFromCreateSQL(%q) returned empty table name", rel, blk.startLine, stmt)
 							}
+							if rel == "async-active-active-crdts.md" {
+								if len(constraints.ForeignKeys) == 0 || len(constraints.UniqueSecondaryIndexes) == 0 || len(constraints.StrictCheckConstraints) == 0 {
+									t.Errorf("%s:%d: guardrail CREATE TABLE example must declare FOREIGN KEY/REFERENCES, secondary UNIQUE, and CHECK constraints; got fk=%v uniq=%v chk=%v",
+										rel, blk.startLine, constraints.ForeignKeys, constraints.UniqueSecondaryIndexes, constraints.StrictCheckConstraints)
+								} else {
+									if gerr := gateway.ValidateAsyncConflictPolicyGuardrails(&constraints, false); !errors.Is(gerr, gateway.ErrConflictPolicyGuardrail) {
+										t.Errorf("%s:%d: expected ErrConflictPolicyGuardrail with forced=false, got %v", rel, blk.startLine, gerr)
+									}
+									if gerr := gateway.ValidateAsyncConflictPolicyGuardrails(&constraints, true); gerr != nil {
+										t.Errorf("%s:%d: expected forced=true guardrail override to succeed, got %v", rel, blk.startLine, gerr)
+									}
+									guardrailChecks++
+								}
+							}
 						}
 						if strings.HasPrefix(upper, "BEGIN") && strings.Contains(upper, "ISOLATION LEVEL") {
 							beginIsoStmts++
@@ -1291,9 +1333,110 @@ func TestDocs_SQLDDLAndDRCommandsParseCleanly(t *testing.T) {
 	if forUpdateQueries < 1 {
 		t.Errorf("expected >=1 SELECT ... FOR UPDATE query across M4-M6 docs, got %d", forUpdateQueries)
 	}
+	if guardrailChecks < 1 {
+		t.Errorf("expected >=1 verified async active-active CREATE TABLE guardrail check in async-active-active-crdts.md, got %d", guardrailChecks)
+	}
 
-	t.Logf("verified M4-M6 docs: dr_recover_cmds=%d dr_recover_flags=%d locality_ddls=%d async_conflict_ddls=%d sql_txn_stmts=%d begin_iso=%d as_of=%d for_update=%d",
-		drRecoverCmds, drRecoverFlags, localityDDLs, asyncConflictDDLs, sqlTxnStmts, beginIsoStmts, asOfQueries, forUpdateQueries)
+	t.Logf("verified M4-M6 docs: dr_recover_cmds=%d dr_recover_flags=%d locality_ddls=%d async_conflict_ddls=%d guardrail_checks=%d sql_txn_stmts=%d begin_iso=%d as_of=%d for_update=%d",
+		drRecoverCmds, drRecoverFlags, localityDDLs, asyncConflictDDLs, guardrailChecks, sqlTxnStmts, beginIsoStmts, asOfQueries, forUpdateQueries)
+}
+
+func validateDRRecoverURI(rawURI string) (string, error) {
+	trimmed := strings.TrimSpace(rawURI)
+	if trimmed == "" {
+		return "", errors.New("empty object-store URI")
+	}
+	if !strings.Contains(trimmed, "://") {
+		return "file", nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("parse URI %q: %w", trimmed, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "file":
+		dir := u.Path
+		if u.Host != "" {
+			dir = filepath.Join(u.Host, dir)
+		}
+		if strings.TrimSpace(dir) == "" {
+			return "", fmt.Errorf("empty file:// directory in %q", trimmed)
+		}
+		return "file", nil
+	case "http", "https":
+		if strings.TrimSpace(u.Host) == "" {
+			return "", fmt.Errorf("missing host in %q", trimmed)
+		}
+		return scheme, nil
+	case "s3":
+		if strings.TrimSpace(u.Host) == "" {
+			return "", fmt.Errorf("missing s3 bucket in %q", trimmed)
+		}
+		return "s3", nil
+	case "r2":
+		accountID := strings.TrimSpace(u.Host)
+		parts := strings.SplitN(strings.Trim(u.Path, "/"), "/", 2)
+		if accountID == "" || len(parts) == 0 || parts[0] == "" {
+			return "", fmt.Errorf("expected r2://<account-id>/<bucket>[/<prefix>], got %q", trimmed)
+		}
+		return "r2", nil
+	default:
+		return "", fmt.Errorf("unsupported dr-recover URI scheme %q in %q", u.Scheme, trimmed)
+	}
+}
+
+func validateDRRecoverCommandSemantics(flagVals map[string]string, positional []string) error {
+	if len(positional) > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", positional)
+	}
+	drURI := strings.TrimSpace(flagVals["objstore-dr-mirror"])
+	if drURI == "" {
+		return errors.New("missing required -objstore-dr-mirror flag")
+	}
+	drScheme, err := validateDRRecoverURI(drURI)
+	if err != nil {
+		return fmt.Errorf("-objstore-dr-mirror: %w", err)
+	}
+	switch drScheme {
+	case "s3":
+		for _, req := range []string{"dr-s3-region", "dr-s3-access-key", "dr-s3-secret-key"} {
+			if strings.TrimSpace(flagVals[req]) == "" {
+				return fmt.Errorf("s3:// -objstore-dr-mirror requires -%s", req)
+			}
+		}
+	case "r2":
+		for _, req := range []string{"dr-s3-access-key", "dr-s3-secret-key"} {
+			if strings.TrimSpace(flagVals[req]) == "" {
+				return fmt.Errorf("r2:// -objstore-dr-mirror requires -%s", req)
+			}
+		}
+	}
+	if primURI := strings.TrimSpace(flagVals["objstore"]); primURI != "" {
+		primScheme, err := validateDRRecoverURI(primURI)
+		if err != nil {
+			return fmt.Errorf("-objstore: %w", err)
+		}
+		switch primScheme {
+		case "s3":
+			for _, req := range []string{"s3-region", "s3-access-key", "s3-secret-key"} {
+				if strings.TrimSpace(flagVals[req]) == "" {
+					return fmt.Errorf("s3:// -objstore requires -%s", req)
+				}
+			}
+		case "r2":
+			for _, req := range []string{"s3-access-key", "s3-secret-key"} {
+				if strings.TrimSpace(flagVals[req]) == "" {
+					return fmt.Errorf("r2:// -objstore requires -%s", req)
+				}
+			}
+		}
+	}
+	dryRun := strings.EqualFold(strings.TrimSpace(flagVals["dry-run"]), "true")
+	if !dryRun && strings.TrimSpace(flagVals["restore-dir"]) == "" {
+		return errors.New("-restore-dir is required unless -dry-run is set")
+	}
+	return nil
 }
 
 func verifyDRRecoverShellBlock(t *testing.T, docRel string, blk fencedBlock, cpBin string, validDRFlags map[string]bool) (int, int) {
@@ -1343,6 +1486,8 @@ func verifyDRRecoverShellBlock(t *testing.T, docRel string, blk fencedBlock, cpB
 
 			// Build safe dry-run probe args to validate every flag against the real compiled binary's FlagSet.Parse.
 			probeArgs := []string{"dr-recover"}
+			flagVals := make(map[string]string)
+			var positional []string
 			hasDryRun := false
 			for j := idx + 2; j < len(tokens); j++ {
 				tok := tokens[j]
@@ -1350,6 +1495,7 @@ func verifyDRRecoverShellBlock(t *testing.T, docRel string, blk fencedBlock, cpB
 					break
 				}
 				if !strings.HasPrefix(tok, "-") || tok == "-" {
+					positional = append(positional, tok)
 					continue
 				}
 				rawFlag := strings.TrimLeft(tok, "-")
@@ -1368,13 +1514,18 @@ func verifyDRRecoverShellBlock(t *testing.T, docRel string, blk fencedBlock, cpB
 				flagCount++
 				if name == "dry-run" {
 					hasDryRun = true
-					probeArgs = append(probeArgs, "-dry-run")
+					if !hasEq || val == "" {
+						val = "true"
+					}
+					flagVals[name] = val
+					probeArgs = append(probeArgs, "-dry-run="+val)
 					continue
 				}
 				if !hasEq && j+1 < len(tokens) && !strings.HasPrefix(tokens[j+1], "-") {
 					val = tokens[j+1]
 					j++
 				}
+				flagVals[name] = val
 				switch name {
 				case "objstore", "objstore-dr-mirror":
 					probeArgs = append(probeArgs, "-"+name+"=file://"+filepath.Join(t.TempDir(), "probe-"+name))
@@ -1388,16 +1539,23 @@ func verifyDRRecoverShellBlock(t *testing.T, docRel string, blk fencedBlock, cpB
 					}
 				}
 			}
+			if err := validateDRRecoverCommandSemantics(flagVals, positional); err != nil {
+				t.Errorf("%s:%d: treedb-controlplane dr-recover command invalid: %v", docRel, cmd.lineNum, err)
+			}
 			if !hasDryRun {
 				probeArgs = append(probeArgs, "-dry-run")
 			}
 
-			out, _ := exec.Command(cpBin, probeArgs...).CombinedOutput()
-			outStr := string(out)
-			if strings.Contains(outStr, "flag provided but not defined") ||
-				strings.Contains(outStr, "invalid value") ||
-				strings.Contains(outStr, "invalid boolean") {
-				t.Errorf("%s:%d: compiled treedb-controlplane dr-recover rejected documented flags (%v): %s", docRel, cmd.lineNum, probeArgs, strings.TrimSpace(outStr))
+			out, runErr := exec.Command(cpBin, probeArgs...).CombinedOutput()
+			outStr := strings.TrimSpace(string(out))
+			if runErr != nil {
+				lower := strings.ToLower(outStr)
+				// On an empty temp file:// directory, the only expected failure is reading the missing DR epoch manifest.
+				if !strings.Contains(lower, "read epoch manifest") &&
+					!strings.Contains(lower, "not found") &&
+					!strings.Contains(lower, "no such file or directory") {
+					t.Errorf("%s:%d: compiled treedb-controlplane dr-recover failed unexpectedly (%v): %s", docRel, cmd.lineNum, probeArgs, outStr)
+				}
 			}
 		}
 	}

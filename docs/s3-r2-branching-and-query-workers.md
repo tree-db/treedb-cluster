@@ -2,13 +2,13 @@
 
 Cloning multi-gigabyte databases for pull-request previews or staging usually copies every data file across the network, while running analytical `GROUP BY` or hybrid vector scans directly on OLTP primaries steals CPU, page cache, and NVMe bandwidth from live writes. When an S3-compatible or Cloudflare R2 bucket is enabled, `treedb-distributed` provides object-store Point-in-Time Recovery (PITR), sub-second zero-copy database branching (`controlplane.PITRBranchManager`), split-resilient distributed query execution (`distexec`), and stateless read-offload workers (`-role=query-only`).
 
-> **Standalone binaries vs. embedded Go library:** `treedb-node -role=query-only` is a standalone daemon flag that launches `node.QueryOnlyHostManager` with write rejection (`ErrQueryOnlyReadOnly`) and zero Raft participation. However, standalone `-role=query-only` initializes `QueryOnlyHostManager` without a `RangeCache` (and leaves `ColdCacheConfig.DiskDir` unset); embedded Go callers must supply `RangeCache` (and optional `DiskDir`) to run `ExecutePlan` directly against published snapshots. `controlplane.PITRBranchManager` (`PublishRangeSnapshot`, `ArchiveWALSegment`, `RestoreAsOf`, `CloneDatabaseZeroCopy`, `MultiRootGC`) and `distexec` (`ScatterGather`, `ScannerPushdownExecutor`, `HybridSearch`) are Go library APIs; there is no SQL `CLONE DATABASE` DDL command in the standalone `pgwire` daemon yet.
+> **Standalone binaries vs. embedded Go library:** `treedb-node -role=query-only` is a standalone daemon flag that launches `node.QueryOnlyHostManager` with write rejection (`ErrQueryOnlyReadOnly`) and zero Raft participation. However, standalone `-role=query-only` initializes `QueryOnlyHostManager` without a `RangeCache` (and leaves `ColdCacheConfig.DiskDir` unset); embedded Go callers must supply `RangeCache` (and optional `DiskDir`) to run `ExecutePlan` directly against published snapshots. `controlplane.PITRBranchManager` (`PublishRangeSnapshot`, `ArchiveWALSegment`, `RestoreAsOf`, `CloneDatabaseZeroCopy`, `MultiRootGC`) and `distexec` (`ScatterGatherIterator`, `ScannerPushdownExecutor`, `DistributedHybridSearch`) are Go library APIs; there is no SQL `CLONE DATABASE` DDL command in the standalone `pgwire` daemon yet.
 
 ## S3/R2 WAL Archiving and Transactionally Atomic PITR
 
 `controlplane.PITRBranchManager` requires an object-store backend and fails closed with `controlplane.ErrObjStoreRequired` on zero-S3 deployments. To preserve garbage-collection safety with `treedb.dev/objstore.GarbageCollectRemote` (which sweeps only `<prefix>/snapshots/` and `<prefix>/objects/`), archived WAL segments live under `<prefix>/wal/<RangeID>/...` alongside immutable content-addressed snapshot objects under `<prefix>/objects/<sha256>`.
 
-1. **Snapshot publication (`PublishRangeSnapshot`):** Exports incremental copy-on-write range snapshots and records the `SnapshotID`, `SnapshotHLC`, and manifest metadata in `meta/pitr_branch_catalog.json`.
+1. **Snapshot publication (`PublishRangeSnapshot`):** Exports incremental copy-on-write range snapshots, writes branch range manifests under `<prefix>/branches/<Database>/ranges/<RangeID>/manifest.json`, and records the `SnapshotID`, `SnapshotHLC`, and manifest metadata in `<prefix>/meta/pitr_branch_catalog.json`.
 2. **Continuous WAL archiving (`ArchiveWALSegment`):** Archives ordered `PITRWALEntry` records (`WALEntryMVCCCommit`, `WALEntryWriteIntent`, `WALEntryTxnRecord`, `WALEntryResolveIntent`) tagged with CRC32C and SHA-256 checksums. Corrupt segments fail closed with `controlplane.ErrCorruptArchivedWAL`.
 3. **Atomic cross-range recovery (`RestoreAsOf` / `RestoreDatabaseAsOf`):** Given a target `hlc.Timestamp`, the manager installs each range's latest base snapshot at or before `TargetHLC`, replays archived WAL segments up to `TargetHLC`, rolls forward any 1-RTT Parallel Commit transaction whose anchor `TxnRecord` committed at or before `TargetHLC`, and strips every uncommitted or post-`TargetHLC` intent. The resulting restored database contains zero torn cross-shard transactions.
 
@@ -16,9 +16,9 @@ Cloning multi-gigabyte databases for pull-request previews or staging usually co
 
 Because range snapshots store immutable data blocks under content-addressed `<prefix>/objects/<sha256>` keys, `PITRBranchManager.CloneDatabaseZeroCopy` creates an independent writable database branch without copying user data bytes:
 
-- **Metadata-only copy:** For each range in `SourceDB` (at the current frontier or an optional historical `AsOfHLC`), `CloneDatabaseZeroCopy` writes a fresh lightweight range manifest pointing to the exact same immutable `/objects/<sha256>` blobs in parallel (`CloneConcurrency`, default `8`) and registers `TargetDB` in the branch catalog with `ParentDB` and `ClonedAtHLC`.
-- **Copy-on-write isolation:** Subsequent writes to the cloned branch (for example, inserting a clone-only key such as `k/000/clone-only`) write new blocks and advance only the clone's manifests. The source database never sees writes made to the clone, and the clone never sees post-clone writes made to the source.
-- **Multi-root garbage collection (`MultiRootGC`):** Deleting a branch or expiring old PITR windows must never delete `/objects/<sha256>` blobs still referenced by any sibling branch or retained PITR snapshot. `PITRBranchManager.MultiRootGC` computes the union of all live branch manifests, snapshots within `PITRRetention` (default `24h`), `KeepRecentSnapshots`, and `PinnedSnapshotIDs`, sweeping only truly unreferenced objects older than `MinObjectAge` while leaving `<prefix>/wal/...` untouched.
+- **Metadata-only copy:** For each range in `SourceDB` (at the current frontier or an optional historical `AsOfHLC`), `CloneDatabaseZeroCopy` writes a fresh lightweight range manifest under `<prefix>/branches/<TargetDB>/ranges/<RangeID>/manifest.json` pointing to the exact same immutable `/objects/<sha256>` blobs in parallel (`CloneConcurrency`, default `8`) and registers `TargetDB` in `<prefix>/meta/pitr_branch_catalog.json` with `ParentDB` and `ClonedAtHLC`.
+- **Copy-on-write isolation:** Subsequent writes to the cloned branch write new blocks and advance only the clone's manifests. The source database never sees writes made to the clone, and the clone never sees post-clone writes made to the source.
+- **Multi-root garbage collection (`MultiRootGC`):** Deleting a branch or expiring old PITR windows must never delete `/objects/<sha256>` blobs still referenced by any sibling branch or retained PITR snapshot. `PITRBranchManager.MultiRootGC` computes the union of all live branch manifests, snapshots within `PITRRetention`, `KeepRecentSnapshots` (defaults to `2` when `<= 0`), and `PinnedSnapshotIDs`, sweeping only truly unreferenced objects older than `MinObjectAge` while leaving `<prefix>/wal/...` untouched. **Retention safety warning:** `MultiRootGCOptions.PITRRetention` does **not** default to `24h` when left at `0` (`0` sets the cutoff to `now`, retaining only live branch heads, the latest snapshot before `now`, `KeepRecentSnapshots`, and explicit `PinnedSnapshotIDs`). Callers running `MultiRootGC` must pass `PITRRetention: 24 * time.Hour` (or their desired window) explicitly; only `PITRBranchManager.PinnedSnapshotIDs(ctx, pitrRetention)` defaults `<= 0` to `24h`.
 
 ## Object-Store Layout and `PITRBranchManager` API Reference
 
@@ -28,8 +28,9 @@ All PITR, branching, and GC operations share one non-overlapping object-store ke
 |---|---|---|
 | `<prefix>/wal/<RangeID>/...` | `PITRBranchManager.ArchiveWALSegment` | Never swept by `objstore.GarbageCollectRemote` or `MultiRootGC` |
 | `<prefix>/objects/<sha256>` | Immutable content-addressed range snapshot data blocks | Swept by `MultiRootGC` only when unreferenced by every live branch, retained PITR snapshot, and `PinnedSnapshotIDs` |
-| `<prefix>/snapshots/...` | Published range snapshot manifests | Retained across `PITRRetention` (default `24h`) and `KeepRecentSnapshots` |
-| `meta/pitr_branch_catalog.json` | Branch, snapshot, and archived WAL catalog | Updated under lock on publish, archive, clone, and GC |
+| `<prefix>/snapshots/...` | Published range snapshot manifests | Retained across explicit `PITRRetention` and `KeepRecentSnapshots` (default `2`) |
+| `<prefix>/branches/<Database>/ranges/<RangeID>/manifest.json` | Live branch and zero-copy clone range pointers | Protected as active GC roots while the branch remains live |
+| `<prefix>/meta/pitr_branch_catalog.json` | Branch, snapshot, and archived WAL catalog | Updated under lock on publish, archive, clone, and GC |
 
 Core Go operations on `controlplane.PITRBranchManager`:
 
@@ -50,6 +51,8 @@ Core Go operations on `controlplane.PITRBranchManager`:
 ## Running Stateless `-role=query-only` Workers
 
 Stateless analytical workers read published S3/R2 range snapshots directly through `objstore.OpenHybridSnapshot` and `NodeColdCache`, imposing zero Raft votes, zero OLTP primary RPCs, and zero WAL writes on transactional nodes. Starting `-role=query-only` without `-objstore` (or `s3` JSON config) fails closed with `node.ErrObjStoreRequired`.
+
+The standalone `treedb-node -role=query-only` daemon holds `<data-dir>/NODE.LOCK` and ephemeral hybrid mount metadata under `<data-dir>/query-only-cache`, enforces fail-closed write rejection on all write endpoints, and serves health and admin status routes. Executing `distexec` `ExecutePlan` queries directly against published snapshots or enabling NVMe disk block caching requires embedding `node.QueryOnlyHostManager` in Go with a populated `RangeCache` and optional `ColdCacheConfig.DiskDir`.
 
 Pass bucket credentials via a mode `0600` `-config` JSON file (`node.NodeConfig`) instead of CLI flags (see [Optional S3/R2 fabric and cold tiering](s3-r2-cold-tiering.md)):
 
@@ -73,15 +76,15 @@ Ranges were staged sequentially into `S3Sim` (`4,098.67 MiB` of `/objects/<sha25
 
 | Dataset size | Ranges cloned | Clone wall latency | Data-blob PUTs / bytes copied | Manifest PUTs / metadata bytes | Isolation & `MultiRootGC` audit |
 |---:|---:|---:|---|---|---|
-| `4,098.67 MiB` (`4.00 GiB`) | `16` | `13.26 ms` (`0.013 s`) | `0` PUTs / `0 B` | `16` PUTs / `27,568 B` | `k/000/clone-only` isolated from source (`true`); `1` injected orphan swept; `<prefix>/wal/...` preserved |
+| `4,098.67 MiB` (`4.00 GiB`) | `16` | `13.26 ms` (`0.013 s`) | `0` PUTs / `0 B` | `16` PUTs / `27,568 B` | Clone-only write unseen by source; `1` orphan blob swept; `<prefix>/wal/...` preserved |
 
 ### Stateless `-role=query-only` OLAP isolation (`fsync=true` NVMe, 3-run median)
 
-A live 3-node OLTP Raft cluster (`GroupWALStore` `fsync=true`, `c=8` concurrent writers) ran `3` alternating baseline-vs-concurrent A/B pairs while a query worker (`c=2`) continuously ran `distexec` scatter-gather `WHERE region='us-east' GROUP BY category COUNT/SUM/AVG ORDER BY category` aggregations across `4` ranges directly off `S3Sim`:
+A live 3-node OLTP Raft cluster (`GroupWALStore` `fsync=true`, `8` concurrent writers) ran `3` alternating baseline-vs-concurrent A/B pairs while a query worker (`2` concurrent query streams) continuously ran `distexec` scatter-gather `WHERE region='us-east' GROUP BY category COUNT/SUM/AVG ORDER BY category` aggregations across `4` ranges directly off `S3Sim`:
 
 | Worker topology (`fsync=true`, 3-run median) | Baseline OLTP p50 / p99 (ms) | Concurrent OLTP p50 / p99 (ms) | OLTP p99 delta | Verified `GROUP BY` queries (rows scanned) | OLTP RPCs / Raft votes / WAL |
 |---|---|---|---:|---|---|
 | Separate OS `-role=query-only` process (recommended) | `5.04 / 9.85` | `5.09 / 8.42` | `-14.58%` | `9,742` (`9,745,250` rows) | `0 / 0 / 0` |
 | Single-process co-located diagnostic (shared Go heap) | `5.16 / 8.11` | `5.00 / 9.08` | `+11.91%` | `9,352` (`9,353,000` rows) | `0 / 0 / 0` |
 
-**Process-isolation and JSON-scan caveat:** In the co-located diagnostic run, `QueryOnlyHostManager` was absent from OLTP mutex and block profiles (`896.26 ms` total mutex delay over `20.50 s`, `4.3%` of wall time), confirming zero lock sharing with OLTP. The `+11.91%` single-process p99 shift came solely from shared Go heap GC pressure caused by `encoding/json.Unmarshal` inside `ScannerPushdownExecutor.ExecuteRange` (`64.66%` / `36.57 s` of `ExecuteRange` CPU and `62.61%` / `18.07 GB` of `28.85 GB` heap allocations). Running `-role=query-only` workers as separate OS processes (or on separate hosts) eliminates that GC tail effect immediately.
+**Process-isolation and JSON-scan caveat:** The `-14.58%` OLTP p99 delta on the OS-isolated worker falls within normal NVMe `fsync` run-to-run tail variance (baseline p99 ranged `8.11–9.85 ms` across runs) rather than indicating a speedup from background queries. In the co-located diagnostic run, `QueryOnlyHostManager` was absent from OLTP mutex and block profiles (`896.26 ms` total mutex delay over `20.50 s`, `4.3%` of wall time), confirming zero lock sharing with OLTP. The `+11.91%` single-process p99 shift came solely from shared Go heap GC pressure caused by `encoding/json.Unmarshal` inside `ScannerPushdownExecutor.ExecuteRange` (`64.66%` / `36.57 s` of `ExecuteRange` CPU and `62.61%` / `18.07 GB` of `28.85 GB` heap allocations). Running `-role=query-only` workers as separate OS processes (or on separate hosts) eliminates that GC tail effect immediately.
