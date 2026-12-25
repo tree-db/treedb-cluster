@@ -15,8 +15,11 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,8 +27,9 @@ import (
 
 	"treedb.dev/objstore"
 
-	"github.com/tree-db/treedb-distributed/node"
 	"github.com/tree-db/treedb-distributed/controlplane"
+	"github.com/tree-db/treedb-distributed/node"
+	"github.com/tree-db/treedb-distributed/transport/tcp"
 )
 
 const maxAdminBodyBytes = 1 << 20 // 1 MiB
@@ -39,8 +43,8 @@ func main() {
 func run(args []string) error {
 	fs := flag.NewFlagSet("treedb-controlplane", flag.ContinueOnError)
 	var (
-		storeType            = fs.String("store", "memory", "metadata store backend: memory or fs")
-		dataDir              = fs.String("data-dir", "", "data directory for -store=fs")
+		storeType            = fs.String("store", "memory", "metadata store backend: memory, fs, or metaraft")
+		dataDir              = fs.String("data-dir", "", "data directory for -store=fs or -store=metaraft")
 		s3Prefix             = fs.String("s3-prefix", "", "metadata store object prefix (for -store=fs)")
 		objPrefix            = fs.String("objstore-prefix", "", "partition object-store key prefix passed to compute nodes")
 		listenAddr           = fs.String("listen", "127.0.0.1:7300", "HTTP/JSON listen address")
@@ -55,15 +59,28 @@ func run(args []string) error {
 		executorMode         = fs.String("executor", "remote", "cluster executor mode: remote or noop")
 		safekeeperAdminToken = fs.String("safekeeper-admin-token", "", "optional bearer token sent on Safekeeper admin HTTP requests")
 		controllerID         = fs.String("controller-id", "", "optional control-plane controller identifier")
+		raftNodeID           = fs.Uint64("raft-node-id", 0, "local Meta-Raft voter ID (required when -store=metaraft)")
+		raftAddr             = fs.String("raft-addr", "", "Meta-Raft TCP listen address (required when -store=metaraft)")
+		raftPeers            = fs.String("raft-peers", "", "comma-separated Meta-Raft peer map id=host:port (required when -store=metaraft)")
+		httpPeers            = fs.String("http-peers", "", "comma-separated control-plane HTTP peer map id=http://host:port for leader forwarding")
+		leaderForwardMode    = fs.String("leader-forward", "proxy", "non-leader HTTP forwarding mode for -store=metaraft: proxy or redirect")
+		raftDisableSync      = fs.Bool("raft-disable-sync", false, "disable fsync on Meta-Raft local WAL (testing/benchmarks only)")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
 	var (
-		store controlplane.MetadataStore
-		err   error
+		store      controlplane.MetadataStore
+		cleanupFns []func()
+		err        error
 	)
+	defer func() {
+		for i := len(cleanupFns) - 1; i >= 0; i-- {
+			cleanupFns[i]()
+		}
+	}()
+
 	switch strings.ToLower(strings.TrimSpace(*storeType)) {
 	case "memory":
 		store = controlplane.NewMemoryStore()
@@ -83,8 +100,57 @@ func run(args []string) error {
 		if err != nil {
 			return fmt.Errorf("init fs metadata store: %w", err)
 		}
+	case "metaraft":
+		if *raftNodeID == 0 {
+			return fmt.Errorf("-raft-node-id must be > 0 when -store=metaraft")
+		}
+		if strings.TrimSpace(*raftAddr) == "" {
+			return fmt.Errorf("-raft-addr is required when -store=metaraft")
+		}
+		peerAddrs, nodeIDs, err := parsePeerMap(*raftPeers, false)
+		if err != nil {
+			return fmt.Errorf("parse -raft-peers: %w", err)
+		}
+		if _, ok := peerAddrs[*raftNodeID]; !ok {
+			return fmt.Errorf("-raft-node-id %d not present in -raft-peers", *raftNodeID)
+		}
+		httpPeerAddrs, _, err := parsePeerMap(*httpPeers, true)
+		if err != nil {
+			return fmt.Errorf("parse -http-peers: %w", err)
+		}
+
+		remotePeers := make(map[uint64]string, len(peerAddrs))
+		for id, addr := range peerAddrs {
+			if id != *raftNodeID {
+				remotePeers[id] = addr
+			}
+		}
+		tr, err := tcp.NewTCPTransport(tcp.TCPConfig{
+			ListenAddr: strings.TrimSpace(*raftAddr),
+			Peers:      remotePeers,
+		})
+		if err != nil {
+			return fmt.Errorf("start metaraft tcp transport on %q: %w", *raftAddr, err)
+		}
+		cleanupFns = append(cleanupFns, func() { _ = tr.Close() })
+
+		metaStore, err := controlplane.NewMetaRaftStore(context.Background(), controlplane.MetaRaftConfig{
+			LocalNodeID:            *raftNodeID,
+			NodeIDs:                nodeIDs,
+			DataDir:                strings.TrimSpace(*dataDir),
+			Transport:              tr,
+			PeerAddrs:              peerAddrs,
+			PeerHTTPAddrs:          httpPeerAddrs,
+			DisableWALSync:         *raftDisableSync,
+			AllowNoSnapshotBackend: true,
+		})
+		if err != nil {
+			return fmt.Errorf("init metaraft metadata store: %w", err)
+		}
+		cleanupFns = append(cleanupFns, func() { _ = metaStore.Close() })
+		store = metaStore
 	default:
-		return fmt.Errorf("unsupported -store %q (want memory or fs)", *storeType)
+		return fmt.Errorf("unsupported -store %q (want memory, fs, or metaraft)", *storeType)
 	}
 
 	var (
@@ -128,8 +194,9 @@ func run(args []string) error {
 	}
 
 	cpSrv, err := controlplane.NewServer(ctrl, controlplane.ServerConfig{
-		Addr:         *listenAddr,
-		MaxBodyBytes: maxAdminBodyBytes,
+		Addr:              *listenAddr,
+		MaxBodyBytes:      maxAdminBodyBytes,
+		LeaderForwardMode: controlplane.LeaderForwardMode(strings.ToLower(strings.TrimSpace(*leaderForwardMode))),
 	})
 	if err != nil {
 		return fmt.Errorf("init controlplane server: %w", err)
@@ -171,7 +238,7 @@ func run(args []string) error {
 					if len(actions) > 0 {
 						log.Printf("treedb-controlplane reconciled %d action(s)", len(actions))
 					}
-					if rerr != nil && !errors.Is(rerr, context.Canceled) {
+					if rerr != nil && !errors.Is(rerr, context.Canceled) && !errors.Is(rerr, controlplane.ErrNotLeader) {
 						log.Printf("treedb-controlplane reconcile error: %v", rerr)
 					}
 				}
@@ -274,9 +341,55 @@ func buildControlPlaneMux(ctrl *controlplane.Controller, cpSrv *controlplane.Ser
 		writeJSONResp(w, http.StatusOK, part)
 	})
 
-	// Delegate all other routes to controlplane.Server.
+	// Delegate all other routes to controlplane.Server and wrap the entire mux
+	// with automatic leader forwarding when backed by a LeaderAwareStore.
 	mux.Handle("/", cpSrv.Handler())
-	return mux
+	return cpSrv.WrapLeaderForward(mux)
+}
+
+func parsePeerMap(spec string, requireURL bool) (map[uint64]string, []uint64, error) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		if requireURL {
+			return nil, nil, nil
+		}
+		return nil, nil, fmt.Errorf("peer map is empty")
+	}
+	out := make(map[uint64]string)
+	var ids []uint64
+	for _, entry := range strings.Split(spec, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		eq := strings.IndexByte(entry, '=')
+		if eq <= 0 || eq == len(entry)-1 {
+			return nil, nil, fmt.Errorf("invalid peer entry %q (want id=addr)", entry)
+		}
+		id, err := strconv.ParseUint(strings.TrimSpace(entry[:eq]), 10, 64)
+		if err != nil || id == 0 {
+			return nil, nil, fmt.Errorf("invalid peer node id in %q", entry)
+		}
+		addr := strings.TrimSpace(entry[eq+1:])
+		if requireURL {
+			parsed, perr := url.Parse(addr)
+			if perr != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+				parsed.Host == "" || parsed.User != nil || parsed.Opaque != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+				return nil, nil, fmt.Errorf("invalid peer URL %q (want clean http(s)://host[:port])", addr)
+			}
+			addr = strings.TrimRight(parsed.String(), "/")
+		}
+		if _, dup := out[id]; dup {
+			return nil, nil, fmt.Errorf("duplicate peer node id %d", id)
+		}
+		out[id] = addr
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 && !requireURL {
+		return nil, nil, fmt.Errorf("peer map has no valid entries")
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return out, ids, nil
 }
 
 func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any) error {
@@ -320,6 +433,8 @@ func writeControlPlaneErr(w http.ResponseWriter, err error) {
 		writeJSONResp(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "no_capacity"})
 	case errors.Is(err, controlplane.ErrConflict):
 		writeJSONResp(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "conflict"})
+	case errors.Is(err, controlplane.ErrNotLeader):
+		writeJSONResp(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error(), "code": "not_leader"})
 	case errors.Is(err, controlplane.ErrUnsupportedOperation):
 		writeJSONResp(w, http.StatusNotImplemented, map[string]string{"error": err.Error(), "code": "unsupported_operation"})
 	default:
