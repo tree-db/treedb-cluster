@@ -183,17 +183,31 @@ func TestDDL_SetLocalityEndToEnd(t *testing.T) {
 	for _, bad := range []string{
 		"",
 		"SELECT 1",
+		"ALTER TABLE '' SET LOCALITY GLOBAL",
+		"ALTER TABLE \"\" SET LOCALITY GLOBAL",
+		"ALTER TABLE \"shop\".\"\" SET LOCALITY GLOBAL",
 		"ALTER TABLE orders SET LOCALITY",
 		"ALTER TABLE orders SET LOCALITY REGIONAL IN",
 		"ALTER TABLE orders SET LOCALITY REGIONAL IN ''",
 		"ALTER TABLE orders SET LOCALITY REGIONAL IN 'us-east",
 		"ALTER TABLE orders SET LOCALITY REGIONAL BY ROW AS ''",
 		"ALTER TABLE orders SET LOCALITY UNKNOWN_MODE",
+		"ALTER DATABASE '' SURVIVE ZONE FAILURE",
+		"ALTER DATABASE \"\" SURVIVE REGION FAILURE",
 		"ALTER DATABASE db SURVIVE PLANET FAILURE",
 	} {
 		if _, err := gateway.ApplyLocalityDDL(ctx, store, bad); err == nil {
 			t.Errorf("ApplyLocalityDDL(%q) unexpectedly succeeded", bad)
 		}
+	}
+
+	// Schema-qualified quoted table name `"shop"."orders"` unquotes cleanly per segment.
+	qualPol, err := gateway.ApplyLocalityDDL(ctx, store, `ALTER TABLE "shop"."orders" SET LOCALITY REGIONAL IN 'us-east'`)
+	if err != nil {
+		t.Fatalf("ApplyLocalityDDL schema-qualified quoted table: %v", err)
+	}
+	if qualPol.Target != "shop.orders" {
+		t.Fatalf("schema-qualified target = %q, want shop.orders", qualPol.Target)
 	}
 
 	// Verify ALTER TABLE ... SET LOCALITY MULTI REGION SURVIVE REGION FAILURE parses and persists cleanly.

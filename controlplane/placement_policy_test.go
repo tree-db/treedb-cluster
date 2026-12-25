@@ -361,6 +361,148 @@ func TestPlacementPolicy_RegionalGlobalAndSurviveRegion2Plus2Plus1Witness(t *tes
 	}
 }
 
+func TestPlacementPolicy_AdversarialEdgeCases(t *testing.T) {
+	st := buildThreeRegionWitnessCluster(t)
+
+	// 1. SURVIVE REGION must fail closed if Region A or Region B has < 2 distinct-zone compute nodes.
+	oneZoneCompute := st.Clone()
+	oneZoneCompute.Nodes["usw-2"].Role = controlplane.NodeRoleSafekeeper
+	oneZoneCompute.Nodes["usw-3"].Role = controlplane.NodeRoleSafekeeper
+	mrExplicit := controlplane.PlacementPolicy{
+		Target:          "db:onezone",
+		Mode:            controlplane.PlacementModeMultiRegion,
+		SurvivalGoal:    controlplane.SurvivalGoalRegion,
+		PrimaryRegion:   "us-east",
+		SecondaryRegion: "us-west",
+		WitnessRegion:   "eu-central",
+	}
+	if _, err := controlplane.SolvePlacementPolicy(oneZoneCompute, "oz-r1", mrExplicit, ""); !errors.Is(err, controlplane.ErrInsufficientZones) {
+		t.Fatalf("1-compute-zone Region B SURVIVE REGION err = %v, want ErrInsufficientZones", err)
+	}
+
+	// 2. PlacementModeGlobal + SurvivalGoalRegion must fail closed with ErrInvalidPlacementPolicy.
+	badGlobal := controlplane.PlacementPolicy{
+		Target:        "bad_global",
+		Mode:          controlplane.PlacementModeGlobal,
+		SurvivalGoal:  controlplane.SurvivalGoalRegion,
+		PrimaryRegion: "us-east",
+	}
+	if _, err := controlplane.SolvePlacementPolicy(st, "bg-r1", badGlobal, ""); !errors.Is(err, controlplane.ErrInvalidPlacementPolicy) {
+		t.Fatalf("GLOBAL+SURVIVE REGION err = %v, want ErrInvalidPlacementPolicy", err)
+	}
+
+	// 3. Omitting PrimaryRegion while pinning SecondaryRegion="us-east" (first lex region)
+	//    must exclude SecondaryRegion & WitnessRegion when auto-picking Region A.
+	pinnedSec := controlplane.PlacementPolicy{
+		Target:          "db:pinsec",
+		Mode:            controlplane.PlacementModeMultiRegion,
+		SurvivalGoal:    controlplane.SurvivalGoalRegion,
+		SecondaryRegion: "us-east",
+		WitnessRegion:   "eu-central",
+	}
+	pinPlan, err := controlplane.SolvePlacementPolicy(st, "pin-r1", pinnedSec, "")
+	if err != nil {
+		t.Fatalf("SolvePlacementPolicy with pinned SecondaryRegion=us-east: %v", err)
+	}
+	if pinPlan.HomeRegion != "us-west" || pinPlan.SecondaryRegion != "us-east" || pinPlan.WitnessRegion != "eu-central" {
+		t.Fatalf("pinned secondary plan regions = (%s, %s, %s), want (us-west, us-east, eu-central)",
+			pinPlan.HomeRegion, pinPlan.SecondaryRegion, pinPlan.WitnessRegion)
+	}
+	if err := controlplane.ValidatePlacementPlan(st, pinnedSec, pinPlan, ""); err != nil {
+		t.Fatalf("ValidatePlacementPlan pinned secondary: %v", err)
+	}
+
+	// 4. validatePolicyTarget rejects empty suffix after "db:".
+	if err := (controlplane.PlacementPolicy{
+		Target: "db:",
+		Mode:   controlplane.PlacementModeGlobal,
+	}).Validate(); !errors.Is(err, controlplane.ErrInvalidPlacementPolicy) {
+		t.Fatalf("target %q Validate() err = %v, want ErrInvalidPlacementPolicy", "db:", err)
+	}
+
+	// 5. Regions allow-list is enforced against PrimaryRegion / SecondaryRegion / WitnessRegion.
+	for _, badPol := range []controlplane.PlacementPolicy{
+		{Target: "t1", Mode: controlplane.PlacementModeRegional, PrimaryRegion: "ap-south", Regions: []string{"us-east", "us-west"}},
+		{Target: "t2", Mode: controlplane.PlacementModeMultiRegion, PrimaryRegion: "us-east", SecondaryRegion: "ap-south", Regions: []string{"us-east", "us-west", "eu-central"}},
+		{Target: "t3", Mode: controlplane.PlacementModeMultiRegion, PrimaryRegion: "us-east", WitnessRegion: "ap-south", Regions: []string{"us-east", "us-west", "eu-central"}},
+	} {
+		if err := badPol.Validate(); !errors.Is(err, controlplane.ErrInvalidPlacementPolicy) {
+			t.Errorf("policy %+v Validate() = %v, want ErrInvalidPlacementPolicy", badPol, err)
+		}
+	}
+
+	// 6. GLOBAL remote compute capacity exhaustion fails closed (aligning solver & validator),
+	//    and ValidatePlacementPlan rejects unhealthy nodes, wrong witness membership, and <2 compute zones.
+	fullRemote := st.Clone()
+	for _, id := range []string{"usw-1", "usw-2", "usw-3"} {
+		fullRemote.Nodes[id].CapacityPartitions = 1
+		fullRemote.Nodes[id].ActivePartitions = 1
+	}
+	gPol := controlplane.PlacementPolicy{Target: "g_cap", Mode: controlplane.PlacementModeGlobal, PrimaryRegion: "us-east"}
+	if _, err := controlplane.SolvePlacementPolicy(fullRemote, "gcap-r1", gPol, ""); !errors.Is(err, controlplane.ErrNoCapacity) {
+		t.Fatalf("GLOBAL remote compute at capacity err = %v, want ErrNoCapacity", err)
+	}
+
+	// ValidatePlacementPlan rejects unhealthy primary, bad witness, and <2 compute zones.
+	mrPol := controlplane.PlacementPolicy{
+		Target: "db:v", Mode: controlplane.PlacementModeMultiRegion, SurvivalGoal: controlplane.SurvivalGoalRegion,
+		PrimaryRegion: "us-east", SecondaryRegion: "us-west", WitnessRegion: "eu-central",
+	}
+	validPlan, err := controlplane.SolvePlacementPolicy(st, "v-r1", mrPol, "")
+	if err != nil {
+		t.Fatalf("SolvePlacementPolicy valid: %v", err)
+	}
+	deadState := st.Clone()
+	deadState.Nodes[validPlan.PrimaryNodeID].Health = controlplane.NodeDead
+	if err := controlplane.ValidatePlacementPlan(deadState, mrPol, validPlan, ""); !errors.Is(err, controlplane.ErrInvalidPlacementPolicy) {
+		t.Fatalf("ValidatePlacementPlan dead primary err = %v, want ErrInvalidPlacementPolicy", err)
+	}
+	badWitnessPlan := *validPlan
+	badWitnessPlan.WitnessNodeIDs = []string{"euc-w3"} // not in VoterSafekeeperNodeIDs if euc-w1 was picked
+	if badWitnessPlan.WitnessNodeIDs[0] == validPlan.WitnessNodeIDs[0] {
+		badWitnessPlan.WitnessNodeIDs = []string{"euc-w2"}
+	}
+	if err := controlplane.ValidatePlacementPlan(st, mrPol, &badWitnessPlan, ""); !errors.Is(err, controlplane.ErrInvalidPlacementPolicy) {
+		t.Fatalf("ValidatePlacementPlan non-voter witness err = %v, want ErrInvalidPlacementPolicy", err)
+	}
+	underComputePlan := *validPlan
+	underComputePlan.ComputeReplicaNodeIDs = validPlan.ComputeReplicaNodeIDs[:1] // drops Region B standbys
+	if err := controlplane.ValidatePlacementPlan(st, mrPol, &underComputePlan, ""); !errors.Is(err, controlplane.ErrInsufficientZones) {
+		t.Fatalf("ValidatePlacementPlan <2 compute zones err = %v, want ErrInsufficientZones", err)
+	}
+
+	// 7. Zoneless 4th region must NOT be chosen as witness over a properly zoned region.
+	zonelessSt := st.Clone()
+	zonelessSt.Nodes["zl-1"] = &controlplane.NodeInfo{
+		NodeID: "zl-1",
+		Locality: controlplane.Locality{
+			{Key: "region", Value: "ap-north"},
+		},
+		Role:              controlplane.NodeRoleSafekeeper,
+		DiskCapacityBytes: 100 << 30,
+		Health:            controlplane.NodeHealthy,
+	}
+	autoPlan, err := controlplane.SolvePlacementPolicy(zonelessSt, "zl-r1", controlplane.PlacementPolicy{
+		Target: "db:zl", Mode: controlplane.PlacementModeMultiRegion, SurvivalGoal: controlplane.SurvivalGoalRegion,
+	}, "")
+	if err != nil {
+		t.Fatalf("SolvePlacementPolicy with zoneless 4th region: %v", err)
+	}
+	if autoPlan.WitnessRegion != "eu-central" {
+		t.Fatalf("witness region = %q, want eu-central (must skip zoneless ap-north)", autoPlan.WitnessRegion)
+	}
+
+	// 8. Clone() zero-length slice non-aliasing check.
+	zeroNode := &controlplane.NodeInfo{NodeID: "z1", AZ: "az-1", Locality: make(controlplane.Locality, 0, 4)}
+	if zeroNode.Clone().Locality != nil {
+		t.Fatalf("NodeInfo.Clone() retained non-nil zero-len Locality capacity")
+	}
+	zeroPol := &controlplane.PlacementPolicy{Target: "z", Mode: controlplane.PlacementModeGlobal, Regions: make([]string, 0, 4)}
+	if zeroPol.Clone().Regions != nil {
+		t.Fatalf("PlacementPolicy.Clone() retained non-nil zero-len Regions capacity")
+	}
+}
+
 // TestDST_SurviveRegionFullRegionBlackout deterministically simulates sudden
 // total loss of an entire 3-AZ primary region (us-east) under 2+2+1 witness
 // placement across 25 go-dst-kit seeds, asserting:

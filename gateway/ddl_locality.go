@@ -62,7 +62,11 @@ func parseAlterTableLocality(tokens []string) (*controlplane.PlacementPolicy, er
 	if len(tokens) < 4 || !strings.EqualFold(tokens[1], "SET") || !strings.EqualFold(tokens[2], "LOCALITY") {
 		return nil, sqlSyntaxErr("expected ALTER TABLE <table> SET LOCALITY <mode>")
 	}
-	pol := controlplane.PlacementPolicy{Target: strings.ToLower(unquoteDDLIdent(tokens[0]))}
+	tableName := strings.ToLower(unquoteDDLIdent(tokens[0]))
+	if tableName == "" {
+		return nil, sqlSyntaxErr("ALTER TABLE requires a non-empty table name")
+	}
+	pol := controlplane.PlacementPolicy{Target: tableName}
 	rest := tokens[3:]
 
 	switch strings.ToUpper(rest[0]) {
@@ -135,7 +139,11 @@ func parseAlterDatabaseSurvive(tokens []string) (*controlplane.PlacementPolicy, 
 	if len(tokens) != 4 || !strings.EqualFold(tokens[1], "SURVIVE") || !strings.EqualFold(tokens[3], "FAILURE") {
 		return nil, sqlSyntaxErr("expected ALTER DATABASE <db> SURVIVE {ZONE | REGION} FAILURE")
 	}
-	pol := controlplane.PlacementPolicy{Target: "db:" + strings.ToLower(unquoteDDLIdent(tokens[0]))}
+	dbName := strings.ToLower(unquoteDDLIdent(tokens[0]))
+	if dbName == "" {
+		return nil, sqlSyntaxErr("ALTER DATABASE requires a non-empty database name")
+	}
+	pol := controlplane.PlacementPolicy{Target: "db:" + dbName}
 	switch strings.ToUpper(tokens[2]) {
 	case "ZONE":
 		pol.Mode, pol.SurvivalGoal = controlplane.PlacementModeRegional, controlplane.SurvivalGoalZone
@@ -304,10 +312,49 @@ func tokenizeLocalityDDL(s string) ([]string, error) {
 
 func unquoteDDLIdent(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) >= 2 && ((s[0] == '\'' && s[len(s)-1] == '\'') || (s[0] == '"' && s[len(s)-1] == '"')) {
-		return s[1 : len(s)-1]
+	if s == "" {
+		return ""
 	}
-	return s
+	// Split on unquoted '.' so schema-qualified quoted identifiers like
+	// `"shop"."orders"` unquote cleanly per segment.
+	var segs []string
+	var cur strings.Builder
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			cur.WriteByte(c)
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			cur.WriteByte(c)
+			continue
+		}
+		if c == '.' {
+			segs = append(segs, cur.String())
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	segs = append(segs, cur.String())
+
+	out := make([]string, len(segs))
+	for i, seg := range segs {
+		seg = strings.TrimSpace(seg)
+		if len(seg) >= 2 && ((seg[0] == '\'' && seg[len(seg)-1] == '\'') || (seg[0] == '"' && seg[len(seg)-1] == '"')) {
+			seg = seg[1 : len(seg)-1]
+		}
+		if seg == "" {
+			return ""
+		}
+		out[i] = seg
+	}
+	return strings.Join(out, ".")
 }
 
 func sqlSyntaxErr(msg string) error {

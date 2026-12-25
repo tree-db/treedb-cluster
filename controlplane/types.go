@@ -275,6 +275,8 @@ func (n *NodeInfo) Clone() *NodeInfo {
 	}
 	if len(n.Locality) > 0 {
 		cp.Locality = n.Locality.Clone()
+	} else {
+		cp.Locality = nil
 	}
 	return &cp
 }
