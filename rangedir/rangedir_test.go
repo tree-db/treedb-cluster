@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -624,6 +626,278 @@ func TestRangeDirectory_MetaRaftStoreIntegration(t *testing.T) {
 	}
 	if !got.Equal(right) {
 		t.Fatalf("Resolve(0xffff) = %+v, want %+v", got, right)
+	}
+}
+
+func TestRangeDirectory_CoexistsWithControlPlaneController(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := controlplane.NewMemoryStore()
+
+	dir, err := rangedir.NewDirectory(store)
+	if err != nil {
+		t.Fatalf("NewDirectory: %v", err)
+	}
+	r1, _, err := dir.BootstrapInitialRange(ctx, rangedir.RangeDescriptor{
+		RangeID:           1,
+		RangeEpoch:        1,
+		ConsensusEpoch:    1,
+		Voters:            []uint64{1, 2, 3},
+		LeaseholderNodeID: 1,
+		Tier:              virtuallog.TierHotSafekeeper,
+	})
+	if err != nil {
+		t.Fatalf("BootstrapInitialRange: %v", err)
+	}
+	left, right, _, err := dir.CommitSplitDescriptors(ctx, r1.RangeID, r1.RangeEpoch, []byte("m"), 2)
+	if err != nil {
+		t.Fatalf("CommitSplitDescriptors: %v", err)
+	}
+
+	now := time.Date(2026, 12, 25, 6, 0, 0, 0, time.UTC)
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store:    store,
+		Executor: controlplane.NoopExecutor{},
+		Clock:    func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	for i, az := range []string{"az-1", "az-2", "az-3"} {
+		if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+			NodeID:             fmt.Sprintf("node-%d", i+1),
+			AZ:                 az,
+			Role:               controlplane.NodeRoleCombined,
+			CapacityPartitions: 16,
+		}); err != nil {
+			t.Fatalf("RegisterNode %d: %v", i+1, err)
+		}
+	}
+	if _, err := ctrl.CreatePartition(ctx, "app-part-1", controlplane.TierHot); err != nil {
+		t.Fatalf("CreatePartition: %v", err)
+	}
+
+	// ListPartitions must contain ONLY real application partitions (zero leaked catalog entry).
+	parts, err := ctrl.ListPartitions(ctx)
+	if err != nil {
+		t.Fatalf("ListPartitions: %v", err)
+	}
+	if len(parts) != 1 || parts[0].PartitionID != "app-part-1" {
+		t.Fatalf("unexpected ListPartitions: %+v", parts)
+	}
+
+	// Run ReconcileOnce (including after advancing clock so health checks & planner execute).
+	if _, err := ctrl.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("ReconcileOnce (healthy): %v", err)
+	}
+	now = now.Add(2 * time.Minute)
+	if _, err := ctrl.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("ReconcileOnce (stale nodes): %v", err)
+	}
+
+	// Range catalog MUST remain 100% intact after Controller mutations and reconciliation.
+	snap, _, err := dir.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("dir.Snapshot after Controller.ReconcileOnce: %v", err)
+	}
+	if len(snap) != 2 || !snap[0].Equal(left) || !snap[1].Equal(right) {
+		t.Fatalf("range catalog corrupted by Controller: got %+v, want [%+v, %+v]", snap, left, right)
+	}
+
+	// Subsequent Directory mutation must preserve Controller's partitions intact.
+	if _, _, _, err := dir.CommitSplitDescriptors(ctx, right.RangeID, right.RangeEpoch, []byte("t"), 3); err != nil {
+		t.Fatalf("second CommitSplitDescriptors: %v", err)
+	}
+	partsAfter, err := ctrl.ListPartitions(ctx)
+	if err != nil {
+		t.Fatalf("ListPartitions after split: %v", err)
+	}
+	if len(partsAfter) != 1 || partsAfter[0].PartitionID != "app-part-1" {
+		t.Fatalf("Directory split mutated Controller partitions: %+v", partsAfter)
+	}
+}
+
+type scriptedMetadataStore struct {
+	inner      controlplane.MetadataStore
+	loads      atomic.Int64
+	startedCh  chan struct{}
+	releaseCh  chan struct{}
+	panicFirst atomic.Bool
+}
+
+func (s *scriptedMetadataStore) Load(ctx context.Context) (*controlplane.ClusterState, string, error) {
+	n := s.loads.Add(1)
+	if n == 1 && s.panicFirst.Load() {
+		panic("injected snapshot store panic")
+	}
+	if s.startedCh != nil && n == 1 {
+		close(s.startedCh)
+	}
+	if s.releaseCh != nil && n == 1 {
+		select {
+		case <-s.releaseCh:
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		}
+	}
+	return s.inner.Load(ctx)
+}
+
+func (s *scriptedMetadataStore) CompareAndSwap(ctx context.Context, expectedToken string, next *controlplane.ClusterState) (string, error) {
+	return s.inner.CompareAndSwap(ctx, expectedToken, next)
+}
+
+func TestRangeCache_SingleflightCancelDeadlineAndPanicSafety(t *testing.T) {
+	t.Parallel()
+
+	newSeededBase := func(t *testing.T) *controlplane.MemoryStore {
+		t.Helper()
+		base := controlplane.NewMemoryStore()
+		setupDir, err := rangedir.NewDirectory(base)
+		if err != nil {
+			t.Fatalf("NewDirectory: %v", err)
+		}
+		if _, _, err := setupDir.BootstrapInitialRange(context.Background(), rangedir.RangeDescriptor{
+			RangeID:    1,
+			RangeEpoch: 1,
+		}); err != nil {
+			t.Fatalf("BootstrapInitialRange: %v", err)
+		}
+		return base
+	}
+
+	t.Run("Caller1Canceled_Caller2Succeeds", func(t *testing.T) {
+		store := &scriptedMetadataStore{
+			inner:     newSeededBase(t),
+			startedCh: make(chan struct{}),
+			releaseCh: make(chan struct{}),
+		}
+		dir, _ := rangedir.NewDirectory(store)
+		cache := rangedir.NewRangeCache(dir)
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		err1Ch := make(chan error, 1)
+		go func() { err1Ch <- cache.Refresh(ctx1) }()
+
+		<-store.startedCh
+		err2Ch := make(chan error, 1)
+		go func() { err2Ch <- cache.Refresh(context.Background()) }()
+		time.Sleep(10 * time.Millisecond)
+
+		cancel1()
+		if err := <-err1Ch; !errors.Is(err, context.Canceled) {
+			t.Fatalf("caller 1 err = %v, want context.Canceled", err)
+		}
+		close(store.releaseCh)
+		if err := <-err2Ch; err != nil {
+			t.Fatalf("caller 2 failed after caller 1 cancel: %v", err)
+		}
+		if got := store.loads.Load(); got != 1 {
+			t.Fatalf("expected 1 coalesced Load, got %d", got)
+		}
+	})
+
+	t.Run("Caller1ShortDeadline_Caller2Succeeds", func(t *testing.T) {
+		store := &scriptedMetadataStore{
+			inner:     newSeededBase(t),
+			startedCh: make(chan struct{}),
+			releaseCh: make(chan struct{}),
+		}
+		dir, _ := rangedir.NewDirectory(store)
+		cache := rangedir.NewRangeCache(dir)
+
+		ctx1, cancel1 := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel1()
+		err1Ch := make(chan error, 1)
+		go func() { err1Ch <- cache.Refresh(ctx1) }()
+
+		<-store.startedCh
+		err2Ch := make(chan error, 1)
+		go func() { err2Ch <- cache.Refresh(context.Background()) }()
+
+		if err := <-err1Ch; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("caller 1 err = %v, want context.DeadlineExceeded", err)
+		}
+		close(store.releaseCh)
+		if err := <-err2Ch; err != nil {
+			t.Fatalf("caller 2 failed after caller 1 deadline: %v", err)
+		}
+		if got := store.loads.Load(); got != 1 {
+			t.Fatalf("expected 1 coalesced Load, got %d", got)
+		}
+	})
+
+	t.Run("SnapshotPanicDoesNotDeadlock", func(t *testing.T) {
+		store := &scriptedMetadataStore{inner: newSeededBase(t)}
+		store.panicFirst.Store(true)
+		dir, _ := rangedir.NewDirectory(store)
+		cache := rangedir.NewRangeCache(dir)
+
+		err := cache.Refresh(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "panic") {
+			t.Fatalf("first Refresh after panic = %v, want panic error", err)
+		}
+		// Subsequent Refresh must succeed cleanly (no stuck sfInFlight).
+		if err := cache.Refresh(context.Background()); err != nil {
+			t.Fatalf("subsequent Refresh failed: %v", err)
+		}
+		if desc, ok := cache.Lookup([]byte("k")); !ok || desc.RangeID != 1 {
+			t.Fatalf("expected cached RangeID=1 after recovery, got (%+v, %v)", desc, ok)
+		}
+	})
+}
+
+func TestRangeDirectory_CatalogValidationAndFinalAttemptHeal(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "unsupported schema version",
+			raw:  `{"schema_version":99,"version":1,"ranges":[{"range_id":1,"range_epoch":1}]}`,
+		},
+		{
+			name: "zero catalog version",
+			raw:  `{"schema_version":1,"version":0,"ranges":[{"range_id":1,"range_epoch":1}]}`,
+		},
+	} {
+		store := controlplane.NewMemoryStore()
+		st := controlplane.NewClusterState()
+		st.Version = 1
+		st.RangeCatalog = json.RawMessage(tc.raw)
+		if _, err := store.CompareAndSwap(ctx, "", st); err != nil {
+			t.Fatalf("%s: seed CompareAndSwap: %v", tc.name, err)
+		}
+		dir, err := rangedir.NewDirectory(store)
+		if err != nil {
+			t.Fatalf("%s: NewDirectory: %v", tc.name, err)
+		}
+		if _, _, err := dir.Snapshot(ctx); !errors.Is(err, rangedir.ErrInvalidRangeLayout) {
+			t.Fatalf("%s: Snapshot() = %v, want ErrInvalidRangeLayout", tc.name, err)
+		}
+	}
+
+	// ExecuteWithRetry with maxRetries == 0 must STILL heal cache with mismatch.Actual
+	// on the final attempt before returning ErrRangeEpochMismatch.
+	stale := rangedir.RangeDescriptor{RangeID: 1, StartKey: nil, EndKey: nil, RangeEpoch: 1}
+	actual := rangedir.RangeDescriptor{RangeID: 2, StartKey: []byte("m"), EndKey: nil, RangeEpoch: 2}
+	cache := rangedir.NewRangeCache(nil)
+	if err := cache.ReplaceAll([]rangedir.RangeDescriptor{stale}); err != nil {
+		t.Fatalf("ReplaceAll: %v", err)
+	}
+	err := cache.ExecuteWithRetry(ctx, []byte("z"), 0, func(desc rangedir.RangeDescriptor) error {
+		return rangedir.CheckRequestTarget(actual, desc.RangeID, desc.RangeEpoch, []byte("z"))
+	})
+	if !errors.Is(err, rangedir.ErrRangeEpochMismatch) {
+		t.Fatalf("ExecuteWithRetry(maxRetries=0) = %v, want ErrRangeEpochMismatch", err)
+	}
+	healed, ok := cache.Lookup([]byte("z"))
+	if !ok || !healed.Equal(actual) {
+		t.Fatalf("expected cache healed on final attempt to %+v, got (%+v, %v)", actual, healed, ok)
 	}
 }
 

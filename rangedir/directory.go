@@ -12,10 +12,6 @@ import (
 )
 
 const (
-	// CatalogPartitionKey is the canonical key under which Directory persists
-	// the atomic contiguous range catalog inside controlplane.ClusterState.
-	CatalogPartitionKey = "_meta/ranges/catalog"
-
 	catalogSchemaVersion = 1
 	maxCASRetries        = 64
 )
@@ -270,16 +266,18 @@ func (d *Directory) loadCatalog(ctx context.Context) (*controlplane.ClusterState
 		}
 		return nil, "", nil, false, err
 	}
-	if state == nil || state.Partitions == nil {
-		return state, token, nil, false, nil
-	}
-	pd, ok := state.Partitions[CatalogPartitionKey]
-	if !ok || pd == nil || pd.MigrationID == "" {
+	if state == nil || len(state.RangeCatalog) == 0 {
 		return state, token, nil, false, nil
 	}
 	var doc catalogDocument
-	if err := json.Unmarshal([]byte(pd.MigrationID), &doc); err != nil {
+	if err := json.Unmarshal(state.RangeCatalog, &doc); err != nil {
 		return nil, "", nil, false, fmt.Errorf("%w: decode range catalog: %w", ErrInvalidRangeLayout, err)
+	}
+	if doc.SchemaVersion != catalogSchemaVersion {
+		return nil, "", nil, false, fmt.Errorf("%w: unsupported catalog schema_version %d", ErrInvalidRangeLayout, doc.SchemaVersion)
+	}
+	if doc.Version == 0 {
+		return nil, "", nil, false, fmt.Errorf("%w: catalog version must be >= 1", ErrInvalidRangeLayout)
 	}
 	for i := range doc.Ranges {
 		doc.Ranges[i] = doc.Ranges[i].Clone()
@@ -306,12 +304,7 @@ func encodeCatalogIntoState(base *controlplane.ClusterState, doc catalogDocument
 		next.Partitions = make(map[string]*controlplane.PartitionDescriptor)
 	}
 	next.Version++
-	next.Partitions[CatalogPartitionKey] = &controlplane.PartitionDescriptor{
-		PartitionID: CatalogPartitionKey,
-		State:       controlplane.PartitionActive,
-		Version:     doc.Version,
-		MigrationID: string(raw),
-	}
+	next.RangeCatalog = json.RawMessage(raw)
 	return next, nil
 }
 

@@ -40,9 +40,11 @@ func (f epochFloor) overlaps(start, end []byte) bool {
 }
 
 type refreshCall struct {
-	done  dst.Chan[struct{}]
-	world *dst.World
-	err   error
+	done       dst.Chan[struct{}]
+	world      *dst.World
+	cancelFunc context.CancelFunc
+	waiters    int
+	err        error
 }
 
 // RangeCache caches RangeDescriptors behind an atomic.Pointer for lock-free
@@ -85,6 +87,8 @@ func (c *RangeCache) Lookup(key []byte) (RangeDescriptor, bool) {
 
 // LookupSpan returns all cached RangeDescriptors overlapping [start, end)
 // (len(end) == 0 denotes +infinity) and whether they contiguously cover [start, end).
+// Returned RangeDescriptor slice fields reference immutable snapshot backing
+// arrays and must be treated as read-only (call Clone before mutating).
 func (c *RangeCache) LookupSpan(start, end []byte) ([]RangeDescriptor, bool) {
 	if c == nil || (len(end) > 0 && bytes.Compare(start, end) >= 0) {
 		return nil, false
@@ -210,7 +214,9 @@ func (c *RangeCache) EvictAndApplyHint(stale RangeDescriptor, hint RangeDescript
 }
 
 // Refresh fetches the authoritative catalog from Directory with singleflight
-// coalescing so concurrent cache misses share one MetadataStore read.
+// coalescing so concurrent cache misses share one MetadataStore read. The shared
+// fetch is decoupled from individual caller cancellations/deadlines while other
+// waiters remain live, and cancels promptly if all waiters leave.
 func (c *RangeCache) Refresh(ctx context.Context) error {
 	if c == nil || c.dir == nil {
 		return ErrRangeNotFound
@@ -223,45 +229,66 @@ func (c *RangeCache) Refresh(ctx context.Context) error {
 	}
 	for {
 		c.sfMu.Lock()
-		if call := c.sfInFlight; call != nil {
+		call := c.sfInFlight
+		if call != nil {
+			call.waiters++
 			c.sfMu.Unlock()
-			w := call.world
-			if w == nil {
-				w = dst.Or(dst.Current())
+		} else {
+			w := dst.Or(dst.Current())
+			fetchCtx, fetchCancel := dst.WithCancel(w, context.WithoutCancel(ctx))
+			call = &refreshCall{
+				done:       dst.MakeChan[struct{}](w, 0),
+				world:      w,
+				cancelFunc: fetchCancel,
+				waiters:    1,
 			}
-			var ctxErr error
-			dst.Select2(w, dst.OnRecv(call.done, nil), dst.OnDone(ctx, func() { ctxErr = ctx.Err() }))
-			if ctxErr != nil {
-				return ctxErr
-			}
-			if call.err != nil && ctx.Err() == nil && errors.Is(call.err, context.Canceled) {
-				continue
-			}
-			return call.err
-		}
-		w := dst.Or(dst.Current())
-		call := &refreshCall{done: dst.MakeChan[struct{}](w, 0), world: w}
-		c.sfInFlight = call
-		c.sfMu.Unlock()
+			c.sfInFlight = call
+			c.sfMu.Unlock()
 
-		descs, version, err := c.dir.Snapshot(ctx)
-		if err == nil {
-			c.mergeDirectorySnapshot(descs, version)
+			w.Go(func() {
+				defer func() {
+					if r := recover(); r != nil {
+						call.err = fmt.Errorf("rangedir: refresh panic: %v", r)
+					}
+					fetchCancel()
+					c.sfMu.Lock()
+					if c.sfInFlight == call {
+						c.sfInFlight = nil
+					}
+					call.done.Close()
+					c.sfMu.Unlock()
+				}()
+				descs, version, err := c.dir.Snapshot(fetchCtx)
+				if err == nil {
+					c.mergeDirectorySnapshot(descs, version)
+				}
+				call.err = err
+			})
 		}
-		call.err = err
 
-		c.sfMu.Lock()
-		if c.sfInFlight == call {
-			c.sfInFlight = nil
+		var ctxErr error
+		dst.Select2(call.world, dst.OnRecv(call.done, nil), dst.OnDone(ctx, func() { ctxErr = ctx.Err() }))
+		if ctxErr != nil {
+			c.sfMu.Lock()
+			call.waiters--
+			if call.waiters == 0 && c.sfInFlight == call {
+				c.sfInFlight = nil
+				call.cancelFunc()
+			}
+			c.sfMu.Unlock()
+			return ctxErr
 		}
-		call.done.Close()
-		c.sfMu.Unlock()
-		return err
+		if call.err != nil && ctx.Err() == nil && errors.Is(call.err, context.Canceled) {
+			continue
+		}
+		return call.err
 	}
 }
 
 // Resolve returns the cached RangeDescriptor covering key on the lock-free fast
 // path, or triggers a singleflight Refresh from Directory on cache miss.
+// Returned RangeDescriptor slice fields reference immutable snapshot backing
+// arrays and must be treated as read-only (call Clone before mutating).
 func (c *RangeCache) Resolve(ctx context.Context, key []byte) (RangeDescriptor, error) {
 	if desc, ok := c.Lookup(key); ok {
 		return desc, nil
@@ -276,7 +303,10 @@ func (c *RangeCache) Resolve(ctx context.Context, key []byte) (RangeDescriptor, 
 }
 
 // ExecuteWithRetry resolves key, invokes fn, and heals the cache on
-// *RangeEpochMismatchError up to maxRetries retry hops.
+// *RangeEpochMismatchError up to maxRetries retry hops (also applying the hint
+// on the final attempt before returning so subsequent requests benefit).
+// The descriptor passed to fn references immutable snapshot backing slices and
+// must be treated as read-only (call Clone before mutating).
 func (c *RangeCache) ExecuteWithRetry(ctx context.Context, key []byte, maxRetries int, fn func(desc RangeDescriptor) error) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -300,10 +330,13 @@ func (c *RangeCache) ExecuteWithRetry(ctx context.Context, key []byte, maxRetrie
 			return nil
 		}
 		var mismatch *RangeEpochMismatchError
-		if !errors.As(err, &mismatch) || attempt == maxRetries {
+		if !errors.As(err, &mismatch) {
 			return err
 		}
 		c.EvictAndApplyHint(desc, mismatch.Actual)
+		if attempt == maxRetries {
+			return err
+		}
 	}
 	return ErrRangeEpochMismatch
 }
@@ -347,52 +380,92 @@ func (c *RangeCache) currentRangesLocked() []RangeDescriptor {
 
 func (c *RangeCache) recordEvictedFloorsLocked(evicted []RangeDescriptor) {
 	for _, e := range evicted {
-		merged := false
-		for i := range c.evictedFloors {
-			f := &c.evictedFloors[i]
-			if bytes.Equal(f.startKey, e.StartKey) && bytes.Equal(f.endKey, e.EndKey) {
-				f.epoch = max(f.epoch, e.RangeEpoch)
-				merged = true
-				break
+		c.evictedFloors = subtractFloors(c.evictedFloors, e.StartKey, e.EndKey, e.RangeEpoch)
+		rem := []epochFloor{{startKey: e.StartKey, endKey: e.EndKey, epoch: e.RangeEpoch}}
+		for _, f := range c.evictedFloors {
+			if f.epoch >= e.RangeEpoch && f.overlaps(e.StartKey, e.EndKey) {
+				rem = subtractFloors(rem, f.startKey, f.endKey, e.RangeEpoch)
+				if len(rem) == 0 {
+					break
+				}
 			}
 		}
-		if !merged {
-			c.evictedFloors = append(c.evictedFloors, epochFloor{startKey: e.StartKey, endKey: e.EndKey, epoch: e.RangeEpoch})
+		for _, r := range rem {
+			c.evictedFloors = insertFloorSorted(c.evictedFloors, r)
 		}
 	}
+	c.evictedFloors = coalesceFloors(c.evictedFloors)
 }
 
 func (c *RangeCache) pruneFloorsLocked(ranges []RangeDescriptor) {
 	if len(c.evictedFloors) == 0 {
 		return
 	}
-	kept := c.evictedFloors[:0]
-	for _, f := range c.evictedFloors {
-		if !spanCoveredAtOrAbove(ranges, f.startKey, f.endKey, f.epoch) {
-			kept = append(kept, f)
+	for _, r := range ranges {
+		c.evictedFloors = subtractFloors(c.evictedFloors, r.StartKey, r.EndKey, r.RangeEpoch)
+		if len(c.evictedFloors) == 0 {
+			return
 		}
 	}
-	c.evictedFloors = kept
+	c.evictedFloors = coalesceFloors(c.evictedFloors)
 }
 
-func spanCoveredAtOrAbove(ranges []RangeDescriptor, start, end []byte, minEpoch uint64) bool {
-	cursor := start
-	for _, r := range ranges {
-		if len(end) > 0 && bytes.Compare(r.StartKey, end) >= 0 {
-			break
-		}
-		if len(r.EndKey) > 0 && bytes.Compare(cursor, r.EndKey) >= 0 {
+func subtractFloors(floors []epochFloor, start, end []byte, upToEpoch uint64) []epochFloor {
+	if len(floors) == 0 {
+		return nil
+	}
+	out := make([]epochFloor, 0, len(floors))
+	for _, f := range floors {
+		if f.epoch > upToEpoch || !f.overlaps(start, end) {
+			out = append(out, f)
 			continue
 		}
-		if bytes.Compare(r.StartKey, cursor) > 0 || r.RangeEpoch < minEpoch {
-			return false
+		if bytes.Compare(f.startKey, start) < 0 {
+			out = append(out, epochFloor{startKey: f.startKey, endKey: start, epoch: f.epoch})
 		}
-		if CompareRangeEnd(r.EndKey, end) >= 0 {
-			return true
+		if len(end) > 0 && CompareRangeEnd(end, f.endKey) < 0 {
+			out = append(out, epochFloor{startKey: end, endKey: f.endKey, epoch: f.epoch})
 		}
-		cursor = r.EndKey
 	}
-	return false
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func insertFloorSorted(floors []epochFloor, f epochFloor) []epochFloor {
+	lo, hi := 0, len(floors)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if bytes.Compare(floors[mid].startKey, f.startKey) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	floors = append(floors, epochFloor{})
+	copy(floors[lo+1:], floors[lo:])
+	floors[lo] = f
+	return floors
+}
+
+func coalesceFloors(floors []epochFloor) []epochFloor {
+	if len(floors) <= 1 {
+		return floors
+	}
+	out := floors[:1]
+	for _, f := range floors[1:] {
+		last := &out[len(out)-1]
+		if last.epoch == f.epoch && len(last.endKey) > 0 && bytes.Equal(last.endKey, f.startKey) {
+			last.endKey = f.endKey
+			continue
+		}
+		out = append(out, f)
+	}
+	if len(out) < len(floors) {
+		clear(floors[len(out):])
+	}
+	return out
 }
 
 func snapshotDominatesAll(cur []RangeDescriptor, floors []epochFloor, descs []RangeDescriptor) bool {

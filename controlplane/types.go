@@ -6,6 +6,7 @@
 package controlplane
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -335,10 +336,11 @@ func (p *PartitionDescriptor) clearPending() {
 // ClusterState is the root metadata document persisted atomically via CAS in
 // MetadataStore.
 type ClusterState struct {
-	Version    uint64                          `json:"version"`
-	Nodes      map[string]*NodeInfo            `json:"nodes"`
-	Partitions map[string]*PartitionDescriptor `json:"partitions"`
-	UpdatedAt  time.Time                       `json:"updated_at"`
+	Version      uint64                          `json:"version"`
+	Nodes        map[string]*NodeInfo            `json:"nodes"`
+	Partitions   map[string]*PartitionDescriptor `json:"partitions"`
+	RangeCatalog json.RawMessage                 `json:"range_catalog,omitempty"`
+	UpdatedAt    time.Time                       `json:"updated_at"`
 }
 
 // NewClusterState constructs an initialized empty ClusterState.
@@ -359,6 +361,9 @@ func (s *ClusterState) Clone() *ClusterState {
 		Nodes:      make(map[string]*NodeInfo, len(s.Nodes)),
 		Partitions: make(map[string]*PartitionDescriptor, len(s.Partitions)),
 		UpdatedAt:  s.UpdatedAt,
+	}
+	if len(s.RangeCatalog) > 0 {
+		cp.RangeCatalog = append(json.RawMessage(nil), s.RangeCatalog...)
 	}
 	for id, n := range s.Nodes {
 		cp.Nodes[id] = n.Clone()
