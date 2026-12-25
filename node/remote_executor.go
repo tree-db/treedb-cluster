@@ -892,7 +892,19 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 
 	isRouteNotFound := func(err error) bool {
 		var httpErr *remoteHTTPError
-		return errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound && !httpErr.DecodedAppError
+		if !errors.As(err, &httpErr) {
+			return false
+		}
+		switch httpErr.StatusCode {
+		case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+			return !httpErr.DecodedAppError
+		case http.StatusBadRequest:
+			return httpErr.DecodedAppError &&
+				httpErr.Code == errCodeInvalidRequest &&
+				strings.Contains(httpErr.Message, "expected /v1/safekeeper/{partition}/{epoch}/{action}")
+		default:
+			return false
+		}
 	}
 
 	// Step 3a: AddLearner(newRaftID, newRaftAddr) on surviving Safekeepers

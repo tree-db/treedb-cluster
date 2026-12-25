@@ -1267,6 +1267,7 @@ func (l *Loglet) AddVoter(ctx context.Context, nodeID uint64, addr string) error
 		Addr:        addr,
 		PartitionID: l.partitionID,
 		Epoch:       l.epoch,
+		Promote:     isExistingMember && !isExistingVoter,
 	})
 	if err != nil {
 		return err
@@ -1502,7 +1503,7 @@ func (l *Loglet) PromoteLearner(ctx context.Context, nodeID uint64, addr ...stri
 		Addr:        targetAddr,
 		PartitionID: l.partitionID,
 		Epoch:       l.epoch,
-		Promote:     isTargetLnr,
+		Promote:     true,
 	})
 	if err != nil {
 		return err

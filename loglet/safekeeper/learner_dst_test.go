@@ -810,33 +810,49 @@ func TestDST_SafekeeperTwoPhaseLearnerReplacement(t *testing.T) {
 				}
 			}
 
-			// Read full durable log on all 3 voters and assert identical entries + Porcupine linearizability.
-			durable := make(map[uint64]clusterAckedRec)
+			history.mu.Lock()
+			opsCopy := append([]logHistoryOp(nil), history.ops...)
+			history.mu.Unlock()
+
+			// Wait for each surviving voter (1, 2, 4) to reach postWM.Index and
+			// verify every surviving voter individually against all acknowledged
+			// records (index, term, payload) and Porcupine linearizability.
+			refDurable := make(map[uint64]clusterAckedRec)
 			for _, pair := range []struct {
 				id uint64
 				lg *Loglet
 			}{{1, n1}, {2, n2}, {4, n4}} {
-				recs, rerr := pair.lg.ReadRange(ctx, 1, 1024)
-				if rerr != nil {
-					return fmt.Errorf("node %d final ReadRange: %w", pair.id, rerr)
+				var recs []virtuallog.Record
+				var rerr error
+				for {
+					recs, rerr = pair.lg.ReadRange(ctx, 1, 1024)
+					if rerr == nil && len(recs) > 0 && recs[len(recs)-1].Watermark.Index >= postWM.Index {
+						break
+					}
+					if ctx.Err() != nil {
+						var gotMax uint64
+						if len(recs) > 0 {
+							gotMax = recs[len(recs)-1].Watermark.Index
+						}
+						return fmt.Errorf("node %d did not catch up to postWM.Index=%d (got max=%d, err=%v)", pair.id, postWM.Index, gotMax, rerr)
+					}
+					w.Sleep(10 * time.Millisecond)
 				}
+				nodeDurable := make(map[uint64]clusterAckedRec, len(recs))
 				for _, r := range recs {
 					rec := clusterAckedRec{term: r.Watermark.Term, payload: append([]byte(nil), r.Payload...)}
-					if prev, ok := durable[r.Watermark.Index]; ok {
+					nodeDurable[r.Watermark.Index] = rec
+					if prev, ok := refDurable[r.Watermark.Index]; ok {
 						if prev.term != rec.term || !bytes.Equal(prev.payload, rec.payload) {
 							return fmt.Errorf("log mismatch across voters at index %d (node %d)", r.Watermark.Index, pair.id)
 						}
 					} else {
-						durable[r.Watermark.Index] = rec
+						refDurable[r.Watermark.Index] = rec
 					}
 				}
-			}
-
-			history.mu.Lock()
-			opsCopy := append([]logHistoryOp(nil), history.ops...)
-			history.mu.Unlock()
-			if err := verifyLearnerLogLinearizability(opsCopy, durable); err != nil {
-				return err
+				if err := verifyLearnerLogLinearizability(opsCopy, nodeDurable); err != nil {
+					return fmt.Errorf("node %d %w", pair.id, err)
+				}
 			}
 			return nil
 		})
