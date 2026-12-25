@@ -266,6 +266,10 @@ func (sc *SplitCoordinator) executeMergeLocked(ctx context.Context, leftID, righ
 	if len(leftDesc.EndKey) == 0 || !bytes.Equal(leftDesc.EndKey, rightDesc.StartKey) {
 		return MergeOutcome{}, fmt.Errorf("%w: ranges %d and %d are not adjacent", ErrInvalidRangeLayout, leftID, rightID)
 	}
+	if !CanMergeAdjacentPolicies(leftDesc, rightDesc) {
+		return MergeOutcome{}, fmt.Errorf("%w: cannot merge range %d (home=%q) and range %d (home=%q)",
+			ErrPlacementAffinityMismatch, leftID, leftDesc.HomeRegion, rightID, rightDesc.HomeRegion)
+	}
 
 	if !replicaSetsEqual(leftDesc, rightDesc) {
 		if sc.replicaAligner == nil {
@@ -733,6 +737,9 @@ func (w *AutoSplitWatcher) CheckOnce(ctx context.Context) (splits int, merges in
 			lsz, lok := sizes[left.RangeID]
 			rsz, rok := sizes[right.RangeID]
 			if !lok || !rok {
+				continue
+			}
+			if !CanMergeAdjacentPolicies(left, right) {
 				continue
 			}
 			if !replicaSetsEqual(left, right) && !w.coord.hasReplicaAligner() {
