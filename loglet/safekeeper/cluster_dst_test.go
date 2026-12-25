@@ -401,6 +401,8 @@ func runSafekeeperClusterDST(
 
 		h.Go(func(w *dst.World) {
 			rng := w.Rand()
+			start := w.Now()
+			retryDeadline := start.Add(6 * time.Second)
 			seq := uint64(1)
 			for i := 0; i < 10; i++ {
 				if injectPartitions && i == 3 {
@@ -471,6 +473,52 @@ func runSafekeeperClusterDST(
 				w.Sleep(25 * time.Millisecond)
 			}
 			tr.healAll(false)
+
+			// Under strict power-loss sweeps, prolonged early host.power-loss
+			// outages can span all 10 initial iterations (and well past 2s)
+			// before quorum returns. Keep retrying up to 6s from start (into
+			// RecoveryPhase, with packet faults still active) so at least one
+			// workload write commits before h.Final's restart check.
+			for !allowDiskErrors && w.Now().Before(retryDeadline) {
+				mu.Lock()
+				done := shuttingDown || len(acked) > 0
+				var liveIDs []uint64
+				if !done {
+					for _, id := range nodeIDs {
+						if nodes[id] != nil && !hosts[id].Dead() {
+							liveIDs = append(liveIDs, id)
+						}
+					}
+				}
+				var targetID uint64
+				var lg *Loglet
+				if len(liveIDs) > 0 {
+					targetID = liveIDs[rng.IntN(len(liveIDs))]
+					lg = nodes[targetID]
+				}
+				mu.Unlock()
+				if done {
+					break
+				}
+				if lg != nil && !hosts[targetID].Dead() {
+					payload := makeClusterPayload(seq)
+					seq++
+					ctx, cancel := dst.WithTimeout(w, context.Background(), 150*time.Millisecond)
+					wm, err := lg.Append(ctx, replication.CommandEnvelope{
+						Watermark: replication.Watermark{PartitionID: partID, Epoch: epoch},
+						Payload:   payload,
+					})
+					cancel()
+					if err == nil {
+						if err := recordAcked(wm.Index, wm.Term, payload); err != nil {
+							h.Fail(err)
+							return
+						}
+						break
+					}
+				}
+				w.Sleep(50 * time.Millisecond)
+			}
 		})
 
 		h.Final("cluster_safety_durability_and_recovery", func(w *dst.World) error {
