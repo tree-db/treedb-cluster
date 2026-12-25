@@ -71,25 +71,9 @@ func ensureTrack2CBinaries(t *testing.T) (cpBin, nodeBin, skBin string) {
 
 func waitV1Healthy(t *testing.T, baseURL string, proc *managedProcess, timeout time.Duration) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	client := &http.Client{Timeout: 1 * time.Second}
-	for time.Now().Before(deadline) {
-		select {
-		case <-proc.doneCh:
-			t.Fatalf("process %s exited before /v1/health ready:\n%s", proc.name, proc.logs.String())
-		default:
-		}
-		resp, err := client.Get(baseURL + "/v1/health")
-		if err == nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				return
-			}
-		}
-		time.Sleep(25 * time.Millisecond)
+	if _, err := waitProcessHealthyErr(context.Background(), baseURL, "/v1/health", proc, timeout); err != nil {
+		t.Fatal(err)
 	}
-	t.Fatalf("process %s (%s) /v1/health not ready within %s:\n%s", proc.name, baseURL, timeout, proc.logs.String())
 }
 
 func waitControlPlaneNodesHealthy(t *testing.T, cpClient *controlplane.Client, expectedIDs []string, timeout time.Duration) {
@@ -124,6 +108,43 @@ func waitControlPlaneNodesHealthy(t *testing.T, cpClient *controlplane.Client, e
 	nodes, _ := cpClient.ListNodes(ctx)
 	cancel()
 	t.Fatalf("nodes %v did not all become healthy in controlplane within %s (current=%+v)", expectedIDs, timeout, nodes)
+}
+
+func waitControlPlaneSafekeepersHealthyAtAddrs(t *testing.T, cpClient *controlplane.Client, expectedIDs, expectedRaftAddrs, expectedAdminAddrs []string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		nodes, err := cpClient.ListNodes(ctx)
+		cancel()
+		if err == nil {
+			byID := make(map[string]*controlplane.NodeInfo, len(nodes))
+			for _, nd := range nodes {
+				if nd != nil {
+					byID[nd.NodeID] = nd
+				}
+			}
+			allOK := true
+			for i, id := range expectedIDs {
+				nd := byID[id]
+				if nd == nil ||
+					nd.Health != controlplane.NodeHealthy ||
+					nd.Addr != "http://"+expectedAdminAddrs[i] ||
+					nd.SafekeeperAddr != expectedRaftAddrs[i] {
+					allOK = false
+					break
+				}
+			}
+			if allOK {
+				return
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	nodes, _ := cpClient.ListNodes(ctx)
+	cancel()
+	t.Fatalf("safekeepers %v did not become healthy at raft=%v admin=%v in controlplane within %s (current=%+v)", expectedIDs, expectedRaftAddrs, expectedAdminAddrs, timeout, nodes)
 }
 
 // The healthy-node snapshot is advisory. Reconciliation can mark a node
@@ -392,18 +413,21 @@ func TestMultiProcess_ControlPlane_SIGKILLPrimaryFailover(t *testing.T) {
 	objDir := filepath.Join(baseDir, "objstore")
 	cpDir := filepath.Join(baseDir, "controlplane")
 
-	cpListen := reserveLoopbackAddr(t)
-	cpURL := "http://" + cpListen
-	cpProc := startProcess(t, "controlplane", cpBin,
-		"-store=fs",
-		"-data-dir="+cpDir,
-		"-listen="+cpListen,
-		"-reconcile-interval=150ms",
-		"-suspect-after=400ms",
-		"-dead-after=1s",
-		"-move-cooldown=0s",
+	_, cpAddrs := startProcessWithFreshPorts(t, "controlplane", cpBin, 1, "/v1/health", 20*time.Second,
+		func(addrs []string) (string, []string, func()) {
+			cpListen := addrs[0]
+			return "http://" + cpListen, []string{
+				"-store=fs",
+				"-data-dir=" + cpDir,
+				"-listen=" + cpListen,
+				"-reconcile-interval=150ms",
+				"-suspect-after=400ms",
+				"-dead-after=1s",
+				"-move-cooldown=0s",
+			}, nil
+		},
 	)
-	waitV1Healthy(t, cpURL, cpProc, 20*time.Second)
+	cpURL := "http://" + cpAddrs[0]
 
 	cpClient, err := controlplane.NewClient(cpURL, controlplane.ClientConfig{Timeout: 15 * time.Second})
 	if err != nil {
@@ -414,21 +438,24 @@ func TestMultiProcess_ControlPlane_SIGKILLPrimaryFailover(t *testing.T) {
 	skProcs := make([]*managedProcess, 3)
 	skIDs := []string{"sk-1", "sk-2", "sk-3"}
 	for i := 0; i < 3; i++ {
-		raftAddr := reserveLoopbackAddr(t)
-		adminAddr := reserveLoopbackAddr(t)
-		skProcs[i] = startProcess(t, skIDs[i], skBin,
-			"-node-id="+skIDs[i],
-			"-az="+azs[i],
-			"-controlplane-url="+cpURL,
-			"-data-dir="+filepath.Join(baseDir, skIDs[i]),
-			"-raft-addr="+raftAddr,
-			"-advertise-raft-addr="+raftAddr,
-			"-admin-listen="+adminAddr,
-			"-advertise-admin-addr=http://"+adminAddr,
-			"-heartbeat-interval=150ms",
-			"-disable-wal-sync",
+		skDir := filepath.Join(baseDir, skIDs[i])
+		skProcs[i], _ = startProcessWithFreshPorts(t, skIDs[i], skBin, 2, "/v1/health", 20*time.Second,
+			func(addrs []string) (string, []string, func()) {
+				raftAddr, adminAddr := addrs[0], addrs[1]
+				return "http://" + adminAddr, []string{
+					"-node-id=" + skIDs[i],
+					"-az=" + azs[i],
+					"-controlplane-url=" + cpURL,
+					"-data-dir=" + skDir,
+					"-raft-addr=" + raftAddr,
+					"-advertise-raft-addr=" + raftAddr,
+					"-admin-listen=" + adminAddr,
+					"-advertise-admin-addr=http://" + adminAddr,
+					"-heartbeat-interval=150ms",
+					"-disable-wal-sync",
+				}, nil
+			},
 		)
-		waitV1Healthy(t, "http://"+adminAddr, skProcs[i], 20*time.Second)
 	}
 
 	nodeProcs := make(map[string]*managedProcess, 3)
@@ -436,20 +463,25 @@ func TestMultiProcess_ControlPlane_SIGKILLPrimaryFailover(t *testing.T) {
 	nodeIDs := []string{"node-1", "node-2", "node-3"}
 	for i := 0; i < 3; i++ {
 		id := nodeIDs[i]
-		httpAddr := reserveLoopbackAddr(t)
-		nodeURLs[id] = "http://" + httpAddr
-		nodeProcs[id] = startProcess(t, id, nodeBin,
-			"-node-id="+id,
-			"-az="+azs[i],
-			"-controlplane-url="+cpURL,
-			"-data-dir="+filepath.Join(baseDir, id),
-			"-http-listen="+httpAddr,
-			"-advertise-http-addr=http://"+httpAddr,
-			"-s3-fs-dir="+objDir,
-			"-heartbeat-interval=150ms",
-			"-disable-wal-sync",
+		nodeDir := filepath.Join(baseDir, id)
+		p, addrs := startProcessWithFreshPorts(t, id, nodeBin, 1, "/v1/health", 20*time.Second,
+			func(addrs []string) (string, []string, func()) {
+				httpAddr := addrs[0]
+				return "http://" + httpAddr, []string{
+					"-node-id=" + id,
+					"-az=" + azs[i],
+					"-controlplane-url=" + cpURL,
+					"-data-dir=" + nodeDir,
+					"-http-listen=" + httpAddr,
+					"-advertise-http-addr=http://" + httpAddr,
+					"-s3-fs-dir=" + objDir,
+					"-heartbeat-interval=150ms",
+					"-disable-wal-sync",
+				}, nil
+			},
 		)
-		waitV1Healthy(t, nodeURLs[id], nodeProcs[id], 20*time.Second)
+		nodeURLs[id] = "http://" + addrs[0]
+		nodeProcs[id] = p
 	}
 
 	waitControlPlaneNodesHealthy(t, cpClient, append(append([]string{}, skIDs...), nodeIDs...), 20*time.Second)
@@ -727,18 +759,21 @@ func TestMultiProcess_Safekeeper_RollingConfChangeReplacement(t *testing.T) {
 	objDir := filepath.Join(baseDir, "objstore")
 	cpDir := filepath.Join(baseDir, "controlplane")
 
-	cpListen := reserveLoopbackAddr(t)
-	cpURL := "http://" + cpListen
-	cpProc := startProcess(t, "controlplane", cpBin,
-		"-store=fs",
-		"-data-dir="+cpDir,
-		"-listen="+cpListen,
-		"-reconcile-interval=150ms",
-		"-suspect-after=400ms",
-		"-dead-after=1s",
-		"-warm-standbys=-1", // focus this test on single compute node + 3-AZ safekeeper replacement
+	_, cpAddrs := startProcessWithFreshPorts(t, "controlplane", cpBin, 1, "/v1/health", 20*time.Second,
+		func(addrs []string) (string, []string, func()) {
+			cpListen := addrs[0]
+			return "http://" + cpListen, []string{
+				"-store=fs",
+				"-data-dir=" + cpDir,
+				"-listen=" + cpListen,
+				"-reconcile-interval=150ms",
+				"-suspect-after=400ms",
+				"-dead-after=1s",
+				"-warm-standbys=-1", // focus this test on single compute node + 3-AZ safekeeper replacement
+			}, nil
+		},
 	)
-	waitV1Healthy(t, cpURL, cpProc, 20*time.Second)
+	cpURL := "http://" + cpAddrs[0]
 
 	cpClient, err := controlplane.NewClient(cpURL, controlplane.ClientConfig{Timeout: 15 * time.Second})
 	if err != nil {
@@ -752,38 +787,47 @@ func TestMultiProcess_Safekeeper_RollingConfChangeReplacement(t *testing.T) {
 	skDirs := make([]string, 3)
 	skProcs := make([]*managedProcess, 3)
 	for i := 0; i < 3; i++ {
-		skRaft[i] = reserveLoopbackAddr(t)
-		skAdmin[i] = reserveLoopbackAddr(t)
 		skDirs[i] = filepath.Join(baseDir, skIDs[i])
-		skProcs[i] = startProcess(t, skIDs[i], skBin,
-			"-node-id="+skIDs[i],
-			"-az="+azs[i],
-			"-controlplane-url="+cpURL,
-			"-data-dir="+skDirs[i],
-			"-raft-addr="+skRaft[i],
-			"-advertise-raft-addr="+skRaft[i],
-			"-admin-listen="+skAdmin[i],
-			"-advertise-admin-addr=http://"+skAdmin[i],
-			"-heartbeat-interval=150ms",
-			"-disable-wal-sync",
+		p, addrs := startProcessWithFreshPorts(t, skIDs[i], skBin, 2, "/v1/health", 20*time.Second,
+			func(addrs []string) (string, []string, func()) {
+				raftAddr, adminAddr := addrs[0], addrs[1]
+				return "http://" + adminAddr, []string{
+					"-node-id=" + skIDs[i],
+					"-az=" + azs[i],
+					"-controlplane-url=" + cpURL,
+					"-data-dir=" + skDirs[i],
+					"-raft-addr=" + raftAddr,
+					"-advertise-raft-addr=" + raftAddr,
+					"-admin-listen=" + adminAddr,
+					"-advertise-admin-addr=http://" + adminAddr,
+					"-heartbeat-interval=150ms",
+					"-disable-wal-sync",
+				}, nil
+			},
 		)
-		waitV1Healthy(t, "http://"+skAdmin[i], skProcs[i], 20*time.Second)
+		skRaft[i] = addrs[0]
+		skAdmin[i] = addrs[1]
+		skProcs[i] = p
 	}
 
-	nodeHTTP := reserveLoopbackAddr(t)
-	nodeURL := "http://" + nodeHTTP
-	nodeProc := startProcess(t, "node-1", nodeBin,
-		"-node-id=node-1",
-		"-az=az-1",
-		"-controlplane-url="+cpURL,
-		"-data-dir="+filepath.Join(baseDir, "node-1"),
-		"-http-listen="+nodeHTTP,
-		"-advertise-http-addr="+nodeURL,
-		"-s3-fs-dir="+objDir,
-		"-heartbeat-interval=150ms",
-		"-disable-wal-sync",
+	nodeDir := filepath.Join(baseDir, "node-1")
+	_, nodeAddrs := startProcessWithFreshPorts(t, "node-1", nodeBin, 1, "/v1/health", 20*time.Second,
+		func(addrs []string) (string, []string, func()) {
+			httpAddr := addrs[0]
+			return "http://" + httpAddr, []string{
+				"-node-id=node-1",
+				"-az=az-1",
+				"-controlplane-url=" + cpURL,
+				"-data-dir=" + nodeDir,
+				"-http-listen=" + httpAddr,
+				"-advertise-http-addr=http://" + httpAddr,
+				"-s3-fs-dir=" + objDir,
+				"-heartbeat-interval=150ms",
+				"-disable-wal-sync",
+			}, nil
+		},
 	)
-	waitV1Healthy(t, nodeURL, nodeProc, 20*time.Second)
+	nodeURL := "http://" + nodeAddrs[0]
 
 	waitControlPlaneNodesHealthy(t, cpClient, []string{"sk-1", "sk-2", "sk-3", "node-1"}, 20*time.Second)
 
@@ -807,23 +851,26 @@ func TestMultiProcess_Safekeeper_RollingConfChangeReplacement(t *testing.T) {
 	skProcs[0].Kill()
 
 	// Boot 4th Safekeeper sk-4 in az-1 with -join!
-	sk4Raft := reserveLoopbackAddr(t)
-	sk4Admin := reserveLoopbackAddr(t)
 	sk4Dir := filepath.Join(baseDir, "sk-4")
-	sk4Proc := startProcess(t, "sk-4", skBin,
-		"-node-id=sk-4",
-		"-az=az-1",
-		"-controlplane-url="+cpURL,
-		"-data-dir="+sk4Dir,
-		"-raft-addr="+sk4Raft,
-		"-advertise-raft-addr="+sk4Raft,
-		"-admin-listen="+sk4Admin,
-		"-advertise-admin-addr=http://"+sk4Admin,
-		"-join",
-		"-heartbeat-interval=150ms",
-		"-disable-wal-sync",
+	sk4Proc, sk4Addrs := startProcessWithFreshPorts(t, "sk-4", skBin, 2, "/v1/health", 20*time.Second,
+		func(addrs []string) (string, []string, func()) {
+			raftAddr, adminAddr := addrs[0], addrs[1]
+			return "http://" + adminAddr, []string{
+				"-node-id=sk-4",
+				"-az=az-1",
+				"-controlplane-url=" + cpURL,
+				"-data-dir=" + sk4Dir,
+				"-raft-addr=" + raftAddr,
+				"-advertise-raft-addr=" + raftAddr,
+				"-admin-listen=" + adminAddr,
+				"-advertise-admin-addr=http://" + adminAddr,
+				"-join",
+				"-heartbeat-interval=150ms",
+				"-disable-wal-sync",
+			}, nil
+		},
 	)
-	waitV1Healthy(t, "http://"+sk4Admin, sk4Proc, 20*time.Second)
+	sk4Raft, sk4Admin := sk4Addrs[0], sk4Addrs[1]
 
 	// Wait for Control Plane to detect sk-1 dead and execute ReplaceSafekeeper(sk-1 -> sk-4)!
 	deadline := time.Now().Add(30 * time.Second)
@@ -956,18 +1003,21 @@ func TestMultiProcess_ControlPlane_LiveHotColdHotTierMigration(t *testing.T) {
 	objDir := filepath.Join(baseDir, "objstore")
 	cpDir := filepath.Join(baseDir, "controlplane")
 
-	cpListen := reserveLoopbackAddr(t)
-	cpURL := "http://" + cpListen
-	cpProc := startProcess(t, "controlplane", cpBin,
-		"-store=fs",
-		"-data-dir="+cpDir,
-		"-listen="+cpListen,
-		"-reconcile-interval=250ms",
-		"-suspect-after=10s",
-		"-dead-after=30s",
-		"-move-cooldown=0s",
+	_, cpAddrs := startProcessWithFreshPorts(t, "controlplane", cpBin, 1, "/v1/health", 20*time.Second,
+		func(addrs []string) (string, []string, func()) {
+			cpListen := addrs[0]
+			return "http://" + cpListen, []string{
+				"-store=fs",
+				"-data-dir=" + cpDir,
+				"-listen=" + cpListen,
+				"-reconcile-interval=250ms",
+				"-suspect-after=10s",
+				"-dead-after=30s",
+				"-move-cooldown=0s",
+			}, nil
+		},
 	)
-	waitV1Healthy(t, cpURL, cpProc, 20*time.Second)
+	cpURL := "http://" + cpAddrs[0]
 
 	cpClient, err := controlplane.NewClient(cpURL, controlplane.ClientConfig{Timeout: 30 * time.Second})
 	if err != nil {
@@ -976,52 +1026,61 @@ func TestMultiProcess_ControlPlane_LiveHotColdHotTierMigration(t *testing.T) {
 
 	azs := []string{"az-1", "az-2", "az-3"}
 	skIDs := []string{"sk-1", "sk-2", "sk-3"}
-	skRaft := make([]string, 3)
-	skAdmin := make([]string, 3)
 	skDirs := make([]string, 3)
 	skProcs := make([]*managedProcess, 3)
-	startSafekeepers := func(suffix string) {
-		for i := 0; i < 3; i++ {
-			skProcs[i] = startProcess(t, skIDs[i]+suffix, skBin,
-				"-node-id="+skIDs[i],
-				"-az="+azs[i],
-				"-controlplane-url="+cpURL,
-				"-data-dir="+skDirs[i],
-				"-raft-addr="+skRaft[i],
-				"-advertise-raft-addr="+skRaft[i],
-				"-admin-listen="+skAdmin[i],
-				"-advertise-admin-addr=http://"+skAdmin[i],
-				"-heartbeat-interval=150ms",
-				"-disable-wal-sync",
-			)
-			waitV1Healthy(t, "http://"+skAdmin[i], skProcs[i], 20*time.Second)
-		}
-	}
 	for i := 0; i < 3; i++ {
-		skRaft[i] = reserveLoopbackAddr(t)
-		skAdmin[i] = reserveLoopbackAddr(t)
 		skDirs[i] = filepath.Join(baseDir, skIDs[i])
 	}
-	startSafekeepers("-init")
+	startSafekeepers := func(suffix string) ([]string, []string) {
+		skRaft := make([]string, 3)
+		skAdmin := make([]string, 3)
+		for i := 0; i < 3; i++ {
+			var bound []string
+			skProcs[i], bound = startProcessWithFreshPorts(t, skIDs[i]+suffix, skBin, 2, "/v1/health", 20*time.Second,
+				func(addrs []string) (string, []string, func()) {
+					raftAddr, adminAddr := addrs[0], addrs[1]
+					return "http://" + adminAddr, []string{
+						"-node-id=" + skIDs[i],
+						"-az=" + azs[i],
+						"-controlplane-url=" + cpURL,
+						"-data-dir=" + skDirs[i],
+						"-raft-addr=" + raftAddr,
+						"-advertise-raft-addr=" + raftAddr,
+						"-admin-listen=" + adminAddr,
+						"-advertise-admin-addr=http://" + adminAddr,
+						"-heartbeat-interval=150ms",
+						"-disable-wal-sync",
+					}, nil
+				},
+			)
+			skRaft[i], skAdmin[i] = bound[0], bound[1]
+		}
+		return skRaft, skAdmin
+	}
+	_, _ = startSafekeepers("-init")
 
 	nodeIDs := []string{"node-1", "node-2", "node-3"}
 	nodeURLs := make(map[string]string, 3)
 	for i := 0; i < 3; i++ {
 		id := nodeIDs[i]
-		httpAddr := reserveLoopbackAddr(t)
-		nodeURLs[id] = "http://" + httpAddr
-		p := startProcess(t, id, nodeBin,
-			"-node-id="+id,
-			"-az="+azs[i],
-			"-controlplane-url="+cpURL,
-			"-data-dir="+filepath.Join(baseDir, id),
-			"-http-listen="+httpAddr,
-			"-advertise-http-addr=http://"+httpAddr,
-			"-s3-fs-dir="+objDir,
-			"-heartbeat-interval=150ms",
-			"-disable-wal-sync",
+		nodeDir := filepath.Join(baseDir, id)
+		_, addrs := startProcessWithFreshPorts(t, id, nodeBin, 1, "/v1/health", 20*time.Second,
+			func(addrs []string) (string, []string, func()) {
+				httpAddr := addrs[0]
+				return "http://" + httpAddr, []string{
+					"-node-id=" + id,
+					"-az=" + azs[i],
+					"-controlplane-url=" + cpURL,
+					"-data-dir=" + nodeDir,
+					"-http-listen=" + httpAddr,
+					"-advertise-http-addr=http://" + httpAddr,
+					"-s3-fs-dir=" + objDir,
+					"-heartbeat-interval=150ms",
+					"-disable-wal-sync",
+				}, nil
+			},
 		)
-		waitV1Healthy(t, nodeURLs[id], p, 20*time.Second)
+		nodeURLs[id] = "http://" + addrs[0]
 	}
 
 	waitControlPlaneNodesHealthy(t, cpClient, append(append([]string{}, skIDs...), nodeIDs...), 20*time.Second)
@@ -1120,9 +1179,9 @@ func TestMultiProcess_ControlPlane_LiveHotColdHotTierMigration(t *testing.T) {
 		}
 	}
 
-	// Restart all 3 Safekeepers and wait until healthy in Control Plane.
-	startSafekeepers("-restarted")
-	waitControlPlaneNodesHealthy(t, cpClient, skIDs, 20*time.Second)
+	// Restart all 3 Safekeepers and wait until Control Plane reflects their fresh addresses.
+	restartedRaft, restartedAdmin := startSafekeepers("-restarted")
+	waitControlPlaneSafekeepersHealthyAtAddrs(t, cpClient, skIDs, restartedRaft, restartedAdmin, 20*time.Second)
 
 	// Migrate Cold -> Hot (Epoch 3) via POST /v1/partitions/{id}/migrate-tier!
 	mig2Ctx, mig2Cancel := context.WithTimeout(context.Background(), 30*time.Second)

@@ -422,12 +422,19 @@ func TestAsyncActiveActive_SameKeyThreeRegionWriteAndForeignKeyGuardrail(t *test
 	}
 	wg.Wait()
 
+	localCommitBudget := 5 * time.Millisecond
+	if raceDetectorEnabled {
+		// Under -race on 2-vCPU CI runners, concurrent local commits can incur
+		// scheduler/race-detector jitter beyond 5ms while still staying well below
+		// the simulated 40ms one-way (80ms RTT) cross-region WAN latency.
+		localCommitBudget = 35 * time.Millisecond
+	}
 	for i, err := range writeErrs {
 		if err != nil {
 			t.Fatalf("region %s ApplyLocalWrite: %v", writes[i].region, err)
 		}
-		if latencies[i] >= 5*time.Millisecond {
-			t.Fatalf("region %s local commit took %v (>= 5ms)", writes[i].region, latencies[i])
+		if latencies[i] >= localCommitBudget {
+			t.Fatalf("region %s local commit took %v (>= %v)", writes[i].region, latencies[i], localCommitBudget)
 		}
 	}
 	if got := mesh.wanCalls.Load() - wanBefore; got != 0 {
@@ -697,8 +704,14 @@ func TestPerf_ThreeRegionLocalWriteLatencyAnd100kMerkleSync(t *testing.T) {
 	sort.Slice(writeDurs, func(i, j int) bool { return writeDurs[i] < writeDurs[j] })
 	p50Write := writeDurs[len(writeDurs)/2]
 	p99Write := writeDurs[(len(writeDurs)*99)/100]
-	if p99Write >= 1500*time.Microsecond {
-		t.Fatalf("p99 local same-key write latency = %v, want < 1.5ms", p99Write)
+	p99Budget := 1500 * time.Microsecond
+	if raceDetectorEnabled {
+		// Keep a generous -race CI jitter budget while still staying well below
+		// the 75ms one-way (150ms RTT) WAN mesh.
+		p99Budget = 35 * time.Millisecond
+	}
+	if p99Write >= p99Budget {
+		t.Fatalf("p99 local same-key write latency = %v, want < %v", p99Write, p99Budget)
 	}
 
 	// Start shippers, issue a fresh probe write on us-east, and measure convergence lag to ap-northeast (~75ms one-way WAN).
@@ -784,8 +797,12 @@ func TestPerf_ThreeRegionLocalWriteLatencyAnd100kMerkleSync(t *testing.T) {
 	}
 	t.Logf("PERF_RECEIPT: local_same_key_write p50=%v p99=%v (0 WAN hops, 150ms RTT mesh) | wan_convergence_lag=%v (75ms one-way) | merkle_100k_cold_build=%v | merkle_100k_insync_diff=%v",
 		p50Write, p99Write, convLag, coldBuildDur, inSyncDiffDur)
-	if inSyncDiffDur >= 20*time.Millisecond {
-		t.Fatalf("100k-key in-sync Merkle diff took %v (>= 20ms)", inSyncDiffDur)
+	inSyncDiffBudget := 20 * time.Millisecond
+	if raceDetectorEnabled {
+		inSyncDiffBudget = 100 * time.Millisecond
+	}
+	if inSyncDiffDur >= inSyncDiffBudget {
+		t.Fatalf("100k-key in-sync Merkle diff took %v (>= %v)", inSyncDiffDur, inSyncDiffBudget)
 	}
 }
 
