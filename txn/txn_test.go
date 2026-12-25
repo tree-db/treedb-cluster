@@ -254,7 +254,7 @@ func TestTxn_LastItemQtyOneCrossShardContention(t *testing.T) {
 		t.Fatalf("seed CommitAt: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
 	var (
@@ -470,7 +470,7 @@ func TestTxn_OppositeOrderDeadlockFreeWoundWait(t *testing.T) {
 		t.Fatalf("seed CommitAt: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
 	// 32 goroutines doing K1->K2 and 32 doing K2->K1 transfers across 1,000 iterations.

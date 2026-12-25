@@ -215,6 +215,20 @@ func TestControlPlane_ThreeProcessMetaRaftSIGKILLFailover(t *testing.T) {
 
 	leaderIdx := findLeaderProc(-1, 15*time.Second)
 	followerIdx := (leaderIdx + 1) % 3
+	// Ensure the chosen follower process has bound its HTTP listener before
+	// forwarding writes through it (leader election can complete with 2/3 nodes
+	// while the 3rd OS process is still initializing under -race).
+	followerReadyDeadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(followerReadyDeadline) {
+		resp, err := httpClient.Get("http://" + httpAddrs[followerIdx] + "/v1/health")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 
 	// Send writes through a FOLLOWER HTTP endpoint to verify transparent leader
 	// forwarding across real OS processes.
@@ -628,6 +642,18 @@ func TestControlPlane_ThreeProcessMetaRaftMTLSLeaderForwarding(t *testing.T) {
 	followerIdx := (leaderIdx + 1) % 3
 	followerURL := "https://" + httpAddrs[followerIdx]
 	leaderURL := "https://" + httpAddrs[leaderIdx]
+	// Wait until the chosen follower process has also bound its HTTPS listener.
+	followerReadyDeadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(followerReadyDeadline) {
+		resp, err := cliHTTP.Get(followerURL + "/v1/health")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 
 	// 1. RoleClient sending an admin mutation (POST /v1/partitions) to a FOLLOWER
 	// MUST be rejected with HTTP 403 BEFORE the follower proxies to the leader!
