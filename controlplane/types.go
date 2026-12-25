@@ -233,19 +233,20 @@ const (
 
 // NodeInfo describes a registered node in the cluster.
 type NodeInfo struct {
-	NodeID                           string     `json:"node_id"`
-	AZ                               string     `json:"az"`
-	Addr                             string     `json:"addr,omitempty"`
-	SafekeeperAddr                   string     `json:"safekeeper_addr,omitempty"`
-	Role                             NodeRole   `json:"role"`
-	CapacityPartitions               int        `json:"capacity_partitions"`
-	ActivePartitions                 int        `json:"active_partitions"`
-	ReportedActivePartitions         int        `json:"reported_active_partitions,omitempty"`
-	ReportedBaselineActivePartitions int        `json:"reported_baseline_active_partitions,omitempty"`
-	DiskUsedBytes                    uint64     `json:"disk_used_bytes"`
-	DiskCapacityBytes                uint64     `json:"disk_capacity_bytes"`
-	LastHeartbeat                    time.Time  `json:"last_heartbeat"`
-	Health                           NodeHealth `json:"health"`
+	NodeID                           string             `json:"node_id"`
+	AZ                               string             `json:"az"`
+	Addr                             string             `json:"addr,omitempty"`
+	SafekeeperAddr                   string             `json:"safekeeper_addr,omitempty"`
+	Role                             NodeRole           `json:"role"`
+	CapacityPartitions               int                `json:"capacity_partitions"`
+	ActivePartitions                 int                `json:"active_partitions"`
+	ReportedActivePartitions         int                `json:"reported_active_partitions,omitempty"`
+	ReportedBaselineActivePartitions int                `json:"reported_baseline_active_partitions,omitempty"`
+	DiskUsedBytes                    uint64             `json:"disk_used_bytes"`
+	DiskCapacityBytes                uint64             `json:"disk_capacity_bytes"`
+	Capacity                         *NodeCapacityStats `json:"capacity,omitempty"`
+	LastHeartbeat                    time.Time          `json:"last_heartbeat"`
+	Health                           NodeHealth         `json:"health"`
 }
 
 // DiskUtilization returns the node's disk utilization ratio in [0, +inf).
@@ -263,25 +264,30 @@ func (n *NodeInfo) Clone() *NodeInfo {
 		return nil
 	}
 	cp := *n
+	if n.Capacity != nil {
+		capCopy := n.Capacity.Clone()
+		cp.Capacity = &capCopy
+	}
 	return &cp
 }
 
 // PartitionDescriptor records the authoritative placement, tier, epoch, and
 // crash-resumable migration state of a single partition.
 type PartitionDescriptor struct {
-	PartitionID       string         `json:"partition_id"`
-	Tier              Tier           `json:"tier"`
-	TargetTier        Tier           `json:"target_tier,omitempty"`
-	Epoch             uint64         `json:"epoch"`
-	PrimaryNodeID     string         `json:"primary_node_id"`
-	ReplicaNodeIDs    []string       `json:"replica_node_ids,omitempty"`
-	SafekeeperNodeIDs []string       `json:"safekeeper_node_ids,omitempty"`
-	State             PartitionState `json:"state"`
-	LastMovedAt       time.Time      `json:"last_moved_at,omitempty"`
-	LastWriteAt       time.Time      `json:"last_write_at,omitempty"`
-	WriteOpsPerSec    float64        `json:"write_ops_per_sec,omitempty"`
-	Version           uint64         `json:"version"`
-	MigrationID       string         `json:"migration_id,omitempty"`
+	PartitionID       string          `json:"partition_id"`
+	Tier              Tier            `json:"tier"`
+	TargetTier        Tier            `json:"target_tier,omitempty"`
+	Epoch             uint64          `json:"epoch"`
+	PrimaryNodeID     string          `json:"primary_node_id"`
+	ReplicaNodeIDs    []string        `json:"replica_node_ids,omitempty"`
+	SafekeeperNodeIDs []string        `json:"safekeeper_node_ids,omitempty"`
+	State             PartitionState  `json:"state"`
+	LastMovedAt       time.Time       `json:"last_moved_at,omitempty"`
+	LastWriteAt       time.Time       `json:"last_write_at,omitempty"`
+	WriteOpsPerSec    float64         `json:"write_ops_per_sec,omitempty"`
+	RangeLoad         *RangeLoadStats `json:"range_load,omitempty"`
+	Version           uint64          `json:"version"`
+	MigrationID       string          `json:"migration_id,omitempty"`
 
 	// Crash-recovery and execution-claim metadata populated only while
 	// State == PartitionMigrating.
@@ -315,6 +321,10 @@ func (p *PartitionDescriptor) Clone() *PartitionDescriptor {
 	if p.TargetReplicaIDs != nil {
 		cp.TargetReplicaIDs = append([]string(nil), p.TargetReplicaIDs...)
 	}
+	if p.RangeLoad != nil {
+		rlCopy := p.RangeLoad.Clone()
+		cp.RangeLoad = &rlCopy
+	}
 	return &cp
 }
 
@@ -339,6 +349,7 @@ type ClusterState struct {
 	Version      uint64                          `json:"version"`
 	Nodes        map[string]*NodeInfo            `json:"nodes"`
 	Partitions   map[string]*PartitionDescriptor `json:"partitions"`
+	RangeStats   map[uint64]RangeLoadStats       `json:"range_stats,omitempty"`
 	RangeCatalog json.RawMessage                 `json:"range_catalog,omitempty"`
 	UpdatedAt    time.Time                       `json:"updated_at"`
 }
@@ -361,6 +372,12 @@ func (s *ClusterState) Clone() *ClusterState {
 		Nodes:      make(map[string]*NodeInfo, len(s.Nodes)),
 		Partitions: make(map[string]*PartitionDescriptor, len(s.Partitions)),
 		UpdatedAt:  s.UpdatedAt,
+	}
+	if len(s.RangeStats) > 0 {
+		cp.RangeStats = make(map[uint64]RangeLoadStats, len(s.RangeStats))
+		for id, rs := range s.RangeStats {
+			cp.RangeStats[id] = rs.Clone()
+		}
 	}
 	if len(s.RangeCatalog) > 0 {
 		cp.RangeCatalog = append(json.RawMessage(nil), s.RangeCatalog...)
@@ -404,12 +421,18 @@ type PartitionMetrics struct {
 	WriteOpsPerSec float64   `json:"write_ops_per_sec,omitempty"`
 }
 
+// NodeHeartbeat is an alias for HeartbeatRequest for ADR-09 terminology parity.
+type NodeHeartbeat = HeartbeatRequest
+
 // HeartbeatRequest updates node liveness, resource usage, and optional
-// per-partition traffic metrics.
+// per-partition / per-range traffic telemetry.
 type HeartbeatRequest struct {
-	NodeID            string                      `json:"node_id"`
-	DiskUsedBytes     uint64                      `json:"disk_used_bytes"`
-	DiskCapacityBytes uint64                      `json:"disk_capacity_bytes,omitempty"`
-	ActivePartitions  *int                        `json:"active_partitions,omitempty"`
-	PartitionMetrics  map[string]PartitionMetrics `json:"partition_metrics,omitempty"`
+	NodeID              string                      `json:"node_id"`
+	DiskUsedBytes       uint64                      `json:"disk_used_bytes"`
+	DiskCapacityBytes   uint64                      `json:"disk_capacity_bytes,omitempty"`
+	ActivePartitions    *int                        `json:"active_partitions,omitempty"`
+	PartitionMetrics    map[string]PartitionMetrics `json:"partition_metrics,omitempty"`
+	Capacity            *NodeCapacityStats          `json:"capacity,omitempty"`
+	RangeTelemetry      []RangeLoadStats            `json:"range_telemetry,omitempty"`
+	RangeTelemetryDelta bool                        `json:"range_telemetry_delta,omitempty"`
 }
