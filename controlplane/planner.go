@@ -54,6 +54,14 @@ type PlannerConfig struct {
 	// HotPromoteQPS is the sustained WriteOpsPerSec threshold at or above which a
 	// TierCold partition is promoted to TierHot. Defaults to 10.0.
 	HotPromoteQPS float64
+
+	// AutoBalancer optionally configures the Two-Speed Constraint-First
+	// Auto-Balancer (Fast 10s leaseholder QPS loop + Slow 60s learner-staged
+	// byte/QPS replica loop). When nil, PlanReconcile automatically activates
+	// DefaultAutoBalancerConfig() whenever M3-1 RangeLoadStats telemetry is
+	// present in ClusterState, and preserves legacy partition-count balancing
+	// when RangeLoadStats is absent.
+	AutoBalancer *AutoBalancerConfig
 }
 
 // DefaultPlannerConfig returns the recommended production PlannerConfig.
@@ -96,7 +104,38 @@ func (c PlannerConfig) withDefaults() PlannerConfig {
 	if out.HotPromoteQPS <= 0 {
 		out.HotPromoteQPS = defaultHotPromoteQPS
 	}
+	if out.AutoBalancer != nil {
+		cp := out.AutoBalancer.withDefaults()
+		out.AutoBalancer = &cp
+	}
 	return out
+}
+
+func (c PlannerConfig) autoBalancerConfig() AutoBalancerConfig {
+	if c.AutoBalancer != nil {
+		return c.AutoBalancer.withDefaults()
+	}
+	ab := DefaultAutoBalancerConfig()
+	if c.MaxDiskUtilization > 0 && c.MaxDiskUtilization <= 1.0 {
+		ab.MaxDiskUtilization = c.MaxDiskUtilization
+	}
+	return ab.withDefaults()
+}
+
+func (p *Planner) useAutoBalancer(state *ClusterState) bool {
+	return p.cfg.AutoBalancer != nil || hasRangeTelemetry(state)
+}
+
+// PlanFastLeaseBalance runs the Fast Loop (O(1) leaseholder transfer across
+// already-voting healthy replicas) using p's resolved AutoBalancerConfig.
+func (p *Planner) PlanFastLeaseBalance(state *ClusterState, now time.Time) []PlannedAction {
+	return PlanFastLeaseBalance(state, now, p.cfg.autoBalancerConfig())
+}
+
+// PlanSlowReplicaRebalance runs the Slow Loop (learner-staged byte/QPS replica
+// rebalance) using p's resolved AutoBalancerConfig.
+func (p *Planner) PlanSlowReplicaRebalance(state *ClusterState, now time.Time) []PlannedAction {
+	return PlanSlowReplicaRebalance(state, now, p.cfg.autoBalancerConfig())
 }
 
 func (c PlannerConfig) warmStandbysForTier(tier Tier) int {
@@ -125,6 +164,7 @@ type PlanAction struct {
 	TargetTier       Tier       `json:"target_tier,omitempty"`
 	SafekeeperIDs    []string   `json:"safekeeper_ids,omitempty"`
 	ReplicaIDs       []string   `json:"replica_ids,omitempty"`
+	EstimatedBytes   uint64     `json:"estimated_bytes,omitempty"`
 	Reason           string     `json:"reason,omitempty"`
 }
 
@@ -459,10 +499,10 @@ func (p *Planner) PlanReconcileWithLearners(state *ClusterState, now time.Time, 
 		}
 
 		// 1d. Overloaded disk safety eviction (bypasses inertia) for primary,
-		// safekeepers, and warm standby replicas. Checked BEFORE AZ-duplicate
-		// repair so an overloaded node is evicted directly rather than triggering
-		// AZ-repair churn.
-		if primNode != nil && primNode.DiskUtilization() >= p.cfg.MaxDiskUtilization {
+		// safekeepers, and warm standby replicas. When the two-speed auto-balancer
+		// is active, learner-staged emergency disk shed runs immediately after
+		// this loop to honor hydration concurrency and target disk ceilings.
+		if !p.useAutoBalancer(state) && primNode != nil && primNode.DiskUtilization() >= p.cfg.MaxDiskUtilization {
 			if targetID, ok := p.pickFailoverPrimary(state, part, computeLoad); ok && targetID != part.PrimaryNodeID {
 				actions = append(actions, PlanAction{
 					Type:             ActionRebalancePrimary,
@@ -489,7 +529,7 @@ func (p *Planner) PlanReconcileWithLearners(state *ClusterState, now time.Time, 
 			}
 		}
 
-		if part.Tier == TierHot || part.Tier == TierSelfHosted {
+		if !p.useAutoBalancer(state) && (part.Tier == TierHot || part.Tier == TierSelfHosted) {
 			votingSKs := VotingSafekeeperIDs(part, learnersByPartition[part.PartitionID])
 			if overloadedSK, ok := findOverloadedNode(state, votingSKs, p.cfg.MaxDiskUtilization); ok {
 				if newSK, found := p.pickReplacementSafekeeperWithVoters(state, part.SafekeeperNodeIDs, votingSKs, overloadedSK, skLoad); found {
@@ -595,6 +635,18 @@ func (p *Planner) PlanReconcileWithLearners(state *ClusterState, now time.Time, 
 		}
 	}
 
+	// Priority 1f: NodeDraining lease evacuation (leases FIRST, O(1)) and
+	// emergency disk-shed / draining replica evacuation (replicas SECOND).
+	useAB := p.useAutoBalancer(state)
+	draining := hasDrainingNodes(state)
+	if useAB || draining {
+		abCfg := p.cfg.autoBalancerConfig()
+		if draining {
+			actions = append(actions, planFastLeaseBalanceWithExclusions(state, now, abCfg, plannedPart, 1)...)
+		}
+		actions = append(actions, planSlowReplicaRebalanceWithExclusions(state, now, abCfg, plannedPart, 1)...)
+	}
+
 	// -------------------------------------------------------------------------
 	// Priority 2: Automated Hot <-> Cold Tiering (respects MoveCooldown)
 	// -------------------------------------------------------------------------
@@ -662,6 +714,15 @@ func (p *Planner) PlanReconcileWithLearners(state *ClusterState, now time.Time, 
 	// -------------------------------------------------------------------------
 	// Priority 3: Efficiency Rebalancing (STRICTLY subject to Inertia!)
 	// -------------------------------------------------------------------------
+	if useAB {
+		abCfg := p.cfg.autoBalancerConfig()
+		// Priority 3A: Fast Leaseholder QPS Balance (O(1), 0 byte copies).
+		actions = append(actions, planFastLeaseBalanceWithExclusions(state, now, abCfg, plannedPart, 3)...)
+		// Priority 3B: Slow Byte / QPS Replica Rebalance (learner-staged, bounded hydration).
+		actions = append(actions, planSlowReplicaRebalanceWithExclusions(state, now, abCfg, plannedPart, 3)...)
+		return actions
+	}
+
 	rebalanceCandidates := p.healthyComputeNodeIDs(state)
 	if len(rebalanceCandidates) >= 2 {
 		exhaustedSources := make(map[string]bool)
@@ -1264,6 +1325,15 @@ func computeEffectiveLoads(state *ClusterState) (computeLoad map[string]int, skL
 				switch part.PendingAction {
 				case ActionReplaceSafekeeper:
 					skSet[part.PendingNewNodeID] = struct{}{}
+				case ActionMoveReplica:
+					if _, already := committedSet[part.PendingNewNodeID]; !already {
+						pendingNewSet[part.PendingNewNodeID] = struct{}{}
+					}
+					if containsString(part.SafekeeperNodeIDs, part.PendingOldNodeID) {
+						if n := state.Nodes[part.PendingNewNodeID]; n != nil && n.Role.SupportsSafekeeper() {
+							skSet[part.PendingNewNodeID] = struct{}{}
+						}
+					}
 				default:
 					if _, already := committedSet[part.PendingNewNodeID]; !already {
 						pendingNewSet[part.PendingNewNodeID] = struct{}{}
