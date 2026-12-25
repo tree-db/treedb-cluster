@@ -57,6 +57,7 @@ func run(args []string) error {
 		snapshotDir        = fs.String("snapshot-dir", "", "local snapshot directory (selfhosted P2P server or FS backend)")
 		disableP2P         = fs.Bool("disable-p2p-snapshot", false, "disable local P2P snapshot server in selfhosted mode")
 		p2pSnapshotURL     = fs.String("p2p-snapshot-url", "", "remote peer P2P snapshot URL for zero-S3 initial bootstrap")
+		objstoreURI        = fs.String("objstore", "", "optional object-store URI (s3://..., r2://..., or file:///...); alias for -s3-* flags")
 		s3Endpoint         = fs.String("s3-endpoint", "", "S3-compatible HTTP endpoint base URL (cloud-hot / cloud-cold)")
 		s3Prefix           = fs.String("s3-prefix", "", "object-store key prefix (defaults to partitions/<partition>)")
 		s3FSDir            = fs.String("s3-fs-dir", "", "local filesystem object-store directory alternative to --s3-endpoint")
@@ -218,6 +219,11 @@ func run(args []string) error {
 	}
 	if setFlags["s3-session-token"] {
 		cfg.S3.SessionToken = *s3SessionToken
+	}
+	if setFlags["objstore"] {
+		if err := node.ApplyObjStoreURI(&cfg.S3, *objstoreURI, setFlags); err != nil {
+			return err
+		}
 	}
 	if setFlags["poll-interval"] || cfg.PollInterval == 0 {
 		cfg.PollInterval = *pollInterval
