@@ -172,11 +172,15 @@ func TestSafekeeper_DiskWAL_MustSyncFsyncBudget(t *testing.T) {
 	}
 
 	sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
-		PartitionID:   "mustsync-budget",
-		Epoch:         1,
-		NodeIDs:       []uint64{1, 2, 3},
-		TickInterval:  10 * time.Millisecond,
-		ElectionTick:  8,
+		PartitionID: "mustsync-budget",
+		Epoch:       1,
+		NodeIDs:     []uint64{1, 2, 3},
+		// Use a generous election timeout (2s; initial election still completes
+		// immediately via NewClusterLoglet's startup campaign nudge) so real
+		// disk fsync or CI scheduling stalls during the 40-write budget window
+		// do not trigger spurious Raft elections or sk.Append client retries.
+		TickInterval:  20 * time.Millisecond,
+		ElectionTick:  100,
 		HeartbeatTick: 1,
 		Transport:     safekeeper.NewMemoryTransport(101),
 		WALFactory:    func(id uint64) safekeeper.WALStore { return wals[id] },
@@ -186,12 +190,18 @@ func TestSafekeeper_DiskWAL_MustSyncFsyncBudget(t *testing.T) {
 	}
 	defer func() { _ = sk.Close() }()
 
-	waitWALSettled := func(label string, minIndex, minTerm uint64) map[uint64]int64 {
+	type walSnapshot struct {
+		fsyncs  int64
+		lastIdx uint64
+		term    uint64
+		commit  uint64
+	}
+	waitWALSettled := func(label string, minIndex, minTerm uint64) map[uint64]walSnapshot {
 		t.Helper()
 		const (
 			pollInterval = 10 * time.Millisecond
 			quietChecks  = 3 // 3 consecutive unchanged 10ms intervals (30ms quiet)
-			timeout      = 2 * time.Second
+			timeout      = 5 * time.Second
 		)
 		deadline := time.Now().Add(timeout)
 		reached := make(map[uint64]bool, len(wals))
@@ -214,7 +224,7 @@ func TestSafekeeper_DiskWAL_MustSyncFsyncBudget(t *testing.T) {
 				if n := len(st.Entries); n > 0 {
 					lastIdx = st.Entries[n-1].GetIndex()
 				}
-				if lastIdx >= minIndex && st.HardState.GetCommit() >= minIndex && st.HardState.GetTerm() >= minTerm {
+				if lastIdx >= minIndex && st.HardState.GetCommit() >= lastIdx && st.HardState.GetTerm() >= minTerm {
 					reached[id] = true
 				} else {
 					allReached = false
@@ -241,7 +251,39 @@ func TestSafekeeper_DiskWAL_MustSyncFsyncBudget(t *testing.T) {
 					} else {
 						stableIntervals++
 						if stableIntervals >= quietChecks {
-							return prev
+							snaps := make(map[uint64]walSnapshot, len(wals))
+							raced := false
+							for id, w := range wals {
+								st, err := w.Load()
+								if err != nil {
+									t.Fatalf("%s: node %d final WAL Load: %v", label, id, err)
+								}
+								cur := w.FsyncCount()
+								if cur != prev[id] {
+									prev[id] = cur
+									raced = true
+									break
+								}
+								var lastIdx uint64
+								if n := len(st.Entries); n > 0 {
+									lastIdx = st.Entries[n-1].GetIndex()
+								}
+								if lastIdx < minIndex || st.HardState.GetCommit() < lastIdx || st.HardState.GetTerm() < minTerm {
+									reached[id] = false
+									raced = true
+									break
+								}
+								snaps[id] = walSnapshot{
+									fsyncs:  cur,
+									lastIdx: lastIdx,
+									term:    st.HardState.GetTerm(),
+									commit:  st.HardState.GetCommit(),
+								}
+							}
+							if !raced {
+								return snaps
+							}
+							stableIntervals = 0
 						}
 					}
 				}
@@ -266,16 +308,19 @@ func TestSafekeeper_DiskWAL_MustSyncFsyncBudget(t *testing.T) {
 		}
 	}
 
-	if _, err := sk.WaitLeader(ctx); err != nil {
+	leader, err := sk.WaitLeader(ctx)
+	if err != nil {
 		t.Fatalf("WaitLeader: %v", err)
 	}
-	// Warm up one write so initial election & no-op commit fsyncs settle.
-	warmupWM, err := sk.Append(ctx, replication.CommandEnvelope{
+	// Warm up one write directly on the elected leader so initial election,
+	// no-op commit fsyncs, and follower status updates settle without startup
+	// leadCh updates triggering a duplicate warmup proposal.
+	warmupWM, err := sk.AppendToNode(ctx, leader, replication.CommandEnvelope{
 		Watermark: replication.Watermark{PartitionID: "mustsync-budget", Epoch: 1},
 		Payload:   []byte("warmup"),
 	})
 	if err != nil {
-		t.Fatalf("warmup Append: %v", err)
+		t.Fatalf("warmup AppendToNode: %v", err)
 	}
 	// Wait until all 3 nodes have persisted/committed the warmup entry and
 	// fsync counts remain quiescent before snapshotting the baseline.
@@ -297,15 +342,30 @@ func TestSafekeeper_DiskWAL_MustSyncFsyncBudget(t *testing.T) {
 	}
 	after := waitWALSettled("post-writes", lastWM.Index, lastWM.Term)
 
-	for id := range wals {
-		delta := after[id] - before[id]
-		if delta <= 0 {
-			t.Fatalf("node %d fsync delta = %d, want > 0", id, delta)
+	for _, id := range []uint64{1, 2, 3} {
+		if after[id].lastIdx < before[id].lastIdx || after[id].term < before[id].term {
+			t.Fatalf("node %d WAL regressed: before=%+v after=%+v", id, before[id], after[id])
 		}
-		// With MustSync elision, each committed write does <= 1 fsync per node
-		// (commit-only HardState updates do not trigger a second fsync).
-		if delta > numWrites {
-			t.Fatalf("node %d fsync delta = %d for %d writes (> 1 fsync/write); commit-only fsyncs were not elided", id, delta, numWrites)
+		fsyncDelta := after[id].fsyncs - before[id].fsyncs
+		entryDelta := int64(after[id].lastIdx - before[id].lastIdx)
+		termDelta := int64(after[id].term - before[id].term)
+		if entryDelta < numWrites {
+			t.Fatalf("node %d persisted entry delta = %d, want >= %d (before=%+v after=%+v)",
+				id, entryDelta, numWrites, before[id], after[id])
+		}
+		if fsyncDelta <= 0 {
+			t.Fatalf("node %d fsync delta = %d, want > 0", id, fsyncDelta)
+		}
+		// With MustSync elision, each persisted log entry does <= 1 fsync per
+		// node (commit-only HardState updates do not trigger a second fsync).
+		// If an extreme host stall still triggers a Raft term advance, each
+		// term change can add at most 2 MustSync fsyncs (Term/Vote HardState +
+		// conflict-overwritten uncommitted tail), while un-elided commit-only
+		// fsyncs still blow past this budget (~2 * numWrites).
+		maxAllowed := entryDelta + 2*termDelta
+		if fsyncDelta > maxAllowed {
+			t.Fatalf("node %d fsync delta = %d > maxAllowed %d (writes=%d entries=%d termDelta=%d); commit-only fsyncs were not elided",
+				id, fsyncDelta, maxAllowed, numWrites, entryDelta, termDelta)
 		}
 	}
 }
