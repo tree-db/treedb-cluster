@@ -129,6 +129,19 @@ type Config struct {
 	// (200ms) when <= 0.
 	SafeTimeCloseWindow time.Duration
 
+	// InitialCampaignNodeID, when non-zero, designates the specific voting
+	// member that should call Campaign() immediately upon startup instead of
+	// the default NodeIDs[0]. In single-node mode (LocalNodeID != 0), setting
+	// this to a remote peer's ID starts the local node passively without
+	// emitting a premature Vote request before the designated successor opens
+	// the group. Ignored when Join or DisableInitialCampaign is true.
+	InitialCampaignNodeID uint64
+
+	// DisableInitialCampaign, when true, suppresses the startup Campaign()
+	// nudge on all local nodes (useful when pre-opening a passive follower for
+	// a planned successor epoch before the target primary opens and campaigns).
+	DisableInitialCampaign bool
+
 	// World optionally selects the dst.World (goroutines, timers, channels,
 	// mutexes) used by this Loglet. When nil, dst.Or(nil) resolves to the real
 	// OS World in production and the active simulated World under dsttest.
@@ -280,6 +293,7 @@ type pendingRead struct {
 	leadID    uint64
 	readIndex uint64
 	ready     bool
+	deferred  bool
 }
 
 const (
@@ -1132,17 +1146,51 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 		})
 	}
 
-	// Nudge the first non-evicted node to campaign promptly so fresh clusters
-	// elect rapidly. Never nudge a fresh joining replica (Config.Join == true).
-	if !l.join && len(cleanIDs) > 0 {
+	// Nudge the designated (or first) non-evicted voting node to campaign
+	// promptly so fresh clusters elect rapidly. Never nudge a fresh joining
+	// replica (Config.Join == true) or when DisableInitialCampaign is set.
+	if !l.join && !cfg.DisableInitialCampaign && len(cleanIDs) > 0 {
+		campaignID := cfg.InitialCampaignNodeID
+		if campaignID == 0 {
+			campaignID = cleanIDs[0]
+		}
 		l.nodesMu.RLock()
-		first := l.nodes[cleanIDs[0]]
+		target := l.nodes[campaignID]
 		l.nodesMu.RUnlock()
-		if first != nil && !first.evicted.Load() {
-			first.enqueue(skCmd{kind: skCmdCampaign, groupKey: l.groupKey})
+		if target != nil && !target.evicted.Load() {
+			target.enqueue(skCmd{kind: skCmdCampaign, groupKey: l.groupKey})
 		}
 	}
 	return l, nil
+}
+
+// NudgeCampaign nudges the local voting member (or NodeIDs[0] in multi-node
+// mode) to start an election immediately if no leader is currently known.
+// Safe to call idempotently on an already-open group: if a leader already
+// exists, the worker ignores the nudge without disrupting leadership.
+func (l *Loglet) NudgeCampaign() {
+	if l.join || l.LeaderID() != 0 {
+		return
+	}
+	l.stateMu.RLock()
+	closed := l.closed
+	l.stateMu.RUnlock()
+	if closed {
+		return
+	}
+	campaignID := l.localNodeID
+	if campaignID == 0 && len(l.nodeIDs) > 0 {
+		campaignID = l.nodeIDs[0]
+	}
+	if campaignID == 0 {
+		return
+	}
+	l.nodesMu.RLock()
+	target := l.nodes[campaignID]
+	l.nodesMu.RUnlock()
+	if target != nil && !target.evicted.Load() {
+		target.tryEnqueue(skCmd{kind: skCmdCampaign, groupKey: l.groupKey})
+	}
 }
 
 // Tier returns virtuallog.TierHotSafekeeper.
@@ -1239,6 +1287,7 @@ func (l *Loglet) WaitLeader(ctx context.Context) (uint64, error) {
 		closedCh := l.closedCh
 		evictedCh := l.evictedCh
 		for {
+			leadCh := l.leaderChangeChan()
 			if _, _, closed := l.closedCh.TryRecv(); closed {
 				return 0, virtuallog.ErrClosed
 			}
@@ -1257,6 +1306,7 @@ func (l *Loglet) WaitLeader(ctx context.Context) (uint64, error) {
 				dst.OnRecv(closedCh, func(_ struct{}, _ bool) { retErr = virtuallog.ErrClosed }),
 				dst.OnRecv(evictedCh, func(_ struct{}, _ bool) { retErr = ErrNodeEvicted }),
 				dst.OnRecv(doneCh, func(_ struct{}, _ bool) { retErr = ctx.Err() }),
+				dst.OnRecv(leadCh, nil),
 				dst.OnRecv(ticker.C, nil),
 			)
 			if retErr != nil {
@@ -1267,6 +1317,7 @@ func (l *Loglet) WaitLeader(ctx context.Context) (uint64, error) {
 	ticker := time.NewTicker(l.tickInterval)
 	defer ticker.Stop()
 	for {
+		leadCh := l.leaderChangeChan()
 		select {
 		case <-l.closedCh.Raw():
 			return 0, virtuallog.ErrClosed
@@ -1288,6 +1339,7 @@ func (l *Loglet) WaitLeader(ctx context.Context) (uint64, error) {
 			return 0, ErrNodeEvicted
 		case <-ctx.Done():
 			return 0, ctx.Err()
+		case <-leadCh.Raw():
 		case <-ticker.C:
 		}
 	}
@@ -3443,7 +3495,7 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 		w.wakeGroup(g)
 		dirty[g.key] = g
 	case skCmdCampaign:
-		if g.walErr == nil && !g.evicted && isVoter(g.confState, g.nodeID) {
+		if g.walErr == nil && !g.evicted && isVoter(g.confState, g.nodeID) && g.rn.BasicStatus().Lead == raft.None {
 			w.wakeGroup(g)
 			_ = g.rn.Campaign()
 			dirty[g.key] = g
@@ -3554,11 +3606,21 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 			return
 		}
 		reqCtx := cmd.readCtx
-		g.pendingReads[reqCtx] = &pendingRead{
+		pr := &pendingRead{
 			ch:     cmd.readIdxCh,
 			leadID: st.Lead,
 		}
-		g.rn.ReadIndex(reqCtx[:])
+		g.pendingReads[reqCtx] = pr
+		// go.etcd.io/raft/v3 silently drops MsgReadIndex on a newly elected
+		// leader until the leader commits an entry in its current term (its
+		// election no-op). Defer rn.ReadIndex until g.appliedTerm >= st.Term
+		// so linearizable reads complete immediately once the no-op commits
+		// instead of waiting for the 200ms client retry timer.
+		if st.RaftState == raft.StateLeader && g.appliedTerm < st.GetTerm() {
+			pr.deferred = true
+		} else {
+			g.rn.ReadIndex(reqCtx[:])
+		}
 		dirty[g.key] = g
 	case skCmdReadRange:
 		recs, err := g.loglet.readCommittedRecords(cmd.ctx, g, cmd.fromIndex, cmd.limit)
@@ -5024,6 +5086,29 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 					g.rn.ReportSnapshot(sr.to, sr.status)
 				}
 				w.updateStatus(g)
+				if len(g.pendingReads) > 0 {
+					st := g.rn.BasicStatus()
+					issuedDeferred := false
+					for _, id := range sortedPendingReadKeys(g.pendingReads) {
+						pr := g.pendingReads[id]
+						if !pr.deferred {
+							continue
+						}
+						if st.RaftState != raft.StateLeader || st.Lead != pr.leadID {
+							pr.ch.Send(readIndexReply{err: errors.New("safekeeper: leader changed before read index")})
+							delete(g.pendingReads, id)
+							continue
+						}
+						if g.appliedTerm >= st.GetTerm() {
+							pr.deferred = false
+							g.rn.ReadIndex(id[:])
+							issuedDeferred = true
+						}
+					}
+					if issuedDeferred {
+						dirty[g.key] = g
+					}
+				}
 				w.maybeAdvanceLeaderSafeTime(g, dst.Or(g.loglet.world).Now().UnixNano())
 
 				// If the log prefix was previously compacted (g.compactedIndex > 0) and

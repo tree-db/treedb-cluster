@@ -8,7 +8,7 @@ require (
 	go.mongodb.org/mongo-driver/v2 v2.6.0
 	golang.org/x/sys v0.48.0
 	google.golang.org/protobuf v1.36.12
-	treedb.dev v0.1.25-0.20261225060504-6f83dc07606d
+	treedb.dev v0.1.25-0.20261225091448-417026ad8821
 )
 
 require (

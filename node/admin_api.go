@@ -2087,27 +2087,25 @@ func (n *Node) AdminDrain(ctx context.Context, req AdminDrainRequest) (AdminDrai
 		}
 
 		// In static ModeSelfHosted with a standby HTTP target, pre-open the
-		// successor epoch local Raft member so draining node + standby form an
-		// immediate quorum when the standby promotes to curEpoch+1.
+		// successor epoch local Raft member BEFORE HandOffPrimary acquires
+		// appendMu.Lock() (so disk WAL creation happens outside the write-pause
+		// critical section) and with DisableInitialCampaign=true so the
+		// draining node registers its TCPTransport group handler passively
+		// without burning a premature Vote before the standby opens curEpoch+1
+		// and campaigns immediately upon Promote.
 		var preOpenedNext virtuallog.Loglet
 		var verifyCatchUp func(context.Context, replication.Watermark) error
 		if targetURL != "" {
+			if !n.cfg.isDynamicControlPlane() && n.cfg.Mode == ModeSelfHosted {
+				nl, oerr := n.openLogletWithCampaign(ctx, curEpoch+1, true, targetRaftID, true)
+				if oerr != nil {
+					mp.mu.Unlock()
+					return AdminDrainResponse{}, fmt.Errorf("drain partition %q: pre-open successor epoch %d on draining node: %w", mp.partID, curEpoch+1, oerr)
+				}
+				preOpenedNext = nl
+			}
 			verifyCatchUp = func(vctx context.Context, _ replication.Watermark) error {
-				if !n.cfg.isDynamicControlPlane() && n.cfg.Mode == ModeSelfHosted {
-					nl, oerr := n.openLoglet(vctx, curEpoch+1, true)
-					if oerr != nil {
-						return fmt.Errorf("pre-open successor epoch %d on draining node: %w", curEpoch+1, oerr)
-					}
-					preOpenedNext = nl
-				}
-				if perr := n.promoteRemoteStandby(vctx, targetURL, mp, curEpoch); perr != nil {
-					if preOpenedNext != nil {
-						_ = preOpenedNext.Close()
-						preOpenedNext = nil
-					}
-					return perr
-				}
-				return nil
+				return n.promoteRemoteStandby(vctx, targetURL, mp, curEpoch)
 			}
 		}
 

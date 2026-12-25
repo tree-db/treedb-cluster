@@ -116,5 +116,5 @@ google.golang.org/protobuf v1.36.12 h1:pJOKDDOyeXErUroCihFAd5LQuwXBSpVnKGrj5o/fw
 google.golang.org/protobuf v1.36.12/go.mod h1:HTf+CrKn2C3g5S8VImy6tdcUvCska2kB7j23XfzDpco=
 gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
 gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
-treedb.dev v0.1.25-0.20261225060504-6f83dc07606d h1:ZuSTTosugtVSsakPfHxnwuhsPlQWEpPwh7tGFYZ2LaM=
-treedb.dev v0.1.25-0.20261225060504-6f83dc07606d/go.mod h1:UUt+lSH92w94oJt/Le3fESphLgOj97RBQ4T9lDdOFws=
+treedb.dev v0.1.25-0.20261225091448-417026ad8821 h1:REg/DJxE8is25YjWmyEAMxfELguP9wT8EBFTgUolfkM=
+treedb.dev v0.1.25-0.20261225091448-417026ad8821/go.mod h1:UUt+lSH92w94oJt/Le3fESphLgOj97RBQ4T9lDdOFws=
