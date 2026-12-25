@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
@@ -1191,5 +1192,352 @@ func toFloat64Test(v any) (float64, bool) {
 		return float64(x), true
 	default:
 		return 0, false
+	}
+}
+
+func TestDistExec_ContextCancelAndTimeoutNeverTruncateSilently(t *testing.T) {
+	cluster := newTestRangeCluster(t, [][]byte{[]byte("doc/000050")})
+	rows := generateDataset(100)
+	ts := cluster.clock.Now()
+	cluster.bulkLoadAt(ts, rows)
+	readTS := cluster.clock.Now()
+
+	// 1. Mid-scan context cancellation must surface context.Canceled (never nil EOF).
+	t.Run("CancelMidScan", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		scanner := distexec.NewMVCCStoreRangeScanner(distexec.MVCCStoreRangeScannerConfig{
+			StoreForRange: cluster.storeLookup,
+			EpochCheck:    cluster.checkEpoch,
+		})
+		it, err := distexec.NewScatterGatherIterator(ctx, distexec.ScatterGatherConfig{
+			RangeCache:       cluster.cache,
+			Scanner:          scanner,
+			ReadTS:           readTS,
+			Isolation:        txn.IsolationSnapshot,
+			AsOfSystemTime:   true,
+			PageSize:         4,
+			MaxInFlightPages: 2,
+			MaxConcurrency:   2,
+		})
+		if err != nil {
+			t.Fatalf("NewScatterGatherIterator: %v", err)
+		}
+		defer func() { _ = it.Close() }()
+
+		seen := 0
+		for it.Next() {
+			seen++
+			if seen == 3 {
+				cancel()
+			}
+		}
+		if !errors.Is(it.Err(), context.Canceled) {
+			t.Fatalf("expected context.Canceled on mid-scan cancel (seen=%d), got err=%v", seen, it.Err())
+		}
+	})
+
+	// 2. Mid-scan deadline expiry must surface context.DeadlineExceeded (never nil EOF).
+	t.Run("TimeoutMidScan", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer cancel()
+		scanner := distexec.NewMVCCStoreRangeScanner(distexec.MVCCStoreRangeScannerConfig{
+			StoreForRange: cluster.storeLookup,
+			EpochCheck:    cluster.checkEpoch,
+			PageHook: func(hctx context.Context, req distexec.ScanPageRequest, pageIdx int) error {
+				if req.HasResume {
+					select {
+					case <-time.After(100 * time.Millisecond):
+					case <-hctx.Done():
+						return hctx.Err()
+					}
+				}
+				return nil
+			},
+		})
+		it, err := distexec.NewScatterGatherIterator(ctx, distexec.ScatterGatherConfig{
+			RangeCache:       cluster.cache,
+			Scanner:          scanner,
+			ReadTS:           readTS,
+			Isolation:        txn.IsolationSnapshot,
+			AsOfSystemTime:   true,
+			PageSize:         4,
+			MaxInFlightPages: 1,
+			MaxConcurrency:   1,
+		})
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return
+			}
+			t.Fatalf("NewScatterGatherIterator: %v", err)
+		}
+		defer func() { _ = it.Close() }()
+
+		for it.Next() {
+		}
+		if !errors.Is(it.Err(), context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded on mid-scan timeout, got err=%v", it.Err())
+		}
+	})
+}
+
+func TestDistExec_OrderByOmittedFromProjectionsParity(t *testing.T) {
+	ctx := context.Background()
+	cluster := newTestRangeCluster(t, [][]byte{[]byte("doc/000040"), []byte("doc/000080")})
+	rows := generateDataset(120)
+	ts := cluster.clock.Now()
+	cluster.bulkLoadAt(ts, rows)
+	readTS := cluster.clock.Now()
+
+	scanner := distexec.NewMVCCStoreRangeScanner(distexec.MVCCStoreRangeScannerConfig{
+		StoreForRange: cluster.storeLookup,
+		EpochCheck:    cluster.checkEpoch,
+	})
+	exec := distexec.NewScannerPushdownExecutor(scanner)
+
+	// Test both Top-N (Limit > 0 -> finalizeTopN) and full ordered scan (Limit == 0 -> finalizePlainRows)
+	// where OrderBy references "score", which is intentionally omitted from Projections!
+	for _, limit := range []int{10, 0} {
+		plan := &distexec.DistributedPlan{
+			StartKey:       []byte("doc/"),
+			EndKey:         []byte("doc0"),
+			ReadTS:         readTS,
+			Isolation:      txn.IsolationSnapshot,
+			AsOfSystemTime: true,
+			Where:          distexec.Eq("active", true),
+			Projections:    []string{"id", "category"},
+			OrderBy:        []distexec.OrderBySpec{{Field: "score", Desc: true}, {Field: "id"}},
+			Limit:          limit,
+		}
+		pushRes, err := plan.Execute(ctx, cluster.cache, exec)
+		if err != nil {
+			t.Fatalf("Execute (limit=%d): %v", limit, err)
+		}
+		naiveRes, err := plan.ExecuteNaivePull(ctx, cluster.cache, scanner)
+		if err != nil {
+			t.Fatalf("ExecuteNaivePull (limit=%d): %v", limit, err)
+		}
+		assertRowsParity(t, fmt.Sprintf("OrderByOmittedProjection(limit=%d)", limit), pushRes.Rows, naiveRes.Rows)
+		for i, row := range pushRes.Rows {
+			if _, leaked := row["score"]; leaked {
+				t.Fatalf("limit=%d row[%d] leaked OrderBy-only column 'score': %+v", limit, i, row)
+			}
+			if len(row) != 2 {
+				t.Fatalf("limit=%d row[%d] expected exactly 2 projected columns, got %+v", limit, i, row)
+			}
+		}
+	}
+}
+
+func TestDistExec_NaNAndNullPredicateSortAggregateSemantics(t *testing.T) {
+	nanDoc := map[string]any{"x": math.NaN(), "grp": "g1"}
+	nullDoc := map[string]any{"x": nil, "grp": "g1"}
+	finiteDoc := map[string]any{"x": 10.0, "grp": "g1"}
+
+	// 1. Single-sided NaN predicates: Eq/Lt/Lte/Gt/Gte MUST be false; Neq MUST be true.
+	for name, pred := range map[string]*distexec.Predicate{
+		"Eq(NaN,10)":  distexec.Eq("x", 10.0),
+		"Lt(NaN,10)":  distexec.Lt("x", 10.0),
+		"Lte(NaN,10)": distexec.Lte("x", 10.0),
+		"Gt(NaN,10)":  distexec.Gt("x", 10.0),
+		"Gte(NaN,10)": distexec.Gte("x", 10.0),
+	} {
+		if pred.Eval(nanDoc) {
+			t.Fatalf("%s returned true, want false", name)
+		}
+	}
+	if !distexec.Neq("x", 10.0).Eval(nanDoc) {
+		t.Fatalf("Neq(NaN,10) returned false, want true")
+	}
+
+	// 2. Explicit JSON null predicates: ordered ops (<, <=, >, >=) MUST be false; Eq(null,null) true; Neq(null,10) true.
+	for name, pred := range map[string]*distexec.Predicate{
+		"Lt(null,10)":  distexec.Lt("x", 10.0),
+		"Lte(null,10)": distexec.Lte("x", 10.0),
+		"Gt(null,10)":  distexec.Gt("x", 10.0),
+		"Gte(null,10)": distexec.Gte("x", 10.0),
+		"Eq(null,10)":  distexec.Eq("x", 10.0),
+	} {
+		if pred.Eval(nullDoc) {
+			t.Fatalf("%s returned true, want false", name)
+		}
+	}
+	if !distexec.Eq("x", nil).Eval(nullDoc) {
+		t.Fatalf("Eq(null,null) returned false, want true")
+	}
+	if !distexec.Neq("x", 10.0).Eval(nullDoc) {
+		t.Fatalf("Neq(null,10) returned false, want true")
+	}
+	if !distexec.Eq("x", 10.0).Eval(finiteDoc) {
+		t.Fatalf("Eq(10,10) returned false, want true")
+	}
+
+	// 3. Aggregates MUST ignore NaN inputs cleanly (SUM/AVG/MIN/MAX stay finite).
+	merger, err := distexec.NewPushdownAggregateMerger(
+		[]string{"grp"},
+		[]distexec.AggregateSpec{
+			{Op: distexec.AggSum, Field: "x", Alias: "sum_x"},
+			{Op: distexec.AggAvg, Field: "x", Alias: "avg_x"},
+			{Op: distexec.AggMin, Field: "x", Alias: "min_x"},
+			{Op: distexec.AggMax, Field: "x", Alias: "max_x"},
+		},
+		distexec.NewMemoryBudget(1<<20),
+	)
+	if err != nil {
+		t.Fatalf("NewPushdownAggregateMerger: %v", err)
+	}
+	for _, d := range []map[string]any{
+		{"grp": "g1", "x": math.NaN()},
+		{"grp": "g1", "x": 10.0},
+		{"grp": "g1", "x": 30.0},
+		{"grp": "g1", "x": math.NaN()},
+		{"grp": "g1", "x": nil},
+	} {
+		if err := merger.AddRow(d); err != nil {
+			t.Fatalf("AddRow: %v", err)
+		}
+	}
+	// Also test Finalize ORDER BY with nil (NULLS FIRST) and NaN (PostgreSQL NaN > +Inf).
+	if err := merger.AddRow(map[string]any{"grp": "g_null", "x": nil}); err != nil {
+		t.Fatalf("AddRow g_null: %v", err)
+	}
+	res, err := merger.Finalize([]distexec.OrderBySpec{{Field: "min_x"}}, 0, 0)
+	if err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+	if len(res) != 2 {
+		t.Fatalf("expected 2 groups, got %+v", res)
+	}
+	// NULLS FIRST -> g_null precedes g1.
+	if res[0]["grp"] != "g_null" || res[0]["min_x"] != nil {
+		t.Fatalf("expected NULLS FIRST g_null first, got %+v", res[0])
+	}
+	g1 := res[1]
+	if g1["sum_x"].(float64) != 40.0 || g1["avg_x"].(float64) != 20.0 || g1["min_x"].(float64) != 10.0 || g1["max_x"].(float64) != 30.0 {
+		t.Fatalf("NaN polluted aggregates: got %+v", g1)
+	}
+}
+
+func TestDistExec_VectorMetricInnerProductAndUnknownMetric(t *testing.T) {
+	a := []float32{1, 2}
+	b := []float32{3, 4}   // dot(a,b) = 11, cos(a,b) ~ 0.98387
+	c := []float32{10, 20} // dot(a,c) = 50, cos(a,c) = 1.0
+
+	ipAB := distexec.VectorSimilarity(collections.VectorMetricInnerProduct, a, b)
+	ipAC := distexec.VectorSimilarity(collections.VectorMetricInnerProduct, a, c)
+	if math.Abs(ipAB-11.0) > 1e-6 || math.Abs(ipAC-50.0) > 1e-6 {
+		t.Fatalf("VectorMetricInnerProduct mismatch: ipAB=%v (want 11) ipAC=%v (want 50)", ipAB, ipAC)
+	}
+	// Under cosine, [1,2] and [10,20] have identical cosine similarity 1.0,
+	// whereas under inner product [10,20] strictly beats [1,2] (50 vs 5).
+	ipAA := distexec.VectorSimilarity(collections.VectorMetricInnerProduct, a, a)
+	cosAC := distexec.VectorSimilarity(collections.VectorMetricCosine, a, c)
+	if math.Abs(ipAA-5.0) > 1e-6 || math.Abs(cosAC-1.0) > 1e-6 {
+		t.Fatalf("unexpected ipAA=%v cosAC=%v", ipAA, cosAC)
+	}
+	if !math.IsNaN(distexec.VectorSimilarity(collections.VectorMetric(99), a, b)) {
+		t.Fatalf("expected math.NaN() for unknown VectorMetric")
+	}
+
+	// End-to-end DistributedHybridSearch with VectorMetricInnerProduct on non-unit vectors!
+	ctx := context.Background()
+	cluster := newTestRangeCluster(t, [][]byte{[]byte("v/2")})
+	docs := []testDoc{
+		{ID: "v/1", Vector: []float32{1, 2}},   // dot([1,2], [1,2]) = 5, cosine = 1.0
+		{ID: "v/2", Vector: []float32{3, 4}},   // dot([1,2], [3,4]) = 11, cosine = 0.98387
+		{ID: "v/3", Vector: []float32{10, 20}}, // dot([1,2], [10,20]) = 50, cosine = 1.0
+	}
+	var scanRows []distexec.ScanRow
+	for _, d := range docs {
+		raw, _ := json.Marshal(d)
+		scanRows = append(scanRows, distexec.ScanRow{Key: []byte(d.ID), Value: raw})
+	}
+	ts := cluster.clock.Now()
+	cluster.bulkLoadAt(ts, scanRows)
+	readTS := cluster.clock.Now()
+
+	scanner := distexec.NewMVCCStoreRangeScanner(distexec.MVCCStoreRangeScannerConfig{
+		StoreForRange: cluster.storeLookup,
+		EpochCheck:    cluster.checkEpoch,
+	})
+	out, err := distexec.DistributedHybridSearch(ctx, distexec.HybridSearchConfig{
+		RangeCache:     cluster.cache,
+		Searcher:       distexec.NewScannerHybridSearcher(scanner),
+		StartKey:       []byte("v/"),
+		EndKey:         []byte("v0"),
+		ReadTS:         readTS,
+		Isolation:      txn.IsolationSnapshot,
+		AsOfSystemTime: true,
+		QueryVector:    []float32{1, 2},
+		VectorField:    "vector",
+		VectorMetric:   collections.VectorMetricInnerProduct,
+		TopK:           3,
+	})
+	if err != nil {
+		t.Fatalf("DistributedHybridSearch InnerProduct: %v", err)
+	}
+	wantOrder := []string{"v/3", "v/2", "v/1"} // 50 > 11 > 5 (cosine would rank v/1 ahead of v/2!)
+	if len(out.Results) != 3 {
+		t.Fatalf("expected 3 results, got %d", len(out.Results))
+	}
+	for i, wantID := range wantOrder {
+		if string(out.Results[i].ID) != wantID {
+			t.Fatalf("InnerProduct rank[%d]=%q want %q (all=%+v)", i, out.Results[i].ID, wantID, out.Results)
+		}
+	}
+}
+
+func TestDistExec_GroupByNullByteKeyCollisionAndDeterministicTieBreak(t *testing.T) {
+	// 1. Embedded \x00 collision check: ("x\x00string:y", "z") vs ("x", "y\x00string:z")
+	// previously collided under unescaped \x00-delimited group keys!
+	m, err := distexec.NewPushdownAggregateMerger(
+		[]string{"a", "b"},
+		[]distexec.AggregateSpec{{Op: distexec.AggCount, Field: "*", Alias: "cnt"}},
+		distexec.NewMemoryBudget(1<<20),
+	)
+	if err != nil {
+		t.Fatalf("NewPushdownAggregateMerger: %v", err)
+	}
+	if err := m.AddRow(map[string]any{"a": "x\x00string:y", "b": "z"}); err != nil {
+		t.Fatalf("AddRow 1: %v", err)
+	}
+	if err := m.AddRow(map[string]any{"a": "x", "b": "y\x00string:z"}); err != nil {
+		t.Fatalf("AddRow 2: %v", err)
+	}
+	got, err := m.Finalize(nil, 0, 0)
+	if err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("GROUP BY key collision on embedded NUL! expected 2 distinct groups, got %d: %+v", len(got), got)
+	}
+
+	// 2. Deterministic ordering across 25 Finalize calls with tied ORDER BY and empty ORDER BY.
+	m2, err := distexec.NewPushdownAggregateMerger(
+		[]string{"k"},
+		[]distexec.AggregateSpec{{Op: distexec.AggCount, Field: "*", Alias: "cnt"}},
+		distexec.NewMemoryBudget(1<<20),
+	)
+	if err != nil {
+		t.Fatalf("NewPushdownAggregateMerger: %v", err)
+	}
+	for _, k := range []string{"delta", "alpha", "charlie", "bravo", "echo"} {
+		if err := m2.AddRow(map[string]any{"k": k}); err != nil {
+			t.Fatalf("AddRow %s: %v", k, err)
+		}
+	}
+	baselineEmpty, err := m2.Finalize(nil, 0, 0)
+	if err != nil {
+		t.Fatalf("Finalize empty order: %v", err)
+	}
+	baselineTied, err := m2.Finalize([]distexec.OrderBySpec{{Field: "cnt", Desc: true}}, 3, 0)
+	if err != nil {
+		t.Fatalf("Finalize tied order+limit: %v", err)
+	}
+	for iter := 0; iter < 25; iter++ {
+		curEmpty, _ := m2.Finalize(nil, 0, 0)
+		assertRowsParity(t, "deterministic empty order", curEmpty, baselineEmpty)
+		curTied, _ := m2.Finalize([]distexec.OrderBySpec{{Field: "cnt", Desc: true}}, 3, 0)
+		assertRowsParity(t, "deterministic tied order+limit", curTied, baselineTied)
 	}
 }

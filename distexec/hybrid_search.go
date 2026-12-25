@@ -261,21 +261,35 @@ func DistributedHybridSearch(ctx context.Context, cfg HybridSearchConfig) (Hybri
 			retries int64
 			err     error
 		}
+		p1Ctx, p1Cancel := dst.WithCancel(w, ctx)
 		outcomes := make([]statsOutcome, len(spans))
 		sem := dst.MakeChan[struct{}](w, maxConc)
 		var wg dst.WaitGroup
+		var dispatchErr error
 		for i, sp := range spans {
 			i, sp := i, sp
+			var aborted bool
+			dst.Select2(w,
+				dst.OnSend(sem, struct{}{}, nil),
+				dst.OnDone(p1Ctx, func() { aborted = true }),
+			)
+			if aborted {
+				dispatchErr = p1Ctx.Err()
+				break
+			}
 			wg.Add(1)
-			sem.Send(struct{}{})
 			w.Go(func() {
 				defer wg.Done()
 				defer func() { _, _ = sem.Recv() }()
-				res, retries, rerr := collectStatsWithSplitRetry(ctx, cfg.RangeCache, cfg.Searcher, cfg, textField, queryTerms, sp)
+				res, retries, rerr := collectStatsWithSplitRetry(p1Ctx, cfg.RangeCache, cfg.Searcher, cfg, textField, queryTerms, sp)
+				if rerr != nil {
+					p1Cancel()
+				}
 				outcomes[i] = statsOutcome{shards: res, retries: retries, err: rerr}
 			})
 		}
 		wg.Wait()
+		p1Cancel()
 		for _, o := range outcomes {
 			if o.err != nil {
 				return HybridSearchOutput{}, o.err
@@ -289,6 +303,9 @@ func DistributedHybridSearch(ctx context.Context, cfg HybridSearchConfig) (Hybri
 				}
 				stats.WireBytesTransferred += s.WireBytes
 			}
+		}
+		if dispatchErr != nil {
+			return HybridSearchOutput{}, dispatchErr
 		}
 	}
 
@@ -305,21 +322,35 @@ func DistributedHybridSearch(ctx context.Context, cfg HybridSearchConfig) (Hybri
 		ranges  int
 		err     error
 	}
+	p2Ctx, p2Cancel := dst.WithCancel(w, ctx)
 	searchOutcomes := make([]searchOutcome, len(spans))
 	sem := dst.MakeChan[struct{}](w, maxConc)
 	var wg dst.WaitGroup
+	var dispatchErr error
 	for i, sp := range spans {
 		i, sp := i, sp
+		var aborted bool
+		dst.Select2(w,
+			dst.OnSend(sem, struct{}{}, nil),
+			dst.OnDone(p2Ctx, func() { aborted = true }),
+		)
+		if aborted {
+			dispatchErr = p2Ctx.Err()
+			break
+		}
 		wg.Add(1)
-		sem.Send(struct{}{})
 		w.Go(func() {
 			defer wg.Done()
 			defer func() { _, _ = sem.Recv() }()
-			resps, retries, rcnt, rerr := searchShardWithSplitRetry(ctx, cfg.RangeCache, cfg.Searcher, cfg, textField, vecField, metric, queryTerms, globalStats, candK, sp)
+			resps, retries, rcnt, rerr := searchShardWithSplitRetry(p2Ctx, cfg.RangeCache, cfg.Searcher, cfg, textField, vecField, metric, queryTerms, globalStats, candK, sp)
+			if rerr != nil {
+				p2Cancel()
+			}
 			searchOutcomes[i] = searchOutcome{resps: resps, retries: retries, ranges: rcnt, err: rerr}
 		})
 	}
 	wg.Wait()
+	p2Cancel()
 
 	var allText, allVec []ScoredHit
 	for _, o := range searchOutcomes {
@@ -339,6 +370,9 @@ func DistributedHybridSearch(ctx context.Context, cfg HybridSearchConfig) (Hybri
 			allText = append(allText, r.TextHits...)
 			allVec = append(allVec, r.VectorHits...)
 		}
+	}
+	if dispatchErr != nil {
+		return HybridSearchOutput{}, dispatchErr
 	}
 
 	// Phase 3: Trim globally merged BM25 & vector candidate lists to candK and fuse via MergeTopKRRF.
@@ -746,20 +780,14 @@ func uniqueTokens(tokens []string) []string {
 	return out
 }
 
-// VectorSimilarity computes higher-is-better similarity for cosine, dot, or L2.
+// VectorSimilarity computes higher-is-better similarity for cosine, L2, or inner product.
+// Unknown metrics fail closed with math.NaN().
 func VectorSimilarity(metric collections.VectorMetric, a, b []float32) float64 {
 	if len(a) == 0 || len(a) != len(b) {
 		return math.NaN()
 	}
 	switch metric {
-	case collections.VectorMetricL2:
-		var sumSq float64
-		for i := range a {
-			d := float64(a[i]) - float64(b[i])
-			sumSq += d * d
-		}
-		return -sumSq
-	default: // VectorMetricCosine
+	case collections.VectorMetricCosine:
 		var dot, na, nb float64
 		for i := range a {
 			fa, fb := float64(a[i]), float64(b[i])
@@ -772,6 +800,21 @@ func VectorSimilarity(metric collections.VectorMetric, a, b []float32) float64 {
 			return 0
 		}
 		return dot / denom
+	case collections.VectorMetricL2:
+		var sumSq float64
+		for i := range a {
+			d := float64(a[i]) - float64(b[i])
+			sumSq += d * d
+		}
+		return -sumSq
+	case collections.VectorMetricInnerProduct:
+		var dot float64
+		for i := range a {
+			dot += float64(a[i]) * float64(b[i])
+		}
+		return dot
+	default:
+		return math.NaN()
 	}
 }
 

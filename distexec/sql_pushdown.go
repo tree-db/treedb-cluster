@@ -116,7 +116,10 @@ func (p *Predicate) Eval(doc map[string]any) bool {
 			return false
 		}
 		for _, cand := range p.Values {
-			if cmp, ok := compareValues(v, cand); ok && cmp == 0 {
+			if v == nil && cand == nil {
+				return true
+			}
+			if cmp, cok := comparePredicateValues(v, cand); cok && cmp == 0 {
 				return true
 			}
 		}
@@ -134,7 +137,19 @@ func (p *Predicate) Eval(doc map[string]any) bool {
 	if !ok {
 		return p.Op == OpNeq && p.Value != nil
 	}
-	cmp, comparable := compareValues(v, p.Value)
+	// Align explicit JSON null with SQL/Mongo semantics: null equals only null,
+	// and ordered comparisons (<, <=, >, >=) against null are always false.
+	if v == nil || p.Value == nil {
+		switch p.Op {
+		case OpEq:
+			return v == nil && p.Value == nil
+		case OpNeq:
+			return (v == nil) != (p.Value == nil)
+		default:
+			return false
+		}
+	}
+	cmp, comparable := comparePredicateValues(v, p.Value)
 	if !comparable {
 		return p.Op == OpNeq
 	}
@@ -219,23 +234,29 @@ func (pa *PartialAggregate) update(spec AggregateSpec, doc map[string]any) {
 	}
 	switch spec.Op {
 	case AggSum, AggAvg:
-		if f, fok := toFloat64(v); fok {
+		if f, fok := toFloat64(v); fok && !math.IsNaN(f) {
 			pa.Sum += f
 			pa.Count++
 			pa.HasVal = true
 		}
 	case AggMin:
+		if isNaNValue(v) {
+			return
+		}
 		if !pa.HasVal {
 			pa.Min = v
 			pa.HasVal = true
-		} else if cmp, cok := compareValues(v, pa.Min); cok && cmp < 0 {
+		} else if cmp, cok := comparePredicateValues(v, pa.Min); cok && cmp < 0 {
 			pa.Min = v
 		}
 	case AggMax:
+		if isNaNValue(v) {
+			return
+		}
 		if !pa.HasVal {
 			pa.Max = v
 			pa.HasVal = true
-		} else if cmp, cok := compareValues(v, pa.Max); cok && cmp > 0 {
+		} else if cmp, cok := comparePredicateValues(v, pa.Max); cok && cmp > 0 {
 			pa.Max = v
 		}
 	}
@@ -247,27 +268,29 @@ func (pa *PartialAggregate) merge(other PartialAggregate) {
 		pa.Count += other.Count
 		pa.HasVal = pa.HasVal || other.HasVal
 	case AggSum, AggAvg:
-		pa.Sum += other.Sum
+		if !math.IsNaN(other.Sum) {
+			pa.Sum += other.Sum
+		}
 		pa.Count += other.Count
 		pa.HasVal = pa.HasVal || other.HasVal
 	case AggMin:
-		if !other.HasVal {
+		if !other.HasVal || isNaNValue(other.Min) {
 			return
 		}
 		if !pa.HasVal {
 			pa.Min = other.Min
 			pa.HasVal = true
-		} else if cmp, ok := compareValues(other.Min, pa.Min); ok && cmp < 0 {
+		} else if cmp, ok := comparePredicateValues(other.Min, pa.Min); ok && cmp < 0 {
 			pa.Min = other.Min
 		}
 	case AggMax:
-		if !other.HasVal {
+		if !other.HasVal || isNaNValue(other.Max) {
 			return
 		}
 		if !pa.HasVal {
 			pa.Max = other.Max
 			pa.HasVal = true
-		} else if cmp, ok := compareValues(other.Max, pa.Max); ok && cmp > 0 {
+		} else if cmp, ok := comparePredicateValues(other.Max, pa.Max); ok && cmp > 0 {
 			pa.Max = other.Max
 		}
 	}
@@ -440,18 +463,33 @@ func (p *DistributedPlan) Execute(ctx context.Context, cache *rangedir.RangeCach
 		ranges   int
 		err      error
 	}
+	execCtx, cancel := dst.WithCancel(w, ctx)
+	defer cancel()
+
 	outcomes := make([]shardOutcome, len(spans))
 	sem := dst.MakeChan[struct{}](w, maxConc)
 	var wg dst.WaitGroup
+	var dispatchErr error
 
 	for i, sp := range spans {
 		i, sp := i, sp
+		var aborted bool
+		dst.Select2(w,
+			dst.OnSend(sem, struct{}{}, nil),
+			dst.OnDone(execCtx, func() { aborted = true }),
+		)
+		if aborted {
+			dispatchErr = execCtx.Err()
+			break
+		}
 		wg.Add(1)
-		sem.Send(struct{}{})
 		w.Go(func() {
 			defer wg.Done()
 			defer func() { _, _ = sem.Recv() }()
-			partials, retries, rcnt, rerr := p.executeSubSpanWithSplitRetry(ctx, cache, exec, sp)
+			partials, retries, rcnt, rerr := p.executeSubSpanWithSplitRetry(execCtx, cache, exec, sp)
+			if rerr != nil {
+				cancel()
+			}
 			outcomes[i] = shardOutcome{partials: partials, retries: retries, ranges: rcnt, err: rerr}
 		})
 	}
@@ -470,6 +508,9 @@ func (p *DistributedPlan) Execute(ctx context.Context, cache *rangedir.RangeCach
 			stats.RowsMatched += pr.RowsMatched
 			stats.RowsTransferred += pr.RowsTransferred
 		}
+	}
+	if dispatchErr != nil {
+		return PlanResult{}, dispatchErr
 	}
 
 	var rows []map[string]any
@@ -490,7 +531,7 @@ func (p *DistributedPlan) Execute(ctx context.Context, cache *rangedir.RangeCach
 			return PlanResult{}, err
 		}
 	} else {
-		rows, err = mergeProjectedRows(outcomesSlice(outcomes), p.OrderBy, p.Limit, p.Offset, budget)
+		rows, err = mergeProjectedRows(outcomesSlice(outcomes), p.OrderBy, p.Projections, p.Limit, p.Offset, budget)
 		if err != nil {
 			return PlanResult{}, err
 		}
@@ -757,16 +798,20 @@ func (m *PushdownAggregateMerger) ExportPartials() []PartialGroup {
 }
 
 // Finalize computes final aggregate values (including exact AVG = totalSum / totalCount)
-// and applies optional ORDER BY / OFFSET / LIMIT.
+// and applies optional ORDER BY / OFFSET / LIMIT with deterministic GroupKey tie-breaking.
 func (m *PushdownAggregateMerger) Finalize(orderBy []OrderBySpec, limit, offset int) ([]map[string]any, error) {
-	rows := make([]map[string]any, 0, max(len(m.groups), 1))
+	type keyedRow struct {
+		key string
+		row map[string]any
+	}
+	keyed := make([]keyedRow, 0, max(len(m.groups), 1))
 	if len(m.groups) == 0 && len(m.groupBy) == 0 {
 		// Ungrouped aggregate over 0 rows still emits 1 row (COUNT=0, SUM=0, AVG=nil).
 		row := make(map[string]any, len(m.aggs))
 		for _, sp := range m.aggs {
 			row[sp.outputName()] = (PartialAggregate{Op: sp.Op}).finalize()
 		}
-		rows = append(rows, row)
+		keyed = append(keyed, keyedRow{row: row})
 	} else {
 		for _, g := range m.groups {
 			row := make(map[string]any, len(m.groupBy)+len(m.aggs))
@@ -778,20 +823,29 @@ func (m *PushdownAggregateMerger) Finalize(orderBy []OrderBySpec, limit, offset 
 			for i, sp := range m.aggs {
 				row[sp.outputName()] = g.Aggregates[i].finalize()
 			}
-			rows = append(rows, row)
+			keyed = append(keyed, keyedRow{key: g.GroupKey, row: row})
 		}
 	}
-	if len(orderBy) > 0 {
-		sort.Slice(rows, func(i, j int) bool { return compareMaps(rows[i], rows[j], orderBy) < 0 })
-	}
+	sort.Slice(keyed, func(i, j int) bool {
+		if len(orderBy) > 0 {
+			if cmp := compareMaps(keyed[i].row, keyed[j].row, orderBy); cmp != 0 {
+				return cmp < 0
+			}
+		}
+		return keyed[i].key < keyed[j].key
+	})
 	if offset > 0 {
-		if offset >= len(rows) {
+		if offset >= len(keyed) {
 			return nil, nil
 		}
-		rows = rows[offset:]
+		keyed = keyed[offset:]
 	}
-	if limit > 0 && len(rows) > limit {
-		rows = rows[:limit]
+	if limit > 0 && len(keyed) > limit {
+		keyed = keyed[:limit]
+	}
+	rows := make([]map[string]any, len(keyed))
+	for i := range keyed {
+		rows[i] = keyed[i].row
 	}
 	return rows, nil
 }
@@ -1010,7 +1064,7 @@ func (h *topNHeap) DrainSorted() []ProjectedRow {
 	return out
 }
 
-func mergeProjectedRows(partials []PartialRangeResult, orderBy []OrderBySpec, limit, offset int, budget *MemoryBudget) ([]map[string]any, error) {
+func mergeProjectedRows(partials []PartialRangeResult, orderBy []OrderBySpec, projections []string, limit, offset int, budget *MemoryBudget) ([]map[string]any, error) {
 	if limit > 0 && len(orderBy) > 0 {
 		th := newTopNHeap(limit+offset, orderBy, budget)
 		for _, pr := range partials {
@@ -1020,7 +1074,7 @@ func mergeProjectedRows(partials []PartialRangeResult, orderBy []OrderBySpec, li
 				}
 			}
 		}
-		return finalizeTopN(th, nil, offset, limit), nil
+		return finalizeTopN(th, projections, offset, limit), nil
 	}
 	var all []ProjectedRow
 	for _, pr := range partials {
@@ -1031,7 +1085,7 @@ func mergeProjectedRows(partials []PartialRangeResult, orderBy []OrderBySpec, li
 			all = append(all, r)
 		}
 	}
-	return finalizePlainRows(all, orderBy, nil, offset, limit), nil
+	return finalizePlainRows(all, orderBy, projections, offset, limit), nil
 }
 
 func finalizeTopN(th *topNHeap, projections []string, offset, limit int) []map[string]any {
@@ -1116,12 +1170,10 @@ func buildGroupKey(cols []string, doc map[string]any) (string, []any) {
 	vals := make([]any, len(cols))
 	var b strings.Builder
 	for i, c := range cols {
-		if i > 0 {
-			b.WriteByte(0x00)
-		}
 		v := doc[c]
 		vals[i] = v
-		fmt.Fprintf(&b, "%T:%v", v, v)
+		enc := fmt.Sprintf("%T:%v", v, v)
+		fmt.Fprintf(&b, "%d:%s;", len(enc), enc)
 	}
 	return b.String(), vals
 }
@@ -1135,7 +1187,7 @@ func compareProjectedRows(a, b ProjectedRow, orderBy []OrderBySpec) int {
 
 func compareMaps(a, b map[string]any, orderBy []OrderBySpec) int {
 	for _, ob := range orderBy {
-		cmp, _ := compareValues(a[ob.Field], b[ob.Field])
+		cmp := compareOrderValues(a[ob.Field], b[ob.Field])
 		if cmp != 0 {
 			if ob.Desc {
 				return -cmp
@@ -1146,30 +1198,29 @@ func compareMaps(a, b map[string]any, orderBy []OrderBySpec) int {
 	return 0
 }
 
-func compareValues(a, b any) (int, bool) {
-	if a == nil && b == nil {
-		return 0, true
-	}
-	if a == nil {
-		return -1, true
-	}
-	if b == nil {
-		return 1, true
+func isNaNValue(v any) bool {
+	f, ok := toFloat64(v)
+	return ok && math.IsNaN(f)
+}
+
+// comparePredicateValues implements SQL/IEEE-754 comparison for WHERE predicates
+// and MIN/MAX aggregates: any NaN or incompatible type returns comparable=false.
+func comparePredicateValues(a, b any) (int, bool) {
+	if a == nil || b == nil {
+		return 0, false
 	}
 	if af, aok := toFloat64(a); aok {
-		if bf, bok := toFloat64(b); bok {
-			if math.IsNaN(af) && math.IsNaN(bf) {
-				return 0, true
-			}
-			if af < bf {
-				return -1, true
-			}
-			if af > bf {
-				return 1, true
-			}
-			return 0, true
+		bf, bok := toFloat64(b)
+		if !bok || math.IsNaN(af) || math.IsNaN(bf) {
+			return 0, false
 		}
-		return 0, false
+		if af < bf {
+			return -1, true
+		}
+		if af > bf {
+			return 1, true
+		}
+		return 0, true
 	}
 	switch av := a.(type) {
 	case string:
@@ -1192,6 +1243,73 @@ func compareValues(a, b any) (int, bool) {
 		return 1, true
 	default:
 		return strings.Compare(fmt.Sprintf("%v", a), fmt.Sprintf("%v", b)), true
+	}
+}
+
+func valueTypeRank(v any) int {
+	if v == nil {
+		return 0
+	}
+	if _, ok := toFloat64(v); ok {
+		return 2
+	}
+	switch v.(type) {
+	case bool:
+		return 1
+	case string:
+		return 3
+	default:
+		return 4
+	}
+}
+
+// compareOrderValues implements a strict weak total order for ORDER BY and
+// topNHeap: NULLS FIRST, numeric values with NaN > +Inf (PostgreSQL order),
+// and deterministic type-rank fallback for mixed-type values.
+func compareOrderValues(a, b any) int {
+	ra, rb := valueTypeRank(a), valueTypeRank(b)
+	if ra != rb {
+		if ra < rb {
+			return -1
+		}
+		return 1
+	}
+	switch ra {
+	case 0: // nil
+		return 0
+	case 1: // bool
+		av, bv := a.(bool), b.(bool)
+		if av == bv {
+			return 0
+		}
+		if !av && bv {
+			return -1
+		}
+		return 1
+	case 2: // numeric
+		af, _ := toFloat64(a)
+		bf, _ := toFloat64(b)
+		aNaN, bNaN := math.IsNaN(af), math.IsNaN(bf)
+		if aNaN && bNaN {
+			return 0
+		}
+		if aNaN {
+			return 1
+		}
+		if bNaN {
+			return -1
+		}
+		if af < bf {
+			return -1
+		}
+		if af > bf {
+			return 1
+		}
+		return 0
+	case 3: // string
+		return strings.Compare(a.(string), b.(string))
+	default:
+		return strings.Compare(fmt.Sprintf("%v", a), fmt.Sprintf("%v", b))
 	}
 }
 

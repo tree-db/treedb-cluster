@@ -249,6 +249,7 @@ type ScatterGatherIterator struct {
 	pending      []subSpan
 	nextPending  int
 	nextStreamID int
+	launched     []*rangeStream
 	active       streamHeap
 	cur          ScanRow
 	hasCur       bool
@@ -318,6 +319,10 @@ func (it *ScatterGatherIterator) Next() bool {
 	if it == nil || it.closed || it.err != nil {
 		return false
 	}
+	if err := it.ctx.Err(); err != nil {
+		it.err = err
+		return false
+	}
 	for {
 		if len(it.active) == 0 {
 			if err := it.fillActiveWindow(); err != nil {
@@ -325,6 +330,9 @@ func (it *ScatterGatherIterator) Next() bool {
 				return false
 			}
 			if len(it.active) == 0 {
+				if err := it.ctx.Err(); err != nil {
+					it.err = err
+				}
 				return false
 			}
 		}
@@ -381,20 +389,22 @@ func (it *ScatterGatherIterator) Stats() ScatterGatherStats {
 	}
 }
 
-// Close cancels all in-flight range streams, releases memory budget accounting,
-// and waits cleanly for all producer goroutines to exit.
+// Close cancels all in-flight range streams, waits cleanly for all producer
+// goroutines to exit, and then drains/releases all memory budget accounting.
 func (it *ScatterGatherIterator) Close() error {
 	if it == nil || it.closed {
 		return nil
 	}
 	it.closed = true
 	it.cancel()
-	for _, s := range it.active {
+	// Wait for all producers to exit BEFORE draining pagesCh so concurrent
+	// OnSend completions are guaranteed to be observed and released.
+	it.wg.Wait()
+	for _, s := range it.launched {
 		if s.pageMem > 0 {
 			it.budget.Release(s.pageMem)
 			s.pageMem = 0
 		}
-		// Drain any buffered pages already queued on pagesCh to release their budget.
 		for {
 			msg, ok, got := s.pagesCh.TryRecv()
 			if !got || !ok {
@@ -405,13 +415,16 @@ func (it *ScatterGatherIterator) Close() error {
 			}
 		}
 	}
+	it.launched = nil
 	it.active = nil
-	it.wg.Wait()
 	return it.err
 }
 
 func (it *ScatterGatherIterator) fillActiveWindow() error {
 	for len(it.active) < it.cfg.MaxConcurrency && it.nextPending < len(it.pending) {
+		if err := it.ctx.Err(); err != nil {
+			return err
+		}
 		sp := it.pending[it.nextPending]
 		it.nextPending++
 		s := it.launchStream(sp)
@@ -433,6 +446,7 @@ func (it *ScatterGatherIterator) launchStream(initial subSpan) *rangeStream {
 		creditsCh: dst.MakeChan[struct{}](it.world, capPages),
 	}
 	it.nextStreamID++
+	it.launched = append(it.launched, s)
 	for i := 0; i < capPages; i++ {
 		s.creditsCh.Send(struct{}{})
 	}
@@ -580,9 +594,32 @@ func (it *ScatterGatherIterator) loadNextPage(s *rangeStream) error {
 	s.rows = nil
 	s.idx = 0
 	for {
-		msg, ok := s.pagesCh.Recv()
+		var (
+			msg      streamPageMsg
+			ok       bool
+			canceled bool
+		)
+		dst.Select2(it.world,
+			dst.OnRecv(s.pagesCh, func(m streamPageMsg, open bool) {
+				msg = m
+				ok = open
+			}),
+			dst.OnDone(it.ctx, func() { canceled = true }),
+		)
+		if canceled {
+			s.done = true
+			if !it.closed {
+				s.err = it.ctx.Err()
+				return s.err
+			}
+			return nil
+		}
 		if !ok {
 			s.done = true
+			if !it.closed && it.ctx.Err() != nil {
+				s.err = it.ctx.Err()
+				return s.err
+			}
 			return nil
 		}
 		if msg.err != nil {
@@ -783,6 +820,11 @@ type MVCCStoreRangeScannerConfig struct {
 
 // MVCCStoreRangeScanner streams exactly PageSize rows per call directly from
 // mvcc.Store.IterateVersions at req.ReadTS without buffering an entire range.
+//
+// Intended for read-only / AS OF SYSTEM TIME snapshot scans (resolving foreign
+// intents with ProvisionalTS <= ReadTS via IntentStore.ReadKey). Active
+// read-write transactions requiring read-your-own-writes intent overlay should
+// use TxnRangeScanner over txn.ShardRPC.
 type MVCCStoreRangeScanner struct {
 	cfg       MVCCStoreRangeScannerConfig
 	pageCount atomic.Int64
