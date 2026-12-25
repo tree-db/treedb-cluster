@@ -62,6 +62,7 @@ var (
 	_ virtuallog.Loglet                      = (*RemoteSafekeeperLoglet)(nil)
 	_ virtuallog.LinearizableWatermarkReader = (*RemoteSafekeeperLoglet)(nil)
 	_ virtuallog.PartitionIDProvider         = (*RemoteSafekeeperLoglet)(nil)
+	_ virtuallog.LeaderTransferrer           = (*RemoteSafekeeperLoglet)(nil)
 )
 
 // NewRemoteSafekeeperLoglet validates cfg, initializes an HTTP client with
@@ -288,6 +289,21 @@ func (r *RemoteSafekeeperLoglet) LinearizableWatermark(ctx context.Context) (rep
 		return replication.Watermark{}, err
 	}
 	return resp.Watermark, nil
+}
+
+// TransferLeader transfers Raft leadership of this remote Safekeeper epoch
+// quorum to targetNodeID without waiting for an election timeout.
+func (r *RemoteSafekeeperLoglet) TransferLeader(ctx context.Context, targetNodeID uint64) error {
+	if targetNodeID == 0 {
+		return fmt.Errorf("%w: target_node_id must be >= 1", virtuallog.ErrInvalidConfig)
+	}
+	reqBody, err := json.Marshal(safekeeperTransferLeaderRequest{
+		TargetNodeID: targetNodeID,
+	})
+	if err != nil {
+		return fmt.Errorf("remote safekeeper: marshal transfer-leader request: %w", err)
+	}
+	return r.doWithFailover(ctx, http.MethodPost, "transfer-leader", "", reqBody, nil)
 }
 
 func (r *RemoteSafekeeperLoglet) endpointURL(baseURL, action, rawQuery string) string {

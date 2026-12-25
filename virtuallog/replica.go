@@ -976,6 +976,9 @@ func (h *PartitionHost) PromoteToPrimary(ctx context.Context, nextEpochLoglet Lo
 	h.partialTransition = partialTransitionNone
 	h.role = RolePrimary
 	h.roleCode.Store(roleToCode(RolePrimary))
+	h.steppedDown = false
+	h.leaderHint = ""
+	h.leaderNodeID = 0
 	h.opMu.Unlock()
 	unlockPhase3()
 
@@ -1221,6 +1224,9 @@ func (h *PartitionHost) PromoteToPrimaryWithFactory(ctx context.Context, openNex
 	bound = true
 	h.role = RolePrimary
 	h.roleCode.Store(roleToCode(RolePrimary))
+	h.steppedDown = false
+	h.leaderHint = ""
+	h.leaderNodeID = 0
 	h.opMu.Unlock()
 	unlockPhase3()
 

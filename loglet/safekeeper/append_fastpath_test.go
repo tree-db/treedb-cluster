@@ -544,8 +544,7 @@ func TestSafekeeper_AppendFastPath_NoDuplicateRetryWhileQueued(t *testing.T) {
 				groupKey: "rp8-queued-dedup/1",
 				doneCh:   dst.MakeChan[struct{}](w, 0),
 			}
-			binding.isLeader.Store(isLeader)
-			binding.leadID.Store(1)
+			binding.storeLeadState(1, 1, isLeader)
 			return wk, binding
 		}
 
@@ -888,8 +887,7 @@ func TestSafekeeper_AppendFastPath_FollowerProposeAndSealing(t *testing.T) {
 				groupKey: "rp8-sealing/1",
 				doneCh:   dst.MakeChan[struct{}](w, 0),
 			}
-			binding.isLeader.Store(true)
-			binding.leadID.Store(1)
+			binding.storeLeadState(1, 1, true)
 
 			l := &Loglet{
 				partitionID:  "rp8-sealing",
@@ -1019,8 +1017,7 @@ func TestSafekeeper_AppendFastPath_FollowerProposeAndSealing(t *testing.T) {
 				groupKey: "rp8-full-inbox/1",
 				doneCh:   dst.MakeChan[struct{}](w, 0),
 			}
-			binding.isLeader.Store(true)
-			binding.leadID.Store(1)
+			binding.storeLeadState(1, 1, true)
 
 			l := &Loglet{
 				partitionID:  "rp8-full-inbox",

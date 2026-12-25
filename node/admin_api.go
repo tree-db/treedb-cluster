@@ -1,14 +1,17 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,6 +20,7 @@ import (
 
 	"github.com/tree-db/treedb-distributed/controlplane"
 	"github.com/tree-db/treedb-distributed/loglet/s3cas"
+	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
 	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
@@ -1501,4 +1505,754 @@ func (n *Node) handleV1AdminUpdateSafekeepers(w http.ResponseWriter, r *http.Req
 		mp.safekeeperNodeIDs = append([]string(nil), req.SafekeeperNodeIDs...)
 	}
 	writeJSON(w, http.StatusOK, n.statusForManaged(mp))
+}
+
+// AdminTransferLeaderRequest is the JSON body for POST /admin/transfer-leader
+// and POST /v1/admin/transfer-leader on both Node and SafekeeperServer.
+type AdminTransferLeaderRequest struct {
+	PartitionID  string `json:"partition_id,omitempty"`
+	Epoch        uint64 `json:"epoch,omitempty"`
+	TargetNodeID uint64 `json:"target_node_id"`
+	LeaderHint   string `json:"leader_hint,omitempty"`
+}
+
+// AdminTransferLeaderResponse is returned by /admin/transfer-leader and
+// /v1/admin/transfer-leader endpoints.
+type AdminTransferLeaderResponse struct {
+	OK           bool   `json:"ok"`
+	PartitionID  string `json:"partition_id"`
+	Epoch        uint64 `json:"epoch,omitempty"`
+	LeaderID     uint64 `json:"leader_id,omitempty"`
+	TargetNodeID uint64 `json:"target_node_id,omitempty"`
+	LeaderHint   string `json:"leader_hint,omitempty"`
+}
+
+// AdminDrainRequest is the optional JSON body for POST /admin/drain and
+// POST /v1/admin/drain on both Node and SafekeeperServer.
+type AdminDrainRequest struct {
+	TargetNodeID     uint64            `json:"target_node_id,omitempty"`
+	TargetByPart     map[string]uint64 `json:"target_by_partition,omitempty"`
+	TargetNodeAddr   string            `json:"target_node_addr,omitempty"`
+	TargetAddrByPart map[string]string `json:"target_addr_by_partition,omitempty"`
+	LeaderHint       string            `json:"leader_hint,omitempty"`
+	TimeoutMS        int               `json:"timeout_ms,omitempty"`
+}
+
+// AdminDrainedPartition describes a single partition or Raft group handed off
+// during an AdminDrain operation.
+type AdminDrainedPartition struct {
+	PartitionID  string                `json:"partition_id"`
+	Epoch        uint64                `json:"epoch"`
+	DrainedWM    replication.Watermark `json:"drained_watermark"`
+	TargetNodeID uint64                `json:"target_node_id,omitempty"`
+	LeaderHint   string                `json:"leader_hint,omitempty"`
+}
+
+// AdminDrainResponse is returned by /admin/drain and /v1/admin/drain endpoints.
+// Endpoints return HTTP 200 OK ONLY when RemainingPrimaries == 0.
+type AdminDrainResponse struct {
+	OK                 bool                    `json:"ok"`
+	DrainedPartitions  []AdminDrainedPartition `json:"drained_partitions"`
+	RemainingPrimaries int                     `json:"remaining_primaries"`
+}
+
+func decodeOptionalJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) error {
+	if r.Body == nil {
+		return nil
+	}
+	err := decodeJSONBody(w, r, maxBytes, dst)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
+}
+
+func (n *Node) handleTransferLeader(w http.ResponseWriter, r *http.Request) {
+	n.handleTransferLeaderCommon(w, r)
+}
+
+func (n *Node) handleV1AdminTransferLeader(w http.ResponseWriter, r *http.Request) {
+	n.handleTransferLeaderCommon(w, r)
+}
+
+func (n *Node) handleTransferLeaderCommon(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
+		return
+	}
+	var req AdminTransferLeaderRequest
+	if err := decodeJSONBody(w, r, defaultAdminMaxBodyBytes, &req); err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	resp, err := n.AdminTransferLeader(r.Context(), req)
+	if err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// AdminTransferLeader transfers consensus leadership of a hosted partition's
+// active Loglet to req.TargetNodeID via PartitionHost.TransferLeadership.
+func (n *Node) AdminTransferLeader(ctx context.Context, req AdminTransferLeaderRequest) (AdminTransferLeaderResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return AdminTransferLeaderResponse{}, err
+	}
+	if req.TargetNodeID == 0 {
+		return AdminTransferLeaderResponse{}, fmt.Errorf("%w: target_node_id must be >= 1", virtuallog.ErrInvalidConfig)
+	}
+	partID := strings.TrimSpace(req.PartitionID)
+	if partID == "" {
+		partID = strings.TrimSpace(n.cfg.PartitionID)
+	}
+	if err := ValidatePartitionID(partID); err != nil {
+		return AdminTransferLeaderResponse{}, err
+	}
+
+	mp := n.getPartition(partID)
+	if mp == nil {
+		return AdminTransferLeaderResponse{}, fmt.Errorf("%w: partition %q not mounted", controlplane.ErrNotFound, partID)
+	}
+
+	mp.mu.Lock()
+	defer mp.mu.Unlock()
+	if n.isClosed() {
+		return AdminTransferLeaderResponse{}, virtuallog.ErrClosed
+	}
+	if mp.host == nil {
+		return AdminTransferLeaderResponse{}, virtuallog.ErrNoActiveLoglet
+	}
+	vl := mp.host.VirtualLog()
+	if vl == nil {
+		return AdminTransferLeaderResponse{}, virtuallog.ErrNoActiveLoglet
+	}
+	curEpoch := vl.Epoch()
+	if req.Epoch > 0 && curEpoch != req.Epoch {
+		return AdminTransferLeaderResponse{}, fmt.Errorf("%w: partition %q epoch %d != requested %d", virtuallog.ErrStaleEpoch, partID, curEpoch, req.Epoch)
+	}
+
+	if err := mp.host.TransferLeadership(ctx, req.TargetNodeID); err != nil {
+		return AdminTransferLeaderResponse{}, err
+	}
+
+	leaderID := req.TargetNodeID
+	if sk, ok := vl.ActiveLoglet().(*safekeeper.Loglet); ok {
+		if id := sk.LeaderID(); id != 0 {
+			leaderID = id
+		}
+	}
+	return AdminTransferLeaderResponse{
+		OK:           true,
+		PartitionID:  partID,
+		Epoch:        curEpoch,
+		LeaderID:     leaderID,
+		TargetNodeID: req.TargetNodeID,
+		LeaderHint:   strings.TrimSpace(req.LeaderHint),
+	}, nil
+}
+
+func (n *Node) handleDrainNode(w http.ResponseWriter, r *http.Request) {
+	n.handleDrainCommon(w, r)
+}
+
+func (n *Node) handleV1AdminDrain(w http.ResponseWriter, r *http.Request) {
+	n.handleDrainCommon(w, r)
+}
+
+func (n *Node) handleDrainCommon(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
+		return
+	}
+	var req AdminDrainRequest
+	if err := decodeOptionalJSONBody(w, r, defaultAdminMaxBodyBytes, &req); err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	if req.TimeoutMS < 0 {
+		writeMappedError(w, fmt.Errorf("%w: timeout_ms must be >= 0", virtuallog.ErrInvalidConfig))
+		return
+	}
+	ctx := r.Context()
+	if req.TimeoutMS > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(req.TimeoutMS)*time.Millisecond)
+		defer cancel()
+	}
+	resp, err := n.AdminDrain(ctx, req)
+	if err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (n *Node) snapshotManagedPartitions() []*managedPartition {
+	n.partsMu.RLock()
+	partIDs := make([]string, 0, len(n.partitions))
+	for id, mp := range n.partitions {
+		if mp != nil {
+			partIDs = append(partIDs, id)
+		}
+	}
+	slices.Sort(partIDs)
+	out := make([]*managedPartition, 0, len(partIDs))
+	for _, id := range partIDs {
+		out = append(out, n.partitions[id])
+	}
+	n.partsMu.RUnlock()
+	return out
+}
+
+func (n *Node) countLocalPrimaryPartitions() int {
+	count := 0
+	for _, mp := range n.snapshotManagedPartitions() {
+		if mp.host != nil && mp.host.Role() == virtuallog.RolePrimary {
+			count++
+		}
+	}
+	return count
+}
+
+func (n *Node) resolveStandbyTargetURL(ctx context.Context, partID string, req AdminDrainRequest) string {
+	if req.TargetAddrByPart != nil {
+		if raw := strings.TrimSpace(req.TargetAddrByPart[partID]); raw != "" {
+			if u, err := NormalizeHTTPURL(raw); err == nil {
+				return u
+			}
+			return strings.TrimRight(raw, "/")
+		}
+	}
+	if raw := strings.TrimSpace(req.TargetNodeAddr); raw != "" {
+		if u, err := NormalizeHTTPURL(raw); err == nil {
+			return u
+		}
+		return strings.TrimRight(raw, "/")
+	}
+	if n.cpClient == nil {
+		return ""
+	}
+	part, err := n.cpClient.GetPartition(ctx, partID)
+	if err != nil || part == nil || len(part.ReplicaNodeIDs) == 0 {
+		return ""
+	}
+	nodes, err := n.cpClient.ListNodes(ctx)
+	if err != nil {
+		return ""
+	}
+	byID := make(map[string]*controlplane.NodeInfo, len(nodes))
+	for _, nd := range nodes {
+		if nd != nil {
+			byID[nd.NodeID] = nd
+		}
+	}
+	for _, repID := range part.ReplicaNodeIDs {
+		if repID == n.cfg.ControlPlaneNodeID {
+			continue
+		}
+		nd := byID[repID]
+		if nd != nil && nd.Health == controlplane.NodeHealthy && strings.TrimSpace(nd.Addr) != "" {
+			if u, uerr := NormalizeHTTPURL(nd.Addr); uerr == nil {
+				return u
+			}
+		}
+	}
+	return ""
+}
+
+func (n *Node) promoteRemoteStandby(ctx context.Context, targetURL string, mp *managedPartition, curEpoch uint64) error {
+	nextEpoch := curEpoch + 1
+	var (
+		endpoint string
+		body     any
+	)
+	if n.cfg.isDynamicControlPlane() {
+		endpoint = strings.TrimRight(targetURL, "/") + "/v1/admin/promote-replica"
+		body = AdminPromoteReplicaRequest{
+			PartitionID:         mp.partID,
+			NextEpoch:           nextEpoch,
+			Tier:                mp.tier,
+			SafekeeperAddrs:     append([]string(nil), mp.safekeeperAddrs...),
+			SafekeeperNodeIDs:   append([]string(nil), mp.safekeeperNodeIDs...),
+			PrevEpoch:           curEpoch,
+			PrevSafekeeperAddrs: append([]string(nil), mp.safekeeperAddrs...),
+			Prefix:              mp.prefix,
+		}
+	} else {
+		endpoint = strings.TrimRight(targetURL, "/") + "/admin/promote"
+		body = epochTransitionRequest{
+			NextEpoch: nextEpoch,
+		}
+	}
+
+	rawReq, err := json.Marshal(body)
+	if err != nil {
+		return fmt.Errorf("marshal standby promote request: %w", err)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawReq))
+	if err != nil {
+		return fmt.Errorf("build standby promote request %q: %w", endpoint, err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := n.forwardClient.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("promote standby %q for partition %q: %w", endpoint, mp.partID, err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+	rawResp, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("promote standby %q for partition %q failed (HTTP %d): %s", endpoint, mp.partID, resp.StatusCode, strings.TrimSpace(string(rawResp)))
+	}
+	return nil
+}
+
+// AdminDrain iterates all primary partitions hosted on this Node, transfers
+// Raft leadership and primary epoch ownership to caught-up standbys, and
+// returns nil (HTTP 200 OK) ONLY when 0 primary partitions remain locally.
+func (n *Node) AdminDrain(ctx context.Context, req AdminDrainRequest) (AdminDrainResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return AdminDrainResponse{}, err
+	}
+	if n.isClosed() {
+		return AdminDrainResponse{}, virtuallog.ErrClosed
+	}
+
+	managed := n.snapshotManagedPartitions()
+	drained := make([]AdminDrainedPartition, 0, len(managed))
+
+	for _, mp := range managed {
+		if mp == nil || mp.host == nil {
+			continue
+		}
+		if mp.host.Role() != virtuallog.RolePrimary {
+			continue
+		}
+
+		mp.mu.Lock()
+		if n.isClosed() {
+			mp.mu.Unlock()
+			return AdminDrainResponse{}, virtuallog.ErrClosed
+		}
+		if mp.host.Role() != virtuallog.RolePrimary {
+			mp.mu.Unlock()
+			continue
+		}
+
+		vl := mp.host.VirtualLog()
+		if vl == nil || vl.ActiveLoglet() == nil {
+			mp.mu.Unlock()
+			return AdminDrainResponse{}, virtuallog.ErrNoActiveLoglet
+		}
+		curEpoch := vl.Epoch()
+
+		var targetRaftID uint64
+		if req.TargetByPart != nil {
+			targetRaftID = req.TargetByPart[mp.partID]
+		}
+		if targetRaftID == 0 {
+			targetRaftID = req.TargetNodeID
+		}
+		if targetRaftID == 0 {
+			if sk, ok := vl.ActiveLoglet().(*safekeeper.Loglet); ok && sk.LeaderID() == n.cfg.NodeID {
+				if members, merr := sk.Members(ctx); merr == nil {
+					for _, m := range members {
+						if m.ID != 0 && m.ID != n.cfg.NodeID {
+							targetRaftID = m.ID
+							break
+						}
+					}
+				}
+			}
+		}
+
+		targetURL := n.resolveStandbyTargetURL(ctx, mp.partID, req)
+		leaderHint := strings.TrimSpace(req.LeaderHint)
+		if leaderHint == "" {
+			leaderHint = targetURL
+		}
+		if leaderHint == "" && targetRaftID != 0 {
+			leaderHint = fmt.Sprintf("node-%d", targetRaftID)
+		}
+
+		// In static ModeSelfHosted with a standby HTTP target, pre-open the
+		// successor epoch local Raft member so draining node + standby form an
+		// immediate quorum when the standby promotes to curEpoch+1.
+		var preOpenedNext virtuallog.Loglet
+		var verifyCatchUp func(context.Context, replication.Watermark) error
+		if targetURL != "" {
+			verifyCatchUp = func(vctx context.Context, _ replication.Watermark) error {
+				if !n.cfg.isDynamicControlPlane() && n.cfg.Mode == ModeSelfHosted {
+					nl, oerr := n.openLoglet(vctx, curEpoch+1, true)
+					if oerr != nil {
+						return fmt.Errorf("pre-open successor epoch %d on draining node: %w", curEpoch+1, oerr)
+					}
+					preOpenedNext = nl
+				}
+				if perr := n.promoteRemoteStandby(vctx, targetURL, mp, curEpoch); perr != nil {
+					if preOpenedNext != nil {
+						_ = preOpenedNext.Close()
+						preOpenedNext = nil
+					}
+					return perr
+				}
+				return nil
+			}
+		}
+
+		// Only pass TargetNodeID to HandOffPrimary when the active Loglet
+		// supports LeaderTransferrer (e.g., Hot Safekeeper); Cold S3CAS
+		// primaries hand off epoch ownership directly without Raft transfer.
+		handoffTargetRaftID := targetRaftID
+		if handoffTargetRaftID != 0 {
+			if _, ok := vl.ActiveLoglet().(virtuallog.LeaderTransferrer); !ok {
+				handoffTargetRaftID = 0
+			}
+		}
+
+		hres, err := mp.host.HandOffPrimary(ctx, virtuallog.HandOffOptions{
+			TargetNodeID:              handoffTargetRaftID,
+			LeaderHint:                leaderHint,
+			VerifyCatchUp:             verifyCatchUp,
+			StepDownToFollower:        true,
+			StartTailingAfterStepDown: preOpenedNext == nil,
+		})
+		if err != nil {
+			if preOpenedNext != nil {
+				_ = preOpenedNext.Close()
+			}
+			mp.mu.Unlock()
+			return AdminDrainResponse{}, fmt.Errorf("drain partition %q: %w", mp.partID, err)
+		}
+
+		mp.role = virtuallog.RoleFollower
+		if preOpenedNext != nil {
+			oldLoglet := vl.ActiveLoglet()
+			if ferr := mp.host.FollowEpoch(ctx, preOpenedNext); ferr != nil {
+				_ = preOpenedNext.Close()
+			} else {
+				mp.epoch = curEpoch + 1
+				if oldLoglet != nil && oldLoglet != preOpenedNext {
+					mp.retiredLoglets = append(mp.retiredLoglets, oldLoglet)
+				}
+				_ = mp.host.StartTailing()
+			}
+		}
+		mp.mu.Unlock()
+
+		drained = append(drained, AdminDrainedPartition{
+			PartitionID:  hres.PartitionID,
+			Epoch:        hres.Epoch,
+			DrainedWM:    hres.DrainedWM,
+			TargetNodeID: hres.TargetNodeID,
+			LeaderHint:   hres.LeaderHint,
+		})
+	}
+
+	remaining := n.countLocalPrimaryPartitions()
+	if remaining != 0 {
+		return AdminDrainResponse{
+			OK:                 false,
+			DrainedPartitions:  drained,
+			RemainingPrimaries: remaining,
+		}, fmt.Errorf("node drain incomplete: %d primary partition(s) still remain locally", remaining)
+	}
+
+	return AdminDrainResponse{
+		OK:                 true,
+		DrainedPartitions:  drained,
+		RemainingPrimaries: 0,
+	}, nil
+}
+
+func (s *SafekeeperServer) handleTransferLeader(w http.ResponseWriter, r *http.Request) {
+	s.handleTransferLeaderCommon(w, r)
+}
+
+func (s *SafekeeperServer) handleV1AdminTransferLeader(w http.ResponseWriter, r *http.Request) {
+	s.handleTransferLeaderCommon(w, r)
+}
+
+func (s *SafekeeperServer) handleTransferLeaderCommon(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
+		return
+	}
+	var req AdminTransferLeaderRequest
+	if err := decodeJSONBody(w, r, defaultAdminMaxBodyBytes, &req); err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	resp, err := s.AdminTransferLeader(r.Context(), req)
+	if err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *SafekeeperServer) snapshotReadyLoglets() []struct {
+	key    logletKey
+	loglet *safekeeper.Loglet
+} {
+	s.mu.Lock()
+	keys := make([]logletKey, 0, len(s.entries))
+	entries := make(map[logletKey]*logletEntry, len(s.entries))
+	for k, e := range s.entries {
+		keys = append(keys, k)
+		entries[k] = e
+	}
+	s.mu.Unlock()
+
+	slices.SortFunc(keys, func(a, b logletKey) int {
+		if a.partition != b.partition {
+			if a.partition < b.partition {
+				return -1
+			}
+			return 1
+		}
+		if a.epoch < b.epoch {
+			return -1
+		}
+		if a.epoch > b.epoch {
+			return 1
+		}
+		return 0
+	})
+
+	out := make([]struct {
+		key    logletKey
+		loglet *safekeeper.Loglet
+	}, 0, len(keys))
+	for _, k := range keys {
+		e := entries[k]
+		<-e.ready
+		if e.err == nil && e.loglet != nil {
+			out = append(out, struct {
+				key    logletKey
+				loglet *safekeeper.Loglet
+			}{key: k, loglet: e.loglet})
+		}
+	}
+	return out
+}
+
+// AdminTransferLeader transfers Raft leadership of a hosted (partition, epoch)
+// Safekeeper group to req.TargetNodeID.
+func (s *SafekeeperServer) AdminTransferLeader(ctx context.Context, req AdminTransferLeaderRequest) (AdminTransferLeaderResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return AdminTransferLeaderResponse{}, err
+	}
+	if err := ValidatePartitionID(req.PartitionID); err != nil {
+		return AdminTransferLeaderResponse{}, err
+	}
+	if req.TargetNodeID == 0 {
+		return AdminTransferLeaderResponse{}, fmt.Errorf("%w: target_node_id must be >= 1", virtuallog.ErrInvalidConfig)
+	}
+
+	epoch := req.Epoch
+	var (
+		sk  *safekeeper.Loglet
+		err error
+	)
+	if epoch > 0 {
+		sk, err = s.getExistingLoglet(req.PartitionID, epoch)
+		if err != nil {
+			return AdminTransferLeaderResponse{}, err
+		}
+	} else {
+		for _, item := range s.snapshotReadyLoglets() {
+			if item.key.partition == req.PartitionID && item.key.epoch >= epoch {
+				epoch = item.key.epoch
+				sk = item.loglet
+			}
+		}
+		if sk == nil {
+			return AdminTransferLeaderResponse{}, fmt.Errorf("%w: safekeeper group for partition %q not hosted", controlplane.ErrNotFound, req.PartitionID)
+		}
+	}
+
+	if err := sk.TransferLeader(ctx, req.TargetNodeID); err != nil {
+		return AdminTransferLeaderResponse{}, err
+	}
+	return AdminTransferLeaderResponse{
+		OK:           true,
+		PartitionID:  req.PartitionID,
+		Epoch:        epoch,
+		LeaderID:     sk.LeaderID(),
+		TargetNodeID: req.TargetNodeID,
+		LeaderHint:   strings.TrimSpace(req.LeaderHint),
+	}, nil
+}
+
+func (s *SafekeeperServer) handleDrainNode(w http.ResponseWriter, r *http.Request) {
+	s.handleDrainCommon(w, r)
+}
+
+func (s *SafekeeperServer) handleV1AdminDrain(w http.ResponseWriter, r *http.Request) {
+	s.handleDrainCommon(w, r)
+}
+
+func (s *SafekeeperServer) handleDrainCommon(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
+		return
+	}
+	var req AdminDrainRequest
+	if err := decodeOptionalJSONBody(w, r, defaultAdminMaxBodyBytes, &req); err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	if req.TimeoutMS < 0 {
+		writeMappedError(w, fmt.Errorf("%w: timeout_ms must be >= 0", virtuallog.ErrInvalidConfig))
+		return
+	}
+	ctx := r.Context()
+	if req.TimeoutMS > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(req.TimeoutMS)*time.Millisecond)
+		defer cancel()
+	}
+	resp, err := s.AdminDrain(ctx, req)
+	if err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// AdminDrain transfers Raft leadership away from this SafekeeperServer for all
+// hosted groups where this server currently holds Raft leadership, returning
+// nil (HTTP 200 OK) ONLY when 0 local Raft leaders remain.
+func (s *SafekeeperServer) AdminDrain(ctx context.Context, req AdminDrainRequest) (AdminDrainResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return AdminDrainResponse{}, err
+	}
+
+	if req.TimeoutMS < 0 {
+		return AdminDrainResponse{}, fmt.Errorf("%w: timeout_ms must be >= 0", virtuallog.ErrInvalidConfig)
+	}
+	items := s.snapshotReadyLoglets()
+	drained := make([]AdminDrainedPartition, 0, len(items))
+
+	for _, item := range items {
+		sk := item.loglet
+		if sk.LeaderID() != s.cfg.NodeID {
+			continue
+		}
+
+		var candidates []uint64
+		if req.TargetByPart != nil && req.TargetByPart[item.key.partition] != 0 {
+			tid := req.TargetByPart[item.key.partition]
+			if tid == s.cfg.NodeID {
+				return AdminDrainResponse{}, fmt.Errorf("%w: target_node_id %d cannot equal local node %d for (%s, epoch %d)", virtuallog.ErrInvalidConfig, tid, s.cfg.NodeID, item.key.partition, item.key.epoch)
+			}
+			candidates = append(candidates, tid)
+		} else if req.TargetNodeID != 0 {
+			if req.TargetNodeID == s.cfg.NodeID {
+				return AdminDrainResponse{}, fmt.Errorf("%w: target_node_id %d cannot equal local node %d", virtuallog.ErrInvalidConfig, req.TargetNodeID, s.cfg.NodeID)
+			}
+			candidates = append(candidates, req.TargetNodeID)
+		} else {
+			members, merr := sk.Members(ctx)
+			if merr != nil {
+				return AdminDrainResponse{}, fmt.Errorf("list members for (%s, epoch %d): %w", item.key.partition, item.key.epoch, merr)
+			}
+			for _, m := range members {
+				if m.ID != 0 && m.ID != s.cfg.NodeID {
+					candidates = append(candidates, m.ID)
+				}
+			}
+		}
+		if len(candidates) == 0 {
+			return AdminDrainResponse{}, fmt.Errorf("%w: no peer voting member available to drain (%s, epoch %d)", virtuallog.ErrInvalidConfig, item.key.partition, item.key.epoch)
+		}
+
+		var (
+			transferredTo uint64
+			lastErr       error
+		)
+		for idx, targetID := range candidates {
+			attemptCtx := ctx
+			var attemptCancel context.CancelFunc
+			if len(candidates) > 1 && idx < len(candidates)-1 {
+				// Bound each non-final candidate so a dead/partitioned peer cannot
+				// consume the full drain context and starve healthy fallback voters.
+				perCandidate := 500 * time.Millisecond
+				if deadline, hasDL := ctx.Deadline(); hasDL {
+					if rem := time.Until(deadline); rem > 0 {
+						share := rem / time.Duration(len(candidates)-idx)
+						if share < perCandidate {
+							perCandidate = share
+						}
+					}
+				}
+				if perCandidate < 50*time.Millisecond {
+					perCandidate = 50 * time.Millisecond
+				}
+				attemptCtx, attemptCancel = context.WithTimeout(ctx, perCandidate)
+			}
+			err := sk.TransferLeader(attemptCtx, targetID)
+			if attemptCancel != nil {
+				attemptCancel()
+			}
+			if err == nil {
+				transferredTo = targetID
+				lastErr = nil
+				break
+			}
+			lastErr = err
+		}
+		if lastErr != nil {
+			return AdminDrainResponse{}, fmt.Errorf("transfer leader for (%s, epoch %d): %w", item.key.partition, item.key.epoch, lastErr)
+		}
+		wm, _ := sk.Watermark(ctx)
+		drained = append(drained, AdminDrainedPartition{
+			PartitionID:  item.key.partition,
+			Epoch:        item.key.epoch,
+			DrainedWM:    wm,
+			TargetNodeID: transferredTo,
+			LeaderHint:   strings.TrimSpace(req.LeaderHint),
+		})
+	}
+
+	remaining := 0
+	for _, item := range s.snapshotReadyLoglets() {
+		if item.loglet.LeaderID() == s.cfg.NodeID {
+			remaining++
+		}
+	}
+	if remaining != 0 {
+		return AdminDrainResponse{
+			OK:                 false,
+			DrainedPartitions:  drained,
+			RemainingPrimaries: remaining,
+		}, fmt.Errorf("safekeeper drain incomplete: %d leader group(s) remain on node %d", remaining, s.cfg.NodeID)
+	}
+
+	return AdminDrainResponse{
+		OK:                 true,
+		DrainedPartitions:  drained,
+		RemainingPrimaries: 0,
+	}, nil
 }

@@ -30,6 +30,7 @@ const (
 	errCodeFenced          = "fenced"
 	errCodeStaleEpoch      = "stale_epoch"
 	errCodeReadOnlyReplica = "read_only_replica"
+	errCodeNotLeader       = "not_leader"
 	errCodeInvalidRequest  = "invalid_request"
 	errCodeNotFound        = "not_found"
 	errCodeNodeEvicted     = "node_evicted"
@@ -46,6 +47,12 @@ type apiErrorResponse struct {
 	Code         string `json:"code"`
 	Error        string `json:"error"`
 	Irreversible bool   `json:"irreversible,omitempty"`
+	LeaderHint   string `json:"leader_hint,omitempty"`
+	LeaderID     uint64 `json:"leader_id,omitempty"`
+}
+
+type safekeeperTransferLeaderRequest struct {
+	TargetNodeID uint64 `json:"target_node_id"`
 }
 
 type safekeeperAppendRequest struct {
@@ -266,6 +273,10 @@ func NewSafekeeperServer(cfg SafekeeperServerConfig) (*SafekeeperServer, error) 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.HandleFunc("/v1/health", s.handleV1Health)
+	mux.HandleFunc("/admin/transfer-leader", s.withAdminAuth(s.handleTransferLeader))
+	mux.HandleFunc("/admin/drain", s.withAdminAuth(s.handleDrainNode))
+	mux.HandleFunc("/v1/admin/transfer-leader", s.withAdminAuth(s.handleV1AdminTransferLeader))
+	mux.HandleFunc("/v1/admin/drain", s.withAdminAuth(s.handleV1AdminDrain))
 	mux.HandleFunc("/v1/safekeeper/open-group", s.withAdminAuth(s.handleOpenGroup))
 	mux.HandleFunc("/v1/safekeeper/add-voter", s.withAdminAuth(s.handleAddVoter))
 	mux.HandleFunc("/v1/safekeeper/remove-node", s.withAdminAuth(s.handleRemoveNode))
@@ -1140,6 +1151,29 @@ func (s *SafekeeperServer) handleSafekeeper(w http.ResponseWriter, r *http.Reque
 		}
 		writeJSON(w, http.StatusOK, safekeeperWatermarkResponse{Watermark: wm})
 
+	case "transfer-leader":
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
+			return
+		}
+		var req safekeeperTransferLeaderRequest
+		if err := decodeJSONBody(w, r, defaultAdminMaxBodyBytes, &req); err != nil {
+			writeBodyDecodeError(w, err)
+			return
+		}
+		if err := sk.TransferLeader(ctx, req.TargetNodeID); err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, AdminTransferLeaderResponse{
+			OK:           true,
+			PartitionID:  partition,
+			Epoch:        epoch,
+			LeaderID:     sk.LeaderID(),
+			TargetNodeID: req.TargetNodeID,
+		})
+
 	case "status":
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
@@ -1235,7 +1269,26 @@ func writeBodyDecodeError(w http.ResponseWriter, err error) {
 
 func writeMappedError(w http.ResponseWriter, err error) {
 	irreversible := controlplane.IsIrreversibleTransition(err)
+	var nle *virtuallog.NotLeaderError
+	if errors.As(err, &nle) {
+		if nle.LeaderHint != "" {
+			w.Header().Set("X-TreeDB-Leader-Hint", nle.LeaderHint)
+		}
+		if nle.LeaderNodeID != 0 {
+			w.Header().Set("X-TreeDB-Leader-ID", strconv.FormatUint(nle.LeaderNodeID, 10))
+		}
+		writeJSON(w, http.StatusConflict, apiErrorResponse{
+			Code:         errCodeNotLeader,
+			Error:        err.Error(),
+			Irreversible: irreversible,
+			LeaderHint:   nle.LeaderHint,
+			LeaderID:     nle.LeaderNodeID,
+		})
+		return
+	}
 	switch {
+	case errors.Is(err, virtuallog.ErrNotLeader):
+		writeAPIErrorWithFlag(w, http.StatusConflict, errCodeNotLeader, err.Error(), irreversible)
 	case errors.Is(err, controlplane.ErrNotFound):
 		writeAPIErrorWithFlag(w, http.StatusNotFound, errCodeNotFound, err.Error(), irreversible)
 	case errors.Is(err, safekeeper.ErrNodeEvicted):
@@ -1255,6 +1308,7 @@ func writeMappedError(w http.ResponseWriter, err error) {
 	case errors.Is(err, virtuallog.ErrClosed):
 		writeAPIErrorWithFlag(w, http.StatusServiceUnavailable, errCodeClosed, err.Error(), irreversible)
 	case errors.Is(err, virtuallog.ErrInvalidConfig),
+		errors.Is(err, errors.ErrUnsupported),
 		errors.Is(err, controlplane.ErrInvalidArgument),
 		errors.Is(err, replication.ErrInvalidWatermark),
 		errors.Is(err, replication.ErrInvalidIdempotency):
