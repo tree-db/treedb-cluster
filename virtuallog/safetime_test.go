@@ -499,6 +499,110 @@ func TestFollowerRead_SafeTimeEdgeCases_SealedFutureAsOfZeroStalenessQuiesceAndF
 	}
 }
 
+func TestFollowerRead_BoundedStalenessPreservesWildcardMinIndex(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	tr := safekeeper.NewMemoryTransport(33)
+	sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:         "p-wildcard-minidx",
+		Epoch:               1,
+		NodeIDs:             []uint64{1, 2, 3},
+		TickInterval:        5 * time.Millisecond,
+		ElectionTick:        8,
+		HeartbeatTick:       1,
+		QuiesceIdleTicks:    -1,
+		Transport:           tr,
+		SafeTimeCloseWindow: 15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet: %v", err)
+	}
+	defer func() { _ = sk.Close() }()
+	if _, err := sk.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+
+	primary, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            "p-wildcard-minidx",
+		OwnerID:                "p1",
+		DBDir:                  filepath.Join(t.TempDir(), "p1"),
+		Loglet:                 sk,
+		ApplyFunc:              safeTimeKVApply,
+		AllowNoSnapshotBackend: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost: %v", err)
+	}
+	defer func() { _ = primary.CloseLocalOnly() }()
+
+	// Open follower WITHOUT background tailing so we control its local applied index.
+	follower, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            "p-wildcard-minidx",
+		OwnerID:                "f1",
+		DBDir:                  filepath.Join(t.TempDir(), "f1"),
+		Loglet:                 sk,
+		ApplyFunc:              safeTimeKVApply,
+		AllowNoSnapshotBackend: true,
+	}, virtuallog.ReplicaOptions{
+		AutoStartTailing: false,
+	})
+	if err != nil {
+		t.Fatalf("OpenReplicaHost: %v", err)
+	}
+	defer func() { _ = follower.CloseLocalOnly() }()
+
+	res1, err := primary.Propose(ctx, "w1", encodeSafeTimeKV("k", "v1"), nil)
+	if err != nil {
+		t.Fatalf("Propose 1: %v", err)
+	}
+	// Sync follower to w1 and let SafeTime advance on epoch 1.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := follower.SyncOnce(ctx); err != nil {
+			t.Fatalf("SyncOnce: %v", err)
+		}
+		if follower.SafeTimeUnixNano() > 0 && follower.AppliedIndex() >= res1.Watermark.Index {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if follower.SafeTimeUnixNano() <= 0 {
+		t.Fatalf("expected positive SafeTime on follower")
+	}
+
+	// Write w2 on primary (follower has NOT synced w2 yet, though its SafeTime is fresh!).
+	res2, err := primary.Propose(ctx, "w2", encodeSafeTimeKV("k", "v2"), nil)
+	if err != nil {
+		t.Fatalf("Propose 2: %v", err)
+	}
+	if follower.AppliedIndex() >= res2.Watermark.Index {
+		t.Fatalf("expected follower index %d < res2 index %d before Read", follower.AppliedIndex(), res2.Watermark.Index)
+	}
+
+	// ReadBoundedStaleness with wildcard MinEpoch: 0 and MinIndex: res2.Watermark.Index
+	// MUST NOT serve stale "v1" from the SafeTime fast path; it must wait/sync to res2!
+	var got string
+	if err := follower.Read(ctx, virtuallog.ReadOptions{
+		Consistency:  virtuallog.ReadBoundedStaleness,
+		MaxStaleness: 5 * time.Second,
+		MinEpoch:     0,
+		MinIndex:     res2.Watermark.Index,
+	}, func(db *treedb.DB) error {
+		v, gerr := db.Get([]byte("k"))
+		if gerr != nil {
+			return gerr
+		}
+		got = string(v)
+		return nil
+	}); err != nil {
+		t.Fatalf("ReadBoundedStaleness(MinEpoch=0, MinIndex=%d): %v", res2.Watermark.Index, err)
+	}
+	if got != "v2" {
+		t.Fatalf("wildcard MinIndex was dropped on SafeTime fast path! got %q, want %q", got, "v2")
+	}
+}
+
 func BenchmarkFollowerRead_SafeTimeFastPath(b *testing.B) {
 	ctx := context.Background()
 	tr := safekeeper.NewMemoryTransport(1)

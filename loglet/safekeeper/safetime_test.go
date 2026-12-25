@@ -193,3 +193,131 @@ func TestSafeTime_ExtractAndRejectStaleOrRejectedHeartbeatResp(t *testing.T) {
 		t.Fatalf("expected SafeTime to advance once appliedTerm == term and quorum fresh")
 	}
 }
+
+func TestSafeTime_TransferLeaderInvalidatesLeaseImmediately(t *testing.T) {
+	// Build a 3-voter RawNode where node 1 is leader, then initiate
+	// rn.TransferLeader(2) (setting LeadTransferee=2) and verify all three
+	// SafeTime hooks immediately invalidate the quorum lease and stop
+	// advancing/attaching SafeTime.
+	storage := raft.NewMemoryStorage()
+	rn, err := raft.NewRawNode(&raft.Config{
+		ID:              1,
+		ElectionTick:    10,
+		HeartbeatTick:   1,
+		Storage:         storage,
+		MaxSizePerMsg:   1 << 20,
+		MaxInflightMsgs: 256,
+		Logger:          discardRaftLogger{},
+	})
+	if err != nil {
+		t.Fatalf("NewRawNode: %v", err)
+	}
+	if err := rn.Bootstrap([]raft.Peer{{ID: 1}}); err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+	var commitIdx uint64
+	drain := func() {
+		for rn.HasReady() {
+			rd := rn.Ready()
+			if len(rd.Entries) > 0 {
+				_ = storage.Append(rd.Entries)
+			}
+			if !raft.IsEmptyHardState(rd.HardState) {
+				_ = storage.SetHardState(rd.HardState)
+			}
+			for _, e := range rd.CommittedEntries {
+				if e.GetType() == raftpb.EntryConfChange {
+					var cc raftpb.ConfChange
+					if proto.Unmarshal(e.GetData(), &cc) == nil {
+						rn.ApplyConfChange(cc.AsV2())
+					}
+				} else if e.GetType() == raftpb.EntryConfChangeV2 {
+					var cc raftpb.ConfChangeV2
+					if proto.Unmarshal(e.GetData(), &cc) == nil {
+						rn.ApplyConfChange(&cc)
+					}
+				}
+				commitIdx = e.GetIndex()
+			}
+			rn.Advance(rd)
+		}
+	}
+	drain()
+	_ = rn.Campaign()
+	drain()
+	// Add voter 2 so TransferLeader(2) sets LeadTransferee=2.
+	if err := rn.ProposeConfChange(&raftpb.ConfChangeV2{
+		Changes: []*raftpb.ConfChangeSingle{
+			{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(2)},
+		},
+	}); err != nil {
+		t.Fatalf("ProposeConfChange: %v", err)
+	}
+	drain()
+
+	st := rn.BasicStatus()
+	if st.RaftState != raft.StateLeader {
+		t.Fatalf("expected leader, got %v", st.RaftState)
+	}
+	l := &Loglet{
+		epoch:               1,
+		tickInterval:        10 * time.Millisecond,
+		electionTick:        10,
+		safeTimeCloseWindow: 20 * time.Millisecond,
+	}
+	g := &skGroup{
+		nodeID:       1,
+		loglet:       l,
+		rn:           rn,
+		confState:    &raftpb.ConfState{Voters: []uint64{1, 2}},
+		commitIndex:  commitIdx,
+		appliedIndex: commitIdx,
+		appliedTerm:  st.GetTerm(),
+	}
+	w := &skWorker{}
+	t0 := time.Now().UnixNano()
+	w.recordSafeTimeHeartbeatAck(g, &raftpb.Message{
+		Type: raftpb.MsgHeartbeatResp.Enum(),
+		From: proto.Uint64(2),
+		Term: proto.Uint64(st.GetTerm()),
+	}, st.GetTerm(), t0)
+	w.maybeAdvanceLeaderSafeTime(g, t0)
+	before := l.SafeTimeFrontier().ClosedTimestampUnixNano
+	if before <= 0 {
+		t.Fatalf("expected initial SafeTime > 0, got %d", before)
+	}
+
+	// Start leadership transfer -> LeadTransferee = 2!
+	rn.TransferLeader(2)
+	if rn.BasicStatus().LeadTransferee != 2 {
+		t.Fatalf("expected LeadTransferee=2, got %d", rn.BasicStatus().LeadTransferee)
+	}
+
+	// 1. Outbound heartbeat MUST NOT attach TDST context while transferring.
+	hb := &raftpb.Message{
+		Type: raftpb.MsgHeartbeat.Enum(),
+		From: proto.Uint64(1),
+		To:   proto.Uint64(2),
+		Term: proto.Uint64(st.GetTerm()),
+	}
+	w.attachSafeTimeToOutboundHeartbeat(g, hb)
+	if len(hb.GetContext()) != 0 {
+		t.Fatalf("expected empty Context on outbound heartbeat during TransferLeader, got %d bytes", len(hb.GetContext()))
+	}
+
+	// 2. Heartbeat acks & maybeAdvanceLeaderSafeTime MUST NOT advance SafeTime
+	//    and MUST keep peer acks cleared while LeadTransferee != None.
+	t1 := t0 + int64(5*time.Millisecond)
+	w.recordSafeTimeHeartbeatAck(g, &raftpb.Message{
+		Type: raftpb.MsgHeartbeatResp.Enum(),
+		From: proto.Uint64(2),
+		Term: proto.Uint64(st.GetTerm()),
+	}, st.GetTerm(), t1)
+	if len(g.safeTimePeerAckNs) != 0 {
+		t.Fatalf("expected safeTimePeerAckNs cleared during TransferLeader, got %v", g.safeTimePeerAckNs)
+	}
+	w.maybeAdvanceLeaderSafeTime(g, t1)
+	if after := l.SafeTimeFrontier().ClosedTimestampUnixNano; after != before {
+		t.Fatalf("SafeTime advanced during TransferLeader: %d -> %d", before, after)
+	}
+}

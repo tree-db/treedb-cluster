@@ -188,6 +188,13 @@ func (w *skWorker) recordSafeTimeHeartbeatAck(g *skGroup, msg *raftpb.Message, p
 	if st.RaftState != raft.StateLeader {
 		return
 	}
+	// MsgTimeoutNow bypasses CheckQuorum election-timeout lease guards on
+	// peers: invalidate the leader's lease immediately while a leadership
+	// transfer is active.
+	if st.LeadTransferee != raft.None {
+		clear(g.safeTimePeerAckNs)
+		return
+	}
 	term := st.GetTerm()
 	if term == 0 || msg.GetTerm() != term || probeTerm != term {
 		return
@@ -223,6 +230,14 @@ func (w *skWorker) maybeAdvanceLeaderSafeTime(g *skGroup, nowNs int64) {
 	}
 	st := g.rn.BasicStatus()
 	if st.RaftState != raft.StateLeader {
+		return
+	}
+	// MsgTimeoutNow bypasses election-timeout lease guards on peers: invalidate
+	// the leader's quorum lease immediately while a leadership transfer is
+	// active so a newly transferred leader can never overlap this leader's
+	// ClosedTimestamp window.
+	if st.LeadTransferee != raft.None {
+		clear(g.safeTimePeerAckNs)
 		return
 	}
 	term := st.GetTerm()
@@ -300,7 +315,10 @@ func (w *skWorker) attachSafeTimeToOutboundHeartbeat(g *skGroup, m *raftpb.Messa
 	}
 	st := g.rn.BasicStatus()
 	term := st.GetTerm()
-	if st.RaftState != raft.StateLeader || term == 0 || m.GetTerm() != term {
+	if st.RaftState != raft.StateLeader || st.LeadTransferee != raft.None || term == 0 || m.GetTerm() != term {
+		if st.LeadTransferee != raft.None {
+			clear(g.safeTimePeerAckNs)
+		}
 		return
 	}
 	nowNs := dst.Or(g.loglet.world).Now().UnixNano()
