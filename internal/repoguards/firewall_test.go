@@ -158,7 +158,7 @@ func TestASTImportFirewall(t *testing.T) {
 			}
 
 			if importPath == "treedb.dev/internal" || strings.HasPrefix(importPath, "treedb.dev/internal/") {
-				t.Errorf("%s: forbidden internal treedb import %q (must use public treedb.dev, treedb.dev/replication, or treedb.dev/objstore)", relSlash, importPath)
+				t.Errorf("%s: forbidden internal treedb import %q (must use public treedb.dev, treedb.dev/replication, treedb.dev/objstore, treedb.dev/collections, treedb.dev/engine/*, treedb.dev/sql, or treedb.dev/protocol/* seams)", relSlash, importPath)
 			}
 			if pat, bad := matchesForbiddenModule(importPath); bad {
 				t.Errorf("%s: forbidden import %q matches blocked pattern %q", relSlash, importPath, pat)

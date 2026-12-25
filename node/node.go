@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"crypto/rand"
+	stdsql "database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,10 +22,14 @@ import (
 	"time"
 
 	treedb "treedb.dev"
+	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/objstore"
 	"treedb.dev/replication"
+	tdbsql "treedb.dev/sql"
 
 	"github.com/tree-db/treedb-distributed/controlplane"
+	"github.com/tree-db/treedb-distributed/gateway"
 	"github.com/tree-db/treedb-distributed/loglet/s3cas"
 	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
 	"github.com/tree-db/treedb-distributed/transport/tcp"
@@ -89,6 +95,9 @@ type NodeStatus struct {
 	Epoch          uint64                 `json:"epoch"`
 	Watermark      replication.Watermark  `json:"watermark"`
 	HTTPAddr       string                 `json:"http_addr"`
+	NativeAddr     string                 `json:"native_addr,omitempty"`
+	PGAddr         string                 `json:"pg_addr,omitempty"`
+	MongoAddr      string                 `json:"mongo_addr,omitempty"`
 	RaftAddr       string                 `json:"raft_addr,omitempty"`
 	P2PSnapshotURL string                 `json:"p2p_snapshot_url,omitempty"`
 	P2PRestoredWM  *replication.Watermark `json:"p2p_restored_watermark,omitempty"`
@@ -130,6 +139,11 @@ type Node struct {
 	maxForwardRespBytes int64
 	routeMu             sync.RWMutex
 	routeCache          map[string]cachedRoute
+	peerHTTPAddrs       map[uint64]string
+
+	collMu     sync.Mutex
+	collStates map[*treedb.DB]*dbCollectionState
+	protocols  *gateway.ProtocolServers
 
 	partsMu    sync.RWMutex
 	partitions map[string]*managedPartition
@@ -203,6 +217,10 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		}
 	}
 
+	peerHTTPInit := make(map[uint64]string, len(normCfg.PeerHTTPAddrs))
+	for id, addr := range normCfg.PeerHTTPAddrs {
+		peerHTTPInit[id] = addr
+	}
 	n := &Node{
 		cfg:           normCfg,
 		tls:           tlsState,
@@ -211,6 +229,8 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		cpClient:      cpClient,
 		forwardClient: tlsState.forwardHTTPClient(),
 		routeCache:    make(map[string]cachedRoute),
+		peerHTTPAddrs: peerHTTPInit,
+		collStates:    make(map[*treedb.DB]*dbCollectionState),
 		partitions:    make(map[string]*managedPartition),
 		mounting:      make(map[string]bool),
 		baseCtx:       baseCtx,
@@ -221,12 +241,16 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	defer func() {
 		if cleanup {
 			baseCancel()
+			if n.protocols != nil {
+				_ = n.protocols.Close(context.Background())
+			}
 			if n.httpLn != nil {
 				_ = n.httpLn.Close()
 			}
 			if n.p2pSrv != nil {
 				_ = n.p2pSrv.Close(context.Background())
 			}
+			_ = n.closeAllCollectionStates()
 			if n.host != nil {
 				_ = n.host.Close()
 			}
@@ -242,6 +266,13 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 			}
 		}
 	}()
+
+	protoCfg := gateway.ProtocolConfig{
+		NativeAddr: normCfg.NativeAddr,
+		PGAddr:     normCfg.PGAddr,
+		MongoAddr:  normCfg.MongoAddr,
+		TLSConfig:  n.tls.protocolServerTLS(),
+	}
 
 	if normCfg.isDynamicControlPlane() {
 		if normCfg.S3.Endpoint != "" || normCfg.S3.FSDir != "" {
@@ -410,6 +441,13 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	httpLn = n.tls.wrapListener(httpLn)
 	n.httpLn = httpLn
 
+	protocols, err := gateway.StartProtocolServers(ctx, (*nodeGatewayProvider)(n), protoCfg)
+	if err != nil {
+		n.closeManagedPartitions()
+		return nil, fmt.Errorf("node: start protocol servers: %w", err)
+	}
+	n.protocols = protocols
+
 	mux := http.NewServeMux()
 	// Phase 1 KV & Admin routes
 	mux.HandleFunc("/healthz", n.handleHealthz)
@@ -420,6 +458,9 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	mux.HandleFunc("/admin/status", n.handleAdminStatus)
 	mux.HandleFunc("/admin/transfer-leader", n.handleTransferLeader)
 	mux.HandleFunc("/admin/drain", n.handleDrainNode)
+
+	// Unified multi-protocol gateway internal forwarding endpoint
+	mux.HandleFunc(gateway.ForwardHTTPPath, protocols.Router().HandleGatewayForwardHTTP)
 
 	// Phase 2 Jepsen-wire-compatible HTTP/JSON data API
 	mux.HandleFunc("/v1/health", n.handleV1Health)
@@ -474,6 +515,7 @@ func (n *Node) closeManagedPartitions() {
 		var closeErr error
 		if mp.host != nil {
 			mp.host.StopTailing()
+			_ = n.closeCollectionStateForDB(mp.host.DB())
 			closeErr = mp.host.Close()
 		}
 		for _, l := range mp.retiredLoglets {
@@ -912,6 +954,59 @@ func (n *Node) HTTPAddr() string {
 	return n.httpLn.Addr().String()
 }
 
+// NativeAddr returns the bound nativewire listener address, or "" if disabled.
+func (n *Node) NativeAddr() string {
+	if n == nil || n.protocols == nil {
+		return ""
+	}
+	return n.protocols.NativeAddr()
+}
+
+// PGAddr returns the bound pgwire listener address, or "" if disabled.
+func (n *Node) PGAddr() string {
+	if n == nil || n.protocols == nil {
+		return ""
+	}
+	return n.protocols.PGAddr()
+}
+
+// MongoAddr returns the bound mongo_gateway listener address, or "" if disabled.
+func (n *Node) MongoAddr() string {
+	if n == nil || n.protocols == nil {
+		return ""
+	}
+	return n.protocols.MongoAddr()
+}
+
+// Router returns the node's unified gateway.Router, or nil if unavailable.
+func (n *Node) Router() *gateway.Router {
+	if n == nil || n.protocols == nil {
+		return nil
+	}
+	return n.protocols.Router()
+}
+
+// SetPeerHTTPAddrs updates the static peer HTTP(S) base URL table used for
+// zero-control-plane follower -> primary forwarding.
+func (n *Node) SetPeerHTTPAddrs(peers map[uint64]string) {
+	if n == nil {
+		return
+	}
+	defaultScheme := n.tls.scheme()
+	next := make(map[uint64]string, len(peers))
+	for id, raw := range peers {
+		if id == 0 {
+			continue
+		}
+		if u, err := normalizeHTTPURLWithDefaultScheme(raw, defaultScheme); err == nil && u != "" {
+			next[id] = u
+		}
+	}
+	n.routeMu.Lock()
+	n.peerHTTPAddrs = next
+	n.routeMu.Unlock()
+}
+
 // HTTPURL returns the base HTTP(S) URL of the node.
 func (n *Node) HTTPURL() string {
 	return n.tls.scheme() + "://" + n.HTTPAddr()
@@ -947,6 +1042,9 @@ func (n *Node) Status() (NodeStatus, error) {
 			Mode:           n.cfg.Mode,
 			PartitionID:    n.cfg.PartitionID,
 			HTTPAddr:       n.HTTPAddr(),
+			NativeAddr:     n.NativeAddr(),
+			PGAddr:         n.PGAddr(),
+			MongoAddr:      n.MongoAddr(),
 			RaftAddr:       n.RaftAddr(),
 			P2PSnapshotURL: n.P2PSnapshotURL(),
 		}, nil
@@ -968,6 +1066,9 @@ func (n *Node) Status() (NodeStatus, error) {
 		Epoch:          epoch,
 		Watermark:      wm,
 		HTTPAddr:       n.HTTPAddr(),
+		NativeAddr:     n.NativeAddr(),
+		PGAddr:         n.PGAddr(),
+		MongoAddr:      n.MongoAddr(),
 		RaftAddr:       n.RaftAddr(),
 		P2PSnapshotURL: n.P2PSnapshotURL(),
 	}
@@ -1132,6 +1233,11 @@ func (n *Node) Close(ctx context.Context) error {
 		defer cancel()
 	}
 	n.closeOnce.Do(func() {
+		if n.protocols != nil {
+			if err := n.protocols.Close(ctx); err != nil && n.closeErr == nil {
+				n.closeErr = err
+			}
+		}
 		n.baseCancel()
 		n.bgWG.Wait()
 		if n.httpSrv != nil {
@@ -1171,6 +1277,9 @@ func (n *Node) Close(ctx context.Context) error {
 					closedInitial = true
 				}
 				mp.host.StopTailing()
+				if err := n.closeCollectionStateForDB(mp.host.DB()); err != nil && n.closeErr == nil {
+					n.closeErr = err
+				}
 				closeErr = mp.host.Close()
 				if closeErr != nil && !errors.Is(closeErr, virtuallog.ErrClosed) && n.closeErr == nil {
 					n.closeErr = closeErr
@@ -1195,9 +1304,15 @@ func (n *Node) Close(ctx context.Context) error {
 		}
 
 		if n.host != nil && !closedInitial {
+			if err := n.closeCollectionStateForDB(n.host.DB()); err != nil && n.closeErr == nil {
+				n.closeErr = err
+			}
 			if err := n.host.Close(); err != nil && n.closeErr == nil {
 				n.closeErr = err
 			}
+		}
+		if err := n.closeAllCollectionStates(); err != nil && n.closeErr == nil {
+			n.closeErr = err
 		}
 		for _, l := range retired {
 			if l != nil {
@@ -1270,8 +1385,9 @@ func (n *Node) openHostWithRecovery(
 			Backend:                hostBackend,
 			Prefix:                 normCfg.S3.Prefix,
 			Loglet:                 initialLoglet,
-			ApplyFuncFactory:       makeKVApplyFunc,
+			ApplyFuncFactory:       n.makeNodeApplyFunc,
 			CanBatchApply:          canBatchKVCommand,
+			DBOptions:              n.hostDBOptions(),
 			DefaultDBProfile:       n.dbProfile(),
 			AllowNoSnapshotBackend: allowNoSnap,
 		}
@@ -1305,8 +1421,9 @@ func (n *Node) openHostWithRecovery(
 		Backend:                hostBackend,
 		Prefix:                 normCfg.S3.Prefix,
 		Loglet:                 baseLoglet,
-		ApplyFuncFactory:       makeKVApplyFunc,
+		ApplyFuncFactory:       n.makeNodeApplyFunc,
 		CanBatchApply:          canBatchKVCommand,
+		DBOptions:              n.hostDBOptions(),
 		DefaultDBProfile:       n.dbProfile(),
 		AllowNoSnapshotBackend: allowNoSnap,
 	}
@@ -1324,6 +1441,7 @@ func (n *Node) openHostWithRecovery(
 		if e == normCfg.Epoch && normCfg.Role == virtuallog.RolePrimary {
 			nextLoglet, err := n.openLoglet(ctx, e, false)
 			if err != nil {
+				_ = n.closeCollectionStateForDB(host.DB())
 				_ = host.Close()
 				return nil, fmt.Errorf("open target epoch %d loglet: %w", e, err)
 			}
@@ -1331,6 +1449,7 @@ func (n *Node) openHostWithRecovery(
 				if cur := host.VirtualLog(); cur == nil || cur.ActiveLoglet() != nextLoglet {
 					_ = nextLoglet.Close()
 				}
+				_ = n.closeCollectionStateForDB(host.DB())
 				_ = host.Close()
 				return nil, fmt.Errorf("promote recovery host to epoch %d: %w", e, err)
 			}
@@ -1348,6 +1467,7 @@ func (n *Node) openHostWithRecovery(
 				nextLoglet, err = n.openLoglet(ctx, e, true)
 			}
 			if err != nil {
+				_ = n.closeCollectionStateForDB(host.DB())
 				_ = host.Close()
 				return nil, fmt.Errorf("open recovery epoch %d loglet: %w", e, err)
 			}
@@ -1355,6 +1475,7 @@ func (n *Node) openHostWithRecovery(
 				if cur := host.VirtualLog(); cur == nil || cur.ActiveLoglet() != nextLoglet {
 					_ = nextLoglet.Close()
 				}
+				_ = n.closeCollectionStateForDB(host.DB())
 				_ = host.Close()
 				return nil, fmt.Errorf("follow recovery epoch %d: %w", e, err)
 			}
@@ -1366,6 +1487,7 @@ func (n *Node) openHostWithRecovery(
 
 	if normCfg.Role == virtuallog.RoleFollower {
 		if err := host.StartTailing(); err != nil {
+			_ = n.closeCollectionStateForDB(host.DB())
 			_ = host.Close()
 			return nil, fmt.Errorf("start tailing after recovery: %w", err)
 		}
@@ -1877,4 +1999,362 @@ func (n *Node) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, status)
+}
+
+type dbCollectionState struct {
+	db      *treedb.DB
+	backend *backenddb.DB
+	mgr     *collections.CollectionManager
+	sqlDB   *stdsql.DB
+}
+
+func (n *Node) hostDBOptions() *treedb.Options {
+	return &treedb.Options{
+		MemtableMode: "cow_btree",
+	}
+}
+
+func (n *Node) collectionStateForDB(db *treedb.DB) (*dbCollectionState, error) {
+	if db == nil {
+		return nil, fmt.Errorf("%w: partition DB is nil", virtuallog.ErrClosed)
+	}
+	n.collMu.Lock()
+	defer n.collMu.Unlock()
+	if n.collStates != nil {
+		if st, ok := n.collStates[db]; ok && st != nil {
+			return st, nil
+		}
+	}
+	if n.baseCtx != nil && n.baseCtx.Err() != nil {
+		return nil, virtuallog.ErrClosed
+	}
+	backend, err := db.NativeSemanticBackend()
+	if errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+		if cpErr := db.Checkpoint(); cpErr == nil {
+			backend, err = db.NativeSemanticBackend()
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("node: activate NativeSemanticBackend: %w", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	localSQL := tdbsql.OpenDB(mgr)
+	st := &dbCollectionState{
+		db:      db,
+		backend: backend,
+		mgr:     mgr,
+		sqlDB:   localSQL,
+	}
+	if n.collStates == nil {
+		n.collStates = make(map[*treedb.DB]*dbCollectionState)
+	}
+	n.collStates[db] = st
+	return st, nil
+}
+
+func (n *Node) closeCollectionStateForDB(db *treedb.DB) error {
+	if db == nil {
+		return nil
+	}
+	n.collMu.Lock()
+	var st *dbCollectionState
+	if n.collStates != nil {
+		st = n.collStates[db]
+		delete(n.collStates, db)
+	}
+	n.collMu.Unlock()
+	return closeDBCollectionState(st)
+}
+
+func (n *Node) closeAllCollectionStates() error {
+	n.collMu.Lock()
+	states := make([]*dbCollectionState, 0, len(n.collStates))
+	for db, st := range n.collStates {
+		states = append(states, st)
+		delete(n.collStates, db)
+	}
+	n.collMu.Unlock()
+	var firstErr error
+	for _, st := range states {
+		if err := closeDBCollectionState(st); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func closeDBCollectionState(st *dbCollectionState) error {
+	if st == nil {
+		return nil
+	}
+	var firstErr error
+	if st.sqlDB != nil {
+		if err := st.sqlDB.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if st.mgr != nil {
+		if err := st.mgr.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	// Never close st.backend directly: NativeSemanticBackend borrows st.db's
+	// lifetime and PartitionHost.Close() closes st.db.
+	return firstErr
+}
+
+func (n *Node) makeNodeApplyFunc(db *treedb.DB) replication.ApplyFunc {
+	// Activate NativeSemanticBackend eagerly on the freshly opened quiescent
+	// *treedb.DB before any raw StateApplier writes occur so both KV/watermark
+	// batches and CollectionManager mutations share the exact same *treedb.DB.
+	var initState *dbCollectionState
+	if db != nil {
+		initState, _ = n.collectionStateForDB(db)
+	}
+	kvApply := makeKVApplyFunc(db)
+	return func(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
+		if gateway.IsGatewayPayload(env.Payload) {
+			st := initState
+			if st == nil {
+				var err error
+				st, err = n.collectionStateForDB(db)
+				if err != nil {
+					return nil, err
+				}
+			}
+			return gateway.ApplyPayload(n.baseCtx, st.mgr, st.sqlDB, env)
+		}
+		return kvApply(batch, env)
+	}
+}
+
+// nodeGatewayProvider adapts *Node to gateway.HostProvider without creating
+// an import cycle or polluting Node's public method set.
+type nodeGatewayProvider Node
+
+var _ gateway.HostProvider = (*nodeGatewayProvider)(nil)
+
+func (p *nodeGatewayProvider) NodeID() string {
+	return (*Node)(p).ControlPlaneNodeID()
+}
+
+func (p *nodeGatewayProvider) RaftNodeID() uint64 {
+	return (*Node)(p).cfg.NodeID
+}
+
+func (p *nodeGatewayProvider) DefaultPartitionID() string {
+	n := (*Node)(p)
+	if n.cfg.PartitionID != "" {
+		return n.cfg.PartitionID
+	}
+	n.partsMu.RLock()
+	var partID string
+	for id := range n.partitions {
+		if partID == "" || id < partID {
+			partID = id
+		}
+	}
+	n.partsMu.RUnlock()
+	return partID
+}
+
+func (p *nodeGatewayProvider) LocalHost(partitionID string) *virtuallog.PartitionHost {
+	n := (*Node)(p)
+	if partitionID != "" {
+		if mp := n.getPartition(partitionID); mp != nil && mp.host != nil {
+			return mp.host
+		}
+	}
+	return n.host
+}
+
+func (p *nodeGatewayProvider) defaultCollectionState() *dbCollectionState {
+	n := (*Node)(p)
+	host := p.LocalHost(p.DefaultPartitionID())
+	if host == nil {
+		return nil
+	}
+	db := host.DB()
+	if db == nil {
+		return nil
+	}
+	st, err := n.collectionStateForDB(db)
+	if err != nil {
+		return nil
+	}
+	return st
+}
+
+func (p *nodeGatewayProvider) CollectionManager() *collections.CollectionManager {
+	if st := p.defaultCollectionState(); st != nil {
+		return st.mgr
+	}
+	return nil
+}
+
+func (p *nodeGatewayProvider) CollectionBackend() *backenddb.DB {
+	if st := p.defaultCollectionState(); st != nil {
+		return st.backend
+	}
+	return nil
+}
+
+func (p *nodeGatewayProvider) LocalSQLDB() *stdsql.DB {
+	if st := p.defaultCollectionState(); st != nil {
+		return st.sqlDB
+	}
+	return nil
+}
+
+// ResolveLeaderHint validates hint strictly against known cluster peer HTTP(S)
+// endpoints (never allowing arbitrary unvalidated SSRF redirect targets).
+// Node-ID hints such as "node-2" or "2" are resolved via the node's peer table
+// or Control Plane membership.
+func (p *nodeGatewayProvider) ResolveLeaderHint(ctx context.Context, partitionID, hint string) (string, bool) {
+	n := (*Node)(p)
+	trimmed := strings.TrimRight(strings.TrimSpace(hint), "/")
+	if trimmed == "" {
+		return "", false
+	}
+
+	knownURLs := make(map[string]struct{}, 8)
+	byNodeID := make(map[string]string, 8)
+	byRaftID := make(map[uint64]string, 8)
+	recordPeer := func(nodeID string, raftID uint64, rawAddr string) {
+		u, err := normalizeHTTPURLWithDefaultScheme(rawAddr, n.tls.scheme())
+		if err != nil || u == "" {
+			return
+		}
+		knownURLs[u] = struct{}{}
+		if nodeID != "" {
+			byNodeID[nodeID] = u
+		}
+		if raftID != 0 {
+			byRaftID[raftID] = u
+		}
+	}
+
+	n.routeMu.RLock()
+	for id, u := range n.peerHTTPAddrs {
+		recordPeer(fmt.Sprintf("node-%d", id), id, u)
+		recordPeer(strconv.FormatUint(id, 10), id, u)
+	}
+	n.routeMu.RUnlock()
+
+	if n.cpClient != nil {
+		if partitionID != "" {
+			if route, err := n.lookupRoute(ctx, partitionID, false); err == nil && route != nil {
+				if route.Primary != nil {
+					recordPeer(route.Primary.NodeID, ParseRaftNodeID(route.Primary.NodeID), route.Primary.Addr)
+				}
+				for _, rep := range route.Replicas {
+					recordPeer(rep.NodeID, ParseRaftNodeID(rep.NodeID), rep.Addr)
+				}
+			}
+		}
+		if nodes, err := n.cpClient.ListNodes(ctx); err == nil {
+			for _, nd := range nodes {
+				if nd != nil {
+					recordPeer(nd.NodeID, ParseRaftNodeID(nd.NodeID), nd.Addr)
+				}
+			}
+		}
+	}
+
+	// 1. Direct match against known node ID / Raft ID.
+	if u, ok := byNodeID[trimmed]; ok {
+		return u, true
+	}
+	if !strings.Contains(trimmed, "://") && !strings.ContainsAny(trimmed, "/:?#") {
+		if u, ok := byRaftID[ParseRaftNodeID(trimmed)]; ok {
+			return u, true
+		}
+		return "", false
+	}
+
+	// 2. Strict URL validation (http/https, non-empty host, zero query/fragment)
+	//    AND exact membership check against known cluster peer URLs.
+	if err := validateHTTPBaseURL(trimmed); err != nil {
+		return "", false
+	}
+	if _, ok := knownURLs[trimmed]; ok {
+		return trimmed, true
+	}
+	return "", false
+}
+
+func (p *nodeGatewayProvider) PrimaryCandidates(ctx context.Context, partitionID string, forceRefresh bool) ([]string, error) {
+	n := (*Node)(p)
+	var out []string
+	seen := make(map[string]struct{}, 8)
+	add := func(raw string) {
+		u := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if u == "" {
+			return
+		}
+		if _, dup := seen[u]; dup {
+			return
+		}
+		seen[u] = struct{}{}
+		out = append(out, u)
+	}
+
+	if n.cpClient != nil && partitionID != "" {
+		if route, err := n.lookupRoute(ctx, partitionID, forceRefresh); err == nil && route != nil && route.Primary != nil {
+			if u, uerr := normalizeHTTPURLWithDefaultScheme(route.Primary.Addr, n.tls.scheme()); uerr == nil && u != "" {
+				add(u)
+			}
+		}
+	}
+
+	// Copy static peer HTTP map under brief RLock and release immediately.
+	n.routeMu.RLock()
+	peerCopy := make(map[uint64]string, len(n.peerHTTPAddrs))
+	for id, u := range n.peerHTTPAddrs {
+		peerCopy[id] = u
+	}
+	n.routeMu.RUnlock()
+
+	if len(peerCopy) > 0 {
+		// Prioritize the Raft leader if known from the local Safekeeper loglet.
+		if host := p.LocalHost(partitionID); host != nil {
+			if vl := host.VirtualLog(); vl != nil {
+				if sk, ok := vl.ActiveLoglet().(*safekeeper.Loglet); ok {
+					if leaderID := sk.LeaderID(); leaderID != 0 {
+						if u, ok := peerCopy[leaderID]; ok {
+							add(u)
+						}
+					}
+				}
+			}
+		}
+		ids := make([]uint64, 0, len(peerCopy))
+		for id := range peerCopy {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		for _, id := range ids {
+			add(peerCopy[id])
+		}
+	}
+	return out, nil
+}
+
+func (p *nodeGatewayProvider) ForwardHTTPClient() *http.Client {
+	return (*Node)(p).forwardClient
+}
+
+func (p *nodeGatewayProvider) SelfHTTPURL() string {
+	return (*Node)(p).AdvertiseHTTPURL()
+}
+
+func (p *nodeGatewayProvider) RecordWrite(partitionID string) {
+	n := (*Node)(p)
+	if mp := n.getPartition(partitionID); mp != nil {
+		mp.recordWrite()
+	}
+}
+
+func (p *nodeGatewayProvider) IsClosed() bool {
+	return (*Node)(p).isClosed()
 }
