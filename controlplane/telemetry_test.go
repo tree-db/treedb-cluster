@@ -391,3 +391,134 @@ func TestClusterState_ClonePreservesRangeLoadStats(t *testing.T) {
 		t.Fatalf("expected empty range_stats to be omitted from JSON, got %s", string(raw))
 	}
 }
+
+func TestRangeTelemetry_ReviewRegressions(t *testing.T) {
+	// (a) NormalizeOriginRegions deduplicates & sums trimmed keys before top-K sorting.
+	rs := controlplane.RangeLoadStats{
+		RangeID:    12,
+		RangeEpoch: 1,
+		OriginRegionQPS: map[string]float64{
+			"us-east-1":      10,
+			" us-east-1 ":    15,
+			"\tus-east-1\n":  5,
+			"   ":            7,
+			" _other ":       3,
+			"eu-west-1":      12,
+			"eu-central-1":   11,
+			"us-west-2":      9,
+			"ap-southeast-1": 8,
+			"ap-northeast-1": 6,
+			"sa-east-1":      5,
+			"ca-central-1":   4,
+			"me-south-1":     2,
+		},
+	}
+	rs.NormalizeOriginRegions()
+	if err := rs.Validate(); err != nil {
+		t.Fatalf("Validate after NormalizeOriginRegions: %v", err)
+	}
+	if got := rs.OriginRegionQPS["us-east-1"]; math.Abs(got-30) > 1e-9 {
+		t.Fatalf("trimmed us-east-1 QPS = %v, want 30", got)
+	}
+	// Whitespace-only (7) + " _other " (3) + overflow me-south-1 (2) = 12.
+	if got := rs.OriginRegionQPS[controlplane.OriginRegionOther]; math.Abs(got-12) > 1e-9 {
+		t.Fatalf("_other QPS = %v, want 12 (7+3+2)", got)
+	}
+	if _, exists := rs.OriginRegionQPS["me-south-1"]; exists {
+		t.Fatalf("expected me-south-1 to overflow into _other")
+	}
+
+	// (c) Idle-range zero-QPS decay accepted at equal (RangeEpoch, LastActiveUnixNano).
+	active := controlplane.RangeLoadStats{
+		RangeID:            55,
+		RangeEpoch:         3,
+		ReadQPS10s:         120,
+		WriteQPS10s:        40,
+		LastActiveUnixNano: 1_000_000,
+	}
+	decayed := controlplane.RangeLoadStats{
+		RangeID:            55,
+		RangeEpoch:         3,
+		ReadQPS10s:         0,
+		WriteQPS10s:        0,
+		LastActiveUnixNano: 1_000_000,
+	}
+	merged, ok := controlplane.MergeRangeLoadStats(active, decayed)
+	if !ok || merged.ReadQPS10s != 0 || merged.WriteQPS10s != 0 {
+		t.Fatalf("expected idle decay at equal (RangeEpoch, LastActiveUnixNano) to be accepted, got ok=%v merged=%+v", ok, merged)
+	}
+
+	// Mismatched RangeID in MergeRangeLoadStats does not falsely fence incoming by unrelated existing RangeEpoch.
+	other := controlplane.RangeLoadStats{RangeID: 99, RangeEpoch: 1, ReadQPS10s: 25}
+	mergedOther, ok := controlplane.MergeRangeLoadStats(active, other)
+	if !ok || mergedOther.RangeID != 99 || mergedOther.RangeEpoch != 1 {
+		t.Fatalf("expected distinct RangeID merge to succeed, got ok=%v merged=%+v", ok, mergedOther)
+	}
+
+	// (d) Multi-node full snapshot (RangeTelemetryDelta: false) from Node A preserves Node B's state.RangeStats.
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+	store := controlplane.NewMemoryStore()
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store: store,
+		Clock: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	for _, nid := range []string{"node-a", "node-b"} {
+		if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+			NodeID: nid, AZ: "az-a", Role: controlplane.NodeRoleCombined, CapacityPartitions: 100,
+		}); err != nil {
+			t.Fatalf("RegisterNode(%s): %v", nid, err)
+		}
+	}
+	if _, err := ctrl.Heartbeat(ctx, controlplane.HeartbeatRequest{
+		NodeID: "node-b",
+		RangeTelemetry: []controlplane.RangeLoadStats{
+			{RangeID: 200, RangeEpoch: 2, ReadQPS10s: 77, LastActiveUnixNano: now.UnixNano()},
+		},
+		RangeTelemetryDelta: false,
+	}); err != nil {
+		t.Fatalf("Heartbeat node-b: %v", err)
+	}
+	if _, err := ctrl.Heartbeat(ctx, controlplane.HeartbeatRequest{
+		NodeID: "node-a",
+		RangeTelemetry: []controlplane.RangeLoadStats{
+			{RangeID: 100, RangeEpoch: 1, ReadQPS10s: 33, LastActiveUnixNano: now.UnixNano()},
+		},
+		RangeTelemetryDelta: false,
+	}); err != nil {
+		t.Fatalf("Heartbeat node-a: %v", err)
+	}
+	st, _, err := store.Load(ctx)
+	if err != nil {
+		t.Fatalf("store.Load: %v", err)
+	}
+	if gotB, ok := st.RangeStats[200]; !ok || gotB.ReadQPS10s != 77 {
+		t.Fatalf("node-a full snapshot erased/corrupted node-b range 200: got %+v ok=%v", gotB, ok)
+	}
+	if gotA, ok := st.RangeStats[100]; !ok || gotA.ReadQPS10s != 33 {
+		t.Fatalf("node-a full snapshot did not persist range 100: got %+v ok=%v", gotA, ok)
+	}
+
+	// (e) NodeCapacityStats.Validate rejects NaN, +Inf, -Inf, negative CPULoadRatio, and negative RangeCount.
+	badCaps := []controlplane.NodeCapacityStats{
+		{CPULoadRatio: math.NaN(), RangeCount: 1},
+		{CPULoadRatio: math.Inf(1), RangeCount: 1},
+		{CPULoadRatio: math.Inf(-1), RangeCount: 1},
+		{CPULoadRatio: -0.01, RangeCount: 1},
+		{CPULoadRatio: 0.5, RangeCount: -1},
+	}
+	for i, bc := range badCaps {
+		if err := bc.Validate(); !errors.Is(err, controlplane.ErrInvalidArgument) {
+			t.Fatalf("badCaps[%d] (%+v): expected ErrInvalidArgument, got %v", i, bc, err)
+		}
+		if _, err := ctrl.Heartbeat(ctx, controlplane.HeartbeatRequest{
+			NodeID:   "node-a",
+			Capacity: &bc,
+		}); !errors.Is(err, controlplane.ErrInvalidArgument) {
+			t.Fatalf("Heartbeat badCaps[%d]: expected ErrInvalidArgument, got %v", i, err)
+		}
+	}
+}

@@ -105,7 +105,7 @@ func (s *RangeLoadStats) NormalizeOriginRegions() {
 		region string
 		qps    float64
 	}
-	var named []kv
+	summed := make(map[string]float64, len(s.OriginRegionQPS))
 	var otherSum float64
 	for rawRegion, qps := range s.OriginRegionQPS {
 		if !isFiniteNonNegative(qps) || qps == 0 {
@@ -116,6 +116,10 @@ func (s *RangeLoadStats) NormalizeOriginRegions() {
 			otherSum += qps
 			continue
 		}
+		summed[region] += qps
+	}
+	named := make([]kv, 0, len(summed))
+	for region, qps := range summed {
 		named = append(named, kv{region: region, qps: qps})
 	}
 	if len(named) > MaxOriginRegionBuckets {
@@ -198,7 +202,7 @@ func MergeRangeLoadStats(existing, incoming RangeLoadStats) (RangeLoadStats, boo
 	if incoming.RangeID == 0 {
 		return existing.Clone(), false
 	}
-	if existing.RangeID != 0 {
+	if existing.RangeID != 0 && existing.RangeID == incoming.RangeID {
 		if incoming.RangeEpoch < existing.RangeEpoch {
 			return existing.Clone(), false
 		}

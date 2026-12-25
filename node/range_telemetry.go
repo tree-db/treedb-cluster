@@ -116,6 +116,10 @@ func (t *RangeMetricTracker) resolveRegionSlot(region string) int {
 
 //go:noinline
 func (t *RangeMetricTracker) resolveRegionSlotSlow(region string) int {
+	region = strings.TrimSpace(region)
+	if region == "" {
+		return originEmptySlot
+	}
 	if region[0] == '_' && region == controlplane.OriginRegionOther {
 		return originOverflowSlot
 	}
@@ -388,21 +392,27 @@ func (c *RangeMetricsCollector) BuildHeartbeatPayload(now time.Time) ([]controlp
 		c.rollupTrackerLocked(t, now)
 	}
 
-	if n <= c.deltaThreshold {
-		out := make([]controlplane.RangeLoadStats, 0, n)
-		for _, t := range ordered {
-			snap := snapshotTrackerLocked(t)
-			t.hasReported = true
-			t.lastReported = snap.Clone()
-			out = append(out, snap)
-		}
-		return out, false
+	budget := c.maxPayloadBytes - envelopeReserveBytes
+	if budget <= 0 {
+		budget = c.maxPayloadBytes
 	}
 
-	budget := c.maxPayloadBytes - envelopeReserveBytes
-	if budget < 4096 {
-		budget = 4096
+	if n <= c.deltaThreshold {
+		totalEst := 0
+		snaps := make([]controlplane.RangeLoadStats, n)
+		for i, t := range ordered {
+			snaps[i] = snapshotTrackerLocked(t)
+			totalEst += estimateRangeJSONBytes(snaps[i])
+		}
+		if totalEst <= budget {
+			for i, t := range ordered {
+				t.hasReported = true
+				t.lastReported = snaps[i].Clone()
+			}
+			return snaps, false
+		}
 	}
+
 	usedBytes := 0
 	var out []controlplane.RangeLoadStats
 	emitPass := func(cursor *int, wantReported bool) {
@@ -441,35 +451,38 @@ func (c *RangeMetricsCollector) BuildHeartbeatPayload(now time.Time) ([]controlp
 }
 
 func (c *RangeMetricsCollector) rollupTrackerLocked(t *RangeMetricTracker, now time.Time) {
+	if storedActive := t.lastActiveUnixNano.Load(); storedActive > t.ewma.lastActiveUnixNano {
+		t.ewma.lastActiveUnixNano = storedActive
+	}
+	// Preserve pending atomic counters whenever dt <= 0 (same-tick rollup or
+	// backward clock step) so ops are carried forward to the next positive dt.
+	if !t.lastRollup.IsZero() && !now.After(t.lastRollup) {
+		return
+	}
+
 	var reads, writes, writeBytes, cpuNanos uint64
 	var originOps [originSlotCount]uint64
 	if t.dirty.Load() {
 		t.dirty.Store(false)
 		for s := 0; s < numCounterStripes; s++ {
 			st := &t.stripes[s]
-			var sr, sw uint64
 			for b := 0; b < totalRegionSlots; b++ {
 				if st.readsBySlot[b].Load() != 0 {
 					v := st.readsBySlot[b].Swap(0)
-					sr += v
+					reads += v
 					if b < originSlotCount {
 						originOps[b] += v
 					}
 				}
 				if st.writesBySlot[b].Load() != 0 {
 					v := st.writesBySlot[b].Swap(0)
-					sw += v
+					writes += v
 					if b < originSlotCount {
 						originOps[b] += v
 					}
 				}
 			}
-			if sr == 0 && sw == 0 {
-				continue
-			}
-			reads += sr
-			writes += sw
-			if sw > 0 && st.writeBytes.Load() != 0 {
+			if st.writeBytes.Load() != 0 {
 				writeBytes += st.writeBytes.Swap(0)
 			}
 			if st.cpuNanos.Load() != 0 {
@@ -478,10 +491,7 @@ func (c *RangeMetricsCollector) rollupTrackerLocked(t *RangeMetricTracker, now t
 		}
 	}
 
-	hasOps := reads > 0 || writes > 0
-	if storedActive := t.lastActiveUnixNano.Load(); storedActive > t.ewma.lastActiveUnixNano {
-		t.ewma.lastActiveUnixNano = storedActive
-	}
+	hasOps := reads > 0 || writes > 0 || writeBytes > 0 || cpuNanos > 0
 	if hasOps {
 		if nowUnix := now.UnixNano(); (c.clock == nil && nowUnix > t.ewma.lastActiveUnixNano) || t.ewma.lastActiveUnixNano == 0 {
 			t.ewma.lastActiveUnixNano = nowUnix
@@ -495,7 +505,8 @@ func (c *RangeMetricsCollector) rollupTrackerLocked(t *RangeMetricTracker, now t
 			dt = defaultInitialSample
 		}
 		t.lastRollup = now
-	} else if dt = now.Sub(t.lastRollup); dt > 0 {
+	} else {
+		dt = now.Sub(t.lastRollup)
 		t.lastRollup = now
 	}
 	if dt <= 0 || (!hasOps && t.ewma.isZero()) {

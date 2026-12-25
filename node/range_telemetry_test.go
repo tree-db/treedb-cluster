@@ -338,6 +338,81 @@ func TestRangeTelemetry_ConcurrentRecordSplitAndRollupRace(t *testing.T) {
 	}
 }
 
+func TestRangeTelemetry_WhitespaceOriginAndNonPositiveDeltaPreservation(t *testing.T) {
+	simNow := time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC)
+	collector := node.NewRangeMetricsCollector(node.RangeMetricsConfig{
+		Clock: func() time.Time { return simNow },
+	})
+	collector.RegisterRange(1, "p1", 1, 16<<20)
+
+	// (a) Whitespace-only and padded origin regions must normalize cleanly and never fail Validate().
+	simNow = simNow.Add(10 * time.Second)
+	for i := 0; i < 20; i++ {
+		collector.RecordRead(1, "   ", 100)
+		collector.RecordRead(1, "\t\n", 100)
+		collector.RecordRead(1, " us-east-1 ", 100)
+		collector.RecordWrite(1, "us-east-1", 64, 200)
+		collector.RecordRead(1, " _other ", 100)
+	}
+	stats, _ := collector.BuildHeartbeatPayload(simNow)
+	if len(stats) != 1 {
+		t.Fatalf("expected 1 stat, got %d", len(stats))
+	}
+	if err := stats[0].Validate(); err != nil {
+		t.Fatalf("Validate failed with whitespace/padded regions: %v (%+v)", err, stats[0])
+	}
+	if len(stats[0].OriginRegionQPS) != 2 {
+		t.Fatalf("expected only us-east-1 and _other buckets, got %v", stats[0].OriginRegionQPS)
+	}
+	wantUSEast := controlplane.DecayEWMA(0, 40.0/10.0, 10*time.Second, controlplane.DefaultFastEWMAWindow)
+	assertNear(t, "OriginRegionQPS[us-east-1]", stats[0].OriginRegionQPS["us-east-1"], wantUSEast, 1e-6)
+	wantOther := controlplane.DecayEWMA(0, 20.0/10.0, 10*time.Second, controlplane.DefaultFastEWMAWindow)
+	assertNear(t, "OriginRegionQPS[_other]", stats[0].OriginRegionQPS[controlplane.OriginRegionOther], wantOther, 1e-6)
+
+	// (b) Ops recorded before a dt == 0 rollup and a backward NTP clock step (dt < 0)
+	// MUST be preserved and accounted for on the next positive-dt rollup.
+	prevRead10s := stats[0].ReadQPS10s
+	for i := 0; i < 100; i++ {
+		collector.RecordRead(1, "us-east-1", 500)
+	}
+	// Same-tick rollup (dt == 0) and backward clock step (dt == -5s).
+	sameTick, _ := collector.BuildHeartbeatPayload(simNow)
+	assertNear(t, "same-tick ReadQPS10s unchanged", sameTick[0].ReadQPS10s, prevRead10s, 1e-9)
+	backward, _ := collector.BuildHeartbeatPayload(simNow.Add(-5 * time.Second))
+	assertNear(t, "backward-clock ReadQPS10s unchanged", backward[0].ReadQPS10s, prevRead10s, 1e-9)
+
+	// Next positive dt (+10s) must drain all 100 preserved reads!
+	simNow = simNow.Add(10 * time.Second)
+	nextStats, _ := collector.BuildHeartbeatPayload(simNow)
+	wantNextRead10s := controlplane.DecayEWMA(prevRead10s, 100.0/10.0, 10*time.Second, controlplane.DefaultFastEWMAWindow)
+	assertNear(t, "preserved ReadQPS10s after dt<=0", nextStats[0].ReadQPS10s, wantNextRead10s, 1e-6)
+
+	// Custom small MaxPayloadBytes must be enforced even when rangeCount <= DeltaThreshold.
+	smallCollector := node.NewRangeMetricsCollector(node.RangeMetricsConfig{
+		DeltaThreshold:  500,
+		MaxPayloadBytes: 1200,
+		Clock:           func() time.Time { return simNow },
+	})
+	for id := uint64(1); id <= 10; id++ {
+		smallCollector.RegisterRange(id, fmt.Sprintf("p-%d", id), 1, 8<<20)
+	}
+	batch, isDelta := smallCollector.BuildHeartbeatPayload(simNow.Add(2 * time.Second))
+	if !isDelta {
+		t.Fatalf("expected small MaxPayloadBytes to switch to bounded delta mode even for 10 ranges")
+	}
+	raw, err := json.Marshal(controlplane.HeartbeatRequest{
+		NodeID:              "n1",
+		RangeTelemetry:      batch,
+		RangeTelemetryDelta: isDelta,
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal small payload: %v", err)
+	}
+	if len(raw) > 1200 {
+		t.Fatalf("small MaxPayloadBytes violated: got %d bytes > 1200", len(raw))
+	}
+}
+
 func BenchmarkRangeTelemetry_RecordOp(b *testing.B) {
 	b.Run("Serial", func(b *testing.B) {
 		collector := node.NewRangeMetricsCollector(node.RangeMetricsConfig{})
