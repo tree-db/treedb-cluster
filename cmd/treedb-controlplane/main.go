@@ -43,6 +43,9 @@ func main() {
 }
 
 func run(args []string) error {
+	if len(args) > 0 && args[0] == "dr-recover" {
+		return runDRRecover(args[1:], os.Stdout)
+	}
 	fs := flag.NewFlagSet("treedb-controlplane", flag.ContinueOnError)
 	var (
 		storeType            = fs.String("store", "memory", "metadata store backend: memory, fs, or metaraft")
