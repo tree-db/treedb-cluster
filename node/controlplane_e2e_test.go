@@ -110,6 +110,43 @@ func waitControlPlaneNodesHealthy(t *testing.T, cpClient *controlplane.Client, e
 	t.Fatalf("nodes %v did not all become healthy in controlplane within %s (current=%+v)", expectedIDs, timeout, nodes)
 }
 
+func waitControlPlaneSafekeepersHealthyAtAddrs(t *testing.T, cpClient *controlplane.Client, expectedIDs, expectedRaftAddrs, expectedAdminAddrs []string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		nodes, err := cpClient.ListNodes(ctx)
+		cancel()
+		if err == nil {
+			byID := make(map[string]*controlplane.NodeInfo, len(nodes))
+			for _, nd := range nodes {
+				if nd != nil {
+					byID[nd.NodeID] = nd
+				}
+			}
+			allOK := true
+			for i, id := range expectedIDs {
+				nd := byID[id]
+				if nd == nil ||
+					nd.Health != controlplane.NodeHealthy ||
+					nd.Addr != "http://"+expectedAdminAddrs[i] ||
+					nd.SafekeeperAddr != expectedRaftAddrs[i] {
+					allOK = false
+					break
+				}
+			}
+			if allOK {
+				return
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	nodes, _ := cpClient.ListNodes(ctx)
+	cancel()
+	t.Fatalf("safekeepers %v did not become healthy at raft=%v admin=%v in controlplane within %s (current=%+v)", expectedIDs, expectedRaftAddrs, expectedAdminAddrs, timeout, nodes)
+}
+
 // The healthy-node snapshot is advisory. Reconciliation can mark a node
 // suspect before placement, and heartbeat writes can exhaust the metadata
 // CAS loop. Only these explicit pre-commit failures are safe to reissue.
@@ -994,9 +1031,12 @@ func TestMultiProcess_ControlPlane_LiveHotColdHotTierMigration(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		skDirs[i] = filepath.Join(baseDir, skIDs[i])
 	}
-	startSafekeepers := func(suffix string) {
+	startSafekeepers := func(suffix string) ([]string, []string) {
+		skRaft := make([]string, 3)
+		skAdmin := make([]string, 3)
 		for i := 0; i < 3; i++ {
-			skProcs[i], _ = startProcessWithFreshPorts(t, skIDs[i]+suffix, skBin, 2, "/v1/health", 20*time.Second,
+			var bound []string
+			skProcs[i], bound = startProcessWithFreshPorts(t, skIDs[i]+suffix, skBin, 2, "/v1/health", 20*time.Second,
 				func(addrs []string) (string, []string, func()) {
 					raftAddr, adminAddr := addrs[0], addrs[1]
 					return "http://" + adminAddr, []string{
@@ -1013,9 +1053,11 @@ func TestMultiProcess_ControlPlane_LiveHotColdHotTierMigration(t *testing.T) {
 					}, nil
 				},
 			)
+			skRaft[i], skAdmin[i] = bound[0], bound[1]
 		}
+		return skRaft, skAdmin
 	}
-	startSafekeepers("-init")
+	_, _ = startSafekeepers("-init")
 
 	nodeIDs := []string{"node-1", "node-2", "node-3"}
 	nodeURLs := make(map[string]string, 3)
@@ -1137,9 +1179,9 @@ func TestMultiProcess_ControlPlane_LiveHotColdHotTierMigration(t *testing.T) {
 		}
 	}
 
-	// Restart all 3 Safekeepers and wait until healthy in Control Plane.
-	startSafekeepers("-restarted")
-	waitControlPlaneNodesHealthy(t, cpClient, skIDs, 20*time.Second)
+	// Restart all 3 Safekeepers and wait until Control Plane reflects their fresh addresses.
+	restartedRaft, restartedAdmin := startSafekeepers("-restarted")
+	waitControlPlaneSafekeepersHealthyAtAddrs(t, cpClient, skIDs, restartedRaft, restartedAdmin, 20*time.Second)
 
 	// Migrate Cold -> Hot (Epoch 3) via POST /v1/partitions/{id}/migrate-tier!
 	mig2Ctx, mig2Cancel := context.WithTimeout(context.Background(), 30*time.Second)
