@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -507,9 +509,20 @@ func TestControlPlaneHTTP_LeaderForwardProxyAndRedirect(t *testing.T) {
 				})
 			}
 
-			followerID, _ := cluster.findFollower(leaderID)
+			followerID, followerStore := cluster.findFollower(leaderID)
+			waitDeadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(waitDeadline) && followerStore.LeaderURL() == "" {
+				time.Sleep(5 * time.Millisecond)
+			}
 			followerURL := httpAddrs[followerID]
 			leaderURL := httpAddrs[leaderID]
+
+			// Wait briefly for follower to receive the leader's first heartbeat
+			// so followerStore.LeaderURL() is populated before issuing the raw check.
+			waitFollowerDeadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(waitFollowerDeadline) && followerStore.LeaderURL() == "" {
+				time.Sleep(5 * time.Millisecond)
+			}
 
 			// Raw HTTP check against follower verifies header and redirect/proxy status.
 			noRedirectClient := &http.Client{
@@ -706,4 +719,75 @@ func TestController_MetaRaftLeaderFencingReconcileOnce(t *testing.T) {
 	if _, err := leaderCtrl.ReconcileOnce(ctx); err != nil {
 		t.Fatalf("expected leader ReconcileOnce to succeed, got %v", err)
 	}
+}
+
+func TestMetaRaftHTTP_RejectsOpaqueSSRFAndNegativeHops(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Canary server representing an internal metadata endpoint that must NEVER
+	// be contacted by a follower's leader proxy.
+	var canaryHits atomic.Int32
+	canary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		canaryHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("secret"))
+	}))
+	defer canary.Close()
+	canaryHost := strings.TrimPrefix(canary.URL, "http://")
+
+	for _, mode := range []controlplane.LeaderForwardMode{controlplane.LeaderForwardProxy, controlplane.LeaderForwardRedirect} {
+		t.Run(string(mode), func(t *testing.T) {
+			// Bind leader HTTP server so leaderURL is valid and reachable.
+			cluster := startMemoryMetaRaftCluster(t, 3, map[uint64]string{
+				1: "http://127.0.0.1:18081",
+				2: "http://127.0.0.1:18082",
+				3: "http://127.0.0.1:18083",
+			}, 0)
+			leaderID, _ := cluster.waitLeader(5 * time.Second)
+			followerID, followerStore := cluster.findFollower(leaderID)
+			waitDeadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(waitDeadline) && followerStore.LeaderURL() == "" {
+				time.Sleep(5 * time.Millisecond)
+			}
+
+			followerCtrl, err := controlplane.NewController(controlplane.ControllerConfig{
+				Store:    followerStore,
+				Executor: controlplane.NoopExecutor{},
+			})
+			if err != nil {
+				t.Fatalf("follower NewController %d: %v", followerID, err)
+			}
+			followerSrv, err := controlplane.NewServer(followerCtrl, controlplane.ServerConfig{LeaderForwardMode: mode})
+			if err != nil {
+				t.Fatalf("follower NewServer: %v", err)
+			}
+
+			// 1. Opaque HTTP request target ("http:@<canary>/secret") MUST be
+			// rejected with 400 and NEVER contact canary or emit an open redirect.
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/v1/nodes", nil)
+			req.URL = &url.URL{Scheme: "http", Opaque: "@" + canaryHost + "/secret"}
+			followerSrv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("opaque URI (%s): status=%d body=%s, want 400", mode, rec.Code, rec.Body.String())
+			}
+			if loc := rec.Header().Get("Location"); loc != "" {
+				t.Fatalf("opaque URI (%s) leaked Location header: %q", mode, loc)
+			}
+			if canaryHits.Load() != 0 {
+				t.Fatalf("SSRF canary contacted %d times!", canaryHits.Load())
+			}
+
+			// 2. Negative X-TreeDB-Forwarded-Hops MUST be rejected with 400.
+			recNeg := httptest.NewRecorder()
+			reqNeg := httptest.NewRequest(http.MethodGet, "/v1/nodes", nil)
+			reqNeg.Header.Set("X-TreeDB-Forwarded-Hops", "-5")
+			followerSrv.ServeHTTP(recNeg, reqNeg)
+			if recNeg.Code != http.StatusBadRequest {
+				t.Fatalf("negative hops (%s): status=%d body=%s, want 400", mode, recNeg.Code, recNeg.Body.String())
+			}
+		})
+	}
+	_ = ctx
 }

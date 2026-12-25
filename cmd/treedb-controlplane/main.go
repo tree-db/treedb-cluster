@@ -373,10 +373,11 @@ func parsePeerMap(spec string, requireURL bool) (map[uint64]string, []uint64, er
 		addr := strings.TrimSpace(entry[eq+1:])
 		if requireURL {
 			parsed, perr := url.Parse(addr)
-			if perr != nil || parsed.Scheme == "" || parsed.Host == "" {
-				return nil, nil, fmt.Errorf("invalid peer URL %q", addr)
+			if perr != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+				parsed.Host == "" || parsed.User != nil || parsed.Opaque != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+				return nil, nil, fmt.Errorf("invalid peer URL %q (want clean http(s)://host[:port])", addr)
 			}
-			addr = strings.TrimRight(addr, "/")
+			addr = strings.TrimRight(parsed.String(), "/")
 		}
 		if _, dup := out[id]; dup {
 			return nil, nil, fmt.Errorf("duplicate peer node id %d", id)

@@ -315,27 +315,61 @@ func NewMetaRaftStore(ctx context.Context, cfg MetaRaftConfig) (*MetaRaftStore, 
 	}
 
 	walFactory := cfg.WALFactory
+	var preopenedWALs map[uint64]safekeeper.WALStore
+	closePreopenedWALs := func() {
+		for _, w := range preopenedWALs {
+			_ = w.Close()
+		}
+	}
 	if walFactory == nil && dataDir != "" {
 		walRoot := filepath.Join(dataDir, "wal")
 		if err := os.MkdirAll(walRoot, 0o755); err != nil {
 			cleanupDB()
 			return nil, fmt.Errorf("controlplane: create metaraft wal dir %q: %w", walRoot, err)
 		}
-		disableSync := cfg.DisableWALSync
-		walFactory = func(nodeID uint64) safekeeper.WALStore {
-			dir := filepath.Join(walRoot, "node-"+strconv.FormatUint(nodeID, 10))
+		openIDs := nodeIDs
+		if cfg.LocalNodeID != 0 {
+			openIDs = []uint64{cfg.LocalNodeID}
+		}
+		preopenedWALs = make(map[uint64]safekeeper.WALStore, len(openIDs))
+		for _, nid := range openIDs {
+			dir := filepath.Join(walRoot, "node-"+strconv.FormatUint(nid, 10))
 			if err := os.MkdirAll(dir, 0o755); err != nil {
-				panic(fmt.Errorf("controlplane: create metaraft node wal dir %q: %w", dir, err))
+				closePreopenedWALs()
+				cleanupDB()
+				return nil, fmt.Errorf("controlplane: create metaraft node wal dir %q: %w", dir, err)
 			}
 			w, err := safekeeper.OpenDiskWALStore(dir, safekeeper.DiskWALOptions{
-				DisableSync: disableSync,
+				DisableSync: cfg.DisableWALSync,
 				World:       world,
 			})
 			if err != nil {
-				panic(fmt.Errorf("controlplane: open metaraft disk wal %q: %w", dir, err))
+				closePreopenedWALs()
+				cleanupDB()
+				return nil, fmt.Errorf("controlplane: open metaraft disk wal %q: %w", dir, err)
 			}
+			preopenedWALs[nid] = w
+		}
+		walFactory = func(nodeID uint64) safekeeper.WALStore {
+			w := preopenedWALs[nodeID]
+			delete(preopenedWALs, nodeID)
 			return w
 		}
+	}
+
+	peerHTTP := make(map[uint64]string, len(cfg.PeerHTTPAddrs))
+	for id, u := range cfg.PeerHTTPAddrs {
+		trimmed := strings.TrimRight(strings.TrimSpace(u), "/")
+		if trimmed == "" {
+			continue
+		}
+		parsed, perr := validateLeaderBaseURL(trimmed)
+		if perr != nil {
+			closePreopenedWALs()
+			cleanupDB()
+			return nil, fmt.Errorf("controlplane: invalid peer HTTP URL for node %d (%q): %w", id, trimmed, perr)
+		}
+		peerHTTP[id] = strings.TrimRight(parsed.String(), "/")
 	}
 
 	skCfg := safekeeper.Config{
@@ -353,17 +387,12 @@ func NewMetaRaftStore(ctx context.Context, cfg MetaRaftConfig) (*MetaRaftStore, 
 	}
 	loglet, err := safekeeper.NewClusterLoglet(skCfg)
 	if err != nil {
+		closePreopenedWALs()
 		cleanupDB()
 		return nil, fmt.Errorf("controlplane: start metaraft safekeeper loglet: %w", err)
 	}
-
-	peerHTTP := make(map[uint64]string, len(cfg.PeerHTTPAddrs))
-	for id, u := range cfg.PeerHTTPAddrs {
-		trimmed := strings.TrimRight(strings.TrimSpace(u), "/")
-		if trimmed != "" {
-			peerHTTP[id] = trimmed
-		}
-	}
+	// Close any unused pre-opened WALs (defensive).
+	closePreopenedWALs()
 
 	rootCtx, rootCancel := dst.WithCancel(world, context.Background())
 	s := &MetaRaftStore{
@@ -624,14 +653,21 @@ func (s *MetaRaftStore) LeaderTerm(ctx context.Context) (uint64, error) {
 		s.inTenure = true
 		s.tenure++
 		s.tenureCommitted = false
-		s.tenureTerm = 0
-		s.leaderCtx, s.leaderCancel = dst.WithCancel(s.world, s.rootCtx)
-	}
-	if s.tenureCommitted && wm.Term > s.tenureTerm {
-		// A higher Raft term committed entries since our last commit in this
-		// tenure, proving leadership changed hands across a term boundary.
-		s.tenure++
 		s.tenureTerm = wm.Term
+		s.leaderCtx, s.leaderCancel = dst.WithCancel(s.world, s.rootCtx)
+	} else if s.tenureTerm == 0 && wm.Term > 0 {
+		s.tenureTerm = wm.Term
+	} else if wm.Term > s.tenureTerm {
+		// A higher Raft term committed entries since our tenure began, proving
+		// leadership changed hands across a term boundary even if no local CAS
+		// committed during the prior tenure. Rotate leaderCtx and bump tenure.
+		if s.leaderCancel != nil {
+			s.leaderCancel()
+		}
+		s.tenure++
+		s.tenureCommitted = false
+		s.tenureTerm = wm.Term
+		s.leaderCtx, s.leaderCancel = dst.WithCancel(s.world, s.rootCtx)
 	}
 	return s.tenure, nil
 }
@@ -934,6 +970,9 @@ func (s *MetaRaftStore) applyRecordLocked(ctx context.Context, rec virtuallog.Re
 
 	switch cmd.Kind {
 	case metaCmdCAS:
+		if fromCompactedGap {
+			return fmt.Errorf("controlplane: compacted metaraft log gap at index %d resumed on CAS command instead of checkpoint", rec.Watermark.Index)
+		}
 		matched := (cmd.ExpectedToken == "" && !cur.exists) ||
 			(cmd.ExpectedToken != "" && cur.exists && cur.token == cmd.ExpectedToken)
 		if matched {
@@ -992,7 +1031,10 @@ func (s *MetaRaftStore) applyRecordLocked(ctx context.Context, rec virtuallog.Re
 		}
 
 	case metaCmdCheckpoint:
-		if fromCompactedGap && cmd.NextState != nil && cmd.Token != "" {
+		if fromCompactedGap {
+			if cmd.NextState == nil || cmd.Token == "" {
+				return fmt.Errorf("controlplane: compacted metaraft log gap at index %d has incomplete checkpoint", rec.Watermark.Index)
+			}
 			nextState := ensureStateMaps(cmd.NextState.Clone())
 			if s.applier != nil {
 				rawState, err := json.Marshal(nextState)

@@ -255,11 +255,34 @@ func (s *Server) WrapLeaderForward(next http.Handler) http.Handler {
 	})
 }
 
+// validateLeaderBaseURL validates that raw is an explicit http/https base URL
+// with a host and no userinfo, opaque component, query, or fragment.
+func validateLeaderBaseURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return nil, err
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("unsupported scheme %q (want http or https)", u.Scheme)
+	}
+	if u.Host == "" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" {
+		return nil, fmt.Errorf("must be a clean http(s)://host[:port] base URL")
+	}
+	return u, nil
+}
+
+func isHopByHopHeader(name string) bool {
+	switch strings.ToLower(name) {
+	case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+		"te", "trailer", "trailers", "transfer-encoding", "upgrade", "content-length":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) forwardToLeader(w http.ResponseWriter, r *http.Request, las LeaderAwareStore) {
 	leaderURL := strings.TrimRight(strings.TrimSpace(las.LeaderURL()), "/")
-	if leaderURL != "" {
-		w.Header().Set(HeaderLeaderURL, leaderURL)
-	}
 	if leaderURL == "" {
 		writeJSON(w, http.StatusServiceUnavailable, apiErrorBody{
 			Error: ErrNotLeader.Error() + ": no active leader elected",
@@ -267,24 +290,75 @@ func (s *Server) forwardToLeader(w http.ResponseWriter, r *http.Request, las Lea
 		})
 		return
 	}
-
-	hops, _ := strconv.Atoi(strings.TrimSpace(r.Header.Get(headerForwardedHops)))
-	if hops >= maxForwardedHops {
+	parsedLeader, err := validateLeaderBaseURL(leaderURL)
+	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, apiErrorBody{
-			Error:     ErrNotLeader.Error() + ": exceeded leader forward hop limit",
-			Code:      "not_leader",
-			LeaderURL: leaderURL,
+			Error: ErrNotLeader.Error() + ": invalid leader URL configured",
+			Code:  "not_leader",
+		})
+		return
+	}
+	cleanLeaderURL := strings.TrimRight(parsedLeader.String(), "/")
+	w.Header().Set(HeaderLeaderURL, cleanLeaderURL)
+
+	// Reject opaque request targets (e.g. "GET http:@attacker/...") and non-root
+	// paths fail-closed before constructing any upstream or Location URL.
+	if r.URL == nil || r.URL.Opaque != "" || !strings.HasPrefix(r.URL.Path, "/") {
+		writeJSON(w, http.StatusBadRequest, apiErrorBody{
+			Error:     "invalid request target for leader forwarding",
+			Code:      "invalid_argument",
+			LeaderURL: cleanLeaderURL,
 		})
 		return
 	}
 
-	target := leaderURL + r.URL.RequestURI()
+	hops := 0
+	if rawHops := strings.TrimSpace(r.Header.Get(headerForwardedHops)); rawHops != "" {
+		parsedHops, hopErr := strconv.Atoi(rawHops)
+		if hopErr != nil || parsedHops < 0 {
+			writeJSON(w, http.StatusBadRequest, apiErrorBody{
+				Error:     "invalid leader forward hop header",
+				Code:      "invalid_argument",
+				LeaderURL: cleanLeaderURL,
+			})
+			return
+		}
+		hops = parsedHops
+	}
+	if hops >= maxForwardedHops {
+		writeJSON(w, http.StatusServiceUnavailable, apiErrorBody{
+			Error:     ErrNotLeader.Error() + ": exceeded leader forward hop limit",
+			Code:      "not_leader",
+			LeaderURL: cleanLeaderURL,
+		})
+		return
+	}
+
+	targetURL := *parsedLeader
+	targetURL.Path = strings.TrimRight(parsedLeader.Path, "/") + r.URL.Path
+	if r.URL.RawPath != "" && strings.HasPrefix(r.URL.RawPath, "/") {
+		targetURL.RawPath = strings.TrimRight(parsedLeader.Path, "/") + r.URL.RawPath
+	} else {
+		targetURL.RawPath = ""
+	}
+	targetURL.RawQuery = r.URL.RawQuery
+	targetURL.Fragment = ""
+	if targetURL.Scheme != parsedLeader.Scheme || targetURL.Host != parsedLeader.Host || targetURL.User != nil {
+		writeJSON(w, http.StatusBadRequest, apiErrorBody{
+			Error:     "invalid leader forward target",
+			Code:      "invalid_argument",
+			LeaderURL: cleanLeaderURL,
+		})
+		return
+	}
+	target := targetURL.String()
+
 	if s.forwardMode == LeaderForwardRedirect {
 		w.Header().Set("Location", target)
 		writeJSON(w, http.StatusTemporaryRedirect, apiErrorBody{
 			Error:     ErrNotLeader.Error(),
 			Code:      "not_leader",
-			LeaderURL: leaderURL,
+			LeaderURL: cleanLeaderURL,
 		})
 		return
 	}
@@ -310,7 +384,7 @@ func (s *Server) forwardToLeader(w http.ResponseWriter, r *http.Request, las Lea
 		writeJSON(w, http.StatusBadGateway, apiErrorBody{
 			Error:     fmt.Sprintf("controlplane: build leader proxy request: %v", err),
 			Code:      "not_leader",
-			LeaderURL: leaderURL,
+			LeaderURL: cleanLeaderURL,
 		})
 		return
 	}
@@ -330,28 +404,59 @@ func (s *Server) forwardToLeader(w http.ResponseWriter, r *http.Request, las Lea
 		writeJSON(w, http.StatusServiceUnavailable, apiErrorBody{
 			Error:     fmt.Sprintf("controlplane: leader proxy failed: %v", err),
 			Code:      "not_leader",
-			LeaderURL: leaderURL,
+			LeaderURL: cleanLeaderURL,
 		})
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, defaultMaxResponseBytes))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, defaultMaxResponseBytes+1))
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, apiErrorBody{
 			Error:     fmt.Sprintf("controlplane: read leader proxy response: %v", err),
 			Code:      "not_leader",
-			LeaderURL: leaderURL,
+			LeaderURL: cleanLeaderURL,
 		})
 		return
 	}
+	if int64(len(respBody)) > defaultMaxResponseBytes {
+		writeJSON(w, http.StatusBadGateway, apiErrorBody{
+			Error:     "controlplane: leader proxy response exceeded size limit",
+			Code:      "not_leader",
+			LeaderURL: cleanLeaderURL,
+		})
+		return
+	}
+	connHopHeaders := make(map[string]struct{})
+	for _, connVal := range resp.Header.Values("Connection") {
+		for _, tok := range strings.Split(connVal, ",") {
+			if name := strings.ToLower(strings.TrimSpace(tok)); name != "" {
+				connHopHeaders[name] = struct{}{}
+			}
+		}
+	}
 	for k, vals := range resp.Header {
+		if isHopByHopHeader(k) {
+			continue
+		}
+		if _, listed := connHopHeaders[strings.ToLower(k)]; listed {
+			continue
+		}
+		if strings.EqualFold(k, HeaderLeaderURL) {
+			continue
+		}
+		w.Header().Del(k)
 		for _, v := range vals {
 			w.Header().Add(k, v)
 		}
 	}
-	if w.Header().Get(HeaderLeaderURL) == "" {
-		w.Header().Set(HeaderLeaderURL, leaderURL)
+	// Check for cleanLeaderURL vs targetURL. Note that net/http.Server leaves
+	// HeaderLeaderURL untouched when set before WriteHeader.
+	upstreamLeader := strings.TrimRight(strings.TrimSpace(resp.Header.Get(HeaderLeaderURL)), "/")
+	if upstreamLeader != "" {
+		w.Header().Set(HeaderLeaderURL, upstreamLeader)
+	} else {
+		w.Header().Set(HeaderLeaderURL, cleanLeaderURL)
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBody)
