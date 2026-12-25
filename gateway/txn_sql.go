@@ -174,7 +174,7 @@ func (c *distributedSQLConn) BeginTx(ctx context.Context, opts driver.TxOptions)
 	iso := sqlIsolationToTxn(stdsql.IsolationLevel(opts.Isolation))
 	var coordTx *txn.CoordinatorTx
 	if opts.ReadOnly {
-		coordTx = c.connector.coord.BeginReadOnlyAt(c.connector.coord.Clock().Now())
+		coordTx = c.connector.coord.BeginReadOnly(iso)
 	} else {
 		coordTx = c.connector.coord.Begin(iso)
 	}
@@ -211,7 +211,7 @@ func mapTxnErrToSQLState(err error) error {
 }
 
 func (c *distributedSQLConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	q := interpolateNamedArgs(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(query), ";")), args)
+	q := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(query), ";"))
 	if q == "" {
 		return driver.RowsAffected(0), nil
 	}
@@ -231,15 +231,15 @@ func (c *distributedSQLConn) ExecContext(ctx context.Context, query string, args
 			return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateReadOnlySQLTransaction, Message: "cannot execute INSERT in a read-only transaction"}
 		}
 		return c.execInTx(ctx, func(tx *txn.CoordinatorTx) (int64, error) {
-			return c.execInsert(ctx, tx, q)
+			return c.execInsert(ctx, tx, q, args)
 		})
 
-	case strings.HasPrefix(upper, "UPDATE "):
+	case strings.HasPrefix(upper, "UPDATE ") || upper == "UPDATE":
 		if c.activeTx != nil && c.activeTx.readOnly {
 			return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateReadOnlySQLTransaction, Message: "cannot execute UPDATE in a read-only transaction"}
 		}
 		return c.execInTx(ctx, func(tx *txn.CoordinatorTx) (int64, error) {
-			return c.execUpdate(ctx, tx, q)
+			return c.execUpdate(ctx, tx, q, args)
 		})
 
 	case strings.HasPrefix(upper, "DELETE FROM"):
@@ -247,7 +247,7 @@ func (c *distributedSQLConn) ExecContext(ctx context.Context, query string, args
 			return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateReadOnlySQLTransaction, Message: "cannot execute DELETE in a read-only transaction"}
 		}
 		return c.execInTx(ctx, func(tx *txn.CoordinatorTx) (int64, error) {
-			return c.execDelete(ctx, tx, q)
+			return c.execDelete(ctx, tx, q, args)
 		})
 
 	case strings.HasPrefix(upper, "SET "), strings.HasPrefix(upper, "RESET "):
@@ -259,12 +259,12 @@ func (c *distributedSQLConn) ExecContext(ctx context.Context, query string, args
 }
 
 func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	q := interpolateNamedArgs(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(query), ";")), args)
+	q := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(query), ";"))
 	upper := strings.ToUpper(q)
 	if !strings.HasPrefix(upper, "SELECT ") {
 		return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateFeatureNotSupported, Message: "unsupported distributed SQL query: " + q}
 	}
-	sel, err := parseSelectQuery(q)
+	sel, err := parseSelectQuery(q, args)
 	if err != nil {
 		return nil, err
 	}
@@ -391,8 +391,8 @@ func (c *distributedSQLConn) execInTx(ctx context.Context, fn func(tx *txn.Coord
 	return driver.RowsAffected(affected), nil
 }
 
-func (c *distributedSQLConn) execInsert(_ context.Context, tx *txn.CoordinatorTx, q string) (int64, error) {
-	table, cols, vals, err := parseInsert(q)
+func (c *distributedSQLConn) execInsert(ctx context.Context, tx *txn.CoordinatorTx, q string, args []driver.NamedValue) (int64, error) {
+	table, cols, vals, err := parseInsert(q, args)
 	if err != nil {
 		return 0, err
 	}
@@ -414,18 +414,27 @@ func (c *distributedSQLConn) execInsert(_ context.Context, tx *txn.CoordinatorTx
 	if !ok || pk == "" {
 		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateNotNullViolation, Message: "missing primary key value"}
 	}
+	key := sqlRowKey(def.Name, pk)
+	if _, exists, gerr := tx.Get(ctx, key); gerr != nil {
+		return 0, gerr
+	} else if exists {
+		return 0, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateUniqueViolation,
+			Message: fmt.Sprintf("duplicate key value violates unique constraint %q (%s=%s)", def.Name, def.PKCol, pk),
+		}
+	}
 	raw, err := json.Marshal(row)
 	if err != nil {
 		return 0, err
 	}
-	if err := tx.Put(sqlRowKey(def.Name, pk), raw); err != nil {
+	if err := tx.Put(key, raw); err != nil {
 		return 0, err
 	}
 	return 1, nil
 }
 
-func (c *distributedSQLConn) execUpdate(ctx context.Context, tx *txn.CoordinatorTx, q string) (int64, error) {
-	table, sets, whereCol, whereVal, err := parseUpdate(q)
+func (c *distributedSQLConn) execUpdate(ctx context.Context, tx *txn.CoordinatorTx, q string, args []driver.NamedValue) (int64, error) {
+	table, sets, whereCol, whereVal, err := parseUpdate(q, args)
 	if err != nil {
 		return 0, err
 	}
@@ -436,8 +445,8 @@ func (c *distributedSQLConn) execUpdate(ctx context.Context, tx *txn.Coordinator
 	if whereCol == "" || !strings.EqualFold(whereCol, def.PKCol) {
 		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateFeatureNotSupported, Message: "UPDATE requires WHERE <pk> = <val>"}
 	}
-	key := sqlRowKey(def.Name, whereVal)
-	raw, found, err := tx.Get(ctx, key)
+	oldKey := sqlRowKey(def.Name, whereVal)
+	raw, found, err := tx.Get(ctx, oldKey)
 	if err != nil {
 		return 0, err
 	}
@@ -451,18 +460,41 @@ func (c *distributedSQLConn) execUpdate(ctx context.Context, tx *txn.Coordinator
 	for k, v := range sets {
 		row[strings.ToLower(k)] = v
 	}
+	pkLower := strings.ToLower(def.PKCol)
+	newPK, updatesPK := sets[pkLower]
+	if updatesPK && newPK == "" {
+		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateNotNullViolation, Message: "primary key cannot be empty"}
+	}
 	updated, err := json.Marshal(row)
 	if err != nil {
 		return 0, err
 	}
-	if err := tx.Put(key, updated); err != nil {
+	if updatesPK && newPK != whereVal {
+		newKey := sqlRowKey(def.Name, newPK)
+		if _, dup, gerr := tx.Get(ctx, newKey); gerr != nil {
+			return 0, gerr
+		} else if dup {
+			return 0, &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateUniqueViolation,
+				Message: fmt.Sprintf("duplicate key value violates unique constraint %q (%s=%s)", def.Name, def.PKCol, newPK),
+			}
+		}
+		if err := tx.Delete(oldKey); err != nil {
+			return 0, err
+		}
+		if err := tx.Put(newKey, updated); err != nil {
+			return 0, err
+		}
+		return 1, nil
+	}
+	if err := tx.Put(oldKey, updated); err != nil {
 		return 0, err
 	}
 	return 1, nil
 }
 
-func (c *distributedSQLConn) execDelete(_ context.Context, tx *txn.CoordinatorTx, q string) (int64, error) {
-	table, whereCol, whereVal, err := parseDelete(q)
+func (c *distributedSQLConn) execDelete(ctx context.Context, tx *txn.CoordinatorTx, q string, args []driver.NamedValue) (int64, error) {
+	table, whereCol, whereVal, err := parseDelete(q, args)
 	if err != nil {
 		return 0, err
 	}
@@ -473,7 +505,13 @@ func (c *distributedSQLConn) execDelete(_ context.Context, tx *txn.CoordinatorTx
 	if whereCol == "" || !strings.EqualFold(whereCol, def.PKCol) {
 		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateFeatureNotSupported, Message: "DELETE requires WHERE <pk> = <val>"}
 	}
-	if err := tx.Delete(sqlRowKey(def.Name, whereVal)); err != nil {
+	key := sqlRowKey(def.Name, whereVal)
+	if _, exists, gerr := tx.Get(ctx, key); gerr != nil {
+		return 0, gerr
+	} else if !exists {
+		return 0, nil
+	}
+	if err := tx.Delete(key); err != nil {
 		return 0, err
 	}
 	return 1, nil
@@ -540,13 +578,38 @@ func sqlPrefixUpper(prefix []byte) []byte {
 	return nil
 }
 
-func interpolateNamedArgs(q string, args []driver.NamedValue) string {
-	for i := len(args); i >= 1; i-- {
-		placeholder := fmt.Sprintf("$%d", i)
-		val := fmt.Sprintf("'%v'", args[i-1].Value)
-		q = strings.ReplaceAll(q, placeholder, val)
+// resolveSQLValueExpr binds PostgreSQL $N positional parameters strictly as
+// data (never rewriting SQL query text) and unquotes SQL scalar literals.
+func resolveSQLValueExpr(raw string, args []driver.NamedValue) (string, error) {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && s[0] == '$' {
+		if idx, err := strconv.Atoi(s[1:]); err == nil && idx >= 1 {
+			for _, a := range args {
+				if a.Ordinal == idx {
+					return formatDriverArgValue(a.Value), nil
+				}
+			}
+			if idx <= len(args) {
+				return formatDriverArgValue(args[idx-1].Value), nil
+			}
+			return "", &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateInvalidParameter,
+				Message: fmt.Sprintf("missing parameter %s", s),
+			}
+		}
 	}
-	return q
+	return unquoteSQLScalar(s), nil
+}
+
+func formatDriverArgValue(v driver.Value) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case []byte:
+		return string(x)
+	default:
+		return fmt.Sprint(x)
+	}
 }
 
 func unquoteSQLScalar(s string) string {
@@ -594,7 +657,7 @@ func parseCreateTable(q string) (*sqlTableDef, error) {
 	return &sqlTableDef{Name: name, Columns: cols, PKCol: pk}, nil
 }
 
-func parseInsert(q string) (table string, cols, vals []string, err error) {
+func parseInsert(q string, args []driver.NamedValue) (table string, cols, vals []string, err error) {
 	upper := strings.ToUpper(q)
 	valIdx := strings.Index(upper, " VALUES")
 	if valIdx < 0 {
@@ -619,29 +682,46 @@ func parseInsert(q string) (table string, cols, vals []string, err error) {
 		return "", nil, nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed INSERT VALUES"}
 	}
 	for _, v := range splitSQLComma(vpart[lp+1 : rp]) {
-		vals = append(vals, unquoteSQLScalar(v))
+		rv, rerr := resolveSQLValueExpr(v, args)
+		if rerr != nil {
+			return "", nil, nil, rerr
+		}
+		vals = append(vals, rv)
 	}
 	return table, cols, vals, nil
 }
 
-func parseUpdate(q string) (table string, sets map[string]string, whereCol, whereVal string, err error) {
+func parseUpdate(q string, args []driver.NamedValue) (table string, sets map[string]string, whereCol, whereVal string, err error) {
+	if len(q) <= len("UPDATE ") {
+		return "", nil, "", "", &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed UPDATE statement"}
+	}
 	upper := strings.ToUpper(q)
 	setIdx := strings.Index(upper, " SET ")
-	if setIdx < 0 {
-		return "", nil, "", "", &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "UPDATE missing SET"}
+	if setIdx < 0 || setIdx <= len("UPDATE ") {
+		return "", nil, "", "", &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "UPDATE missing table name or SET clause"}
 	}
 	table = strings.ToLower(unquoteSQLScalar(q[len("UPDATE "):setIdx]))
+	if table == "" {
+		return "", nil, "", "", &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "UPDATE missing table name"}
+	}
 	rest := q[setIdx+len(" SET "):]
 	restUpper := strings.ToUpper(rest)
 	whereIdx := strings.Index(restUpper, " WHERE ")
 	setPart := rest
 	if whereIdx >= 0 {
 		setPart = rest[:whereIdx]
-		whereCol, whereVal = parseSimpleEq(rest[whereIdx+len(" WHERE "):])
+		var werr error
+		whereCol, whereVal, werr = parseSimpleEq(rest[whereIdx+len(" WHERE "):], args)
+		if werr != nil {
+			return "", nil, "", "", werr
+		}
 	}
 	sets = make(map[string]string)
 	for _, assign := range splitSQLComma(setPart) {
-		k, v := parseSimpleEq(assign)
+		k, v, perr := parseSimpleEq(assign, args)
+		if perr != nil {
+			return "", nil, "", "", perr
+		}
 		if k != "" {
 			sets[strings.ToLower(k)] = v
 		}
@@ -649,12 +729,15 @@ func parseUpdate(q string) (table string, sets map[string]string, whereCol, wher
 	return table, sets, whereCol, whereVal, nil
 }
 
-func parseDelete(q string) (table, whereCol, whereVal string, err error) {
+func parseDelete(q string, args []driver.NamedValue) (table, whereCol, whereVal string, err error) {
 	rest := strings.TrimSpace(q[len("DELETE FROM"):])
 	upper := strings.ToUpper(rest)
 	if wIdx := strings.Index(upper, " WHERE "); wIdx >= 0 {
 		table = strings.ToLower(unquoteSQLScalar(rest[:wIdx]))
-		whereCol, whereVal = parseSimpleEq(rest[wIdx+len(" WHERE "):])
+		whereCol, whereVal, err = parseSimpleEq(rest[wIdx+len(" WHERE "):], args)
+		if err != nil {
+			return "", "", "", err
+		}
 	} else {
 		table = strings.ToLower(unquoteSQLScalar(rest))
 	}
@@ -671,7 +754,7 @@ type parsedSelect struct {
 	asOfTS    hlc.Timestamp
 }
 
-func parseSelectQuery(q string) (parsedSelect, error) {
+func parseSelectQuery(q string, args []driver.NamedValue) (parsedSelect, error) {
 	var out parsedSelect
 	work := strings.TrimSpace(q[len("SELECT "):])
 
@@ -691,7 +774,11 @@ func parseSelectQuery(q string) (parsedSelect, error) {
 			asOfRaw = strings.TrimSpace(after[:wIdx])
 			tail = after[wIdx:]
 		}
-		ts, err := parseAsOfTimestamp(asOfRaw)
+		resolvedAsOf, rerr := resolveSQLValueExpr(asOfRaw, args)
+		if rerr != nil {
+			return out, rerr
+		}
+		ts, err := parseAsOfTimestamp(resolvedAsOf)
 		if err != nil {
 			return out, err
 		}
@@ -703,7 +790,11 @@ func parseSelectQuery(q string) (parsedSelect, error) {
 	upper := strings.ToUpper(work)
 	fromIdx := strings.Index(upper, " FROM ")
 	if fromIdx < 0 {
-		out.cols = []string{strings.TrimSpace(work)}
+		val, rerr := resolveSQLValueExpr(work, args)
+		if rerr != nil {
+			return out, rerr
+		}
+		out.cols = []string{val}
 		return out, nil
 	}
 	for _, c := range strings.Split(work[:fromIdx], ",") {
@@ -712,7 +803,11 @@ func parseSelectQuery(q string) (parsedSelect, error) {
 	rest := strings.TrimSpace(work[fromIdx+len(" FROM "):])
 	if wIdx := strings.Index(strings.ToUpper(rest), " WHERE "); wIdx >= 0 {
 		out.table = strings.ToLower(unquoteSQLScalar(rest[:wIdx]))
-		out.whereCol, out.whereVal = parseSimpleEq(rest[wIdx+len(" WHERE "):])
+		var werr error
+		out.whereCol, out.whereVal, werr = parseSimpleEq(rest[wIdx+len(" WHERE "):], args)
+		if werr != nil {
+			return out, werr
+		}
 	} else {
 		out.table = strings.ToLower(unquoteSQLScalar(rest))
 	}
@@ -733,12 +828,16 @@ func parseAsOfTimestamp(raw string) (hlc.Timestamp, error) {
 	}
 }
 
-func parseSimpleEq(expr string) (string, string) {
+func parseSimpleEq(expr string, args []driver.NamedValue) (string, string, error) {
 	eq := strings.IndexByte(expr, '=')
 	if eq < 0 {
-		return "", ""
+		return "", "", nil
 	}
-	return strings.TrimSpace(unquoteSQLScalar(expr[:eq])), unquoteSQLScalar(expr[eq+1:])
+	val, err := resolveSQLValueExpr(expr[eq+1:], args)
+	if err != nil {
+		return "", "", err
+	}
+	return strings.TrimSpace(unquoteSQLScalar(expr[:eq])), val, nil
 }
 
 func splitSQLComma(s string) []string {

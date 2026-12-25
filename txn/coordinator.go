@@ -3,6 +3,7 @@ package txn
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -14,6 +15,8 @@ import (
 
 	"github.com/tree-db/treedb-distributed/hlc"
 )
+
+var coordinatorNonceSeq atomic.Uint64
 
 const (
 	// MaxAsyncResolveWorkers caps concurrent background intent-resolution
@@ -127,6 +130,22 @@ func NewTxnCoordinator(cfg CoordinatorConfig) (*TxnCoordinator, error) {
 		ttl = DefaultTxnHeartbeatTTL
 	}
 
+	var nonce uint64
+	if dst.Simulated(w) {
+		// Deterministic per-coordinator unique prefix inside go-dst-kit simulations.
+		nonce = w.Rand().Uint64()
+	} else {
+		var buf [8]byte
+		if _, err := rand.Read(buf[:]); err == nil {
+			nonce = binary.BigEndian.Uint64(buf[:])
+		} else {
+			nonce = uint64(clk.Now().WallTime) ^ (coordinatorNonceSeq.Add(1) * 0x9e3779b97f4a7c15)
+		}
+	}
+	if nonce == 0 {
+		nonce = 1
+	}
+
 	c := &TxnCoordinator{
 		rpc:            cfg.RPC,
 		clock:          clk,
@@ -134,7 +153,7 @@ func NewTxnCoordinator(cfg CoordinatorConfig) (*TxnCoordinator, error) {
 		maxClockOffset: maxOffset,
 		heartbeatTTL:   ttl,
 		maxCommitBumps: maxBumps,
-		idNonce:        uint64(clk.Now().WallTime),
+		idNonce:        nonce,
 		resolveCh:      dst.MakeChan[asyncResolveTask](w, qsize),
 	}
 
@@ -274,6 +293,16 @@ func (c *TxnCoordinator) Begin(isolation IsolationLevel) *CoordinatorTx {
 	}
 }
 
+// BeginReadOnly starts a live read-only distributed transaction preserving the
+// caller's requested isolation level (SERIALIZABLE keeps SSI HLC uncertainty
+// and read-set refresh semantics; SNAPSHOT uses SI). Reserve BeginReadOnlyAt
+// strictly for explicit historical `AS OF SYSTEM TIME` reads.
+func (c *TxnCoordinator) BeginReadOnly(isolation IsolationLevel) *CoordinatorTx {
+	tx := c.Begin(isolation)
+	tx.readOnly = true
+	return tx
+}
+
 // BeginReadOnlyAt starts a read-only historical transaction pinned at asOf
 // (supporting SQL `AS OF SYSTEM TIME` with zero read-set tracking and zero writes).
 func (c *TxnCoordinator) BeginReadOnlyAt(asOf hlc.Timestamp) *CoordinatorTx {
@@ -302,7 +331,8 @@ func IsRetryableConflict(err error) bool {
 		errors.Is(err, ErrReadRestart) ||
 		errors.Is(err, ErrWriteTooOld) ||
 		errors.Is(err, ErrTxnWounded) ||
-		errors.Is(err, ErrIntentConflict)
+		errors.Is(err, ErrIntentConflict) ||
+		errors.Is(err, ErrRangeSplit)
 }
 
 // RunInTxn executes fn inside a distributed transaction, transparently retrying
@@ -502,10 +532,15 @@ func (tx *CoordinatorTx) Scan(ctx context.Context, start, end []byte) ([]KVEntry
 		var (
 			merged    []KVEntry
 			uncTarget hlc.Timestamp
+			splitHit  bool
 		)
 		for _, rt := range routes {
 			entries, serr := tx.coord.rpc.ScanSpan(ctx, rt.ShardID, &rec, rt.Start, rt.End)
 			if serr != nil {
+				if errors.Is(serr, ErrRangeSplit) {
+					splitHit = true
+					break
+				}
 				var uncErr *UncertaintyBumpError
 				if errors.As(serr, &uncErr) {
 					if uncTarget.Less(uncErr.ObservedTS) {
@@ -519,6 +554,9 @@ func (tx *CoordinatorTx) Scan(ctx context.Context, start, end []byte) ([]KVEntry
 				return nil, serr
 			}
 			merged = append(merged, entries...)
+		}
+		if splitHit {
+			continue
 		}
 		if !uncTarget.IsZero() {
 			if berr := tx.handleUncertaintyBump(ctx, uncTarget); berr != nil {
@@ -679,37 +717,46 @@ func (tx *CoordinatorTx) Commit(ctx context.Context) error {
 	}
 	sort.Slice(allKeys, func(i, j int) bool { return bytes.Compare(allKeys[i], allKeys[j]) < 0 })
 
-	// Route writes to participating shards.
-	shardWrites := make(map[string][]WriteIntent, 4)
-	shardOrder := make([]string, 0, 4)
-	anchorKey := allKeys[0]
-	for _, k := range allKeys {
-		bw := tx.writes[string(k)]
-		sid, err := tx.coord.rpc.RouteKey(k)
-		if err != nil {
-			return err
+	for attempt := 0; attempt < tx.coord.maxCommitBumps; attempt++ {
+		// Route writes to current participating shards (re-routing on mid-flight range split).
+		shardWrites := make(map[string][]WriteIntent, 4)
+		shardOrder := make([]string, 0, 4)
+		anchorKey := allKeys[0]
+		for _, k := range allKeys {
+			bw := tx.writes[string(k)]
+			sid, err := tx.coord.rpc.RouteKey(k)
+			if err != nil {
+				return err
+			}
+			if _, exists := shardWrites[sid]; !exists {
+				shardOrder = append(shardOrder, sid)
+			}
+			shardWrites[sid] = append(shardWrites[sid], WriteIntent{
+				TxnID:     tx.id,
+				AnchorKey: anchorKey,
+				Epoch:     tx.epoch,
+				Priority:  tx.priority,
+				Op:        bw.op,
+				Key:       bw.key,
+				Value:     bw.value,
+			})
 		}
-		if _, exists := shardWrites[sid]; !exists {
-			shardOrder = append(shardOrder, sid)
+
+		// Fast Path 1: Single-Range 1-Phase Commit (0 TxnRecord, 0 intents, 0 cleanup!).
+		var err error
+		if len(shardOrder) == 1 && len(tx.stagedKeys) == 0 {
+			err = tx.commitSingleRange(ctx, shardOrder[0], shardWrites[shardOrder[0]])
+		} else {
+			// Primary Path: Multi-Range 1-RTT Parallel Commit (STAGING + participant intents in 1 RTT).
+			err = tx.commitMultiRangeParallel(ctx, anchorKey, allKeys, shardOrder, shardWrites)
 		}
-		shardWrites[sid] = append(shardWrites[sid], WriteIntent{
-			TxnID:     tx.id,
-			AnchorKey: anchorKey,
-			Epoch:     tx.epoch,
-			Priority:  tx.priority,
-			Op:        bw.op,
-			Key:       bw.key,
-			Value:     bw.value,
-		})
+		if errors.Is(err, ErrRangeSplit) {
+			tx.epoch++
+			continue
+		}
+		return err
 	}
-
-	// Fast Path 1: Single-Range 1-Phase Commit (0 TxnRecord, 0 intents, 0 cleanup!).
-	if len(shardOrder) == 1 && len(tx.stagedKeys) == 0 {
-		return tx.commitSingleRange(ctx, shardOrder[0], shardWrites[shardOrder[0]])
-	}
-
-	// Primary Path: Multi-Range 1-RTT Parallel Commit (STAGING + participant intents in 1 RTT).
-	return tx.commitMultiRangeParallel(ctx, anchorKey, allKeys, shardOrder, shardWrites)
+	return ErrRangeSplit
 }
 
 func (tx *CoordinatorTx) commitSingleRange(ctx context.Context, shardID string, writes []WriteIntent) error {
@@ -901,6 +948,11 @@ func (tx *CoordinatorTx) commitMultiRangeParallel(
 			continue
 		}
 
+		// Mid-flight range split on any shard: re-route keys in outer Commit loop!
+		if errors.Is(firstFatal, ErrRangeSplit) {
+			return ErrRangeSplit
+		}
+
 		// Failure during staging: if anchor staged OR returned an ambiguous error
 		// (e.g. network drop/timeout after STAGING may have persisted on anchor,
 		// or a prior bump epoch already wrote STAGING), invoke RecoverStagingTxn
@@ -941,63 +993,74 @@ func (tx *CoordinatorTx) refreshAllReadSpans(ctx context.Context, fromTS, toTS h
 	if !fromTS.Less(toTS) || (len(tx.readKeys) == 0 && len(tx.readSpans) == 0) {
 		return nil
 	}
-	type shardRefresh struct {
-		keys  [][]byte
-		spans []KeySpan
-	}
-	byShard := make(map[string]*shardRefresh)
-	getSR := func(sid string) *shardRefresh {
-		sr := byShard[sid]
-		if sr == nil {
-			sr = &shardRefresh{}
-			byShard[sid] = sr
+	for attempt := 0; attempt < tx.coord.maxCommitBumps; attempt++ {
+		type shardRefresh struct {
+			keys  [][]byte
+			spans []KeySpan
 		}
-		return sr
-	}
-	for _, rk := range tx.readKeys {
-		sid, err := tx.coord.rpc.RouteKey(rk)
-		if err != nil {
-			return err
+		byShard := make(map[string]*shardRefresh)
+		getSR := func(sid string) *shardRefresh {
+			sr := byShard[sid]
+			if sr == nil {
+				sr = &shardRefresh{}
+				byShard[sid] = sr
+			}
+			return sr
 		}
-		sr := getSR(sid)
-		sr.keys = append(sr.keys, rk)
-	}
-	for _, sp := range tx.readSpans {
-		routes, err := tx.coord.rpc.RouteSpan(sp.Start, sp.End)
-		if err != nil {
-			return err
+		for _, rk := range tx.readKeys {
+			sid, err := tx.coord.rpc.RouteKey(rk)
+			if err != nil {
+				return err
+			}
+			sr := getSR(sid)
+			sr.keys = append(sr.keys, rk)
 		}
-		for _, rt := range routes {
-			sr := getSR(rt.ShardID)
-			sr.spans = append(sr.spans, KeySpan{Start: rt.Start, End: rt.End})
+		for _, sp := range tx.readSpans {
+			routes, err := tx.coord.rpc.RouteSpan(sp.Start, sp.End)
+			if err != nil {
+				return err
+			}
+			for _, rt := range routes {
+				sr := getSR(rt.ShardID)
+				sr.spans = append(sr.spans, KeySpan{Start: rt.Start, End: rt.End})
+			}
 		}
-	}
 
-	sids := make([]string, 0, len(byShard))
-	for sid := range byShard {
-		sids = append(sids, sid)
-	}
-	sort.Strings(sids)
-
-	errs := make([]error, len(sids))
-	var wg dst.WaitGroup
-	for i, sid := range sids {
-		i, sid := i, sid
-		sr := byShard[sid]
-		tx.coord.refreshRPCs.Add(1)
-		wg.Add(1)
-		tx.coord.world.Go(func() {
-			defer wg.Done()
-			errs[i] = tx.coord.rpc.RefreshReadSpans(ctx, sid, tx.id, fromTS, toTS, sr.keys, sr.spans)
-		})
-	}
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return err
+		sids := make([]string, 0, len(byShard))
+		for sid := range byShard {
+			sids = append(sids, sid)
 		}
+		sort.Strings(sids)
+
+		errs := make([]error, len(sids))
+		var wg dst.WaitGroup
+		for i, sid := range sids {
+			i, sid := i, sid
+			sr := byShard[sid]
+			tx.coord.refreshRPCs.Add(1)
+			wg.Add(1)
+			tx.coord.world.Go(func() {
+				defer wg.Done()
+				errs[i] = tx.coord.rpc.RefreshReadSpans(ctx, sid, tx.id, fromTS, toTS, sr.keys, sr.spans)
+			})
+		}
+		wg.Wait()
+		splitHit := false
+		for _, err := range errs {
+			if errors.Is(err, ErrRangeSplit) {
+				splitHit = true
+				continue
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if splitHit {
+			continue
+		}
+		return nil
 	}
-	return nil
+	return ErrRangeSplit
 }
 
 func isDefinitiveAnchorReject(err error) bool {

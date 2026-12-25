@@ -737,15 +737,29 @@ func checkElleHistory(txns []elleTxn, strictSSI bool) []elleAnomaly {
 		adj[from][to] |= kind
 	}
 
-	// Track per-key list version orders observed across all committed reads.
+	// Track per-key list version orders AND register write/read dependency edges!
 	keyObservedLists := make(map[string][][]int)
+	regWritersByKey := make(map[string][]int) // reg key -> committed writer txnIdx list
+	regWW := make(map[string]map[int][]int)   // reg key -> prevWriter -> []nextWriter
 
 	for i, tx := range txns {
 		if !tx.committed {
 			continue
 		}
+		lastReadReg := make(map[string]int) // reg key -> last obsReg value seen by tx i
 		for _, op := range tx.ops {
 			switch op.kind {
+			case elleWriteReg:
+				regWritersByKey[op.key] = append(regWritersByKey[op.key], i)
+				if prevVal, hasPrev := lastReadReg[op.key]; hasPrev && prevVal >= 0 {
+					if prevWM, ok := writers[prevVal]; ok && prevWM.txnIdx != i {
+						addEdge(prevWM.txnIdx, i, edgeWW)
+						if regWW[op.key] == nil {
+							regWW[op.key] = make(map[int][]int)
+						}
+						regWW[op.key][prevWM.txnIdx] = append(regWW[op.key][prevWM.txnIdx], i)
+					}
+				}
 			case elleRead:
 				if len(op.obs) > 0 {
 					obsSet := make(map[int]bool, len(op.obs))
@@ -781,6 +795,7 @@ func checkElleHistory(txns []elleTxn, strictSSI bool) []elleAnomaly {
 					}
 					keyObservedLists[op.key] = append(keyObservedLists[op.key], append([]int(nil), op.obs...))
 				} else if op.obsReg >= 0 {
+					lastReadReg[op.key] = op.obsReg
 					wm, ok := writers[op.obsReg]
 					if !ok {
 						anomalies = append(anomalies, elleAnomaly{"G1a", fmt.Sprintf("txn %d read unknown reg val %d on %s", i, op.obsReg, op.key)})
@@ -792,6 +807,40 @@ func checkElleHistory(txns []elleTxn, strictSSI bool) []elleAnomaly {
 							anomalies = append(anomalies, elleAnomaly{"G1b", fmt.Sprintf("txn %d read intermediate reg val %d from txn %d on %s", i, op.obsReg, wm.txnIdx, op.key)})
 						}
 						addEdge(wm.txnIdx, i, edgeWR)
+					}
+				} else if len(op.obs) == 0 && op.obsReg == -1 {
+					lastReadReg[op.key] = -1
+				}
+			}
+		}
+	}
+
+	// Derive register rw anti-dependency edges:
+	//  1. If committed txn i observed register key absent (obsReg == -1, and key is
+	//     a register key written by committed writers), then i --rw--> every writer w
+	//     (registers are never deleted in the history).
+	//  2. If committed txn i read register value v written by prevW, and prevW --ww--> nextW
+	//     on that register key, then i --rw--> nextW!
+	for i, tx := range txns {
+		if !tx.committed {
+			continue
+		}
+		for _, op := range tx.ops {
+			if op.kind != elleRead || len(op.obs) > 0 {
+				continue
+			}
+			wlist := regWritersByKey[op.key]
+			if len(wlist) == 0 {
+				continue
+			}
+			if op.obsReg == -1 {
+				for _, wIdx := range wlist {
+					addEdge(i, wIdx, edgeRW)
+				}
+			} else if op.obsReg >= 0 {
+				if prevWM, ok := writers[op.obsReg]; ok {
+					for _, nextW := range regWW[op.key][prevWM.txnIdx] {
+						addEdge(i, nextW, edgeRW)
 					}
 				}
 			}
@@ -1594,6 +1643,76 @@ func TestRegression_SingleRangeSSI_ConcurrentScanDisjointWriteNoG2(t *testing.T)
 		if errB != nil && !errors.Is(errB, ErrSerializationFailure) {
 			t.Fatalf("round %d: unexpected errB=%v", round, errB)
 		}
+	}
+}
+
+// TestElleChecker_NegativeSelfTest proves checkElleHistory detects synthetic
+// register G2 write-skew cycles, lost committed appends, and G0 divergent lists.
+func TestElleChecker_NegativeSelfTest(t *testing.T) {
+	// 1. Synthetic register G2 write-skew:
+	//    T0 writes regX=1, regY=1.
+	//    T1 reads regX=1, regY=1, writes regX=2 (T0 -ww-> T1 on regX).
+	//    T2 reads regX=1, regY=1, writes regY=2 (T0 -ww-> T2 on regY).
+	//    => T1 -rw-> T2 (on regY) and T2 -rw-> T1 (on regX) => G2 cycle!
+	regWriteSkew := []elleTxn{
+		{id: 0, committed: true, ops: []elleOp{
+			{kind: elleWriteReg, key: "regX", val: 1},
+			{kind: elleWriteReg, key: "regY", val: 2},
+		}},
+		{id: 1, committed: true, ops: []elleOp{
+			{kind: elleRead, key: "regX", obsReg: 1},
+			{kind: elleRead, key: "regY", obsReg: 2},
+			{kind: elleWriteReg, key: "regX", val: 3},
+		}},
+		{id: 2, committed: true, ops: []elleOp{
+			{kind: elleRead, key: "regX", obsReg: 1},
+			{kind: elleRead, key: "regY", obsReg: 2},
+			{kind: elleWriteReg, key: "regY", val: 4},
+		}},
+	}
+	if anomalies := checkElleHistory(regWriteSkew, true); len(anomalies) == 0 {
+		t.Fatalf("expected checkElleHistory(SSI) to reject synthetic register G2 write skew, got 0 anomalies")
+	}
+
+	// 2. Synthetic absent-to-present register G2 write-skew:
+	//    T0 reads regA=-1, regB=-1, writes regA=10.
+	//    T1 reads regA=-1, regB=-1, writes regB=20.
+	absentWriteSkew := []elleTxn{
+		{id: 0, committed: true, ops: []elleOp{
+			{kind: elleRead, key: "regA", obsReg: -1},
+			{kind: elleRead, key: "regB", obsReg: -1},
+			{kind: elleWriteReg, key: "regA", val: 10},
+		}},
+		{id: 1, committed: true, ops: []elleOp{
+			{kind: elleRead, key: "regA", obsReg: -1},
+			{kind: elleRead, key: "regB", obsReg: -1},
+			{kind: elleWriteReg, key: "regB", val: 20},
+		}},
+	}
+	if anomalies := checkElleHistory(absentWriteSkew, true); len(anomalies) == 0 {
+		t.Fatalf("expected checkElleHistory(SSI) to reject absent-to-present register G2 write skew, got 0 anomalies")
+	}
+
+	// 3. Synthetic lost committed append (T1 appended 2, T2 clobbered with [1,3]):
+	lostAppend := []elleTxn{
+		{id: 0, committed: true, ops: []elleOp{{kind: elleAppend, key: "k0", val: 1}}},
+		{id: 1, committed: true, ops: []elleOp{{kind: elleRead, key: "k0", obs: []int{1}, obsReg: -1}, {kind: elleAppend, key: "k0", val: 2}}},
+		{id: 2, committed: true, ops: []elleOp{{kind: elleRead, key: "k0", obs: []int{1}, obsReg: -1}, {kind: elleAppend, key: "k0", val: 3}}},
+		{id: 3, committed: true, ops: []elleOp{{kind: elleRead, key: "k0", obs: []int{1, 3}, obsReg: -1}}},
+	}
+	if anomalies := checkElleHistory(lostAppend, false); len(anomalies) == 0 {
+		t.Fatalf("expected checkElleHistory(SI) to reject lost committed append, got 0 anomalies")
+	}
+
+	// 4. Synthetic coordinator TxnID uniqueness across back-to-back boots:
+	clk, _ := hlc.NewClock(hlc.Config{})
+	_, _, router := buildMultiRangeTestCluster(t, nil, nil, clk)
+	c1, _ := NewTxnCoordinator(CoordinatorConfig{RPC: router, Clock: clk})
+	c2, _ := NewTxnCoordinator(CoordinatorConfig{RPC: router, Clock: clk})
+	defer c1.Close()
+	defer c2.Close()
+	if c1.Begin(IsolationSerializable).ID() == c2.Begin(IsolationSerializable).ID() {
+		t.Fatalf("two coordinators produced colliding TxnIDs")
 	}
 }
 

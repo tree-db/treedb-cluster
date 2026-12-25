@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,8 +22,7 @@ import (
 const maxActiveMultiTxns = 4096
 
 type preparedShardInfo struct {
-	shardID  string
-	keys     [][]byte
+	shards   map[string][][]byte // physical shardID -> staged keys on that shard
 	commitTS hlc.Timestamp
 }
 
@@ -206,18 +206,19 @@ func (a *MongoMultiShardTxnAdapter) PrepareShardTransaction(
 	readTx := a.coord.Begin(txn.IsolationSnapshot)
 	defer func() { _ = readTx.Abort(ctx) }()
 
-	intents := make([]txn.WriteIntent, 0, len(writes))
-	keys := make([][]byte, 0, len(writes))
-	var shardID string
+	type shardStageBatch struct {
+		intents []txn.WriteIntent
+		keys    [][]byte
+	}
+	byShard := make(map[string]*shardStageBatch, 2)
+	var firstKey []byte
+	var firstShardID string
 
 	for _, w := range writes {
 		key := mongoDocKey(groupID, w.Collection, w.DocumentID)
 		sid, err := a.coord.RPC().RouteKey(key)
 		if err != nil {
 			return mongogateway.ShardPrepareReceipt{}, err
-		}
-		if shardID == "" {
-			shardID = sid
 		}
 
 		if w.HasExpectedPrev || w.Op == mongogateway.ClusterTxnWriteInsert {
@@ -239,7 +240,16 @@ func (a *MongoMultiShardTxnAdapter) PrepareShardTransaction(
 		if w.Op == mongogateway.ClusterTxnWriteDelete {
 			op = txn.IntentDelete
 		}
-		intents = append(intents, txn.WriteIntent{
+		sb := byShard[sid]
+		if sb == nil {
+			sb = &shardStageBatch{}
+			byShard[sid] = sb
+		}
+		if len(firstKey) == 0 {
+			firstKey = key
+			firstShardID = sid
+		}
+		sb.intents = append(sb.intents, txn.WriteIntent{
 			TxnID:     id,
 			AnchorKey: key,
 			Epoch:     1,
@@ -248,10 +258,10 @@ func (a *MongoMultiShardTxnAdapter) PrepareShardTransaction(
 			Key:       key,
 			Value:     bytes.Clone(w.Document),
 		})
-		keys = append(keys, key)
+		sb.keys = append(sb.keys, key)
 	}
 
-	if len(intents) == 0 {
+	if len(byShard) == 0 {
 		a.mu.Lock()
 		st := a.ensureActiveLocked(txnID, id, nil, "")
 		st.byGroup[groupID] = &preparedShardInfo{}
@@ -267,59 +277,78 @@ func (a *MongoMultiShardTxnAdapter) PrepareShardTransaction(
 
 	// Ensure shared anchor key across participants for this txnID.
 	a.mu.Lock()
-	st := a.ensureActiveLocked(txnID, id, keys[0], shardID)
+	st := a.ensureActiveLocked(txnID, id, firstKey, firstShardID)
 	anchorKey := bytes.Clone(st.anchorKey)
 	iso := a.isolation
 	a.mu.Unlock()
 
-	for i := range intents {
-		intents[i].AnchorKey = anchorKey
+	sids := make([]string, 0, len(byShard))
+	for sid := range byShard {
+		sids = append(sids, sid)
 	}
+	sort.Strings(sids)
 
-	// Stage intents on shardID (retrying ReadTSCache commit timestamp bumps cleanly).
-	commitTS := now
-	readTS := now
-	var stagedTS hlc.Timestamp
-	var stageErr error
-	for attempt := 0; attempt < 8; attempt++ {
-		rec := txn.TxnRecord{
-			ID:            id,
-			AnchorKey:     anchorKey,
-			State:         txn.TxnStaging,
-			Isolation:     iso,
-			Priority:      uint64(now.WallTime),
-			Epoch:         uint32(attempt + 1),
-			ReadTS:        readTS,
-			CommitTS:      commitTS,
-			LastHeartbeat: a.coord.Clock().Now(),
-			Participants:  keys,
+	stagedShards := make(map[string][][]byte, len(sids))
+	var maxStagedTS hlc.Timestamp
+	for _, sid := range sids {
+		sb := byShard[sid]
+		for i := range sb.intents {
+			sb.intents[i].AnchorKey = anchorKey
 		}
-		stagedTS, stageErr = a.coord.RPC().StageIntentBatch(ctx, shardID, &rec, intents, false)
-		if stageErr == nil {
+		commitTS := now
+		if commitTS.Less(maxStagedTS) {
+			commitTS = maxStagedTS
+		}
+		readTS := now
+		var stagedTS hlc.Timestamp
+		var stageErr error
+		for attempt := 0; attempt < 8; attempt++ {
+			rec := txn.TxnRecord{
+				ID:            id,
+				AnchorKey:     anchorKey,
+				State:         txn.TxnStaging,
+				Isolation:     iso,
+				Priority:      uint64(now.WallTime),
+				Epoch:         uint32(attempt + 1),
+				ReadTS:        readTS,
+				CommitTS:      commitTS,
+				LastHeartbeat: a.coord.Clock().Now(),
+				Participants:  sb.keys,
+			}
+			stagedTS, stageErr = a.coord.RPC().StageIntentBatch(ctx, sid, &rec, sb.intents, false)
+			if stageErr == nil {
+				break
+			}
+			var bumpErr *txn.CommitTSBumpedError
+			if errors.As(stageErr, &bumpErr) {
+				commitTS = bumpErr.MinCommitTS
+				_, _ = a.coord.Clock().Update(commitTS)
+				continue
+			}
 			break
 		}
-		var bumpErr *txn.CommitTSBumpedError
-		if errors.As(stageErr, &bumpErr) {
-			commitTS = bumpErr.MinCommitTS
-			_, _ = a.coord.Clock().Update(commitTS)
-			continue
+		if stageErr != nil {
+			// Best-effort abort any already-staged physical shards for this group.
+			for prevSID, prevKeys := range stagedShards {
+				_ = a.coord.RPC().ResolveIntentBatch(context.WithoutCancel(ctx), prevSID, id, txn.TxnAborted, hlc.Timestamp{}, prevKeys)
+			}
+			return mongogateway.ShardPrepareReceipt{}, mapMongoTxnErr(stageErr)
 		}
-		return mongogateway.ShardPrepareReceipt{}, mapMongoTxnErr(stageErr)
-	}
-	if stageErr != nil {
-		return mongogateway.ShardPrepareReceipt{}, mapMongoTxnErr(stageErr)
+		stagedShards[sid] = sb.keys
+		if maxStagedTS.Less(stagedTS) {
+			maxStagedTS = stagedTS
+		}
 	}
 
 	a.mu.Lock()
 	st = a.active[txnID]
 	if st != nil {
 		st.byGroup[groupID] = &preparedShardInfo{
-			shardID:  shardID,
-			keys:     keys,
-			commitTS: stagedTS,
+			shards:   stagedShards,
+			commitTS: maxStagedTS,
 		}
-		if st.commitTS.Less(stagedTS) {
-			st.commitTS = stagedTS
+		if st.commitTS.Less(maxStagedTS) {
+			st.commitTS = maxStagedTS
 		}
 	}
 	a.mu.Unlock()
@@ -411,9 +440,16 @@ func (a *MongoMultiShardTxnAdapter) CommitShardTransaction(ctx context.Context, 
 		}
 		return collections.ErrTxnConflict
 	}
-	if info != nil && len(info.keys) > 0 {
-		if err := a.coord.RPC().ResolveIntentBatch(ctx, info.shardID, id, txn.TxnCommitted, commitTS, info.keys); err != nil {
-			return mapMongoTxnErr(err)
+	if info != nil && len(info.shards) > 0 {
+		sids := make([]string, 0, len(info.shards))
+		for sid := range info.shards {
+			sids = append(sids, sid)
+		}
+		sort.Strings(sids)
+		for _, sid := range sids {
+			if err := a.coord.RPC().ResolveIntentBatch(ctx, sid, id, txn.TxnCommitted, commitTS, info.shards[sid]); err != nil {
+				return mapMongoTxnErr(err)
+			}
 		}
 	}
 	a.mu.Lock()
@@ -441,9 +477,16 @@ func (a *MongoMultiShardTxnAdapter) AbortShardTransaction(ctx context.Context, t
 	id := st.txnID
 	a.mu.Unlock()
 
-	if info != nil && len(info.keys) > 0 {
-		if err := a.coord.RPC().ResolveIntentBatch(ctx, info.shardID, id, txn.TxnAborted, hlc.Timestamp{}, info.keys); err != nil {
-			return err
+	if info != nil && len(info.shards) > 0 {
+		sids := make([]string, 0, len(info.shards))
+		for sid := range info.shards {
+			sids = append(sids, sid)
+		}
+		sort.Strings(sids)
+		for _, sid := range sids {
+			if err := a.coord.RPC().ResolveIntentBatch(ctx, sid, id, txn.TxnAborted, hlc.Timestamp{}, info.shards[sid]); err != nil {
+				return err
+			}
 		}
 	}
 	a.mu.Lock()

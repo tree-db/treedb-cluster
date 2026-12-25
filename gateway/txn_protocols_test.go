@@ -2,6 +2,8 @@ package gateway_test
 
 import (
 	"context"
+	stdsql "database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"treedb.dev/engine/mvcc"
 	mongogateway "treedb.dev/protocol/mongo_gateway"
 	"treedb.dev/protocol/nativewire"
+	tdbsql "treedb.dev/sql"
 
 	"github.com/tree-db/treedb-distributed/gateway"
 	"github.com/tree-db/treedb-distributed/hlc"
@@ -686,5 +689,166 @@ func TestRegression_GatewayAdapters_ActiveOrderEvictionAndFailClosed(t *testing.
 			t.Fatalf("expected SQLSTATE 25006 for SELECT FOR UPDATE in BEGIN READ ONLY, got: %+v", fuRes)
 		}
 		_ = c.SimpleQuery(`ROLLBACK`)
+	})
+}
+
+// TestSQL_DMLGuardsParamsAndReadOnlyIsolation covers CodeRabbit findings #7-#12
+// plus per-key physical shard routing (#3) and TrackReadSet refresh (#6).
+func TestSQL_DMLGuardsParamsAndReadOnlyIsolation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("SQL_DupPK_UpdatePK_DeleteRows_MalformedUpdate_Params_ReadOnlySSI", func(t *testing.T) {
+		coord, _ := buildGatewayMultiShardCoordinator(t, [][]byte{[]byte("sql/users/u2")})
+		pgSrv, sqlDB, err := gateway.NewDistributedPGServer(coord)
+		if err != nil {
+			t.Fatalf("NewDistributedPGServer: %v", err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer func() {
+			_ = pgSrv.Close()
+			_ = ln.Close()
+			_ = sqlDB.Close()
+		}()
+		go func() { _ = pgSrv.Serve(ln) }()
+
+		c := dialPGTest(t, ln.Addr().String())
+		defer func() { _ = c.Close() }()
+
+		if res := c.SimpleQuery(`CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT)`); res.err != nil {
+			t.Fatalf("CREATE TABLE: %v", res.err)
+		}
+
+		// 1. Parameter binding as data: values with quotes, commas, and "$1" inside $2!
+		if _, err := sqlDB.ExecContext(ctx, `INSERT INTO users (id, name) VALUES ($1, $2)`, "u1", "O'Reilly, Jr ($1)"); err != nil {
+			t.Fatalf("parameterized INSERT: %v", err)
+		}
+		var gotName string
+		if err := sqlDB.QueryRowContext(ctx, `SELECT name FROM users WHERE id = $1`, "u1").Scan(&gotName); err != nil {
+			t.Fatalf("parameterized SELECT: %v", err)
+		}
+		if gotName != "O'Reilly, Jr ($1)" {
+			t.Fatalf("parameterized value corrupted: got %q, want %q", gotName, "O'Reilly, Jr ($1)")
+		}
+
+		// 2. Duplicate PK on INSERT must fail with SQLSTATE 23505 (not silently overwrite!).
+		dupRes := c.SimpleQuery(`INSERT INTO users (id, name) VALUES ('u1', 'overwrite')`)
+		if dupRes.err == nil || !strings.Contains(dupRes.err.Error(), "23505") {
+			t.Fatalf("expected SQLSTATE 23505 on duplicate PK INSERT, got: %+v", dupRes)
+		}
+
+		// 3. UPDATE changing PK moves row atomically across shards and deletes old key.
+		if _, err := sqlDB.ExecContext(ctx, `UPDATE users SET id = $1, name = $2 WHERE id = $3`, "u2", "Moved, User", "u1"); err != nil {
+			t.Fatalf("UPDATE PK move: %v", err)
+		}
+		if res := c.SimpleQuery(`SELECT id, name FROM users WHERE id = 'u1'`); res.err != nil || len(res.rows) != 0 {
+			t.Fatalf("old PK u1 should be deleted after PK UPDATE, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`SELECT id, name FROM users WHERE id = 'u2'`); res.err != nil || len(res.rows) != 1 || res.rows[0][1] != "Moved, User" {
+			t.Fatalf("new PK u2 missing after PK UPDATE, got: %+v", res)
+		}
+
+		// 4. DELETE missing row returns 0 rows affected; DELETE existing row returns 1.
+		delMiss, err := sqlDB.ExecContext(ctx, `DELETE FROM users WHERE id = $1`, "does-not-exist")
+		if err != nil {
+			t.Fatalf("DELETE missing: %v", err)
+		}
+		if n, _ := delMiss.RowsAffected(); n != 0 {
+			t.Fatalf("DELETE missing RowsAffected = %d, want 0", n)
+		}
+		delHit, err := sqlDB.ExecContext(ctx, `DELETE FROM users WHERE id = $1`, "u2")
+		if err != nil {
+			t.Fatalf("DELETE existing: %v", err)
+		}
+		if n, _ := delHit.RowsAffected(); n != 1 {
+			t.Fatalf("DELETE existing RowsAffected = %d, want 1", n)
+		}
+
+		// 5. Malformed `UPDATE SET x = 1` must return SQLSTATE 42601 (never panic!).
+		badUpd := c.SimpleQuery(`UPDATE SET name = 'x'`)
+		if badUpd.err == nil || !strings.Contains(badUpd.err.Error(), "42601") {
+			t.Fatalf("expected SQLSTATE 42601 for malformed UPDATE SET, got: %+v", badUpd)
+		}
+
+		// 6. BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY preserves SERIALIZABLE (not downgraded to SI).
+		roTx, err := sqlDB.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelSerializable, ReadOnly: true})
+		if err != nil {
+			t.Fatalf("BeginTx SERIALIZABLE READ ONLY: %v", err)
+		}
+		_, roErr := roTx.ExecContext(ctx, `INSERT INTO users (id, name) VALUES ('ro', 'fail')`)
+		var stateErr *tdbsql.SQLStateError
+		if !errors.As(roErr, &stateErr) || stateErr.Code != "25006" {
+			t.Fatalf("expected SQLStateError(25006) on INSERT in SERIALIZABLE READ ONLY tx, got: %v", roErr)
+		}
+		_ = roTx.Rollback()
+
+		// Also verify over real pgwire TCP that BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY emits 25006.
+		if res := c.SimpleQuery(`BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY`); res.err != nil {
+			t.Fatalf("pgwire BEGIN SERIALIZABLE READ ONLY: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO users (id, name) VALUES ('ro2', 'fail')`); res.err == nil || !strings.Contains(res.err.Error(), "25006") {
+			t.Fatalf("pgwire expected 25006 in SERIALIZABLE READ ONLY tx, got: %+v", res)
+		}
+		_ = c.SimpleQuery(`ROLLBACK`)
+	})
+
+	t.Run("PerKeyPhysicalShardRouting_and_VerifyReadSSIRefresh", func(t *testing.T) {
+		// Physical range split right in the middle of logical group "shard-0"'s collection!
+		coord, _ := buildGatewayMultiShardCoordinator(t, [][]byte{
+			[]byte("mongo/shard-0/orders/m"),
+			[]byte("native/shard-0/accounts/m"),
+		})
+
+		mongoAdapter, err := gateway.NewMongoMultiShardTxnAdapter(coord, map[string]string{"orders": "shard-0"})
+		if err != nil {
+			t.Fatalf("NewMongoMultiShardTxnAdapter: %v", err)
+		}
+		if _, err := mongoAdapter.PrepareShardTransaction(ctx, "m-split", "shard-0", 1, []mongogateway.ClusterTxnWrite{
+			{Collection: "orders", DocumentID: []byte("a-1"), Document: []byte(`{"v":1}`), Op: mongogateway.ClusterTxnWritePut},
+			{Collection: "orders", DocumentID: []byte("z-9"), Document: []byte(`{"v":9}`), Op: mongogateway.ClusterTxnWritePut},
+		}); err != nil {
+			t.Fatalf("mongo multi-physical-shard prepare: %v", err)
+		}
+		if err := mongoAdapter.RecordCoordinatorDecision(ctx, "m-split", mongogateway.DecisionCommit, []mongogateway.ShardParticipant{{GroupID: "shard-0"}}); err != nil {
+			t.Fatalf("mongo decision: %v", err)
+		}
+		if err := mongoAdapter.CommitShardTransaction(ctx, "m-split", "shard-0", 1); err != nil {
+			t.Fatalf("mongo commit: %v", err)
+		}
+		for id, want := range map[string]string{"a-1": `{"v":1}`, "z-9": `{"v":9}`} {
+			doc, ok, gerr := mongoAdapter.GetShardDocument(ctx, "shard-0", "orders", []byte(id))
+			if gerr != nil || !ok || string(doc) != want {
+				t.Fatalf("mongo GetShardDocument(%s) = (%q,%v,%v), want %q", id, doc, ok, gerr, want)
+			}
+		}
+
+		// Native handler: VerifyRead on a-1, concurrent write to a-1 BEFORE DecisionCommit -> DecisionCommit aborts with ErrTxnConflict!
+		nativeHandler, err := gateway.NewNativeTxnHandler(coord, map[string]string{"accounts": "shard-0"})
+		if err != nil {
+			t.Fatalf("NewNativeTxnHandler: %v", err)
+		}
+		if _, err := nativeHandler.ExecuteBatch(ctx, txn.IsolationSerializable, []gateway.NativeTxnOp{
+			{Collection: "accounts", Key: []byte("a-1"), Value: []byte(`{"bal":100}`)},
+		}); err != nil {
+			t.Fatalf("seed a-1: %v", err)
+		}
+		if _, err := nativeHandler.PrepareShardTransaction(ctx, "n-verify-skew", "shard-0", 1, []nativewire.ClusterTxnWrite{
+			{Collection: "accounts", DocumentID: []byte("a-1"), Op: nativewire.ClusterTxnWriteVerifyRead, HasExpectedPrev: true, ExpectedPrevFound: true, ExpectedPrevDocument: []byte(`{"bal":100}`)},
+			{Collection: "accounts", DocumentID: []byte("z-9"), Document: []byte(`{"bal":50}`), Op: nativewire.ClusterTxnWritePut},
+		}); err != nil {
+			t.Fatalf("native prepare with VerifyRead: %v", err)
+		}
+		// Concurrent commit mutates verified key a-1 AFTER PrepareShardTransaction and BEFORE RecordCoordinatorDecision!
+		if _, err := nativeHandler.ExecuteBatch(ctx, txn.IsolationSerializable, []gateway.NativeTxnOp{
+			{Collection: "accounts", Key: []byte("a-1"), Value: []byte(`{"bal":0}`)},
+		}); err != nil {
+			t.Fatalf("concurrent write to a-1: %v", err)
+		}
+		if err := nativeHandler.RecordCoordinatorDecision(ctx, "n-verify-skew", nativewire.DecisionCommit, []nativewire.ShardParticipant{{GroupID: "shard-0"}}); err == nil {
+			t.Fatalf("expected RecordCoordinatorDecision(DecisionCommit) to fail closed when VerifyRead key changed concurrently")
+		}
+		_ = nativeHandler.AbortShardTransaction(ctx, "n-verify-skew", "shard-0")
 	})
 }

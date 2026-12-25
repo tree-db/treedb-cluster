@@ -36,6 +36,10 @@ var (
 	// ErrSerializationFailure indicates a retryable SSI/SI conflict (PostgreSQL
 	// SQLSTATE 40001 / MongoDB TransientTransactionError).
 	ErrSerializationFailure error = &SerializationError{Msg: "serialization failure; retry transaction"}
+
+	// ErrRangeSplit indicates a target range was split and closed while an
+	// operation targeted its pre-split shard ID; callers should re-route keys.
+	ErrRangeSplit = errors.New("txn: range split in progress; retry routing")
 )
 
 // SerializationError wraps a retryable conflict and exposes PostgreSQL
@@ -1544,11 +1548,13 @@ type LocalRangeSpec struct {
 }
 
 type localRangeEntry struct {
-	id    string
-	start []byte
-	end   []byte
-	store *IntentStore
-	cache *ReadTSCache
+	id          string
+	start       []byte
+	end         []byte
+	store       *IntentStore
+	cache       *ReadTSCache
+	splitMu     dst.RWMutex
+	splitClosed bool
 }
 
 // LocalShardRouter implements ShardRPC over a dynamic sorted slice of local
@@ -1596,30 +1602,49 @@ func (r *LocalShardRouter) SetRanges(specs []LocalRangeSpec) error {
 }
 
 // SplitRange splits targetID at splitKey into (leftID, leftStore) and
-// (rightID, rightStore), cloning the parent's ReadTSCache into both children.
+// (rightID, rightStore). It acquires parent.splitMu.Lock() to drain all
+// in-flight parent operations and fence new parent operations (splitClosed=true)
+// BEFORE cloning ReadTSCache into both children and publishing the new routes.
+// Lock order is strictly splitMu -> r.mu (never r.mu -> splitMu).
 func (r *LocalShardRouter) SplitRange(targetID string, splitKey []byte, leftID string, leftStore *IntentStore, rightID string, rightStore *IntentStore) bool {
 	if len(splitKey) == 0 || leftStore == nil || rightStore == nil {
 		return false
 	}
+	r.mu.RLock()
+	parent := r.byID[targetID]
+	r.mu.RUnlock()
+	if parent == nil {
+		return false
+	}
+
+	// Drain all in-flight operations on parent and fence future parent ops.
+	parent.splitMu.Lock()
+	if parent.splitClosed {
+		parent.splitMu.Unlock()
+		return false
+	}
+	parent.splitClosed = true
+
+	left := &localRangeEntry{
+		id:    leftID,
+		start: bytes.Clone(parent.start),
+		end:   bytes.Clone(splitKey),
+		store: leftStore,
+		cache: parent.cache.Clone(),
+	}
+	right := &localRangeEntry{
+		id:    rightID,
+		start: bytes.Clone(splitKey),
+		end:   bytes.Clone(parent.end),
+		store: rightStore,
+		cache: parent.cache.Clone(),
+	}
+
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	replaced := false
 	for i, rg := range r.ranges {
 		if rg.id != targetID {
 			continue
-		}
-		left := &localRangeEntry{
-			id:    leftID,
-			start: bytes.Clone(rg.start),
-			end:   bytes.Clone(splitKey),
-			store: leftStore,
-			cache: rg.cache.Clone(),
-		}
-		right := &localRangeEntry{
-			id:    rightID,
-			start: bytes.Clone(splitKey),
-			end:   bytes.Clone(rg.end),
-			store: rightStore,
-			cache: rg.cache.Clone(),
 		}
 		updated := make([]*localRangeEntry, 0, len(r.ranges)+1)
 		updated = append(updated, r.ranges[:i]...)
@@ -1628,9 +1653,12 @@ func (r *LocalShardRouter) SplitRange(targetID string, splitKey []byte, leftID s
 		r.ranges = updated
 		r.byID[leftID] = left
 		r.byID[rightID] = right
-		return true
+		replaced = true
+		break
 	}
-	return false
+	r.mu.Unlock()
+	parent.splitMu.Unlock()
+	return replaced
 }
 
 func (r *LocalShardRouter) lookup(shardID string) (*localRangeEntry, error) {
@@ -1641,6 +1669,33 @@ func (r *LocalShardRouter) lookup(shardID string) (*localRangeEntry, error) {
 		return nil, fmt.Errorf("%w: unknown shard %q", ErrInvalidConfig, shardID)
 	}
 	return e, nil
+}
+
+// acquireActiveShard acquires splitMu.RLock on shardID. If shardID has been
+// split/closed and rerouteKey is non-empty, it seamlessly re-routes to the
+// current child shard owning rerouteKey; otherwise it returns ErrRangeSplit.
+func (r *LocalShardRouter) acquireActiveShard(shardID string, rerouteKey []byte) (*localRangeEntry, error) {
+	curID := shardID
+	for hop := 0; hop < 8; hop++ {
+		e, err := r.lookup(curID)
+		if err != nil {
+			return nil, err
+		}
+		e.splitMu.RLock()
+		if !e.splitClosed {
+			return e, nil
+		}
+		e.splitMu.RUnlock()
+		if len(rerouteKey) == 0 {
+			return nil, ErrRangeSplit
+		}
+		nextID, rerr := r.RouteKey(rerouteKey)
+		if rerr != nil || nextID == curID {
+			return nil, ErrRangeSplit
+		}
+		curID = nextID
+	}
+	return nil, ErrRangeSplit
 }
 
 func (r *LocalShardRouter) RouteKey(key []byte) (string, error) {
@@ -1694,10 +1749,11 @@ func (r *LocalShardRouter) RouteSpan(start, end []byte) ([]ShardRoute, error) {
 }
 
 func (r *LocalShardRouter) ReadKey(ctx context.Context, shardID string, txn *TxnRecord, key []byte) ([]byte, bool, hlc.Timestamp, error) {
-	e, err := r.lookup(shardID)
+	e, err := r.acquireActiveShard(shardID, key)
 	if err != nil {
 		return nil, false, hlc.Timestamp{}, err
 	}
+	defer e.splitMu.RUnlock()
 	var maxUnc hlc.Timestamp
 	if txn != nil && txn.Isolation == IsolationSerializable && !txn.ReadTS.IsZero() && !txn.LastHeartbeat.IsZero() {
 		// Coordinator encodes MaxUncTS in txn.LastHeartbeat when uncertainty checks are active.
@@ -1707,10 +1763,11 @@ func (r *LocalShardRouter) ReadKey(ctx context.Context, shardID string, txn *Txn
 }
 
 func (r *LocalShardRouter) ScanSpan(ctx context.Context, shardID string, txn *TxnRecord, start, end []byte) ([]KVEntry, error) {
-	e, err := r.lookup(shardID)
+	e, err := r.acquireActiveShard(shardID, nil)
 	if err != nil {
 		return nil, err
 	}
+	defer e.splitMu.RUnlock()
 	var maxUnc hlc.Timestamp
 	if txn != nil && txn.Isolation == IsolationSerializable && !txn.ReadTS.IsZero() && !txn.LastHeartbeat.IsZero() {
 		maxUnc = txn.LastHeartbeat
@@ -1719,61 +1776,88 @@ func (r *LocalShardRouter) ScanSpan(ctx context.Context, shardID string, txn *Tx
 }
 
 func (r *LocalShardRouter) RefreshReadSpans(ctx context.Context, shardID string, txnID TxnID, readTS, commitTS hlc.Timestamp, keys [][]byte, spans []KeySpan) error {
-	e, err := r.lookup(shardID)
+	e, err := r.acquireActiveShard(shardID, nil)
 	if err != nil {
 		return err
 	}
+	defer e.splitMu.RUnlock()
 	return e.store.refreshReadSpansWithCache(ctx, r, e.cache, txnID, readTS, commitTS, keys, spans)
 }
 
 func (r *LocalShardRouter) StageIntentBatch(ctx context.Context, shardID string, txn *TxnRecord, intents []WriteIntent, stageAnchor bool) (hlc.Timestamp, error) {
-	e, err := r.lookup(shardID)
+	e, err := r.acquireActiveShard(shardID, nil)
 	if err != nil {
 		return hlc.Timestamp{}, err
 	}
+	defer e.splitMu.RUnlock()
 	return e.store.stageIntentBatchWithCache(ctx, r, e.cache, txn, intents, stageAnchor)
 }
 
 func (r *LocalShardRouter) CommitSingleRange(ctx context.Context, shardID string, txn *TxnRecord, writes []WriteIntent, readKeys [][]byte, readSpans []KeySpan) (hlc.Timestamp, error) {
-	e, err := r.lookup(shardID)
+	e, err := r.acquireActiveShard(shardID, nil)
 	if err != nil {
 		return hlc.Timestamp{}, err
 	}
-	// Check if txn carries remote read spans flag via Participants sentinel or empty check:
-	// Coordinator only passes localReadKeys/localReadSpans and handles remote reads via txn.Participants == nil sentinel.
+	defer e.splitMu.RUnlock()
 	hasRemoteReads := len(txn.Participants) > 0
 	return e.store.commitSingleRangeWithCache(ctx, r, e.cache, txn, writes, readKeys, readSpans, hasRemoteReads)
 }
 
 func (r *LocalShardRouter) ResolveIntentBatch(ctx context.Context, shardID string, txnID TxnID, state TxnState, commitTS hlc.Timestamp, keys [][]byte) error {
-	e, err := r.lookup(shardID)
+	e, err := r.acquireActiveShard(shardID, nil)
 	if err != nil {
+		if errors.Is(err, ErrRangeSplit) {
+			// Split occurred before async/recovery resolution; re-route keys to child shards.
+			byChild := make(map[string][][]byte)
+			for _, k := range keys {
+				csid, rerr := r.RouteKey(k)
+				if rerr != nil {
+					return rerr
+				}
+				byChild[csid] = append(byChild[csid], k)
+			}
+			sids := make([]string, 0, len(byChild))
+			for csid := range byChild {
+				sids = append(sids, csid)
+			}
+			sort.Strings(sids)
+			for _, csid := range sids {
+				if rerr := r.ResolveIntentBatch(ctx, csid, txnID, state, commitTS, byChild[csid]); rerr != nil {
+					return rerr
+				}
+			}
+			return nil
+		}
 		return err
 	}
+	defer e.splitMu.RUnlock()
 	return e.store.resolveIntentBatchExact(ctx, txnID, state, commitTS, keys)
 }
 
 func (r *LocalShardRouter) ProbeOrPreventIntent(ctx context.Context, shardID string, txnID TxnID, key []byte, commitTS hlc.Timestamp) (ProbeIntentStatus, error) {
-	e, err := r.lookup(shardID)
+	e, err := r.acquireActiveShard(shardID, key)
 	if err != nil {
 		return 0, err
 	}
+	defer e.splitMu.RUnlock()
 	return e.store.ProbeOrPreventIntent(ctx, txnID, key, commitTS)
 }
 
 func (r *LocalShardRouter) FinalizeStagingRecord(ctx context.Context, shardID string, anchorKey []byte, txnID TxnID, state TxnState, commitTS hlc.Timestamp, expectedEpoch uint32) (TxnRecord, error) {
-	e, err := r.lookup(shardID)
+	e, err := r.acquireActiveShard(shardID, anchorKey)
 	if err != nil {
 		return TxnRecord{}, err
 	}
+	defer e.splitMu.RUnlock()
 	return e.store.FinalizeStagingTxnRecord(ctx, anchorKey, txnID, state, commitTS, expectedEpoch)
 }
 
 func (r *LocalShardRouter) PushTxnRecord(ctx context.Context, shardID string, pusher *TxnRecord, anchorKey []byte, txnID TxnID, now hlc.Timestamp, ttl time.Duration) (TxnRecord, error) {
-	e, err := r.lookup(shardID)
+	e, err := r.acquireActiveShard(shardID, anchorKey)
 	if err != nil {
 		return TxnRecord{}, err
 	}
+	defer e.splitMu.RUnlock()
 	return e.store.PushTxnRecord(ctx, pusher, anchorKey, txnID, now, ttl)
 }
 
