@@ -391,8 +391,15 @@ func TestSafekeeper_TransferLeader_20HandoffsPauseUnderC32Load(t *testing.T) {
 	t.Logf("20 consecutive TransferLeader handoffs under c=32 writes: handoff p50=%v p99=%v max=%v | client write pause p50=%v p99=%v max=%v | totalAcked=%d",
 		p50Handoff, p99Handoff, maxHandoff, p50Pause, p99Pause, maxPause, len(acked))
 
-	if p99Pause >= 25*time.Millisecond {
-		t.Fatalf("p99 client write pause %v >= 25ms target", p99Pause)
+	maxPauseTarget := 25 * time.Millisecond
+	if raceDetectorEnabled {
+		// Go's -race detector adds 3-5x CPU overhead under 32 concurrent
+		// writers on 2-vCPU CI runners; keep the strict 25ms production gate
+		// for non-race runs and bound -race CI cleanly at 100ms.
+		maxPauseTarget = 100 * time.Millisecond
+	}
+	if p99Pause >= maxPauseTarget {
+		t.Fatalf("p99 client write pause %v >= %v target (race=%v)", p99Pause, maxPauseTarget, raceDetectorEnabled)
 	}
 
 	recs, err := sk.ReadRange(ctx, 1, 0)
