@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/tree-db/treedb-distributed/controlplane"
 	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
@@ -49,15 +50,17 @@ func (id RangeID) String() string { return "range-" + strconv.FormatUint(uint64(
 // epochs, replica membership, leaseholder, and durability tier of a range.
 // Empty/nil StartKey denotes KeyMin (""); empty/nil EndKey denotes KeyMax (+infinity).
 type RangeDescriptor struct {
-	RangeID           RangeID         `json:"range_id"`
-	StartKey          []byte          `json:"start_key,omitempty"`
-	EndKey            []byte          `json:"end_key,omitempty"`
-	RangeEpoch        uint64          `json:"range_epoch"`
-	ConsensusEpoch    uint64          `json:"consensus_epoch"`
-	Voters            []uint64        `json:"voters,omitempty"`
-	Learners          []uint64        `json:"learners,omitempty"`
-	LeaseholderNodeID uint64          `json:"leaseholder_node_id,omitempty"`
-	Tier              virtuallog.Tier `json:"tier,omitempty"`
+	RangeID           RangeID                       `json:"range_id"`
+	StartKey          []byte                        `json:"start_key,omitempty"`
+	EndKey            []byte                        `json:"end_key,omitempty"`
+	RangeEpoch        uint64                        `json:"range_epoch"`
+	ConsensusEpoch    uint64                        `json:"consensus_epoch"`
+	Voters            []uint64                      `json:"voters,omitempty"`
+	Learners          []uint64                      `json:"learners,omitempty"`
+	LeaseholderNodeID uint64                        `json:"leaseholder_node_id,omitempty"`
+	Tier              virtuallog.Tier               `json:"tier,omitempty"`
+	HomeRegion        string                        `json:"home_region,omitempty"`
+	PlacementPolicy   *controlplane.PlacementPolicy `json:"placement_policy,omitempty"`
 }
 
 // PartitionID returns the canonical partition identifier for d.RangeID.
@@ -70,6 +73,7 @@ func (d RangeDescriptor) Clone() RangeDescriptor {
 	cp.EndKey = cloneCanonicalKey(d.EndKey)
 	cp.Voters = cloneUint64s(d.Voters)
 	cp.Learners = cloneUint64s(d.Learners)
+	cp.PlacementPolicy = d.PlacementPolicy.Clone()
 	return cp
 }
 
@@ -82,6 +86,8 @@ func (d RangeDescriptor) Equal(other RangeDescriptor) bool {
 		d.ConsensusEpoch == other.ConsensusEpoch &&
 		d.LeaseholderNodeID == other.LeaseholderNodeID &&
 		d.Tier == other.Tier &&
+		d.HomeRegion == other.HomeRegion &&
+		placementPoliciesEqual(d.PlacementPolicy, other.PlacementPolicy) &&
 		slices.Equal(d.Voters, other.Voters) &&
 		slices.Equal(d.Learners, other.Learners)
 }
@@ -145,6 +151,20 @@ func (d RangeDescriptor) Validate() error {
 		}
 		if _, err := validateNodeIDs(d.RangeID, "learner", d.Learners, voters); err != nil {
 			return err
+		}
+	}
+	if d.HomeRegion != "" {
+		if _, err := controlplane.ParseLocality("region=" + d.HomeRegion); err != nil {
+			return fmt.Errorf("%w: range %d invalid home_region %q: %v", ErrInvalidRangeLayout, d.RangeID, d.HomeRegion, err)
+		}
+	}
+	if d.PlacementPolicy != nil {
+		norm, err := d.PlacementPolicy.Normalized()
+		if err != nil {
+			return fmt.Errorf("%w: range %d invalid placement policy: %v", ErrInvalidRangeLayout, d.RangeID, err)
+		}
+		if d.HomeRegion != "" && len(norm.Regions) > 0 && !slices.Contains(norm.Regions, d.HomeRegion) {
+			return fmt.Errorf("%w: range %d home_region %q not in placement policy regions %v", ErrInvalidRangeLayout, d.RangeID, d.HomeRegion, norm.Regions)
 		}
 	}
 	return nil
