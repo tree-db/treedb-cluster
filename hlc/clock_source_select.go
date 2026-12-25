@@ -33,6 +33,10 @@ const (
 	// length for ShmHeader + ClockErrorBoundV2 (80 bytes).
 	ClockBoundV2MinSegmentSize = ClockBoundShmHeaderSize + ClockBoundV2PayloadSize
 
+	// ClockBoundMaxSegmentSize caps the maximum accepted segsize in ShmHeader
+	// (1 MiB) so malformed headers cannot trigger huge or overflowing mmaps.
+	ClockBoundMaxSegmentSize = uint32(1 << 20)
+
 	// ClockBoundV2Version is the standard v2 version word (min=0, max=2).
 	ClockBoundV2Version = uint16(0x0002)
 
@@ -261,6 +265,11 @@ func OpenClockSource(cfg SelectClockSourceConfig) (ClockSource, io.Closer, error
 func isValidClockBoundV2Version(version uint16) bool {
 	minVer := version >> 8
 	maxVer := version & 0x00FF
+	if minVer == 0 {
+		// Legacy scalar version encoding (e.g. 0x0002): require exact v2 so
+		// scalar v3+ (0x0003) fails closed rather than decoding as v2.
+		return maxVer == 2
+	}
 	if maxVer == 0 || minVer > maxVer {
 		return false
 	}

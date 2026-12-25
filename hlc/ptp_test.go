@@ -121,17 +121,17 @@ func TestClockSourceSelection_DefaultNTPAndModes(t *testing.T) {
 }
 
 func TestClockBoundShmReader_SeqlockSynchronizedAndFreeRunningFallback(t *testing.T) {
-	if runtime.GOOS != "linux" {
+	if runtime.GOOS != "linux" || ^uint(0)>>63 == 0 {
 		_, err := OpenClockBoundSource(ClockBoundConfig{
 			Path:              filepath.Join(t.TempDir(), "shm0"),
 			FallbackMaxOffset: DefaultMaxOffset,
 		})
 		if !errors.Is(err, ErrClockSourceUnsupported) {
-			t.Fatalf("expected ErrClockSourceUnsupported on %s, got %v", runtime.GOOS, err)
+			t.Fatalf("expected ErrClockSourceUnsupported on %s/%s, got %v", runtime.GOOS, runtime.GOARCH, err)
 		}
 		_, _, err = OpenClockSource(SelectClockSourceConfig{Mode: ClockSourceClockBound})
 		if !errors.Is(err, ErrClockSourceUnsupported) {
-			t.Fatalf("expected ErrClockSourceUnsupported for explicit clockbound on %s, got %v", runtime.GOOS, err)
+			t.Fatalf("expected ErrClockSourceUnsupported for explicit clockbound on %s/%s, got %v", runtime.GOOS, runtime.GOARCH, err)
 		}
 		return
 	}
@@ -186,6 +186,28 @@ func TestClockBoundShmReader_SeqlockSynchronizedAndFreeRunningFallback(t *testin
 					int64(400*time.Microsecond), 0, 1000, ClockBoundStatusSynchronized, true,
 				)[:ClockBoundV2MinSegmentSize],
 				wantErr: ErrClockBoundMalformed,
+			},
+			{
+				name: "oversized_segsize_exceeds_cap",
+				data: func() []byte {
+					b := encodeClockBoundV2Segment(
+						ClockBoundShmMagic0, ClockBoundShmMagic1, ClockBoundV2MinSegmentSize,
+						ClockBoundV2Version, 2, asOfSec, asOfNsec, voidSec, voidNsec,
+						int64(400*time.Microsecond), 0, 1000, ClockBoundStatusSynchronized, true,
+					)
+					binary.NativeEndian.PutUint32(b[8:12], ClockBoundMaxSegmentSize+64)
+					return b
+				}(),
+				wantErr: ErrClockBoundMalformed,
+			},
+			{
+				name: "unsupported_scalar_v3",
+				data: encodeClockBoundV2Segment(
+					ClockBoundShmMagic0, ClockBoundShmMagic1, ClockBoundV2MinSegmentSize,
+					0x0003, 2, asOfSec, asOfNsec, voidSec, voidNsec,
+					int64(400*time.Microsecond), 0, 1000, ClockBoundStatusSynchronized, true,
+				),
+				wantErr: ErrClockBoundVersionUnsupported,
 			},
 			{
 				name: "unsupported_version_v3_only",
@@ -331,12 +353,22 @@ func TestClockBoundShmReader_SeqlockSynchronizedAndFreeRunningFallback(t *testin
 			binary.NativeEndian.PutUint16(hdrBuf[:], gen)
 			_, _ = rwFile.WriteAt(hdrBuf[:], 14)
 
-			// Alternate valid bounds 200us and 400us while generation is odd.
+			// Write poison invalid bound (-1 or 10s) while generation is odd to
+			// verify readers never observe torn mid-update payloads.
+			poison := int64(-1)
+			if i%2 == 1 {
+				poison = int64(10 * time.Second)
+			}
+			var boundBuf [8]byte
+			binary.NativeEndian.PutUint64(boundBuf[:], uint64(poison))
+			_, _ = rwFile.WriteAt(boundBuf[:], 48)
+			runtime.Gosched()
+
+			// Restore valid bound (200us or 400us) before publishing even gen.
 			b := int64(200 * time.Microsecond)
 			if i%2 == 1 {
 				b = int64(400 * time.Microsecond)
 			}
-			var boundBuf [8]byte
 			binary.NativeEndian.PutUint64(boundBuf[:], uint64(b))
 			_, _ = rwFile.WriteAt(boundBuf[:], 48)
 
@@ -366,6 +398,10 @@ func TestClockBoundShmReader_SeqlockSynchronizedAndFreeRunningFallback(t *testin
 					return
 				}
 				if rd.Synchronized {
+					if rd.BoundNano < int64(200*time.Microsecond) || rd.BoundNano > int64(500*time.Microsecond) {
+						t.Errorf("torn read observed poison bound while synchronized: %+v", rd)
+						return
+					}
 					sawSync.Add(1)
 				}
 			}
@@ -378,30 +414,37 @@ func TestClockBoundShmReader_SeqlockSynchronizedAndFreeRunningFallback(t *testin
 		t.Fatalf("expected concurrent readers to observe synchronized seqlock snapshots")
 	}
 
-	// 5. FREE_RUNNING / UNKNOWN / DISRUPTED / expired / malformed runtime payload fallback.
+	// 5. FREE_RUNNING / UNKNOWN / DISRUPTED / expired / 60s grace / malformed runtime payload fallback.
 	degradeCases := []struct {
 		name       string
 		status     ClockBoundStatus
-		boundNsec  int64
+		wantStatus ClockBoundStatus
+		asOfOffset int64
 		voidOffset int64
+		boundNsec  int64
 		driftPPB   uint32
 	}{
-		{"free_running", ClockBoundStatusFreeRunning, int64(baseBound), 300, 1000},
-		{"unknown", ClockBoundStatusUnknown, int64(baseBound), 300, 1000},
-		{"disrupted", ClockBoundStatusDisrupted, int64(baseBound), 300, 1000},
-		{"expired_void_after", ClockBoundStatusSynchronized, int64(baseBound), -10, 1000},
-		{"negative_bound", ClockBoundStatusSynchronized, -500, 300, 1000},
-		{"excessive_bound", ClockBoundStatusSynchronized, int64(500 * time.Millisecond), 300, 1000},
-		{"excessive_drift_ppb", ClockBoundStatusSynchronized, int64(baseBound), 300, 1_500_000_000},
+		{"free_running", ClockBoundStatusFreeRunning, ClockBoundStatusFreeRunning, 0, 300, int64(baseBound), 1000},
+		{"unknown", ClockBoundStatusUnknown, ClockBoundStatusUnknown, 0, 300, int64(baseBound), 1000},
+		{"disrupted", ClockBoundStatusDisrupted, ClockBoundStatusDisrupted, 0, 300, int64(baseBound), 1000},
+		{"inverted_as_of_gt_void_after", ClockBoundStatusSynchronized, ClockBoundStatusUnknown, 0, -10, int64(baseBound), 1000},
+		{"expired_void_after_valid_range", ClockBoundStatusSynchronized, ClockBoundStatusUnknown, -20, -5, int64(baseBound), 1000},
+		{"grace_period_exceeded_60s", ClockBoundStatusSynchronized, ClockBoundStatusFreeRunning, -65, 300, int64(baseBound), 1000},
+		{"negative_bound", ClockBoundStatusSynchronized, ClockBoundStatusUnknown, 0, 300, -500, 1000},
+		{"excessive_bound", ClockBoundStatusSynchronized, ClockBoundStatusSynchronized, 0, 300, int64(500 * time.Millisecond), 1000},
+		{"excessive_drift_ppb", ClockBoundStatusSynchronized, ClockBoundStatusUnknown, 0, 300, int64(baseBound), 1_500_000_000},
 	}
 
 	var gen uint16 = 100
 	for _, tc := range degradeCases {
+		if asOfSec+tc.asOfOffset < 0 {
+			continue // host uptime < 65s
+		}
 		gen += 2
 		s := encodeClockBoundV2Segment(
 			ClockBoundShmMagic0, ClockBoundShmMagic1, ClockBoundV2MinSegmentSize,
 			ClockBoundV2Version, gen,
-			asOfSec, asOfNsec,
+			asOfSec+tc.asOfOffset, asOfNsec,
 			asOfSec+tc.voidOffset, asOfNsec,
 			tc.boundNsec, 1, tc.driftPPB,
 			tc.status, true,
@@ -410,6 +453,9 @@ func TestClockBoundShmReader_SeqlockSynchronizedAndFreeRunningFallback(t *testin
 		rd := src.NowWithBound()
 		if rd.Synchronized {
 			t.Fatalf("%s: expected degraded fallback, got synchronized %+v", tc.name, rd)
+		}
+		if rd.Status != tc.wantStatus {
+			t.Fatalf("%s: expected status %s, got %s", tc.name, tc.wantStatus, rd.Status)
 		}
 		if rd.BoundNano != int64(DefaultMaxOffset) {
 			t.Fatalf("%s: expected 250ms fallback bound, got %s", tc.name, time.Duration(rd.BoundNano))
@@ -602,9 +648,42 @@ func TestLinuxAdjtimexSource_Smoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openLinuxAdjtimexSourceWithProbe(UseEstError): %v", err)
 	}
-	defer func() { _ = estSrc.Close() }()
 	if _, u, ok := estSrc.NowUnixNano(); !ok || u != int64(120*time.Microsecond) {
 		t.Fatalf("expected UseEstError 120us, got unc=%s ok=%v", time.Duration(u), ok)
+	}
+
+	// Post-Close Refresh() must NOT re-arm a positive cached bound.
+	if err := estSrc.Close(); err != nil {
+		t.Fatalf("estSrc.Close: %v", err)
+	}
+	estSrc.Refresh()
+	if _, u, ok := estSrc.NowUnixNano(); ok || u != int64(DefaultMaxOffset) {
+		t.Fatalf("expected post-Close Refresh() to stay degraded at 250ms, got unc=%s ok=%v", time.Duration(u), ok)
+	}
+
+	// Initially unsynchronized source must NOT spuriously fire OnDegraded during Open.
+	var initDegraded atomic.Int32
+	unsyncSrc, err := openLinuxAdjtimexSourceWithProbe(
+		LinuxAdjtimexConfig{
+			FallbackMaxOffset: DefaultMaxOffset,
+			RefreshInterval:   -1,
+			OnDegraded: func() {
+				initDegraded.Add(1)
+			},
+		},
+		func() (int, int32, int64, int64, error) {
+			return 0, adjtimexStaUnsync, 350, 120, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("openLinuxAdjtimexSourceWithProbe(initial STA_UNSYNC): %v", err)
+	}
+	defer func() { _ = unsyncSrc.Close() }()
+	if initDegraded.Load() != 0 {
+		t.Fatalf("initial STA_UNSYNC probe must not spuriously fire OnDegraded, got %d", initDegraded.Load())
+	}
+	if _, u, ok := unsyncSrc.NowUnixNano(); ok || u != int64(DefaultMaxOffset) {
+		t.Fatalf("expected initial STA_UNSYNC fallback to 250ms, got unc=%s ok=%v", time.Duration(u), ok)
 	}
 }
 
@@ -845,8 +924,8 @@ func TestSimulatedUncertaintyRestartRate_NTPvsPTP(t *testing.T) {
 }
 
 func BenchmarkClockBoundReader_Now(b *testing.B) {
-	if runtime.GOOS != "linux" {
-		b.Skip("ClockBound shared-memory reader requires Linux")
+	if runtime.GOOS != "linux" || ^uint(0)>>63 == 0 {
+		b.Skip("ClockBound shared-memory reader requires 64-bit Linux")
 	}
 	shmPath := filepath.Join(b.TempDir(), "shm0")
 	monoNow, err := monotonicCoarseNano()
@@ -887,8 +966,8 @@ func BenchmarkClockBoundReader_Now(b *testing.B) {
 }
 
 func BenchmarkClockBoundReader_NowWithBound(b *testing.B) {
-	if runtime.GOOS != "linux" {
-		b.Skip("ClockBound shared-memory reader requires Linux")
+	if runtime.GOOS != "linux" || ^uint(0)>>63 == 0 {
+		b.Skip("ClockBound shared-memory reader requires 64-bit Linux")
 	}
 	shmPath := filepath.Join(b.TempDir(), "shm0")
 	monoNow, err := monotonicCoarseNano()

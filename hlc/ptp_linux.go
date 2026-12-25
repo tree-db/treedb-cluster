@@ -4,6 +4,7 @@ package hlc
 
 import (
 	"fmt"
+	"io"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -29,9 +30,10 @@ type LinuxAdjtimexSource struct {
 	probe                 adjtimexProbeFunc
 
 	// cachedBoundNano stores >0 when synchronized (bound in nanoseconds,
-	// strictly <= fallbackMaxOffsetNano), and 0 when degraded.
+	// strictly <= fallbackMaxOffsetNano), and 0 when degraded or closed.
 	cachedBoundNano atomic.Int64
 	degraded        atomic.Bool
+	closed          atomic.Bool
 
 	closeOnce sync.Once
 	stopCh    chan struct{}
@@ -51,6 +53,37 @@ func kernelAdjtimexProbe() (int, int32, int64, int64, error) {
 		return state, 0, 0, 0, err
 	}
 	return state, tx.Status, int64(tx.Maxerror), int64(tx.Esterror), nil
+}
+
+func monotonicCoarseNano() (int64, error) {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC_COARSE, &ts); err != nil {
+		return 0, err
+	}
+	return ts.Nano(), nil
+}
+
+func openAutoClockSource(cfg SelectClockSourceConfig, fallback time.Duration) (ClockSource, io.Closer, error) {
+	cbCfg := cfg.ClockBound
+	if cbCfg.FallbackMaxOffset <= 0 {
+		cbCfg.FallbackMaxOffset = fallback
+	}
+	if cbSrc, err := OpenClockBoundSource(cbCfg); err == nil {
+		return cbSrc, cbSrc, nil
+	}
+
+	ptpCfg := cfg.LinuxAdjtimex
+	if ptpCfg.FallbackMaxOffset <= 0 {
+		ptpCfg.FallbackMaxOffset = fallback
+	}
+	if ptpSrc, err := OpenLinuxAdjtimexSource(ptpCfg); err == nil {
+		if _, _, synced := ptpSrc.NowUnixNano(); synced {
+			return ptpSrc, ptpSrc, nil
+		}
+		_ = ptpSrc.Close()
+	}
+
+	return NewSystemClockSource(fallback), noopCloser{}, nil
 }
 
 func openLinuxAdjtimexSourceWithProbe(cfg LinuxAdjtimexConfig, probe adjtimexProbeFunc) (*LinuxAdjtimexSource, error) {
@@ -73,8 +106,9 @@ func openLinuxAdjtimexSourceWithProbe(cfg LinuxAdjtimexConfig, probe adjtimexPro
 		probe:                 probe,
 	}
 
-	// Verify adjtimex is callable at open time (fail closed on syscall error).
-	if err := s.refreshOnce(); err != nil {
+	// Verify adjtimex is callable at open time without spuriously firing
+	// OnDegraded if the host starts unsynchronized (e.g., during ClockSourceAuto).
+	if err := s.refreshOnce(false); err != nil {
 		return nil, fmt.Errorf("hlc: adjtimex probe failed: %w", err)
 	}
 
@@ -95,29 +129,37 @@ func (s *LinuxAdjtimexSource) pollLoop(interval time.Duration) {
 		case <-s.stopCh:
 			return
 		case <-ticker.C:
-			_ = s.refreshOnce()
+			_ = s.refreshOnce(true)
 		}
 	}
 }
 
 // Refresh synchronously queries adjtimex(2) and updates the lock-free atomic
-// uncertainty cache.
+// uncertainty cache. Refresh is a no-op after Close.
 func (s *LinuxAdjtimexSource) Refresh() {
-	_ = s.refreshOnce()
+	if s.closed.Load() {
+		s.cachedBoundNano.Store(0)
+		return
+	}
+	_ = s.refreshOnce(true)
 }
 
-func (s *LinuxAdjtimexSource) refreshOnce() error {
+func (s *LinuxAdjtimexSource) refreshOnce(notifyDegraded bool) error {
+	if s.closed.Load() {
+		s.cachedBoundNano.Store(0)
+		return nil
+	}
 	state, status, maxErrUsec, estErrUsec, err := s.probe()
 	if err != nil {
-		s.markDegraded()
+		s.markDegraded(notifyDegraded)
 		return err
 	}
 	if state == adjtimexTimeError || state < 0 {
-		s.markDegraded()
+		s.markDegraded(notifyDegraded)
 		return nil
 	}
 	if status&(adjtimexStaUnsync|adjtimexStaClockErr) != 0 {
-		s.markDegraded()
+		s.markDegraded(notifyDegraded)
 		return nil
 	}
 
@@ -131,25 +173,36 @@ func (s *LinuxAdjtimexSource) refreshOnce() error {
 	}
 
 	if errUsec <= 0 || errUsec > math.MaxInt64/int64(time.Microsecond) {
-		s.markDegraded()
+		s.markDegraded(notifyDegraded)
 		return nil
 	}
 	boundNano := errUsec * int64(time.Microsecond)
 	if boundNano > s.fallbackMaxOffsetNano {
-		s.markDegraded()
+		s.markDegraded(notifyDegraded)
 		return nil
 	}
 
+	if s.closed.Load() {
+		s.cachedBoundNano.Store(0)
+		return nil
+	}
 	s.cachedBoundNano.Store(boundNano)
+	// Re-check closed after store to guarantee Close() + concurrent Refresh()
+	// never leaves a non-zero cached bound post-Close.
+	if s.closed.Load() {
+		s.cachedBoundNano.Store(0)
+		return nil
+	}
 	if s.degraded.Load() {
 		s.degraded.Store(false)
 	}
 	return nil
 }
 
-func (s *LinuxAdjtimexSource) markDegraded() {
+func (s *LinuxAdjtimexSource) markDegraded(notify bool) {
 	s.cachedBoundNano.Store(0)
-	if !s.degraded.Swap(true) && s.onDegraded != nil {
+	prev := s.degraded.Swap(true)
+	if notify && !prev && s.onDegraded != nil {
 		s.onDegraded()
 	}
 }
@@ -166,10 +219,11 @@ func (s *LinuxAdjtimexSource) NowUnixNano() (wallNano int64, uncertaintyNano int
 }
 
 // Close stops any background refresh goroutine and waits for it to exit,
-// clearing the cached bound so subsequent reads fail safe to FallbackMaxOffset.
-// Close is idempotent.
+// clearing the cached bound so subsequent reads and Refresh calls fail safe to
+// FallbackMaxOffset. Close is idempotent.
 func (s *LinuxAdjtimexSource) Close() error {
 	s.closeOnce.Do(func() {
+		s.closed.Store(true)
 		if s.stopCh != nil {
 			close(s.stopCh)
 			<-s.doneCh

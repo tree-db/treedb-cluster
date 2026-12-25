@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux && (amd64 || arm64 || riscv64 || ppc64le || ppc64 || s390x || loong64 || mips64 || mips64le)
 
 package hlc
 
@@ -44,7 +44,7 @@ type clockBoundSnap struct {
 
 // ClockBoundSource is a pure-Go (CGO_ENABLED=0), lock-free, zero-allocation
 // read-only shared-memory seqlock reader for the AWS ClockBound v2 daemon
-// segment (/var/run/clockbound/shm0).
+// segment (/var/run/clockbound/shm0) on 64-bit Linux.
 //
 // Binary layout (native endian, matching aws/clock-bound ShmHeader +
 // ClockErrorBoundV2):
@@ -52,8 +52,8 @@ type clockBoundSnap struct {
 //	Offset  Size  Field
 //	0       4     magic[0]                         (uint32 = 0x414D5A4E "AMZN")
 //	4       4     magic[1]                         (uint32 = 0x43420200 "CB\x02\x00")
-//	8       4     segsize                          (uint32 >= 80)
-//	12      2     version                          (uint16, V2: min<=2<=max)
+//	8       4     segsize                          (uint32 >= 80, <= ClockBoundMaxSegmentSize)
+//	12      2     version                          (uint16, V2: 0x0002 or range containing 2)
 //	14      2     generation                       (uint16, odd=writing, even&&!=0=valid)
 //	16      8     as_of.tv_sec                     (int64, CLOCK_MONOTONIC_COARSE)
 //	24      8     as_of.tv_nsec                    (int64)
@@ -133,8 +133,8 @@ func OpenClockBoundSource(cfg ClockBoundConfig) (*ClockBoundSource, error) {
 	}
 
 	segsize := ne.Uint32(hdr[8:12])
-	if segsize < ClockBoundV2MinSegmentSize || int64(segsize) > fileSize {
-		return nil, fmt.Errorf("%w: invalid segsize %d (file size %d)", ErrClockBoundMalformed, segsize, fileSize)
+	if segsize < ClockBoundV2MinSegmentSize || segsize > ClockBoundMaxSegmentSize || int64(segsize) > fileSize {
+		return nil, fmt.Errorf("%w: invalid segsize %d (file size %d, max %d)", ErrClockBoundMalformed, segsize, fileSize, ClockBoundMaxSegmentSize)
 	}
 
 	version := ne.Uint16(hdr[12:14])
@@ -147,11 +147,10 @@ func OpenClockBoundSource(cfg ClockBoundConfig) (*ClockBoundSource, error) {
 		return nil, fmt.Errorf("%w: generation is 0", ErrClockBoundUninitialized)
 	}
 
-	monoNano, err := monotonicCoarseNano()
+	anchorMonoNano, anchorTime, err := calibrateMonotonicAnchor()
 	if err != nil {
-		return nil, fmt.Errorf("hlc: read CLOCK_MONOTONIC_COARSE: %w", err)
+		return nil, fmt.Errorf("hlc: calibrate CLOCK_MONOTONIC anchor: %w", err)
 	}
-	anchorTime := time.Now()
 
 	mapped, err := syscall.Mmap(int(f.Fd()), 0, int(segsize), syscall.PROT_READ, syscall.MAP_SHARED)
 	if err != nil {
@@ -163,7 +162,7 @@ func OpenClockBoundSource(cfg ClockBoundConfig) (*ClockBoundSource, error) {
 		mapLen:                len(mapped),
 		fallbackMaxOffsetNano: int64(fallback),
 		maxRetries:            maxRetries,
-		anchorMonoNano:        monoNano,
+		anchorMonoNano:        anchorMonoNano,
 		anchorTime:            anchorTime,
 		onDegraded:            cfg.OnDegraded,
 	}
@@ -178,12 +177,41 @@ func OpenClockBoundSource(cfg ClockBoundConfig) (*ClockBoundSource, error) {
 	return src, nil
 }
 
-func monotonicCoarseNano() (int64, error) {
-	var ts unix.Timespec
-	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC_COARSE, &ts); err != nil {
-		return 0, err
+// calibrateMonotonicAnchor brackets unix.CLOCK_MONOTONIC (matching Go's
+// time.Now() monotonic clock with zero jiffy lag, so CLOCK_MONOTONIC >=
+// CLOCK_MONOTONIC_COARSE) with time.Now() and retains the tightest bracket
+// (<= 50µs target) across up to 8 samples to immunize against OS preemption.
+func calibrateMonotonicAnchor() (int64, time.Time, error) {
+	const (
+		maxSamples     = 8
+		targetSpan     = 50 * time.Microsecond
+		initialMaxSpan = time.Duration(math.MaxInt64)
+	)
+	bestSpan := initialMaxSpan
+	var bestMono int64
+	var bestTime time.Time
+
+	for i := 0; i < maxSamples; i++ {
+		t0 := time.Now()
+		var ts unix.Timespec
+		if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+			return 0, time.Time{}, err
+		}
+		t1 := time.Now()
+		span := t1.Sub(t0)
+		if span < 0 {
+			span = 0
+		}
+		if span < bestSpan {
+			bestSpan = span
+			bestMono = ts.Nano()
+			bestTime = t0.Add(span / 2)
+			if span <= targetSpan {
+				break
+			}
+		}
 	}
-	return ts.Nano(), nil
+	return bestMono, bestTime, nil
 }
 
 func unpackVersionGen(word uint32) (version, generation uint16) {
@@ -197,7 +225,11 @@ func (s *ClockBoundSource) primeSnapshot() {
 	snap, _, ok := s.loadSeqlockSnapshot()
 	if ok && snap.boundNsec > 0 && snap.validUntil >= snap.asOfNano {
 		s.cachedSnap.Store(&snap)
+		return
 	}
+	// If initially unsynchronized at open time, silently latch degraded so
+	// OnDegraded fires only on subsequent synchronized -> degraded transitions.
+	s.degraded.Store(true)
 }
 
 // NowUnixNano implements ClockSource with zero mutexes, zero atomic RMWs, zero
@@ -282,11 +314,26 @@ func (s *ClockBoundSource) evalFreshSnapshot(now time.Time, wallNano int64, snap
 	}
 	elapsedNano := nowMonoNano - snap.asOfNano
 	if elapsedNano < 0 {
-		if -elapsedNano > clockBoundCoarseJitterSlack {
-			s.cachedSnap.Store(nil)
-			return s.degradedBound(wallNano, ClockBoundStatusUnknown)
+		// Cross-check against live CLOCK_MONOTONIC_COARSE before clamping or
+		// rejecting in case of slight cross-CPU or calibration skew.
+		if coarseNow, err := monotonicCoarseNano(); err == nil {
+			if coarseNow > snap.voidAfterNano {
+				s.cachedSnap.Store(nil)
+				return s.degradedBound(wallNano, ClockBoundStatusUnknown)
+			}
+			if coarseNow > snap.graceUntil {
+				s.cachedSnap.Store(nil)
+				return s.degradedBound(wallNano, ClockBoundStatusFreeRunning)
+			}
+			elapsedNano = coarseNow - snap.asOfNano
 		}
-		elapsedNano = 0
+		if elapsedNano < 0 {
+			if -elapsedNano > clockBoundCoarseJitterSlack {
+				s.cachedSnap.Store(nil)
+				return s.degradedBound(wallNano, ClockBoundStatusUnknown)
+			}
+			elapsedNano = 0
+		}
 	}
 
 	var driftNano int64
@@ -350,8 +397,7 @@ func (s *ClockBoundSource) loadSeqlockSnapshot() (clockBoundSnap, ClockBoundStat
 		status = ClockBoundStatus(int32(atomic.LoadUint32((*uint32)(unsafe.Add(base, 68)))))
 
 		w2 := atomic.LoadUint32((*uint32)(unsafe.Add(base, 12)))
-		_, gen2 := unpackVersionGen(w2)
-		if gen1 == gen2 {
+		if w1 == w2 {
 			consistent = true
 			break
 		}
@@ -388,18 +434,23 @@ func (s *ClockBoundSource) loadSeqlockSnapshot() (clockBoundSnap, ClockBoundStat
 
 	driftPerNs := float64(maxDriftPPB) * 1e-9
 	// Pre-clamp validUntil so fast-path bound (boundNsec + int64(elapsed*driftPerNs) + 1)
-	// can NEVER exceed fallbackMaxOffsetNano.
+	// can NEVER exceed fallbackMaxOffsetNano. Since validUntil is already capped
+	// at graceUntil (asOfNano + 60s), guard conversion strictly within [0, 60s]
+	// to prevent float64 -> int64 overflow for small driftPerNs.
 	headroom := s.fallbackMaxOffsetNano - boundNsec - 1
 	if headroom < 0 {
 		validUntil = asOfNano - 1
 	} else if driftPerNs > 0 {
-		maxDriftElapsed := int64(float64(headroom)/driftPerNs) - 1
-		if maxDriftElapsed < 0 {
-			maxDriftElapsed = 0
-		}
-		driftDeadline := saturatingAdd(asOfNano, maxDriftElapsed)
-		if driftDeadline < validUntil {
-			validUntil = driftDeadline
+		maxDriftFloat := float64(headroom) / driftPerNs
+		if maxDriftFloat < float64(clockBoundFreeRunningGrace) {
+			maxDriftElapsed := int64(maxDriftFloat) - 1
+			if maxDriftElapsed < 0 {
+				maxDriftElapsed = 0
+			}
+			driftDeadline := saturatingAdd(asOfNano, maxDriftElapsed)
+			if driftDeadline < validUntil {
+				validUntil = driftDeadline
+			}
 		}
 	}
 
@@ -458,27 +509,4 @@ func (s *ClockBoundSource) Close() error {
 		return fmt.Errorf("hlc: detach clockbound shm mapping: %w", errno)
 	}
 	return nil
-}
-
-func openAutoClockSource(cfg SelectClockSourceConfig, fallback time.Duration) (ClockSource, io.Closer, error) {
-	cbCfg := cfg.ClockBound
-	if cbCfg.FallbackMaxOffset <= 0 {
-		cbCfg.FallbackMaxOffset = fallback
-	}
-	if cbSrc, err := OpenClockBoundSource(cbCfg); err == nil {
-		return cbSrc, cbSrc, nil
-	}
-
-	ptpCfg := cfg.LinuxAdjtimex
-	if ptpCfg.FallbackMaxOffset <= 0 {
-		ptpCfg.FallbackMaxOffset = fallback
-	}
-	if ptpSrc, err := OpenLinuxAdjtimexSource(ptpCfg); err == nil {
-		if _, _, synced := ptpSrc.NowUnixNano(); synced {
-			return ptpSrc, ptpSrc, nil
-		}
-		_ = ptpSrc.Close()
-	}
-
-	return NewSystemClockSource(fallback), noopCloser{}, nil
 }
