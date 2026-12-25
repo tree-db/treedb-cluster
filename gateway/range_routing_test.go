@@ -666,10 +666,61 @@ func TestRangeRouter_ReadKeyExhaustionAndRemoteForwarding(t *testing.T) {
 	}
 }
 
+type delayedLocalSplitProvider struct {
+	*rangeGatewayHostProvider
+	targetPartID      string
+	targetRangeID     rangedir.RangeID
+	pendingHost       *virtuallog.PartitionHost
+	registerDelay     time.Duration
+	firstNilMu        sync.Mutex
+	firstNilAt        time.Time
+	registered        bool
+	nilLookups        atomic.Int32
+	candidateLookups  atomic.Int32
+	forceRefreshCalls atomic.Int32
+}
+
+func (p *delayedLocalSplitProvider) LocalHost(partitionID string) *virtuallog.PartitionHost {
+	if partitionID == p.targetPartID {
+		p.firstNilMu.Lock()
+		if !p.registered {
+			now := time.Now()
+			if p.firstNilAt.IsZero() {
+				p.firstNilAt = now
+				p.nilLookups.Add(1)
+				p.firstNilMu.Unlock()
+				return nil
+			}
+			if now.Sub(p.firstNilAt) < p.registerDelay {
+				p.nilLookups.Add(1)
+				p.firstNilMu.Unlock()
+				return nil
+			}
+			p.registered = true
+			p.rangeGatewayHostProvider.mu.Lock()
+			p.rangeGatewayHostProvider.hosts[p.targetPartID] = p.pendingHost
+			p.rangeGatewayHostProvider.byID[p.targetRangeID] = p.pendingHost
+			p.rangeGatewayHostProvider.mu.Unlock()
+		}
+		p.firstNilMu.Unlock()
+	}
+	return p.rangeGatewayHostProvider.LocalHost(partitionID)
+}
+
+func (p *delayedLocalSplitProvider) PrimaryCandidates(ctx context.Context, partitionID string, forceRefresh bool) ([]string, error) {
+	p.candidateLookups.Add(1)
+	if forceRefresh {
+		p.forceRefreshCalls.Add(1)
+	}
+	return p.rangeGatewayHostProvider.PrimaryCandidates(ctx, partitionID, forceRefresh)
+}
+
 // TestRangeRouter_SubmitKey_FastLocalSplitRecovery verifies that when
 // RangeCache publishes a newly split R_right whose LocalHost registers 500µs
-// later, RangeRouter.SubmitKey uses sub-millisecond local re-check backoff and
-// recovers in < 2ms instead of stalling in 10ms remote-forward retryBackoff.
+// later, RangeRouter.SubmitKey stays on the sub-millisecond local re-check path
+// with 0 remote-forwarding / 10ms retryBackoff escalations (and see
+// TestRangeRouter_SubmitKey_FastLocalSplitRecovery_SimulatedClock for the exact
+// < 2ms simulated-clock bound).
 func TestRangeRouter_SubmitKey_FastLocalSplitRecovery(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -733,27 +784,23 @@ func TestRangeRouter_SubmitKey_FastLocalSplitRecovery(t *testing.T) {
 		t.Fatalf("warmup hostR2: %v", err)
 	}
 
+	delayedProvider := &delayedLocalSplitProvider{
+		rangeGatewayHostProvider: provider,
+		targetPartID:             splitRight.PartitionID(),
+		targetRangeID:            splitRight.RangeID,
+		pendingHost:              hostR2,
+		registerDelay:            500 * time.Microsecond,
+	}
+
 	rr, err := gateway.NewRangeRouter(gateway.RangeRouterConfig{
 		Cache:    cache,
-		Provider: provider,
+		Provider: delayedProvider,
 	})
 	if err != nil {
 		t.Fatalf("NewRangeRouter: %v", err)
 	}
 
-	// Register LocalHost(R2) 500µs after SubmitKey starts.
-	regReady := make(chan struct{})
-	go func() {
-		<-regReady
-		time.Sleep(500 * time.Microsecond)
-		provider.mu.Lock()
-		provider.hosts[splitRight.PartitionID()] = hostR2
-		provider.byID[splitRight.RangeID] = hostR2
-		provider.mu.Unlock()
-	}()
-
 	start := time.Now()
-	close(regReady)
 	_, gotDesc, err := rr.SubmitKey(ctx, []byte("z-after-split"), "idem-fast-split-1", []byte("noop"))
 	elapsed := time.Since(start)
 	if err != nil {
@@ -762,9 +809,15 @@ func TestRangeRouter_SubmitKey_FastLocalSplitRecovery(t *testing.T) {
 	if gotDesc.RangeID != splitRight.RangeID {
 		t.Fatalf("routed to range %d, want %d", gotDesc.RangeID, splitRight.RangeID)
 	}
-	t.Logf("wall-clock fast local split recovery elapsed=%v", elapsed)
-	if elapsed >= 5*time.Millisecond {
-		t.Fatalf("SubmitKey stalled %v waiting for LocalHost(R_right) (want < 5ms; likely hit 10ms retryBackoff)", elapsed)
+	if gotNil := delayedProvider.nilLookups.Load(); gotNil < 1 {
+		t.Fatalf("expected >= 1 LocalHost(R_right)==nil observations before registration, got %d", gotNil)
+	}
+	if gotCands, gotForce := delayedProvider.candidateLookups.Load(), delayedProvider.forceRefreshCalls.Load(); gotCands != 1 || gotForce != 0 {
+		t.Fatalf("expected 0 remote-forwarding / retryBackoff escalations (candidateLookups=1, forceRefresh=0), got candidateLookups=%d forceRefresh=%d", gotCands, gotForce)
+	}
+	t.Logf("wall-clock fast local split recovery elapsed=%v nilLookups=%d candidateLookups=%d", elapsed, delayedProvider.nilLookups.Load(), delayedProvider.candidateLookups.Load())
+	if elapsed >= 25*time.Millisecond {
+		t.Fatalf("SubmitKey stalled %v waiting for LocalHost(R_right) (want < 25ms wall-clock sanity)", elapsed)
 	}
 }
 
