@@ -188,7 +188,8 @@ type LinuxAdjtimexConfig struct {
 	UseEstError bool
 
 	// OnDegraded is an optional callback invoked on synchronized -> degraded
-	// transitions.
+	// transitions. It is dispatched asynchronously so callers may safely call
+	// Close() from inside OnDegraded without deadlocking.
 	OnDegraded func()
 }
 

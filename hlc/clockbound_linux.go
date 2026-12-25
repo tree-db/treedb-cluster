@@ -1,4 +1,4 @@
-//go:build linux && (amd64 || arm64 || riscv64 || ppc64le || ppc64 || s390x || loong64 || mips64 || mips64le)
+//go:build linux && (amd64 || arm64 || riscv64 || ppc64le || ppc64 || loong64 || mips64 || mips64le)
 
 package hlc
 
@@ -17,6 +17,8 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+const clockBoundSupported = true
 
 var cbNativeLittleEndian = func() bool {
 	var b [2]byte
@@ -80,8 +82,16 @@ type ClockBoundSource struct {
 	closed     atomic.Bool
 	degraded   atomic.Bool
 
+	// Cold slow-path serialization (never touched on fast-path NowUnixNano /
+	// NowWithBound hits). Prevents stale slow readers from racing with
+	// concurrent recoveries on cachedSnap and the degraded latch.
+	slowMu sync.Mutex
+
 	// Cold close-path serialization (never touched on NowUnixNano / NowWithBound).
-	closeMu sync.Mutex
+	// Lock ordering: closeMu -> slowMu.
+	closeMu  sync.Mutex
+	detached bool
+	detachFn func(base unsafe.Pointer, length int) error
 }
 
 // OpenClockBoundSource opens and validates an AWS ClockBound v2 shared-memory
@@ -223,12 +233,17 @@ func unpackVersionGen(word uint32) (version, generation uint16) {
 
 func (s *ClockBoundSource) primeSnapshot() {
 	snap, _, ok := s.loadSeqlockSnapshot()
-	if ok && snap.boundNsec > 0 && snap.validUntil >= snap.asOfNano {
-		s.cachedSnap.Store(&snap)
-		return
+	if ok {
+		if _, _, synced := s.validateSnapshot(time.Now(), &snap); synced {
+			if snap.boundNsec > 0 && snap.validUntil >= snap.asOfNano {
+				s.cachedSnap.Store(&snap)
+			}
+			return
+		}
 	}
-	// If initially unsynchronized at open time, silently latch degraded so
-	// OnDegraded fires only on subsequent synchronized -> degraded transitions.
+	// If initially unsynchronized or already expired at open time, silently
+	// latch degraded so OnDegraded fires only on subsequent
+	// synchronized -> degraded transitions.
 	s.degraded.Store(true)
 }
 
@@ -240,7 +255,7 @@ func (s *ClockBoundSource) NowUnixNano() (wallNano int64, uncertaintyNano int64,
 
 	w1 := atomic.LoadUint32((*uint32)(unsafe.Add(s.basePtr, 12)))
 	snap := s.cachedSnap.Load()
-	if snap != nil && snap.hdrWord == w1 {
+	if snap != nil && snap.hdrWord == w1 && !s.closed.Load() {
 		elapsed := s.anchorMonoNano + int64(now.Sub(s.anchorTime)) - snap.asOfNano
 		runtime.KeepAlive(s)
 		if elapsed >= 0 && snap.asOfNano+elapsed <= snap.validUntil {
@@ -262,7 +277,7 @@ func (s *ClockBoundSource) NowWithBound() ClockBoundReading {
 
 	w1 := atomic.LoadUint32((*uint32)(unsafe.Add(s.basePtr, 12)))
 	snap := s.cachedSnap.Load()
-	if snap != nil && snap.hdrWord == w1 {
+	if snap != nil && snap.hdrWord == w1 && !s.closed.Load() {
 		elapsed := s.anchorMonoNano + int64(now.Sub(s.anchorTime)) - snap.asOfNano
 		runtime.KeepAlive(s)
 		if elapsed >= 0 && snap.asOfNano+elapsed <= snap.validUntil {
@@ -287,30 +302,42 @@ func (s *ClockBoundSource) NowWithBound() ClockBoundReading {
 }
 
 func (s *ClockBoundSource) readBoundSlow(now time.Time, wallNano int64) (int64, int64, ClockBoundStatus, bool) {
-	if s.closed.Load() {
-		s.cachedSnap.Store(nil)
-		return s.degradedBound(wallNano, ClockBoundStatusUnknown)
+	s.slowMu.Lock()
+	bound, status, synced, notifyCB := s.readBoundSlowLocked(now)
+	s.slowMu.Unlock()
+
+	if notifyCB != nil {
+		notifyCB(status)
 	}
-	freshSnap, freshStatus, ok := s.loadSeqlockSnapshot()
-	if !ok || s.closed.Load() {
-		s.cachedSnap.Store(nil)
-		if s.closed.Load() {
-			return s.degradedBound(wallNano, ClockBoundStatusUnknown)
-		}
-		return s.degradedBound(wallNano, freshStatus)
-	}
-	return s.evalFreshSnapshot(now, wallNano, &freshSnap)
+	return wallNano, bound, status, synced
 }
 
-func (s *ClockBoundSource) evalFreshSnapshot(now time.Time, wallNano int64, snap *clockBoundSnap) (int64, int64, ClockBoundStatus, bool) {
+func (s *ClockBoundSource) readBoundSlowLocked(now time.Time) (int64, ClockBoundStatus, bool, func(ClockBoundStatus)) {
+	if s.closed.Load() {
+		s.cachedSnap.Store(nil)
+		s.degraded.Store(true)
+		return s.fallbackMaxOffsetNano, ClockBoundStatusUnknown, false, nil
+	}
+	freshSnap, freshStatus, ok := s.loadSeqlockSnapshot()
+	if s.closed.Load() {
+		s.cachedSnap.Store(nil)
+		s.degraded.Store(true)
+		return s.fallbackMaxOffsetNano, ClockBoundStatusUnknown, false, nil
+	}
+	if !ok {
+		s.cachedSnap.Store(nil)
+		return s.degradedBoundLocked(freshStatus)
+	}
+	return s.evalFreshSnapshotLocked(now, &freshSnap)
+}
+
+func (s *ClockBoundSource) validateSnapshot(now time.Time, snap *clockBoundSnap) (int64, ClockBoundStatus, bool) {
 	nowMonoNano := s.anchorMonoNano + int64(now.Sub(s.anchorTime))
 	if nowMonoNano > snap.voidAfterNano {
-		s.cachedSnap.Store(nil)
-		return s.degradedBound(wallNano, ClockBoundStatusUnknown)
+		return 0, ClockBoundStatusUnknown, false
 	}
 	if nowMonoNano > snap.graceUntil {
-		s.cachedSnap.Store(nil)
-		return s.degradedBound(wallNano, ClockBoundStatusFreeRunning)
+		return 0, ClockBoundStatusFreeRunning, false
 	}
 	elapsedNano := nowMonoNano - snap.asOfNano
 	if elapsedNano < 0 {
@@ -318,19 +345,16 @@ func (s *ClockBoundSource) evalFreshSnapshot(now time.Time, wallNano int64, snap
 		// rejecting in case of slight cross-CPU or calibration skew.
 		if coarseNow, err := monotonicCoarseNano(); err == nil {
 			if coarseNow > snap.voidAfterNano {
-				s.cachedSnap.Store(nil)
-				return s.degradedBound(wallNano, ClockBoundStatusUnknown)
+				return 0, ClockBoundStatusUnknown, false
 			}
 			if coarseNow > snap.graceUntil {
-				s.cachedSnap.Store(nil)
-				return s.degradedBound(wallNano, ClockBoundStatusFreeRunning)
+				return 0, ClockBoundStatusFreeRunning, false
 			}
 			elapsedNano = coarseNow - snap.asOfNano
 		}
 		if elapsedNano < 0 {
 			if -elapsedNano > clockBoundCoarseJitterSlack {
-				s.cachedSnap.Store(nil)
-				return s.degradedBound(wallNano, ClockBoundStatusUnknown)
+				return 0, ClockBoundStatusUnknown, false
 			}
 			elapsedNano = 0
 		}
@@ -341,13 +365,25 @@ func (s *ClockBoundSource) evalFreshSnapshot(now time.Time, wallNano int64, snap
 		driftNano = int64(float64(elapsedNano)*snap.driftPerNs) + 1
 	}
 	if snap.boundNsec > math.MaxInt64-driftNano {
-		s.cachedSnap.Store(nil)
-		return s.degradedBound(wallNano, ClockBoundStatusUnknown)
+		return 0, ClockBoundStatusUnknown, false
 	}
 	totalBound := snap.boundNsec + driftNano
 	if totalBound <= 0 || totalBound > s.fallbackMaxOffsetNano {
+		return 0, ClockBoundStatusSynchronized, false
+	}
+	return totalBound, ClockBoundStatusSynchronized, true
+}
+
+func (s *ClockBoundSource) evalFreshSnapshotLocked(now time.Time, snap *clockBoundSnap) (int64, ClockBoundStatus, bool, func(ClockBoundStatus)) {
+	totalBound, status, synced := s.validateSnapshot(now, snap)
+	if !synced {
 		s.cachedSnap.Store(nil)
-		return s.degradedBound(wallNano, ClockBoundStatusSynchronized)
+		return s.degradedBoundLocked(status)
+	}
+	if s.closed.Load() {
+		s.cachedSnap.Store(nil)
+		s.degraded.Store(true)
+		return s.fallbackMaxOffsetNano, ClockBoundStatusUnknown, false, nil
 	}
 
 	// Clear degraded latch BEFORE publishing cachedSnap so fast-path hits never
@@ -355,13 +391,13 @@ func (s *ClockBoundSource) evalFreshSnapshot(now time.Time, wallNano int64, snap
 	if s.degraded.Load() {
 		s.degraded.Store(false)
 	}
-	if !s.closed.Load() && snap.boundNsec > 0 && snap.validUntil >= snap.asOfNano {
+	if snap.boundNsec > 0 && snap.validUntil >= snap.asOfNano {
 		cached := *snap
 		s.cachedSnap.Store(&cached)
 	} else {
 		s.cachedSnap.Store(nil)
 	}
-	return wallNano, totalBound, ClockBoundStatusSynchronized, true
+	return totalBound, ClockBoundStatusSynchronized, true, nil
 }
 
 func (s *ClockBoundSource) loadSeqlockSnapshot() (clockBoundSnap, ClockBoundStatus, bool) {
@@ -465,11 +501,12 @@ func (s *ClockBoundSource) loadSeqlockSnapshot() (clockBoundSnap, ClockBoundStat
 	}, ClockBoundStatusSynchronized, true
 }
 
-func (s *ClockBoundSource) degradedBound(wallNano int64, status ClockBoundStatus) (int64, int64, ClockBoundStatus, bool) {
+func (s *ClockBoundSource) degradedBoundLocked(status ClockBoundStatus) (int64, ClockBoundStatus, bool, func(ClockBoundStatus)) {
+	var cb func(ClockBoundStatus)
 	if !s.degraded.Swap(true) && s.onDegraded != nil {
-		s.onDegraded(status)
+		cb = s.onDegraded
 	}
-	return wallNano, s.fallbackMaxOffsetNano, status, false
+	return s.fallbackMaxOffsetNano, status, false, cb
 }
 
 func timespecToNano(sec, nsec int64) (int64, bool) {
@@ -480,20 +517,11 @@ func timespecToNano(sec, nsec int64) (int64, bool) {
 	return sec*int64(time.Second) + nsec, true
 }
 
-// Close detaches the ClockBound shared-memory file mapping atomically via a
-// zero-filled PROT_READ MAP_FIXED anonymous replacement so concurrent lock-free
-// hot-path readers observe generation==0 and degrade cleanly without ever
-// faulting; the virtual address range is unmapped via syscall.Munmap once the
-// source becomes unreachable. Close is idempotent and race-free.
-func (s *ClockBoundSource) Close() error {
-	s.closeMu.Lock()
-	defer s.closeMu.Unlock()
-	if s.closed.Swap(true) {
-		return nil
-	}
-	s.cachedSnap.Store(nil)
-	if s.basePtr == nil || s.mapLen <= 0 {
-		return nil
+func (s *ClockBoundSource) detachMapping() error {
+	if s.detachFn != nil {
+		err := s.detachFn(s.basePtr, s.mapLen)
+		runtime.KeepAlive(s)
+		return err
 	}
 	_, _, errno := unix.Syscall6(
 		unix.SYS_MMAP,
@@ -508,5 +536,35 @@ func (s *ClockBoundSource) Close() error {
 	if errno != 0 {
 		return fmt.Errorf("hlc: detach clockbound shm mapping: %w", errno)
 	}
+	return nil
+}
+
+// Close detaches the ClockBound shared-memory file mapping atomically via a
+// zero-filled PROT_READ MAP_FIXED anonymous replacement so concurrent lock-free
+// hot-path readers observe generation==0 and degrade cleanly without ever
+// faulting; the virtual address range is unmapped via syscall.Munmap once the
+// source becomes unreachable. Close is race-free, idempotent once detached, and
+// retries the detach on subsequent calls if a prior detach failed.
+func (s *ClockBoundSource) Close() error {
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+
+	if !s.closed.Load() {
+		s.slowMu.Lock()
+		s.closed.Store(true)
+		s.cachedSnap.Store(nil)
+		s.slowMu.Unlock()
+	} else {
+		s.cachedSnap.Store(nil)
+	}
+
+	if s.detached || s.basePtr == nil || s.mapLen <= 0 {
+		s.detached = true
+		return nil
+	}
+	if err := s.detachMapping(); err != nil {
+		return err
+	}
+	s.detached = true
 	return nil
 }

@@ -121,7 +121,7 @@ func TestClockSourceSelection_DefaultNTPAndModes(t *testing.T) {
 }
 
 func TestClockBoundShmReader_SeqlockSynchronizedAndFreeRunningFallback(t *testing.T) {
-	if runtime.GOOS != "linux" || ^uint(0)>>63 == 0 {
+	if !clockBoundSupported {
 		_, err := OpenClockBoundSource(ClockBoundConfig{
 			Path:              filepath.Join(t.TempDir(), "shm0"),
 			FallbackMaxOffset: DefaultMaxOffset,
@@ -520,6 +520,90 @@ func TestClockBoundShmReader_SeqlockSynchronizedAndFreeRunningFallback(t *testin
 	if ok || w <= 0 || u != int64(DefaultMaxOffset) {
 		t.Fatalf("post-close read expected fallback (wall>0, 250ms, false), got (%d, %d, %v)", w, u, ok)
 	}
+
+	// 7. Already-expired 65s-old segment at open time must silently latch
+	// degraded without firing OnDegraded on the first read, and only fire
+	// OnDegraded after recovering to synchronized and degrading again.
+	t.Run("already_expired_on_open_silent_degraded", func(t *testing.T) {
+		if asOfSec < 65 {
+			t.Skip("host uptime < 65s")
+		}
+		expPath := filepath.Join(dir, "already-expired.shm")
+		expiredSeg := encodeClockBoundV2Segment(
+			ClockBoundShmMagic0, ClockBoundShmMagic1, ClockBoundV2MinSegmentSize,
+			ClockBoundV2Version, 2,
+			asOfSec-65, asOfNsec,
+			asOfSec+300, asOfNsec,
+			int64(baseBound), 0, 1000,
+			ClockBoundStatusSynchronized, true,
+		)
+		writeFileBytes(t, expPath, expiredSeg)
+
+		var expDegraded atomic.Int32
+		expSrc, err := OpenClockBoundSource(ClockBoundConfig{
+			Path:              expPath,
+			FallbackMaxOffset: DefaultMaxOffset,
+			OnDegraded: func(ClockBoundStatus) {
+				expDegraded.Add(1)
+			},
+		})
+		if err != nil {
+			t.Fatalf("OpenClockBoundSource(expired): %v", err)
+		}
+		defer func() { _ = expSrc.Close() }()
+
+		rd := expSrc.NowWithBound()
+		if rd.Synchronized || rd.Status != ClockBoundStatusFreeRunning || rd.BoundNano != int64(DefaultMaxOffset) {
+			t.Fatalf("expected degraded FREE_RUNNING fallback for 65s-old segment, got %+v", rd)
+		}
+		if got := expDegraded.Load(); got != 0 {
+			t.Fatalf("already-expired segment on open must NOT fire OnDegraded on first read, got %d", got)
+		}
+
+		// Recover to fresh synchronized state, then degrade -> OnDegraded fires once.
+		expRW, err := os.OpenFile(expPath, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("open expired shm rw: %v", err)
+		}
+		defer func() { _ = expRW.Close() }()
+
+		nowMono, err := monotonicCoarseNano()
+		if err != nil {
+			t.Fatalf("monotonicCoarseNano: %v", err)
+		}
+		curSec := nowMono / int64(time.Second)
+		curNsec := nowMono % int64(time.Second)
+		freshSeg := encodeClockBoundV2Segment(
+			ClockBoundShmMagic0, ClockBoundShmMagic1, ClockBoundV2MinSegmentSize,
+			ClockBoundV2Version, 4,
+			curSec, curNsec, curSec+300, curNsec,
+			int64(baseBound), 0, 1000,
+			ClockBoundStatusSynchronized, true,
+		)
+		if _, err := expRW.WriteAt(freshSeg, 0); err != nil {
+			t.Fatalf("WriteAt freshSeg: %v", err)
+		}
+		if rd := expSrc.NowWithBound(); !rd.Synchronized {
+			t.Fatalf("expected recovery to synchronized, got %+v", rd)
+		}
+
+		freeRunSeg := encodeClockBoundV2Segment(
+			ClockBoundShmMagic0, ClockBoundShmMagic1, ClockBoundV2MinSegmentSize,
+			ClockBoundV2Version, 6,
+			curSec, curNsec, curSec+300, curNsec,
+			int64(baseBound), 0, 1000,
+			ClockBoundStatusFreeRunning, true,
+		)
+		if _, err := expRW.WriteAt(freeRunSeg, 0); err != nil {
+			t.Fatalf("WriteAt freeRunSeg: %v", err)
+		}
+		if rd := expSrc.NowWithBound(); rd.Synchronized || rd.Status != ClockBoundStatusFreeRunning {
+			t.Fatalf("expected FREE_RUNNING after recovery, got %+v", rd)
+		}
+		if got := expDegraded.Load(); got != 1 {
+			t.Fatalf("expected OnDegraded called once on subsequent degradation, got %d", got)
+		}
+	})
 }
 
 func TestLinuxAdjtimexSource_Smoke(t *testing.T) {
@@ -560,12 +644,17 @@ func TestLinuxAdjtimexSource_Smoke(t *testing.T) {
 		probeErr    error
 	)
 	var degraded atomic.Int32
+	degradedCh := make(chan struct{}, 4)
 	src, err := openLinuxAdjtimexSourceWithProbe(
 		LinuxAdjtimexConfig{
 			FallbackMaxOffset: DefaultMaxOffset,
 			RefreshInterval:   -1, // manual refresh in test
 			OnDegraded: func() {
 				degraded.Add(1)
+				select {
+				case degradedCh <- struct{}{}:
+				default:
+				}
 			},
 		},
 		func() (int, int32, int64, int64, error) {
@@ -600,6 +689,11 @@ func TestLinuxAdjtimexSource_Smoke(t *testing.T) {
 	}
 	if got := clk.EffectiveUncertainty(); got != DefaultMaxOffset {
 		t.Fatalf("expected EffectiveUncertainty=250ms under STA_UNSYNC, got %s", got)
+	}
+	select {
+	case <-degradedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for async OnDegraded notification")
 	}
 	if degraded.Load() != 1 {
 		t.Fatalf("expected OnDegraded called once, got %d", degraded.Load())
@@ -684,6 +778,184 @@ func TestLinuxAdjtimexSource_Smoke(t *testing.T) {
 	}
 	if _, u, ok := unsyncSrc.NowUnixNano(); ok || u != int64(DefaultMaxOffset) {
 		t.Fatalf("expected initial STA_UNSYNC fallback to 250ms, got unc=%s ok=%v", time.Duration(u), ok)
+	}
+}
+
+func TestLinuxAdjtimexSource_OnDegradedCloseNoDeadlock(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("LinuxAdjtimexSource requires Linux")
+	}
+
+	var (
+		status    atomic.Int32
+		closeDone = make(chan error, 1)
+		degradedN atomic.Int32
+		srcPtr    atomic.Pointer[LinuxAdjtimexSource]
+	)
+	src, err := openLinuxAdjtimexSourceWithProbe(
+		LinuxAdjtimexConfig{
+			FallbackMaxOffset: DefaultMaxOffset,
+			RefreshInterval:   5 * time.Millisecond,
+			OnDegraded: func() {
+				degradedN.Add(1)
+				if s := srcPtr.Load(); s != nil {
+					closeDone <- s.Close()
+				}
+			},
+		},
+		func() (int, int32, int64, int64, error) {
+			return 0, status.Load(), 300, 100, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("openLinuxAdjtimexSourceWithProbe: %v", err)
+	}
+	srcPtr.Store(src)
+	defer func() { _ = src.Close() }()
+
+	// Flip probe to STA_UNSYNC so pollLoop observes synchronized -> degraded
+	// and fires OnDegraded which calls src.Close().
+	status.Store(adjtimexStaUnsync)
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() inside OnDegraded returned error: %v", err)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatalf("DEADLOCK: OnDegraded calling Close() did not return within 1.5s")
+	}
+
+	if got := degradedN.Load(); got != 1 {
+		t.Fatalf("expected OnDegraded called once, got %d", got)
+	}
+	if _, u, ok := src.NowUnixNano(); ok || u != int64(DefaultMaxOffset) {
+		t.Fatalf("expected degraded fallback after Close, got unc=%s ok=%v", time.Duration(u), ok)
+	}
+}
+
+func TestLinuxAdjtimexSource_RefreshSerialized(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("LinuxAdjtimexSource requires Linux")
+	}
+
+	var (
+		calls      atomic.Int32
+		inProbe    atomic.Int32
+		overlap    atomic.Bool
+		firstEnter = make(chan struct{})
+		firstAllow = make(chan struct{})
+	)
+	src, err := openLinuxAdjtimexSourceWithProbe(
+		LinuxAdjtimexConfig{
+			FallbackMaxOffset: DefaultMaxOffset,
+			RefreshInterval:   -1,
+		},
+		func() (int, int32, int64, int64, error) {
+			n := calls.Add(1)
+			if n == 1 {
+				// Open-time probe: synchronized 300us.
+				return 0, 0, 300, 100, nil
+			}
+			if inProbe.Add(1) > 1 {
+				overlap.Store(true)
+			}
+			defer inProbe.Add(-1)
+			if n == 2 {
+				close(firstEnter)
+				<-firstAllow
+				return 0, 0, 250, 100, nil
+			}
+			// Subsequent probe returns STA_UNSYNC.
+			return 0, adjtimexStaUnsync, 250, 100, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("openLinuxAdjtimexSourceWithProbe: %v", err)
+	}
+	defer func() { _ = src.Close() }()
+
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		src.Refresh()
+	}()
+	<-firstEnter
+
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		src.Refresh()
+	}()
+
+	// Give the second Refresh a moment to attempt entering probe concurrently.
+	time.Sleep(25 * time.Millisecond)
+	close(firstAllow)
+	<-done1
+	<-done2
+
+	if overlap.Load() {
+		t.Fatalf("concurrent Refresh() overlapped probe calls instead of serializing")
+	}
+	// The second Refresh (STA_UNSYNC) MUST have run after the first, leaving the source degraded.
+	if _, u, ok := src.NowUnixNano(); ok || u != int64(DefaultMaxOffset) {
+		t.Fatalf("stale synchronized Refresh overwrote newer STA_UNSYNC degradation: unc=%s ok=%v", time.Duration(u), ok)
+	}
+}
+
+func TestLinuxAdjtimexSource_PostCloseNeverReturnsPositiveBound(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("LinuxAdjtimexSource requires Linux")
+	}
+
+	for iter := 0; iter < 16; iter++ {
+		src, err := openLinuxAdjtimexSourceWithProbe(
+			LinuxAdjtimexConfig{
+				FallbackMaxOffset: DefaultMaxOffset,
+				RefreshInterval:   2 * time.Millisecond,
+			},
+			func() (int, int32, int64, int64, error) {
+				return 0, 0, 250, 100, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("iter %d: openLinuxAdjtimexSourceWithProbe: %v", iter, err)
+		}
+
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					src.Refresh()
+				}
+			}
+		}()
+
+		time.Sleep(2 * time.Millisecond)
+		if err := src.Close(); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("iter %d: Close: %v", iter, err)
+		}
+
+		// Once Close() has returned, no concurrent Refresh() or post-Close
+		// NowUnixNano() may ever observe ok=true or a bound != FallbackMaxOffset.
+		for r := 0; r < 200; r++ {
+			_, u, ok := src.NowUnixNano()
+			if ok || u != int64(DefaultMaxOffset) {
+				close(stop)
+				wg.Wait()
+				t.Fatalf("iter %d read %d: post-Close read observed synchronized/stale bound: unc=%s ok=%v", iter, r, time.Duration(u), ok)
+			}
+		}
+		close(stop)
+		wg.Wait()
 	}
 }
 
@@ -924,8 +1196,8 @@ func TestSimulatedUncertaintyRestartRate_NTPvsPTP(t *testing.T) {
 }
 
 func BenchmarkClockBoundReader_Now(b *testing.B) {
-	if runtime.GOOS != "linux" || ^uint(0)>>63 == 0 {
-		b.Skip("ClockBound shared-memory reader requires 64-bit Linux")
+	if !clockBoundSupported {
+		b.Skip("ClockBound shared-memory reader unsupported on this platform")
 	}
 	shmPath := filepath.Join(b.TempDir(), "shm0")
 	monoNow, err := monotonicCoarseNano()
@@ -966,8 +1238,8 @@ func BenchmarkClockBoundReader_Now(b *testing.B) {
 }
 
 func BenchmarkClockBoundReader_NowWithBound(b *testing.B) {
-	if runtime.GOOS != "linux" || ^uint(0)>>63 == 0 {
-		b.Skip("ClockBound shared-memory reader requires 64-bit Linux")
+	if !clockBoundSupported {
+		b.Skip("ClockBound shared-memory reader unsupported on this platform")
 	}
 	shmPath := filepath.Join(b.TempDir(), "shm0")
 	monoNow, err := monotonicCoarseNano()

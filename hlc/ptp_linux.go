@@ -35,6 +35,12 @@ type LinuxAdjtimexSource struct {
 	degraded        atomic.Bool
 	closed          atomic.Bool
 
+	// refreshMu serializes adjtimex probe sampling, atomic state updates, and
+	// Close() teardown so concurrent Refresh()/pollLoop()/Close() cannot
+	// reorder stale synchronized samples over newer degradations or post-Close
+	// state. Never touched on NowUnixNano().
+	refreshMu sync.Mutex
+
 	closeOnce sync.Once
 	stopCh    chan struct{}
 	doneCh    chan struct{}
@@ -64,25 +70,45 @@ func monotonicCoarseNano() (int64, error) {
 }
 
 func openAutoClockSource(cfg SelectClockSourceConfig, fallback time.Duration) (ClockSource, io.Closer, error) {
+	return openAutoClockSourceWithPTP(cfg, fallback, OpenLinuxAdjtimexSource)
+}
+
+func openAutoClockSourceWithPTP(
+	cfg SelectClockSourceConfig,
+	fallback time.Duration,
+	openPTP func(LinuxAdjtimexConfig) (*LinuxAdjtimexSource, error),
+) (ClockSource, io.Closer, error) {
 	cbCfg := cfg.ClockBound
 	if cbCfg.FallbackMaxOffset <= 0 {
 		cbCfg.FallbackMaxOffset = fallback
 	}
+	var degradedCB *ClockBoundSource
 	if cbSrc, err := OpenClockBoundSource(cbCfg); err == nil {
-		return cbSrc, cbSrc, nil
+		if cbSrc.NowWithBound().Synchronized {
+			return cbSrc, cbSrc, nil
+		}
+		degradedCB = cbSrc
 	}
 
 	ptpCfg := cfg.LinuxAdjtimex
 	if ptpCfg.FallbackMaxOffset <= 0 {
 		ptpCfg.FallbackMaxOffset = fallback
 	}
-	if ptpSrc, err := OpenLinuxAdjtimexSource(ptpCfg); err == nil {
-		if _, _, synced := ptpSrc.NowUnixNano(); synced {
-			return ptpSrc, ptpSrc, nil
+	if openPTP != nil {
+		if ptpSrc, err := openPTP(ptpCfg); err == nil {
+			if _, _, synced := ptpSrc.NowUnixNano(); synced {
+				if degradedCB != nil {
+					_ = degradedCB.Close()
+				}
+				return ptpSrc, ptpSrc, nil
+			}
+			_ = ptpSrc.Close()
 		}
-		_ = ptpSrc.Close()
 	}
 
+	if degradedCB != nil {
+		return degradedCB, degradedCB, nil
+	}
 	return NewSystemClockSource(fallback), noopCloser{}, nil
 }
 
@@ -138,73 +164,81 @@ func (s *LinuxAdjtimexSource) pollLoop(interval time.Duration) {
 // uncertainty cache. Refresh is a no-op after Close.
 func (s *LinuxAdjtimexSource) Refresh() {
 	if s.closed.Load() {
-		s.cachedBoundNano.Store(0)
 		return
 	}
 	_ = s.refreshOnce(true)
 }
 
 func (s *LinuxAdjtimexSource) refreshOnce(notifyDegraded bool) error {
+	var (
+		probeErr error
+		notifyCB func()
+	)
+
+	s.refreshMu.Lock()
 	if s.closed.Load() {
 		s.cachedBoundNano.Store(0)
-		return nil
-	}
-	state, status, maxErrUsec, estErrUsec, err := s.probe()
-	if err != nil {
-		s.markDegraded(notifyDegraded)
-		return err
-	}
-	if state == adjtimexTimeError || state < 0 {
-		s.markDegraded(notifyDegraded)
-		return nil
-	}
-	if status&(adjtimexStaUnsync|adjtimexStaClockErr) != 0 {
-		s.markDegraded(notifyDegraded)
+		s.refreshMu.Unlock()
 		return nil
 	}
 
-	errUsec := maxErrUsec
-	if s.useEstError {
-		if estErrUsec > 0 {
+	state, status, maxErrUsec, estErrUsec, err := s.probe()
+	if s.closed.Load() {
+		s.cachedBoundNano.Store(0)
+		s.refreshMu.Unlock()
+		return nil
+	}
+
+	switch {
+	case err != nil:
+		probeErr = err
+		notifyCB = s.markDegradedLocked(notifyDegraded)
+	case state == adjtimexTimeError || state < 0:
+		notifyCB = s.markDegradedLocked(notifyDegraded)
+	case status&(adjtimexStaUnsync|adjtimexStaClockErr) != 0:
+		notifyCB = s.markDegradedLocked(notifyDegraded)
+	default:
+		errUsec := maxErrUsec
+		if s.useEstError {
+			if estErrUsec > 0 {
+				errUsec = estErrUsec
+			}
+		} else if errUsec <= 0 && estErrUsec > 0 {
 			errUsec = estErrUsec
 		}
-	} else if errUsec <= 0 && estErrUsec > 0 {
-		errUsec = estErrUsec
-	}
 
-	if errUsec <= 0 || errUsec > math.MaxInt64/int64(time.Microsecond) {
-		s.markDegraded(notifyDegraded)
-		return nil
+		if errUsec <= 0 || errUsec > math.MaxInt64/int64(time.Microsecond) {
+			notifyCB = s.markDegradedLocked(notifyDegraded)
+		} else {
+			boundNano := errUsec * int64(time.Microsecond)
+			if boundNano > s.fallbackMaxOffsetNano {
+				notifyCB = s.markDegradedLocked(notifyDegraded)
+			} else {
+				s.cachedBoundNano.Store(boundNano)
+				if s.degraded.Load() {
+					s.degraded.Store(false)
+				}
+			}
+		}
 	}
-	boundNano := errUsec * int64(time.Microsecond)
-	if boundNano > s.fallbackMaxOffsetNano {
-		s.markDegraded(notifyDegraded)
-		return nil
-	}
+	s.refreshMu.Unlock()
 
-	if s.closed.Load() {
-		s.cachedBoundNano.Store(0)
-		return nil
+	if notifyCB != nil {
+		// Dispatch asynchronously after releasing refreshMu so an OnDegraded
+		// callback that calls Close() never deadlocks waiting on pollLoop's
+		// doneCh.
+		go notifyCB()
 	}
-	s.cachedBoundNano.Store(boundNano)
-	// Re-check closed after store to guarantee Close() + concurrent Refresh()
-	// never leaves a non-zero cached bound post-Close.
-	if s.closed.Load() {
-		s.cachedBoundNano.Store(0)
-		return nil
-	}
-	if s.degraded.Load() {
-		s.degraded.Store(false)
-	}
-	return nil
+	return probeErr
 }
 
-func (s *LinuxAdjtimexSource) markDegraded(notify bool) {
+func (s *LinuxAdjtimexSource) markDegradedLocked(notify bool) func() {
 	s.cachedBoundNano.Store(0)
 	prev := s.degraded.Swap(true)
 	if notify && !prev && s.onDegraded != nil {
-		s.onDegraded()
+		return s.onDegraded
 	}
+	return nil
 }
 
 // NowUnixNano implements ClockSource with zero mutexes, zero syscalls, and zero
@@ -212,23 +246,29 @@ func (s *LinuxAdjtimexSource) markDegraded(notify bool) {
 func (s *LinuxAdjtimexSource) NowUnixNano() (wallNano int64, uncertaintyNano int64, ok bool) {
 	wallNano = time.Now().UnixNano()
 	bound := s.cachedBoundNano.Load()
-	if bound <= 0 {
+	if bound <= 0 || s.closed.Load() {
 		return wallNano, s.fallbackMaxOffsetNano, false
 	}
 	return wallNano, bound, true
 }
 
 // Close stops any background refresh goroutine and waits for it to exit,
-// clearing the cached bound so subsequent reads and Refresh calls fail safe to
-// FallbackMaxOffset. Close is idempotent.
+// clearing the cached bound under refreshMu so subsequent reads and Refresh
+// calls never observe a stale positive bound. Close is idempotent.
 func (s *LinuxAdjtimexSource) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
+		s.cachedBoundNano.Store(0)
+
+		s.refreshMu.Lock()
+		s.closed.Store(true)
+		s.cachedBoundNano.Store(0)
+		s.refreshMu.Unlock()
+
 		if s.stopCh != nil {
 			close(s.stopCh)
 			<-s.doneCh
 		}
-		s.cachedBoundNano.Store(0)
 	})
 	return nil
 }

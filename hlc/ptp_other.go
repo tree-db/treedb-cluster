@@ -9,6 +9,8 @@ import (
 	"time"
 )
 
+const clockBoundSupported = false
+
 // ClockBoundSource is a cross-platform stub on non-Linux operating systems.
 // Opening it explicitly fails closed with ErrClockSourceUnsupported.
 type ClockBoundSource struct {
