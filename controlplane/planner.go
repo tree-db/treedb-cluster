@@ -54,6 +54,14 @@ type PlannerConfig struct {
 	// HotPromoteQPS is the sustained WriteOpsPerSec threshold at or above which a
 	// TierCold partition is promoted to TierHot. Defaults to 10.0.
 	HotPromoteQPS float64
+
+	// AutoBalancer optionally configures the Two-Speed Constraint-First
+	// Auto-Balancer (Fast 10s leaseholder QPS loop + Slow 60s learner-staged
+	// byte/QPS replica loop). When nil, PlanReconcile automatically activates
+	// DefaultAutoBalancerConfig() whenever M3-1 RangeLoadStats telemetry is
+	// present in ClusterState, and preserves legacy partition-count balancing
+	// when RangeLoadStats is absent.
+	AutoBalancer *AutoBalancerConfig
 }
 
 // DefaultPlannerConfig returns the recommended production PlannerConfig.
@@ -96,7 +104,38 @@ func (c PlannerConfig) withDefaults() PlannerConfig {
 	if out.HotPromoteQPS <= 0 {
 		out.HotPromoteQPS = defaultHotPromoteQPS
 	}
+	if out.AutoBalancer != nil {
+		cp := out.AutoBalancer.withDefaults()
+		out.AutoBalancer = &cp
+	}
 	return out
+}
+
+func (c PlannerConfig) autoBalancerConfig() AutoBalancerConfig {
+	if c.AutoBalancer != nil {
+		return c.AutoBalancer.withDefaults()
+	}
+	ab := DefaultAutoBalancerConfig()
+	if c.MaxDiskUtilization > 0 && c.MaxDiskUtilization <= 1.0 {
+		ab.MaxDiskUtilization = c.MaxDiskUtilization
+	}
+	return ab.withDefaults()
+}
+
+func (p *Planner) useAutoBalancer(state *ClusterState) bool {
+	return p.cfg.AutoBalancer != nil || hasRangeTelemetry(state)
+}
+
+// PlanFastLeaseBalance runs the Fast Loop (O(1) leaseholder transfer across
+// already-voting healthy replicas) using p's resolved AutoBalancerConfig.
+func (p *Planner) PlanFastLeaseBalance(state *ClusterState, now time.Time) []PlannedAction {
+	return PlanFastLeaseBalance(state, now, p.cfg.autoBalancerConfig())
+}
+
+// PlanSlowReplicaRebalance runs the Slow Loop (learner-staged byte/QPS replica
+// rebalance) using p's resolved AutoBalancerConfig.
+func (p *Planner) PlanSlowReplicaRebalance(state *ClusterState, now time.Time) []PlannedAction {
+	return PlanSlowReplicaRebalance(state, now, p.cfg.autoBalancerConfig())
 }
 
 func (c PlannerConfig) warmStandbysForTier(tier Tier) int {
@@ -125,6 +164,7 @@ type PlanAction struct {
 	TargetTier       Tier       `json:"target_tier,omitempty"`
 	SafekeeperIDs    []string   `json:"safekeeper_ids,omitempty"`
 	ReplicaIDs       []string   `json:"replica_ids,omitempty"`
+	EstimatedBytes   uint64     `json:"estimated_bytes,omitempty"`
 	Reason           string     `json:"reason,omitempty"`
 }
 
@@ -457,140 +497,238 @@ func (p *Planner) PlanReconcileWithLearners(state *ClusterState, now time.Time, 
 				}
 			}
 		}
+	}
 
-		// 1d. Overloaded disk safety eviction (bypasses inertia) for primary,
-		// safekeepers, and warm standby replicas. Checked BEFORE AZ-duplicate
-		// repair so an overloaded node is evicted directly rather than triggering
-		// AZ-repair churn.
-		if primNode != nil && primNode.DiskUtilization() >= p.cfg.MaxDiskUtilization {
-			if targetID, ok := p.pickFailoverPrimary(state, part, computeLoad); ok && targetID != part.PrimaryNodeID {
+	// -------------------------------------------------------------------------
+	// Priority 1b: Draining Evacuation & Overloaded Disk (>= MaxDiskUtilization)
+	// Emergency Shed across ALL partitions (strictly after Priority 0 liveness
+	// and quorum repair, strictly before AZ repair, tiering, and efficiency!).
+	// -------------------------------------------------------------------------
+	useAB := p.useAutoBalancer(state)
+	draining := hasDrainingNodes(state)
+	var abSnap *abSnapshot
+	if useAB || draining {
+		abCfg := p.cfg.autoBalancerConfig()
+		abSnap = buildAutoBalanceSnapshot(state, abCfg, true, plannedPart)
+		if draining {
+			// Evacuate 100% of leases off draining nodes FIRST (O(1), 0 byte copy).
+			actions = append(actions, planFastLeaseBalanceOnSnapshot(abSnap, now, abCfg, plannedPart, learnersByPartition, 1)...)
+		}
+		// Emergency disk shed (>= MaxDiskUtilization) and draining compute replica
+		// evacuation SECOND (learner-staged, bounded hydration).
+		actions = append(actions, planSlowReplicaRebalanceOnSnapshot(abSnap, now, abCfg, plannedPart, 1)...)
+		// Also evict any disaggregated or remaining voting Safekeeper that is
+		// draining or exceeds MaxDiskUtilization.
+		for _, partID := range partIDs {
+			if plannedPart[partID] {
+				continue
+			}
+			part := state.Partitions[partID]
+			if part == nil || part.State != PartitionActive || (part.Tier != TierHot && part.Tier != TierSelfHosted) {
+				continue
+			}
+			votingSKs := VotingSafekeeperIDs(part, learnersByPartition[part.PartitionID])
+			var targetSK, reason string
+			for _, skID := range votingSKs {
+				skNode := state.Nodes[skID]
+				if skNode == nil {
+					continue
+				}
+				if skNode.Health == NodeDraining {
+					targetSK = skID
+					reason = "evacuate safekeeper from draining node"
+					break
+				}
+				if skNode.DiskUtilization() >= abCfg.MaxDiskUtilization {
+					targetSK = skID
+					reason = fmt.Sprintf("safekeeper disk utilization %.2f >= %.2f", skNode.DiskUtilization(), abCfg.MaxDiskUtilization)
+					break
+				}
+			}
+			if targetSK == "" {
+				continue
+			}
+			if newSK, found := p.pickReplacementSafekeeperWithVoters(state, part.SafekeeperNodeIDs, votingSKs, targetSK, skLoad); found {
 				actions = append(actions, PlanAction{
-					Type:             ActionRebalancePrimary,
+					Type:             ActionReplaceSafekeeper,
 					Priority:         1,
 					PartitionID:      part.PartitionID,
 					PartitionVersion: part.Version,
 					Epoch:            part.Epoch,
 					SourcePrimary:    part.PrimaryNodeID,
-					SourceNodeID:     part.PrimaryNodeID,
+					SourceNodeID:     targetSK,
 					SourceTier:       part.Tier,
-					OldNodeID:        part.PrimaryNodeID,
-					NewNodeID:        targetID,
-					Reason:           fmt.Sprintf("primary disk utilization %.2f >= %.2f", primNode.DiskUtilization(), p.cfg.MaxDiskUtilization),
+					OldNodeID:        targetSK,
+					NewNodeID:        newSK,
+					Reason:           reason,
 				})
 				plannedPart[part.PartitionID] = true
-				if primaryLoad[part.PrimaryNodeID] > 0 {
-					primaryLoad[part.PrimaryNodeID]--
+				skLoad[newSK]++
+				if skLoad[targetSK] > 0 {
+					skLoad[targetSK]--
 				}
-				primaryLoad[targetID]++
-				if !containsString(part.ReplicaNodeIDs, targetID) {
-					computeLoad[targetID]++
+			}
+		}
+	} else {
+		// Legacy overloaded disk safety eviction (when telemetry and AutoBalancer are absent).
+		for _, partID := range partIDs {
+			if plannedPart[partID] {
+				continue
+			}
+			part := state.Partitions[partID]
+			if part == nil || part.State != PartitionActive {
+				continue
+			}
+			primNode := state.Nodes[part.PrimaryNodeID]
+			if primNode != nil && primNode.DiskUtilization() >= p.cfg.MaxDiskUtilization {
+				if targetID, ok := p.pickFailoverPrimary(state, part, computeLoad); ok && targetID != part.PrimaryNodeID {
+					actions = append(actions, PlanAction{
+						Type:             ActionRebalancePrimary,
+						Priority:         1,
+						PartitionID:      part.PartitionID,
+						PartitionVersion: part.Version,
+						Epoch:            part.Epoch,
+						SourcePrimary:    part.PrimaryNodeID,
+						SourceNodeID:     part.PrimaryNodeID,
+						SourceTier:       part.Tier,
+						OldNodeID:        part.PrimaryNodeID,
+						NewNodeID:        targetID,
+						Reason:           fmt.Sprintf("primary disk utilization %.2f >= %.2f", primNode.DiskUtilization(), p.cfg.MaxDiskUtilization),
+					})
+					plannedPart[part.PartitionID] = true
+					if primaryLoad[part.PrimaryNodeID] > 0 {
+						primaryLoad[part.PrimaryNodeID]--
+					}
+					primaryLoad[targetID]++
+					if !containsString(part.ReplicaNodeIDs, targetID) {
+						computeLoad[targetID]++
+					}
+					continue
+				}
+			}
+
+			if part.Tier == TierHot || part.Tier == TierSelfHosted {
+				votingSKs := VotingSafekeeperIDs(part, learnersByPartition[part.PartitionID])
+				if overloadedSK, ok := findOverloadedNode(state, votingSKs, p.cfg.MaxDiskUtilization); ok {
+					if newSK, found := p.pickReplacementSafekeeperWithVoters(state, part.SafekeeperNodeIDs, votingSKs, overloadedSK, skLoad); found {
+						skNode := state.Nodes[overloadedSK]
+						actions = append(actions, PlanAction{
+							Type:             ActionReplaceSafekeeper,
+							Priority:         1,
+							PartitionID:      part.PartitionID,
+							PartitionVersion: part.Version,
+							Epoch:            part.Epoch,
+							SourcePrimary:    part.PrimaryNodeID,
+							SourceNodeID:     overloadedSK,
+							SourceTier:       part.Tier,
+							OldNodeID:        overloadedSK,
+							NewNodeID:        newSK,
+							Reason:           fmt.Sprintf("safekeeper disk utilization %.2f >= %.2f", skNode.DiskUtilization(), p.cfg.MaxDiskUtilization),
+						})
+						plannedPart[part.PartitionID] = true
+						skLoad[newSK]++
+						if skLoad[overloadedSK] > 0 {
+							skLoad[overloadedSK]--
+						}
+						continue
+					}
+				}
+
+				if overloadedRep, ok := findOverloadedNode(state, part.ReplicaNodeIDs, p.cfg.MaxDiskUtilization); ok {
+					if newRep, found := p.pickReplacementReplica(state, part, overloadedRep, computeLoad); found {
+						repNode := state.Nodes[overloadedRep]
+						actions = append(actions, PlanAction{
+							Type:             ActionReplaceReplica,
+							Priority:         1,
+							PartitionID:      part.PartitionID,
+							PartitionVersion: part.Version,
+							Epoch:            part.Epoch,
+							SourcePrimary:    part.PrimaryNodeID,
+							SourceNodeID:     overloadedRep,
+							SourceTier:       part.Tier,
+							OldNodeID:        overloadedRep,
+							NewNodeID:        newRep,
+							Reason:           fmt.Sprintf("warm standby disk utilization %.2f >= %.2f", repNode.DiskUtilization(), p.cfg.MaxDiskUtilization),
+						})
+						plannedPart[part.PartitionID] = true
+						computeLoad[newRep]++
+						if computeLoad[overloadedRep] > 0 {
+							computeLoad[overloadedRep]--
+						}
+						continue
+					}
+				}
+			}
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// Priority 1c: AZ anti-affinity constraint violation repair across ALL
+	// partitions (Compute & Safekeepers).
+	// -------------------------------------------------------------------------
+	for _, partID := range partIDs {
+		if plannedPart[partID] {
+			continue
+		}
+		part := state.Partitions[partID]
+		if part == nil || part.State != PartitionActive || (part.Tier != TierHot && part.Tier != TierSelfHosted) {
+			continue
+		}
+		if len(healthyComputeAZs) >= 2 && len(part.ReplicaNodeIDs) > 0 {
+			if oldRep, newRep, ok := p.findComputeAZRepair(state, part, healthyComputeAZs, computeLoad); ok {
+				actions = append(actions, PlanAction{
+					Type:             ActionReplaceReplica,
+					Priority:         1,
+					PartitionID:      part.PartitionID,
+					PartitionVersion: part.Version,
+					Epoch:            part.Epoch,
+					SourcePrimary:    part.PrimaryNodeID,
+					SourceNodeID:     oldRep,
+					SourceTier:       part.Tier,
+					OldNodeID:        oldRep,
+					NewNodeID:        newRep,
+					Reason:           "repair compute AZ anti-affinity constraint violation",
+				})
+				plannedPart[part.PartitionID] = true
+				computeLoad[newRep]++
+				if computeLoad[oldRep] > 0 {
+					computeLoad[oldRep]--
+				}
+				if abSnap != nil {
+					if idx, ok := abSnap.nodeIdx[newRep]; ok {
+						abSnap.nodes[idx].computeLoad++
+						abSnap.nodes[idx].inFlightHydr++
+					}
+					if idx, ok := abSnap.nodeIdx[oldRep]; ok {
+						abSnap.nodes[idx].inFlightHydr++
+					}
 				}
 				continue
 			}
 		}
 
-		if part.Tier == TierHot || part.Tier == TierSelfHosted {
-			votingSKs := VotingSafekeeperIDs(part, learnersByPartition[part.PartitionID])
-			if overloadedSK, ok := findOverloadedNode(state, votingSKs, p.cfg.MaxDiskUtilization); ok {
-				if newSK, found := p.pickReplacementSafekeeperWithVoters(state, part.SafekeeperNodeIDs, votingSKs, overloadedSK, skLoad); found {
-					skNode := state.Nodes[overloadedSK]
-					actions = append(actions, PlanAction{
-						Type:             ActionReplaceSafekeeper,
-						Priority:         1,
-						PartitionID:      part.PartitionID,
-						PartitionVersion: part.Version,
-						Epoch:            part.Epoch,
-						SourcePrimary:    part.PrimaryNodeID,
-						SourceNodeID:     overloadedSK,
-						SourceTier:       part.Tier,
-						OldNodeID:        overloadedSK,
-						NewNodeID:        newSK,
-						Reason:           fmt.Sprintf("safekeeper disk utilization %.2f >= %.2f", skNode.DiskUtilization(), p.cfg.MaxDiskUtilization),
-					})
-					plannedPart[part.PartitionID] = true
-					skLoad[newSK]++
-					if skLoad[overloadedSK] > 0 {
-						skLoad[overloadedSK]--
-					}
-					continue
+		votingSKs := VotingSafekeeperIDs(part, learnersByPartition[part.PartitionID])
+		if len(healthySKAZs) >= 2 && len(votingSKs) >= 2 {
+			if oldSK, newSK, ok := p.findSafekeeperAZRepair(state, part, votingSKs, healthySKAZs, skLoad); ok {
+				actions = append(actions, PlanAction{
+					Type:             ActionReplaceSafekeeper,
+					Priority:         1,
+					PartitionID:      part.PartitionID,
+					PartitionVersion: part.Version,
+					Epoch:            part.Epoch,
+					SourcePrimary:    part.PrimaryNodeID,
+					SourceNodeID:     oldSK,
+					SourceTier:       part.Tier,
+					OldNodeID:        oldSK,
+					NewNodeID:        newSK,
+					Reason:           "repair safekeeper AZ anti-affinity constraint violation",
+				})
+				plannedPart[part.PartitionID] = true
+				skLoad[newSK]++
+				if skLoad[oldSK] > 0 {
+					skLoad[oldSK]--
 				}
-			}
-
-			if overloadedRep, ok := findOverloadedNode(state, part.ReplicaNodeIDs, p.cfg.MaxDiskUtilization); ok {
-				if newRep, found := p.pickReplacementReplica(state, part, overloadedRep, computeLoad); found {
-					repNode := state.Nodes[overloadedRep]
-					actions = append(actions, PlanAction{
-						Type:             ActionReplaceReplica,
-						Priority:         1,
-						PartitionID:      part.PartitionID,
-						PartitionVersion: part.Version,
-						Epoch:            part.Epoch,
-						SourcePrimary:    part.PrimaryNodeID,
-						SourceNodeID:     overloadedRep,
-						SourceTier:       part.Tier,
-						OldNodeID:        overloadedRep,
-						NewNodeID:        newRep,
-						Reason:           fmt.Sprintf("warm standby disk utilization %.2f >= %.2f", repNode.DiskUtilization(), p.cfg.MaxDiskUtilization),
-					})
-					plannedPart[part.PartitionID] = true
-					computeLoad[newRep]++
-					if computeLoad[overloadedRep] > 0 {
-						computeLoad[overloadedRep]--
-					}
-					continue
-				}
-			}
-		}
-
-		// 1e. AZ anti-affinity constraint violation repair (Compute & Safekeepers).
-		if part.Tier == TierHot || part.Tier == TierSelfHosted {
-			if len(healthyComputeAZs) >= 2 && len(part.ReplicaNodeIDs) > 0 {
-				if oldRep, newRep, ok := p.findComputeAZRepair(state, part, healthyComputeAZs, computeLoad); ok {
-					actions = append(actions, PlanAction{
-						Type:             ActionReplaceReplica,
-						Priority:         1,
-						PartitionID:      part.PartitionID,
-						PartitionVersion: part.Version,
-						Epoch:            part.Epoch,
-						SourcePrimary:    part.PrimaryNodeID,
-						SourceNodeID:     oldRep,
-						SourceTier:       part.Tier,
-						OldNodeID:        oldRep,
-						NewNodeID:        newRep,
-						Reason:           "repair compute AZ anti-affinity constraint violation",
-					})
-					plannedPart[part.PartitionID] = true
-					computeLoad[newRep]++
-					if computeLoad[oldRep] > 0 {
-						computeLoad[oldRep]--
-					}
-					continue
-				}
-			}
-
-			votingSKs := VotingSafekeeperIDs(part, learnersByPartition[part.PartitionID])
-			if len(healthySKAZs) >= 2 && len(votingSKs) >= 2 {
-				if oldSK, newSK, ok := p.findSafekeeperAZRepair(state, part, votingSKs, healthySKAZs, skLoad); ok {
-					actions = append(actions, PlanAction{
-						Type:             ActionReplaceSafekeeper,
-						Priority:         1,
-						PartitionID:      part.PartitionID,
-						PartitionVersion: part.Version,
-						Epoch:            part.Epoch,
-						SourcePrimary:    part.PrimaryNodeID,
-						SourceNodeID:     oldSK,
-						SourceTier:       part.Tier,
-						OldNodeID:        oldSK,
-						NewNodeID:        newSK,
-						Reason:           "repair safekeeper AZ anti-affinity constraint violation",
-					})
-					plannedPart[part.PartitionID] = true
-					skLoad[newSK]++
-					if skLoad[oldSK] > 0 {
-						skLoad[oldSK]--
-					}
-					continue
-				}
+				continue
 			}
 		}
 	}
@@ -662,6 +800,17 @@ func (p *Planner) PlanReconcileWithLearners(state *ClusterState, now time.Time, 
 	// -------------------------------------------------------------------------
 	// Priority 3: Efficiency Rebalancing (STRICTLY subject to Inertia!)
 	// -------------------------------------------------------------------------
+	if useAB {
+		abCfg := p.cfg.autoBalancerConfig()
+		// Reuse abSnap mutated by Priority 1b/1c so P3A/P3B honor exact
+		// projected hydration slots, snapshot bytes, disk usage, and leases!
+		// Priority 3A: Fast Leaseholder QPS Balance (O(1), 0 byte copies).
+		actions = append(actions, planFastLeaseBalanceOnSnapshot(abSnap, now, abCfg, plannedPart, learnersByPartition, 3)...)
+		// Priority 3B: Slow Byte / QPS Replica Rebalance (learner-staged, bounded hydration).
+		actions = append(actions, planSlowReplicaRebalanceOnSnapshot(abSnap, now, abCfg, plannedPart, 3)...)
+		return actions
+	}
+
 	rebalanceCandidates := p.healthyComputeNodeIDs(state)
 	if len(rebalanceCandidates) >= 2 {
 		exhaustedSources := make(map[string]bool)
@@ -1264,6 +1413,15 @@ func computeEffectiveLoads(state *ClusterState) (computeLoad map[string]int, skL
 				switch part.PendingAction {
 				case ActionReplaceSafekeeper:
 					skSet[part.PendingNewNodeID] = struct{}{}
+				case ActionMoveReplica:
+					if _, already := committedSet[part.PendingNewNodeID]; !already {
+						pendingNewSet[part.PendingNewNodeID] = struct{}{}
+					}
+					if containsString(part.SafekeeperNodeIDs, part.PendingOldNodeID) {
+						if n := state.Nodes[part.PendingNewNodeID]; n != nil && n.Role.SupportsSafekeeper() {
+							skSet[part.PendingNewNodeID] = struct{}{}
+						}
+					}
 				default:
 					if _, already := committedSet[part.PendingNewNodeID]; !already {
 						pendingNewSet[part.PendingNewNodeID] = struct{}{}
