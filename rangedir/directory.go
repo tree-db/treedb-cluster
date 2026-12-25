@@ -158,6 +158,10 @@ func (d *Directory) CommitMergeDescriptors(
 		if rightIdx != leftIdx+1 || len(left.EndKey) == 0 || !bytes.Equal(left.EndKey, right.StartKey) {
 			return nil, false, fmt.Errorf("%w: ranges %d and %d are not contiguous neighbors", ErrInvalidRangeLayout, leftID, rightID)
 		}
+		if !SamePlacementAffinity(left, right) {
+			return nil, false, fmt.Errorf("%w: cannot merge range %d (home=%q) and range %d (home=%q)",
+				ErrPlacementAffinityMismatch, leftID, left.HomeRegion, rightID, right.HomeRegion)
+		}
 		m := left.Clone()
 		m.EndKey, m.RangeEpoch = cloneCanonicalKey(right.EndKey), max(left.RangeEpoch, right.RangeEpoch)+1
 		next := make([]RangeDescriptor, 0, len(doc.Ranges)-1)
@@ -196,6 +200,56 @@ func (d *Directory) UpdateRangeReplicas(
 		updated.RangeEpoch, updated.ConsensusEpoch = expectedEpoch+1, consensusEpoch
 		updated.Voters, updated.Learners = cloneUint64s(voters), cloneUint64s(learners)
 		updated.LeaseholderNodeID, updated.Tier = leaseholder, tier
+		if err := updated.Validate(); err != nil {
+			return nil, false, err
+		}
+		next := cloneDescriptors(doc.Ranges)
+		next[idx] = updated
+		outUpdated = updated
+		return next, true, nil
+	})
+	if err != nil {
+		return RangeDescriptor{}, 0, err
+	}
+	return outUpdated.Clone(), ver, nil
+}
+
+// UpdateRangePlacement atomically tags range id with HomeRegion and an optional
+// PlacementPolicy via _meta CAS while preserving RangeEpoch so mounted
+// PartitionHosts do not suffer spurious RangeEpochMismatch errors. If the range
+// already carries identical HomeRegion and PlacementPolicy, it is a no-op.
+func (d *Directory) UpdateRangePlacement(
+	ctx context.Context, id RangeID, expectedEpoch uint64,
+	homeRegion string, policy *controlplane.PlacementPolicy,
+) (RangeDescriptor, uint64, error) {
+	if !id.Valid() {
+		return RangeDescriptor{}, 0, fmt.Errorf("%w: range_id must be >= 1", ErrInvalidRangeLayout)
+	}
+	var normPolicy *controlplane.PlacementPolicy
+	if policy != nil {
+		norm, err := policy.Normalized()
+		if err != nil {
+			return RangeDescriptor{}, 0, fmt.Errorf("%w: %v", ErrInvalidRangeLayout, err)
+		}
+		normPolicy = &norm
+	}
+	var outUpdated RangeDescriptor
+	_, ver, err := d.runCAS(ctx, false, func(doc *catalogDocument, _ bool) ([]RangeDescriptor, bool, error) {
+		idx := findRangeID(doc.Ranges, id)
+		if idx < 0 {
+			return nil, false, fmt.Errorf("%w: range %d", ErrRangeNotFound, id)
+		}
+		cur := doc.Ranges[idx]
+		if cur.RangeEpoch != expectedEpoch {
+			return nil, false, fmt.Errorf("%w: range %d expected epoch %d, actual %d", ErrStaleRangeEpoch, id, expectedEpoch, cur.RangeEpoch)
+		}
+		if cur.HomeRegion == homeRegion && placementPoliciesEqual(cur.PlacementPolicy, normPolicy) {
+			outUpdated = cur
+			return doc.Ranges, false, nil
+		}
+		updated := cur.Clone()
+		updated.HomeRegion = homeRegion
+		updated.PlacementPolicy = normPolicy.Clone()
 		if err := updated.Validate(); err != nil {
 			return nil, false, err
 		}
