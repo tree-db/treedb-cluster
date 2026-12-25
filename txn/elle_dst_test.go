@@ -1716,6 +1716,116 @@ func TestElleChecker_NegativeSelfTest(t *testing.T) {
 	}
 }
 
+// TestRegression_SplitRangeConcurrentWithSelfAnchorStagingRecoveryNoDeadlock
+// fires SplitRange("r0") concurrently while operations on "r0" resolve a
+// self-anchored TxnStaging conflict on "r0" (re-entering PushTxnRecord,
+// RecoverStagingTxn, ProbeOrPreventIntent, FinalizeStagingRecord, and
+// ResolveIntentBatch on "r0"). If splitMu.RLock() were held across conflict
+// recovery, this test would deadlock permanently under -race.
+func TestRegression_SplitRangeConcurrentWithSelfAnchorStagingRecoveryNoDeadlock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	for round := 0; round < 16; round++ {
+		clk, err := hlc.NewClock(hlc.Config{})
+		if err != nil {
+			t.Fatalf("hlc.NewClock: %v", err)
+		}
+		db, mvccStore, router := buildMultiRangeTestCluster(t, nil, nil, clk)
+
+		// Stage a self-anchored STAGING transaction with 2 keys both on "r0".
+		txnID := makeTestTxnID(uint64(88000 + round))
+		ts := clk.Now()
+		k1 := []byte("a/k1")
+		k2 := []byte("z/k2")
+		rec := TxnRecord{
+			ID:            txnID,
+			AnchorKey:     k1,
+			State:         TxnStaging,
+			Isolation:     IsolationSerializable,
+			Priority:      100,
+			Epoch:         1,
+			ReadTS:        ts,
+			CommitTS:      ts,
+			LastHeartbeat: ts,
+			Participants:  [][]byte{k1, k2},
+		}
+		if _, err := router.StageIntentBatch(ctx, "r0", &rec, []WriteIntent{
+			{TxnID: txnID, AnchorKey: k1, Key: k1, Value: []byte("v1"), Op: IntentPut},
+			{TxnID: txnID, AnchorKey: k1, Key: k2, Value: []byte("v2"), Op: IntentPut},
+		}, true); err != nil {
+			t.Fatalf("round %d stage: %v", round, err)
+		}
+
+		makeChild := func(sid string) *IntentStore {
+			st, serr := NewIntentStore(IntentStoreConfig{
+				DB: db, MVCC: mvccStore, Clock: clk, HeartbeatTTL: DefaultTxnHeartbeatTTL,
+				PushTxnFunc: func(ctx context.Context, pusher *TxnRecord, targetAnchor []byte, targetID TxnID, now hlc.Timestamp, ttl time.Duration) (TxnRecord, error) {
+					tsid, rerr := router.RouteKey(targetAnchor)
+					if rerr != nil {
+						return TxnRecord{}, rerr
+					}
+					return router.PushTxnRecord(ctx, tsid, pusher, targetAnchor, targetID, now, ttl)
+				},
+				OwnsAnchorFunc: func(anchorKey []byte) bool {
+					tsid, rerr := router.RouteKey(anchorKey)
+					return rerr == nil && tsid == sid
+				},
+			})
+			if serr != nil {
+				t.Fatalf("NewIntentStore(%s): %v", sid, serr)
+			}
+			return st
+		}
+		leftSt := makeChild("r0-L")
+		rightSt := makeChild("r0-R")
+
+		readerRec := TxnRecord{
+			ID:            makeTestTxnID(uint64(99000 + round)),
+			Isolation:     IsolationSerializable,
+			Priority:      200,
+			ReadTS:        nextMVCCSafeTimestamp(ts),
+			LastHeartbeat: nextMVCCSafeTimestamp(ts).AddWall(hlc.DefaultMaxOffset),
+		}
+
+		startCh := make(chan struct{})
+		doneCh := make(chan error, 2)
+		go func() {
+			<-startCh
+			val, ok, _, rerr := router.ReadKey(ctx, "r0", &readerRec, k2)
+			if rerr != nil {
+				doneCh <- fmt.Errorf("ReadKey: %w", rerr)
+				return
+			}
+			if !ok || string(val) != "v2" {
+				doneCh <- fmt.Errorf("ReadKey(k2) = (%q,%v), want (v2,true)", val, ok)
+				return
+			}
+			doneCh <- nil
+		}()
+		go func() {
+			<-startCh
+			if !router.SplitRange("r0", []byte("m/"), "r0-L", leftSt, "r0-R", rightSt) {
+				doneCh <- errors.New("SplitRange returned false")
+				return
+			}
+			doneCh <- nil
+		}()
+		close(startCh)
+
+		for i := 0; i < 2; i++ {
+			select {
+			case err := <-doneCh:
+				if err != nil {
+					t.Fatalf("round %d concurrent op error: %v", round, err)
+				}
+			case <-ctx.Done():
+				t.Fatalf("round %d DEADLOCKED during concurrent SplitRange + self-anchor STAGING recovery!", round)
+			}
+		}
+	}
+}
+
 func BenchmarkTxn_SIvsSSI_ReadHeavy(b *testing.B) {
 	for _, tc := range []struct {
 		name string

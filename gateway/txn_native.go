@@ -398,25 +398,27 @@ func (h *NativeTxnHandler) RecordCoordinatorDecision(
 		}
 		return nil
 	}
-	if st.decided && st.decision != decision {
+	if st.decided {
+		prev := st.decision
 		h.mu.Unlock()
-		return collections.ErrTxnConflict
+		if prev != decision {
+			return collections.ErrTxnConflict
+		}
+		return nil
 	}
-	st.decided = true
-	st.decision = decision
+	effCommitTS := st.commitTS
 	if decision == nativewire.DecisionCommit {
-		if now := h.coord.Clock().Now(); st.commitTS.Less(now) {
-			st.commitTS = now
+		if now := h.coord.Clock().Now(); effCommitTS.Less(now) {
+			effCommitTS = now
 		}
 	}
 	id := st.txnID
 	anchorKey := bytes.Clone(st.anchorKey)
 	anchorSID := st.anchorSID
-	commitTS := st.commitTS
 	readTS := st.readTS
 	iso := h.isolation
 	var verifySnapshot map[string][][]byte
-	if decision == nativewire.DecisionCommit && iso == txn.IsolationSerializable && len(st.verifiedReads) > 0 && !readTS.IsZero() && readTS.Less(commitTS) {
+	if decision == nativewire.DecisionCommit && iso == txn.IsolationSerializable && len(st.verifiedReads) > 0 && !readTS.IsZero() && readTS.Less(effCommitTS) {
 		verifySnapshot = make(map[string][][]byte, len(st.verifiedReads))
 		for sid, vkeys := range st.verifiedReads {
 			cp := make([][]byte, len(vkeys))
@@ -429,7 +431,8 @@ func (h *NativeTxnHandler) RecordCoordinatorDecision(
 	h.mu.Unlock()
 
 	// Re-verify TrackReadSet (ClusterTxnWriteVerifyRead) spans up to CommitTS
-	// before finalizing DecisionCommit so concurrent write-skew is caught.
+	// before finalizing DecisionCommit so concurrent write-skew is caught without
+	// poisoning st.decided (allowing a subsequent DecisionAbort to succeed cleanly).
 	if len(verifySnapshot) > 0 {
 		vsids := make([]string, 0, len(verifySnapshot))
 		for sid := range verifySnapshot {
@@ -437,7 +440,7 @@ func (h *NativeTxnHandler) RecordCoordinatorDecision(
 		}
 		sort.Strings(vsids)
 		for _, sid := range vsids {
-			if err := h.coord.RPC().RefreshReadSpans(ctx, sid, id, readTS, commitTS, verifySnapshot[sid], nil); err != nil {
+			if err := h.coord.RPC().RefreshReadSpans(ctx, sid, id, readTS, effCommitTS, verifySnapshot[sid], nil); err != nil {
 				return mapMongoTxnErr(err)
 			}
 		}
@@ -448,14 +451,31 @@ func (h *NativeTxnHandler) RecordCoordinatorDecision(
 		state = txn.TxnCommitted
 	}
 	if anchorSID != "" && len(anchorKey) > 0 {
-		rec, err := h.coord.RPC().FinalizeStagingRecord(ctx, anchorSID, anchorKey, id, state, commitTS, 0)
+		rec, err := h.coord.RPC().FinalizeStagingRecord(ctx, anchorSID, anchorKey, id, state, effCommitTS, 0)
 		if err != nil {
 			return mapMongoTxnErr(err)
 		}
 		if rec.State != state {
 			return collections.ErrTxnConflict
 		}
+		if state == txn.TxnCommitted && !rec.CommitTS.IsZero() {
+			effCommitTS = rec.CommitTS
+		}
 	}
+
+	h.mu.Lock()
+	if cur := h.active[txnID]; cur != nil {
+		if cur.decided && cur.decision != decision {
+			h.mu.Unlock()
+			return collections.ErrTxnConflict
+		}
+		cur.decided = true
+		cur.decision = decision
+		if decision == nativewire.DecisionCommit && cur.commitTS.Less(effCommitTS) {
+			cur.commitTS = effCommitTS
+		}
+	}
+	h.mu.Unlock()
 	return nil
 }
 

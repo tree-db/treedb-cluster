@@ -383,21 +383,23 @@ func (a *MongoMultiShardTxnAdapter) RecordCoordinatorDecision(
 		}
 		return nil
 	}
-	if st.decided && st.decision != decision {
+	if st.decided {
+		prev := st.decision
 		a.mu.Unlock()
-		return collections.ErrTxnConflict
+		if prev != decision {
+			return collections.ErrTxnConflict
+		}
+		return nil
 	}
-	st.decided = true
-	st.decision = decision
+	effCommitTS := st.commitTS
 	if decision == mongogateway.DecisionCommit {
-		if now := a.coord.Clock().Now(); st.commitTS.Less(now) {
-			st.commitTS = now
+		if now := a.coord.Clock().Now(); effCommitTS.Less(now) {
+			effCommitTS = now
 		}
 	}
 	id := st.txnID
 	anchorKey := bytes.Clone(st.anchorKey)
 	anchorSID := st.anchorSID
-	commitTS := st.commitTS
 	a.mu.Unlock()
 
 	state := txn.TxnAborted
@@ -405,14 +407,31 @@ func (a *MongoMultiShardTxnAdapter) RecordCoordinatorDecision(
 		state = txn.TxnCommitted
 	}
 	if anchorSID != "" && len(anchorKey) > 0 {
-		rec, err := a.coord.RPC().FinalizeStagingRecord(ctx, anchorSID, anchorKey, id, state, commitTS, 0)
+		rec, err := a.coord.RPC().FinalizeStagingRecord(ctx, anchorSID, anchorKey, id, state, effCommitTS, 0)
 		if err != nil {
 			return mapMongoTxnErr(err)
 		}
 		if rec.State != state {
 			return collections.ErrTxnConflict
 		}
+		if state == txn.TxnCommitted && !rec.CommitTS.IsZero() {
+			effCommitTS = rec.CommitTS
+		}
 	}
+
+	a.mu.Lock()
+	if cur := a.active[txnID]; cur != nil {
+		if cur.decided && cur.decision != decision {
+			a.mu.Unlock()
+			return collections.ErrTxnConflict
+		}
+		cur.decided = true
+		cur.decision = decision
+		if decision == mongogateway.DecisionCommit && cur.commitTS.Less(effCommitTS) {
+			cur.commitTS = effCommitTS
+		}
+	}
+	a.mu.Unlock()
 	return nil
 }
 

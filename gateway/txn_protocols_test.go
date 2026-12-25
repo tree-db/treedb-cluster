@@ -849,6 +849,12 @@ func TestSQL_DMLGuardsParamsAndReadOnlyIsolation(t *testing.T) {
 		if err := nativeHandler.RecordCoordinatorDecision(ctx, "n-verify-skew", nativewire.DecisionCommit, []nativewire.ShardParticipant{{GroupID: "shard-0"}}); err == nil {
 			t.Fatalf("expected RecordCoordinatorDecision(DecisionCommit) to fail closed when VerifyRead key changed concurrently")
 		}
-		_ = nativeHandler.AbortShardTransaction(ctx, "n-verify-skew", "shard-0")
+		// Follow-up DecisionAbort MUST succeed cleanly (rejected DecisionCommit must NOT poison st.decided!).
+		if err := nativeHandler.RecordCoordinatorDecision(ctx, "n-verify-skew", nativewire.DecisionAbort, []nativewire.ShardParticipant{{GroupID: "shard-0"}}); err != nil {
+			t.Fatalf("follow-up RecordCoordinatorDecision(DecisionAbort) after rejected DecisionCommit failed: %v", err)
+		}
+		if err := nativeHandler.AbortShardTransaction(ctx, "n-verify-skew", "shard-0"); err != nil {
+			t.Fatalf("AbortShardTransaction after DecisionAbort: %v", err)
+		}
 	})
 }

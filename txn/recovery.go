@@ -669,7 +669,9 @@ func RecoverStagingTxn(ctx context.Context, rpc ShardRPC, rec TxnRecord) (TxnRec
 // stageIntentBatchWithCache stages intents (and optional STAGING anchor
 // TxnRecord) in 1 atomic write batch while enforcing PreventIntentGuard,
 // ReadTSCache ordering, MVCC first-committer-wins, and Wound-Wait.
-func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRPC, cache *ReadTSCache, txn *TxnRecord, intents []WriteIntent, stageAnchor bool) (hlc.Timestamp, error) {
+// gate.enterOp/leaveOp ensures e.splitMu.RLock is ALWAYS released before
+// calling resolveConflictWithRecoveryUnlocked so concurrent SplitRange never deadlocks.
+func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRPC, gate *localRangeEntry, cache *ReadTSCache, txn *TxnRecord, intents []WriteIntent, stageAnchor bool) (hlc.Timestamp, error) {
 	if txn == nil || txn.ID.IsZero() || len(intents) == 0 {
 		return hlc.Timestamp{}, fmt.Errorf("%w: txn, ID, and >=1 intent required", ErrInvalidRecord)
 	}
@@ -705,20 +707,28 @@ func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRP
 		if ctx != nil && ctx.Err() != nil {
 			return hlc.Timestamp{}, ctx.Err()
 		}
+		if err := gate.enterOp(); err != nil {
+			return hlc.Timestamp{}, err
+		}
 		guard, err := s.latches.AcquirePoints(ctx, latchKeys, true)
 		if err != nil {
+			gate.leaveOp()
 			return hlc.Timestamp{}, err
+		}
+		release := func() {
+			guard.Release()
+			gate.leaveOp()
 		}
 
 		// 1. Check PreventIntentGuard for every key before anything else!
 		for i := range norm {
 			prevented, perr := s.HasPreventIntentGuard(txn.ID, norm[i].Key)
 			if perr != nil {
-				guard.Release()
+				release()
 				return hlc.Timestamp{}, perr
 			}
 			if prevented {
-				guard.Release()
+				release()
 				return hlc.Timestamp{}, ErrIntentPrevented
 			}
 		}
@@ -728,20 +738,20 @@ func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRP
 		if stageAnchor {
 			rec, found, rerr := s.getTxnRecordRaw(txn.AnchorKey, txn.ID)
 			if rerr != nil {
-				guard.Release()
+				release()
 				return hlc.Timestamp{}, rerr
 			}
 			if found {
 				switch rec.State {
 				case TxnAborted:
-					guard.Release()
+					release()
 					return hlc.Timestamp{}, newSerializationError("transaction aborted/wounded", ErrTxnAborted)
 				case TxnCommitted:
-					guard.Release()
+					release()
 					return rec.CommitTS, nil
 				case TxnStaging:
 					if txn.Epoch < rec.Epoch {
-						guard.Release()
+						release()
 						return hlc.Timestamp{}, ErrTxnAborted
 					}
 				}
@@ -754,7 +764,7 @@ func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRP
 		for i := range norm {
 			ex, found, rerr := s.getIntentRaw(norm[i].Key)
 			if rerr != nil {
-				guard.Release()
+				release()
 				return hlc.Timestamp{}, rerr
 			}
 			if found && ex.TxnID != txn.ID {
@@ -769,7 +779,7 @@ func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRP
 			if !wound {
 				wh = s.waitQueue.RegisterWait(conflict.TxnID)
 			}
-			guard.Release()
+			release()
 			holderRec, herr := s.resolveConflictWithRecoveryUnlocked(ctx, rpc, txn, *conflict, wound, wh)
 			if herr != nil {
 				return hlc.Timestamp{}, herr
@@ -785,12 +795,12 @@ func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRP
 		for i := range norm {
 			latest, gerr := s.mvcc.GetAt(norm[i].Key, math.MaxUint64)
 			if gerr != nil {
-				guard.Release()
+				release()
 				return hlc.Timestamp{}, gerr
 			}
 			if latest.State != mvcc.Absent {
 				if latest.Timestamp > readMVCC {
-					guard.Release()
+					release()
 					return hlc.Timestamp{}, newSerializationError("first-committer-wins write-write conflict", ErrWriteTooOld)
 				}
 				if latest.Timestamp >= commitMVCC {
@@ -808,7 +818,7 @@ func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRP
 			}
 		}
 		if !bumpTS.IsZero() {
-			guard.Release()
+			release()
 			return hlc.Timestamp{}, &CommitTSBumpedError{MinCommitTS: bumpTS}
 		}
 
@@ -833,7 +843,7 @@ func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRP
 			}
 			if merr != nil {
 				_ = batch.Close()
-				guard.Release()
+				release()
 				return hlc.Timestamp{}, merr
 			}
 		}
@@ -844,7 +854,7 @@ func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRP
 			}
 			if merr != nil {
 				_ = batch.Close()
-				guard.Release()
+				release()
 				return hlc.Timestamp{}, merr
 			}
 		}
@@ -852,7 +862,7 @@ func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRP
 		if err == nil && stageAnchor {
 			s.rememberAnchor(txn.ID, txn.AnchorKey)
 		}
-		guard.Release()
+		release()
 		return commitTS, err
 	}
 }
@@ -862,6 +872,7 @@ func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRP
 func (s *IntentStore) commitSingleRangeWithCache(
 	ctx context.Context,
 	rpc ShardRPC,
+	gate *localRangeEntry,
 	cache *ReadTSCache,
 	txn *TxnRecord,
 	writes []WriteIntent,
@@ -917,6 +928,9 @@ func (s *IntentStore) commitSingleRangeWithCache(
 		if ctx != nil && ctx.Err() != nil {
 			return hlc.Timestamp{}, ctx.Err()
 		}
+		if err := gate.enterOp(); err != nil {
+			return hlc.Timestamp{}, err
+		}
 		var (
 			guard LatchGuard
 			err   error
@@ -927,7 +941,12 @@ func (s *IntentStore) commitSingleRangeWithCache(
 			guard, err = s.latches.AcquirePoints(ctx, latchKeys, true)
 		}
 		if err != nil {
+			gate.leaveOp()
 			return hlc.Timestamp{}, err
+		}
+		release := func() {
+			guard.Release()
+			gate.leaveOp()
 		}
 
 		// 1. Resolve any conflicting intents on write keys.
@@ -935,7 +954,7 @@ func (s *IntentStore) commitSingleRangeWithCache(
 		for i := range norm {
 			ex, found, rerr := s.getIntentRaw(norm[i].Key)
 			if rerr != nil {
-				guard.Release()
+				release()
 				return hlc.Timestamp{}, rerr
 			}
 			if found && ex.TxnID != txn.ID {
@@ -950,7 +969,7 @@ func (s *IntentStore) commitSingleRangeWithCache(
 			if !wound {
 				wh = s.waitQueue.RegisterWait(conflict.TxnID)
 			}
-			guard.Release()
+			release()
 			holderRec, herr := s.resolveConflictWithRecoveryUnlocked(ctx, rpc, txn, *conflict, wound, wh)
 			if herr != nil {
 				return hlc.Timestamp{}, herr
@@ -966,12 +985,12 @@ func (s *IntentStore) commitSingleRangeWithCache(
 		for i := range norm {
 			latest, gerr := s.mvcc.GetAt(norm[i].Key, math.MaxUint64)
 			if gerr != nil {
-				guard.Release()
+				release()
 				return hlc.Timestamp{}, gerr
 			}
 			if latest.State != mvcc.Absent {
 				if latest.Timestamp > readMVCC {
-					guard.Release()
+					release()
 					return hlc.Timestamp{}, newSerializationError("first-committer-wins write-write conflict", ErrWriteTooOld)
 				}
 				effMVCC, _ := effCommitTS.ToMVCCUint64()
@@ -999,23 +1018,23 @@ func (s *IntentStore) commitSingleRangeWithCache(
 		}
 		if txn.Isolation == IsolationSerializable && refreshedTS.Less(effCommitTS) {
 			if hasRemoteReads {
-				guard.Release()
+				release()
 				return hlc.Timestamp{}, &CommitTSBumpedError{MinCommitTS: effCommitTS}
 			}
 			refMVCC, merr := refreshedTS.ToMVCCUint64()
 			if merr != nil {
-				guard.Release()
+				release()
 				return hlc.Timestamp{}, merr
 			}
 			effMVCC, merr := effCommitTS.ToMVCCUint64()
 			if merr != nil {
-				guard.Release()
+				release()
 				return hlc.Timestamp{}, merr
 			}
 			// Check local read keys for conflicting intents or writes in (refreshedTS, effCommitTS].
 			conflictIntent, dirty, rerr := s.checkRefreshLocked(txn.ID, refMVCC, effMVCC, effCommitTS, localReadKeys, localReadSpans)
 			if rerr != nil {
-				guard.Release()
+				release()
 				return hlc.Timestamp{}, rerr
 			}
 			if conflictIntent != nil {
@@ -1024,14 +1043,14 @@ func (s *IntentStore) commitSingleRangeWithCache(
 				if !wound {
 					wh = s.waitQueue.RegisterWait(conflictIntent.TxnID)
 				}
-				guard.Release()
+				release()
 				if _, herr := s.resolveConflictWithRecoveryUnlocked(ctx, rpc, txn, *conflictIntent, wound, wh); herr != nil {
 					return hlc.Timestamp{}, herr
 				}
 				continue
 			}
 			if dirty {
-				guard.Release()
+				release()
 				return hlc.Timestamp{}, newSerializationError("SSI read refresh detected concurrent write", ErrReadRestart)
 			}
 			// Advance ReadTSCache for all refreshed local reads to effCommitTS!
@@ -1046,7 +1065,7 @@ func (s *IntentStore) commitSingleRangeWithCache(
 		// 4. Commit directly into mvcc.Store (0 TxnRecord, 0 intents!).
 		effMVCC, merr := effCommitTS.ToMVCCUint64()
 		if merr != nil {
-			guard.Release()
+			release()
 			return hlc.Timestamp{}, merr
 		}
 		muts := make([]mvcc.Mutation, len(norm))
@@ -1058,7 +1077,7 @@ func (s *IntentStore) commitSingleRangeWithCache(
 			}
 		}
 		cerr := s.mvcc.CommitAt(effMVCC, muts, s.mvccMode())
-		guard.Release()
+		release()
 		return effCommitTS, cerr
 	}
 }
@@ -1066,7 +1085,7 @@ func (s *IntentStore) commitSingleRangeWithCache(
 // readKeyWithRecoveryAndCache reads key at txn.ReadTS, resolves any blocking
 // PENDING/STAGING intents, checks HLC uncertainty under SSI, and records the
 // read in ReadTSCache.
-func (s *IntentStore) readKeyWithRecoveryAndCache(ctx context.Context, rpc ShardRPC, cache *ReadTSCache, txn *TxnRecord, key []byte, maxUncTS hlc.Timestamp) ([]byte, bool, hlc.Timestamp, error) {
+func (s *IntentStore) readKeyWithRecoveryAndCache(ctx context.Context, rpc ShardRPC, gate *localRangeEntry, cache *ReadTSCache, txn *TxnRecord, key []byte, maxUncTS hlc.Timestamp) ([]byte, bool, hlc.Timestamp, error) {
 	if len(key) == 0 {
 		return nil, false, hlc.Timestamp{}, fmt.Errorf("%w: empty key", ErrInvalidRecord)
 	}
@@ -1091,18 +1110,26 @@ func (s *IntentStore) readKeyWithRecoveryAndCache(ctx context.Context, rpc Shard
 		if ctx != nil && ctx.Err() != nil {
 			return nil, false, hlc.Timestamp{}, ctx.Err()
 		}
+		if err := gate.enterOp(); err != nil {
+			return nil, false, hlc.Timestamp{}, err
+		}
 		guard, err := s.latches.AcquirePoint(ctx, latchKey, false)
 		if err != nil {
+			gate.leaveOp()
 			return nil, false, hlc.Timestamp{}, err
+		}
+		release := func() {
+			guard.Release()
+			gate.leaveOp()
 		}
 		intent, found, rerr := s.getIntentRaw(key)
 		if rerr != nil {
-			guard.Release()
+			release()
 			return nil, false, hlc.Timestamp{}, rerr
 		}
 		if found {
 			if !eff.ID.IsZero() && intent.TxnID == eff.ID {
-				guard.Release()
+				release()
 				return bytes.Clone(intent.Value), intent.Op != IntentDelete, intent.ProvisionalTS, nil
 			}
 			skipIntent := false
@@ -1121,7 +1148,7 @@ func (s *IntentStore) readKeyWithRecoveryAndCache(ctx context.Context, rpc Shard
 				if !wound {
 					wh = s.waitQueue.RegisterWait(intent.TxnID)
 				}
-				guard.Release()
+				release()
 				holderRec, herr := s.resolveConflictWithRecoveryUnlocked(ctx, rpc, &eff, intent, wound, wh)
 				if herr != nil {
 					return nil, false, hlc.Timestamp{}, herr
@@ -1139,11 +1166,11 @@ func (s *IntentStore) readKeyWithRecoveryAndCache(ctx context.Context, rpc Shard
 		if maxUncMVCC > readMVCC {
 			uncRes, uerr := s.mvcc.GetAt(key, maxUncMVCC)
 			if uerr != nil {
-				guard.Release()
+				release()
 				return nil, false, hlc.Timestamp{}, uerr
 			}
 			if uncRes.State != mvcc.Absent && uncRes.Timestamp > readMVCC {
-				guard.Release()
+				release()
 				return nil, false, hlc.Timestamp{}, &UncertaintyBumpError{ObservedTS: mvccUint64ToHLC(uncRes.Timestamp)}
 			}
 		}
@@ -1152,7 +1179,7 @@ func (s *IntentStore) readKeyWithRecoveryAndCache(ctx context.Context, rpc Shard
 		if gerr == nil {
 			cache.RecordPoint(key, eff.ReadTS, eff.ID)
 		}
-		guard.Release()
+		release()
 		if gerr != nil {
 			return nil, false, hlc.Timestamp{}, gerr
 		}
@@ -1165,7 +1192,7 @@ func (s *IntentStore) readKeyWithRecoveryAndCache(ctx context.Context, rpc Shard
 
 // scanSpanWithRecoveryAndCache scans committed keys in [start, end) at txn.ReadTS,
 // resolving blocking intents (including STAGING) and recording the span in ReadTSCache.
-func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc ShardRPC, cache *ReadTSCache, txn *TxnRecord, start, end []byte, maxUncTS hlc.Timestamp) ([]KVEntry, error) {
+func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc ShardRPC, gate *localRangeEntry, cache *ReadTSCache, txn *TxnRecord, start, end []byte, maxUncTS hlc.Timestamp) ([]KVEntry, error) {
 	eff := TxnRecord{Isolation: IsolationSerializable}
 	if txn != nil {
 		eff = *txn
@@ -1194,17 +1221,25 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 		if ctx != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		if err := gate.enterOp(); err != nil {
+			return nil, err
+		}
 		// Acquire shared span latch BEFORE listing intents and scanning MVCC so
 		// concurrent writers cannot slip an intent between ListIntentsInRange and
 		// IterateVersions (zero TOCTOU window).
 		guard, err := s.latches.AcquireSpan(ctx, spanStart, spanEnd, false)
 		if err != nil {
+			gate.leaveOp()
 			return nil, err
+		}
+		release := func() {
+			guard.Release()
+			gate.leaveOp()
 		}
 
 		intents, err := s.ListIntentsInRange(start, end)
 		if err != nil {
-			guard.Release()
+			release()
 			return nil, err
 		}
 		var blocker *WriteIntent
@@ -1237,7 +1272,7 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 			if !wound {
 				wh = s.waitQueue.RegisterWait(blocker.TxnID)
 			}
-			guard.Release()
+			release()
 			holderRec, herr := s.resolveConflictWithRecoveryUnlocked(ctx, rpc, &eff, *blocker, wound, wh)
 			if herr != nil {
 				return nil, herr
@@ -1258,7 +1293,7 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 				ReadTimestamp: maxUncMVCC,
 			})
 			if uerr != nil {
-				guard.Release()
+				release()
 				return nil, uerr
 			}
 			var maxObs uint64
@@ -1271,11 +1306,11 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 			uiterErr := uit.Error()
 			_ = uit.Close()
 			if uiterErr != nil {
-				guard.Release()
+				release()
 				return nil, uiterErr
 			}
 			if maxObs > 0 {
-				guard.Release()
+				release()
 				return nil, &UncertaintyBumpError{ObservedTS: mvccUint64ToHLC(maxObs)}
 			}
 		}
@@ -1286,7 +1321,7 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 			ReadTimestamp: readMVCC,
 		})
 		if ierr != nil {
-			guard.Release()
+			release()
 			return nil, ierr
 		}
 		var out []KVEntry
@@ -1309,7 +1344,7 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 		if iterErr == nil {
 			cache.RecordSpan(start, end, eff.ReadTS, eff.ID)
 		}
-		guard.Release()
+		release()
 		if iterErr != nil {
 			return nil, iterErr
 		}
@@ -1328,7 +1363,7 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 // intent) landed in (readTS, commitTS] for any key in keys or interval in spans,
 // and advances ReadTSCache to commitTS so subsequent writers cannot commit
 // beneath commitTS.
-func (s *IntentStore) refreshReadSpansWithCache(ctx context.Context, rpc ShardRPC, cache *ReadTSCache, txnID TxnID, readTS, commitTS hlc.Timestamp, keys [][]byte, spans []KeySpan) error {
+func (s *IntentStore) refreshReadSpansWithCache(ctx context.Context, rpc ShardRPC, gate *localRangeEntry, cache *ReadTSCache, txnID TxnID, readTS, commitTS hlc.Timestamp, keys [][]byte, spans []KeySpan) error {
 	if !readTS.Less(commitTS) {
 		return nil
 	}
@@ -1351,6 +1386,9 @@ func (s *IntentStore) refreshReadSpansWithCache(ctx context.Context, rpc ShardRP
 		if ctx != nil && ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if err := gate.enterOp(); err != nil {
+			return err
+		}
 		var guard LatchGuard
 		if len(spans) > 0 {
 			guard, err = s.latches.AcquireSpan(ctx, []byte(IntentKeyPrefix), prefixUpperBound([]byte(IntentKeyPrefix)), false)
@@ -1358,11 +1396,16 @@ func (s *IntentStore) refreshReadSpansWithCache(ctx context.Context, rpc ShardRP
 			guard, err = s.latches.AcquirePoints(ctx, latchKeys, false)
 		}
 		if err != nil {
+			gate.leaveOp()
 			return err
+		}
+		release := func() {
+			guard.Release()
+			gate.leaveOp()
 		}
 		conflict, dirty, cerr := s.checkRefreshLocked(txnID, readMVCC, commitMVCC, commitTS, keys, spans)
 		if cerr != nil {
-			guard.Release()
+			release()
 			return cerr
 		}
 		if conflict != nil {
@@ -1371,14 +1414,14 @@ func (s *IntentStore) refreshReadSpansWithCache(ctx context.Context, rpc ShardRP
 			if !wound {
 				wh = s.waitQueue.RegisterWait(conflict.TxnID)
 			}
-			guard.Release()
+			release()
 			if _, herr := s.resolveConflictWithRecoveryUnlocked(ctx, rpc, pusher, *conflict, wound, wh); herr != nil {
 				return herr
 			}
 			continue
 		}
 		if dirty {
-			guard.Release()
+			release()
 			return newSerializationError("SSI read refresh detected concurrent write", ErrReadRestart)
 		}
 		for _, k := range keys {
@@ -1387,7 +1430,7 @@ func (s *IntentStore) refreshReadSpansWithCache(ctx context.Context, rpc ShardRP
 		for _, sp := range spans {
 			cache.RecordSpan(sp.Start, sp.End, commitTS, txnID)
 		}
-		guard.Release()
+		release()
 		return nil
 	}
 }
@@ -1748,59 +1791,84 @@ func (r *LocalShardRouter) RouteSpan(start, end []byte) ([]ShardRoute, error) {
 	return routes, nil
 }
 
-func (r *LocalShardRouter) ReadKey(ctx context.Context, shardID string, txn *TxnRecord, key []byte) ([]byte, bool, hlc.Timestamp, error) {
-	e, err := r.acquireActiveShard(shardID, key)
-	if err != nil {
-		return nil, false, hlc.Timestamp{}, err
+func (e *localRangeEntry) enterOp() error {
+	if e == nil {
+		return nil
 	}
-	defer e.splitMu.RUnlock()
+	e.splitMu.RLock()
+	if e.splitClosed {
+		e.splitMu.RUnlock()
+		return ErrRangeSplit
+	}
+	return nil
+}
+
+func (e *localRangeEntry) leaveOp() {
+	if e != nil {
+		e.splitMu.RUnlock()
+	}
+}
+
+func (r *LocalShardRouter) ReadKey(ctx context.Context, shardID string, txn *TxnRecord, key []byte) ([]byte, bool, hlc.Timestamp, error) {
 	var maxUnc hlc.Timestamp
 	if txn != nil && txn.Isolation == IsolationSerializable && !txn.ReadTS.IsZero() && !txn.LastHeartbeat.IsZero() {
 		// Coordinator encodes MaxUncTS in txn.LastHeartbeat when uncertainty checks are active.
 		maxUnc = txn.LastHeartbeat
 	}
-	return e.store.readKeyWithRecoveryAndCache(ctx, r, e.cache, txn, key, maxUnc)
+	curID := shardID
+	for hop := 0; hop < 8; hop++ {
+		e, err := r.lookup(curID)
+		if err != nil {
+			return nil, false, hlc.Timestamp{}, err
+		}
+		val, found, ts, err := e.store.readKeyWithRecoveryAndCache(ctx, r, e, e.cache, txn, key, maxUnc)
+		if !errors.Is(err, ErrRangeSplit) {
+			return val, found, ts, err
+		}
+		nextID, rerr := r.RouteKey(key)
+		if rerr != nil || nextID == curID {
+			return nil, false, hlc.Timestamp{}, ErrRangeSplit
+		}
+		curID = nextID
+	}
+	return nil, false, hlc.Timestamp{}, ErrRangeSplit
 }
 
 func (r *LocalShardRouter) ScanSpan(ctx context.Context, shardID string, txn *TxnRecord, start, end []byte) ([]KVEntry, error) {
-	e, err := r.acquireActiveShard(shardID, nil)
+	e, err := r.lookup(shardID)
 	if err != nil {
 		return nil, err
 	}
-	defer e.splitMu.RUnlock()
 	var maxUnc hlc.Timestamp
 	if txn != nil && txn.Isolation == IsolationSerializable && !txn.ReadTS.IsZero() && !txn.LastHeartbeat.IsZero() {
 		maxUnc = txn.LastHeartbeat
 	}
-	return e.store.scanSpanWithRecoveryAndCache(ctx, r, e.cache, txn, start, end, maxUnc)
+	return e.store.scanSpanWithRecoveryAndCache(ctx, r, e, e.cache, txn, start, end, maxUnc)
 }
 
 func (r *LocalShardRouter) RefreshReadSpans(ctx context.Context, shardID string, txnID TxnID, readTS, commitTS hlc.Timestamp, keys [][]byte, spans []KeySpan) error {
-	e, err := r.acquireActiveShard(shardID, nil)
+	e, err := r.lookup(shardID)
 	if err != nil {
 		return err
 	}
-	defer e.splitMu.RUnlock()
-	return e.store.refreshReadSpansWithCache(ctx, r, e.cache, txnID, readTS, commitTS, keys, spans)
+	return e.store.refreshReadSpansWithCache(ctx, r, e, e.cache, txnID, readTS, commitTS, keys, spans)
 }
 
 func (r *LocalShardRouter) StageIntentBatch(ctx context.Context, shardID string, txn *TxnRecord, intents []WriteIntent, stageAnchor bool) (hlc.Timestamp, error) {
-	e, err := r.acquireActiveShard(shardID, nil)
+	e, err := r.lookup(shardID)
 	if err != nil {
 		return hlc.Timestamp{}, err
 	}
-	defer e.splitMu.RUnlock()
-	return e.store.stageIntentBatchWithCache(ctx, r, e.cache, txn, intents, stageAnchor)
+	return e.store.stageIntentBatchWithCache(ctx, r, e, e.cache, txn, intents, stageAnchor)
 }
 
 func (r *LocalShardRouter) CommitSingleRange(ctx context.Context, shardID string, txn *TxnRecord, writes []WriteIntent, readKeys [][]byte, readSpans []KeySpan) (hlc.Timestamp, error) {
-	e, err := r.acquireActiveShard(shardID, nil)
+	e, err := r.lookup(shardID)
 	if err != nil {
 		return hlc.Timestamp{}, err
 	}
-	defer e.splitMu.RUnlock()
 	hasRemoteReads := len(txn.Participants) > 0
-	return e.store.commitSingleRangeWithCache(ctx, r, e.cache, txn, writes, readKeys, readSpans, hasRemoteReads)
+	return e.store.commitSingleRangeWithCache(ctx, r, e, e.cache, txn, writes, readKeys, readSpans, hasRemoteReads)
 }
 
 func (r *LocalShardRouter) ResolveIntentBatch(ctx context.Context, shardID string, txnID TxnID, state TxnState, commitTS hlc.Timestamp, keys [][]byte) error {
