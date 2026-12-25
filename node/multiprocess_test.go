@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -96,14 +97,14 @@ type managedProcess struct {
 	waitMu sync.Mutex
 }
 
-func startProcess(t *testing.T, name, bin string, args ...string) *managedProcess {
+func startProcessRaw(t *testing.T, name, bin string, args ...string) (*managedProcess, error) {
 	t.Helper()
 	cmd := exec.Command(bin, args...)
 	logs := &syncBuffer{}
 	cmd.Stdout = logs
 	cmd.Stderr = logs
 	if err := cmd.Start(); err != nil {
-		t.Fatalf("start %s: %v", name, err)
+		return nil, fmt.Errorf("start %s: %w", name, err)
 	}
 	mp := &managedProcess{
 		t:      t,
@@ -119,12 +120,25 @@ func startProcess(t *testing.T, name, bin string, args ...string) *managedProces
 		mp.mu.Unlock()
 		close(mp.doneCh)
 	}()
-	t.Cleanup(func() {
-		mp.Kill()
-		if t.Failed() {
-			t.Logf("=== %s logs ===\n%s", name, mp.logs.String())
+	return mp, nil
+}
+
+func (p *managedProcess) registerCleanup() {
+	p.t.Cleanup(func() {
+		p.Kill()
+		if p.t.Failed() {
+			p.t.Logf("=== %s logs ===\n%s", p.name, p.logs.String())
 		}
 	})
+}
+
+func startProcess(t *testing.T, name, bin string, args ...string) *managedProcess {
+	t.Helper()
+	mp, err := startProcessRaw(t, name, bin, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mp.registerCleanup()
 	return mp
 }
 
@@ -192,26 +206,255 @@ func reserveLoopbackAddr(t *testing.T) string {
 	return reserveLoopbackAddrs(t, 1)[0]
 }
 
-func waitHealthy(t *testing.T, baseURL string, proc *managedProcess, timeout time.Duration) {
-	t.Helper()
+const maxBindRetryAttempts = 4
+
+func isAddrInUseMessage(msg string) bool {
+	return strings.Contains(strings.ToLower(msg), "address already in use")
+}
+
+func isAddrInUseErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, syscall.EADDRINUSE) || isAddrInUseMessage(err.Error())
+}
+
+func waitProcessHealthyErr(ctx context.Context, baseURL, healthPath string, proc *managedProcess, timeout time.Duration) (exitedEarly bool, err error) {
 	deadline := time.Now().Add(timeout)
-	client := &http.Client{Timeout: 500 * time.Millisecond}
+	client := &http.Client{Timeout: 1 * time.Second}
 	for time.Now().Before(deadline) {
 		select {
 		case <-proc.doneCh:
-			t.Fatalf("process %s exited before becoming healthy:\n%s", proc.name, proc.logs.String())
+			return true, fmt.Errorf("process %s exited before %s ready:\n%s", proc.name, healthPath, proc.logs.String())
+		case <-ctx.Done():
+			select {
+			case <-proc.doneCh:
+				return true, fmt.Errorf("process %s exited before %s ready:\n%s", proc.name, healthPath, proc.logs.String())
+			default:
+			}
+			return false, ctx.Err()
 		default:
 		}
-		resp, err := client.Get(baseURL + "/healthz")
-		if err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				return
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+healthPath, nil)
+		if reqErr == nil {
+			resp, getErr := client.Do(req)
+			if getErr == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					select {
+					case <-proc.doneCh:
+						return true, fmt.Errorf("process %s exited before %s ready:\n%s", proc.name, healthPath, proc.logs.String())
+					default:
+					}
+					return false, nil
+				}
 			}
 		}
-		time.Sleep(25 * time.Millisecond)
+		select {
+		case <-proc.doneCh:
+			return true, fmt.Errorf("process %s exited before %s ready:\n%s", proc.name, healthPath, proc.logs.String())
+		case <-ctx.Done():
+			select {
+			case <-proc.doneCh:
+				return true, fmt.Errorf("process %s exited before %s ready:\n%s", proc.name, healthPath, proc.logs.String())
+			default:
+			}
+			return false, ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
 	}
-	t.Fatalf("process %s (%s) did not become healthy within %s:\n%s", proc.name, baseURL, timeout, proc.logs.String())
+	return false, fmt.Errorf("process %s (%s) %s not ready within %s:\n%s", proc.name, baseURL, healthPath, timeout, proc.logs.String())
+}
+
+func waitHealthy(t *testing.T, baseURL string, proc *managedProcess, timeout time.Duration) {
+	t.Helper()
+	if _, err := waitProcessHealthyErr(context.Background(), baseURL, "/healthz", proc, timeout); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type processSpec struct {
+	Name       string
+	Bin        string
+	BaseURL    string
+	HealthPath string
+	Args       []string
+}
+
+func startProcessGroupWithPortRetry(
+	t *testing.T,
+	portCount int,
+	timeout time.Duration,
+	reserve func(int) []string,
+	build func(addrs []string) ([]processSpec, func()),
+) ([]*managedProcess, []string, int, error) {
+	t.Helper()
+	var lastBindErr error
+	for attempt := 1; attempt <= maxBindRetryAttempts; attempt++ {
+		addrs := reserve(portCount)
+		specs, cleanupOnRetry := build(addrs)
+		procs := make([]*managedProcess, 0, len(specs))
+		var startErr error
+		for _, spec := range specs {
+			p, err := startProcessRaw(t, spec.Name, spec.Bin, spec.Args...)
+			if err != nil {
+				startErr = err
+				break
+			}
+			procs = append(procs, p)
+		}
+		if startErr != nil {
+			for _, p := range procs {
+				p.Kill()
+			}
+			return nil, nil, attempt, startErr
+		}
+
+		waitCtx, cancelWait := context.WithCancel(context.Background())
+		type waitResult struct {
+			idx         int
+			exitedEarly bool
+			err         error
+		}
+		resCh := make(chan waitResult, len(specs))
+		for i, spec := range specs {
+			go func(idx int, s processSpec, p *managedProcess) {
+				exitedEarly, err := waitProcessHealthyErr(waitCtx, s.BaseURL, s.HealthPath, p, timeout)
+				if err != nil {
+					cancelWait()
+				}
+				resCh <- waitResult{idx: idx, exitedEarly: exitedEarly, err: err}
+			}(i, spec, procs[i])
+		}
+
+		var (
+			bindErr    error
+			nonBindErr error
+		)
+		for range specs {
+			res := <-resCh
+			if res.err == nil {
+				continue
+			}
+			if res.exitedEarly && isAddrInUseMessage(procs[res.idx].logs.String()) {
+				if bindErr == nil {
+					bindErr = res.err
+				}
+				continue
+			}
+			if errors.Is(res.err, context.Canceled) {
+				select {
+				case <-procs[res.idx].doneCh:
+					logs := procs[res.idx].logs.String()
+					exitErr := fmt.Errorf("process %s exited before %s ready:\n%s", specs[res.idx].Name, specs[res.idx].HealthPath, logs)
+					if isAddrInUseMessage(logs) {
+						if bindErr == nil {
+							bindErr = exitErr
+						}
+					} else if nonBindErr == nil {
+						nonBindErr = exitErr
+					}
+				default:
+				}
+				continue
+			}
+			if nonBindErr == nil {
+				nonBindErr = res.err
+			}
+		}
+		cancelWait()
+
+		if bindErr == nil && nonBindErr == nil {
+			for i, p := range procs {
+				select {
+				case <-p.doneCh:
+					logs := p.logs.String()
+					exitErr := fmt.Errorf("process %s exited before %s ready:\n%s", specs[i].Name, specs[i].HealthPath, logs)
+					if isAddrInUseMessage(logs) {
+						if bindErr == nil {
+							bindErr = exitErr
+						}
+					} else if nonBindErr == nil {
+						nonBindErr = exitErr
+					}
+				default:
+				}
+			}
+		}
+
+		if bindErr == nil && nonBindErr == nil {
+			for _, p := range procs {
+				p.registerCleanup()
+			}
+			return procs, addrs, attempt, nil
+		}
+
+		for _, p := range procs {
+			p.Kill()
+		}
+
+		if nonBindErr != nil {
+			return nil, nil, attempt, nonBindErr
+		}
+
+		lastBindErr = bindErr
+		if attempt < maxBindRetryAttempts {
+			if cleanupOnRetry != nil {
+				cleanupOnRetry()
+			}
+			t.Logf("retrying subprocess startup (attempt %d/%d) after ephemeral port bind conflict", attempt+1, maxBindRetryAttempts)
+		}
+	}
+	return nil, nil, maxBindRetryAttempts, fmt.Errorf("subprocess startup failed after %d bind-conflict attempts: %w", maxBindRetryAttempts, lastBindErr)
+}
+
+// startProcessGroupWithFreshPorts atomically reserves portCount distinct
+// loopback addresses and starts all processes in build, retrying with freshly
+// reserved ports only if a subprocess exits before becoming healthy with
+// "address already in use".
+func startProcessGroupWithFreshPorts(
+	t *testing.T,
+	portCount int,
+	timeout time.Duration,
+	build func(addrs []string) ([]processSpec, func()),
+) ([]*managedProcess, []string) {
+	t.Helper()
+	procs, addrs, _, err := startProcessGroupWithPortRetry(
+		t,
+		portCount,
+		timeout,
+		func(n int) []string { return reserveLoopbackAddrs(t, n) },
+		build,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return procs, addrs
+}
+
+// startProcessWithFreshPorts is the single-process helper over
+// startProcessGroupWithFreshPorts.
+func startProcessWithFreshPorts(
+	t *testing.T,
+	name, bin string,
+	portCount int,
+	healthPath string,
+	timeout time.Duration,
+	build func(addrs []string) (baseURL string, args []string, cleanupOnRetry func()),
+) (*managedProcess, []string) {
+	t.Helper()
+	procs, addrs := startProcessGroupWithFreshPorts(t, portCount, timeout, func(addrs []string) ([]processSpec, func()) {
+		baseURL, args, cleanupOnRetry := build(addrs)
+		return []processSpec{{
+			Name:       name,
+			Bin:        bin,
+			BaseURL:    baseURL,
+			HealthPath: healthPath,
+			Args:       args,
+		}}, cleanupOnRetry
+	})
+	return procs[0], addrs
 }
 
 func kvPutHTTP(t *testing.T, baseURL, key, val string) KVWriteResponse {
@@ -526,61 +769,86 @@ func (s *testS3HTTPServer) handleListV2(w http.ResponseWriter, r *http.Request) 
 //     all 100 keys peer-to-peer with ZERO S3!
 func TestMultiProcess_ModeA_SelfHostedNoS3_FailoverAndP2PRestore(t *testing.T) {
 	baseDir := t.TempDir()
-	addrs := reserveLoopbackAddrs(t, 6)
-	raft1, raft2, raft3 := addrs[0], addrs[1], addrs[2]
-	http1, http2, http3 := addrs[3], addrs[4], addrs[5]
-	peersFlag := fmt.Sprintf("1=%s,2=%s,3=%s", raft1, raft2, raft3)
-
 	dir1 := filepath.Join(baseDir, "node1")
 	dir2 := filepath.Join(baseDir, "node2")
 	dir3 := filepath.Join(baseDir, "node3")
 
-	node1 := startProcess(t, "node1-e1", builtNodeBin,
-		"--mode=selfhosted",
-		"--node-id=1",
-		"--partition=p-mode-a",
-		"--epoch=1",
-		"--role=primary",
-		"--data-dir="+dir1,
-		"--http-addr="+http1,
-		"--raft-addr="+raft1,
-		"--p2p-addr=127.0.0.1:0",
-		"--peers="+peersFlag,
-		"--disable-wal-sync",
-	)
-	node2 := startProcess(t, "node2", builtNodeBin,
-		"--mode=selfhosted",
-		"--node-id=2",
-		"--partition=p-mode-a",
-		"--epoch=1",
-		"--role=follower",
-		"--data-dir="+dir2,
-		"--http-addr="+http2,
-		"--raft-addr="+raft2,
-		"--p2p-addr=127.0.0.1:0",
-		"--peers="+peersFlag,
-		"--disable-wal-sync",
-	)
-	node3 := startProcess(t, "node3", builtNodeBin,
-		"--mode=selfhosted",
-		"--node-id=3",
-		"--partition=p-mode-a",
-		"--epoch=1",
-		"--role=follower",
-		"--data-dir="+dir3,
-		"--http-addr="+http3,
-		"--raft-addr="+raft3,
-		"--p2p-addr=127.0.0.1:0",
-		"--peers="+peersFlag,
-		"--disable-wal-sync",
-	)
+	procs, addrs := startProcessGroupWithFreshPorts(t, 6, 20*time.Second, func(addrs []string) ([]processSpec, func()) {
+		raft1, raft2, raft3 := addrs[0], addrs[1], addrs[2]
+		http1, http2, http3 := addrs[3], addrs[4], addrs[5]
+		peersFlag := fmt.Sprintf("1=%s,2=%s,3=%s", raft1, raft2, raft3)
+		return []processSpec{
+				{
+					Name:       "node1-e1",
+					Bin:        builtNodeBin,
+					BaseURL:    "http://" + http1,
+					HealthPath: "/healthz",
+					Args: []string{
+						"--mode=selfhosted",
+						"--node-id=1",
+						"--partition=p-mode-a",
+						"--epoch=1",
+						"--role=primary",
+						"--data-dir=" + dir1,
+						"--http-addr=" + http1,
+						"--raft-addr=" + raft1,
+						"--p2p-addr=127.0.0.1:0",
+						"--peers=" + peersFlag,
+						"--disable-wal-sync",
+					},
+				},
+				{
+					Name:       "node2",
+					Bin:        builtNodeBin,
+					BaseURL:    "http://" + http2,
+					HealthPath: "/healthz",
+					Args: []string{
+						"--mode=selfhosted",
+						"--node-id=2",
+						"--partition=p-mode-a",
+						"--epoch=1",
+						"--role=follower",
+						"--data-dir=" + dir2,
+						"--http-addr=" + http2,
+						"--raft-addr=" + raft2,
+						"--p2p-addr=127.0.0.1:0",
+						"--peers=" + peersFlag,
+						"--disable-wal-sync",
+					},
+				},
+				{
+					Name:       "node3",
+					Bin:        builtNodeBin,
+					BaseURL:    "http://" + http3,
+					HealthPath: "/healthz",
+					Args: []string{
+						"--mode=selfhosted",
+						"--node-id=3",
+						"--partition=p-mode-a",
+						"--epoch=1",
+						"--role=follower",
+						"--data-dir=" + dir3,
+						"--http-addr=" + http3,
+						"--raft-addr=" + raft3,
+						"--p2p-addr=127.0.0.1:0",
+						"--peers=" + peersFlag,
+						"--disable-wal-sync",
+					},
+				},
+			}, func() {
+				_ = os.RemoveAll(dir1)
+				_ = os.RemoveAll(dir2)
+				_ = os.RemoveAll(dir3)
+			}
+	})
+	raft1, raft2, raft3 := addrs[0], addrs[1], addrs[2]
+	http1, http2, http3 := addrs[3], addrs[4], addrs[5]
+	peersFlag := fmt.Sprintf("1=%s,2=%s,3=%s", raft1, raft2, raft3)
+	node1 := procs[0]
 
 	url1 := "http://" + http1
 	url2 := "http://" + http2
 	url3 := "http://" + http3
-	waitHealthy(t, url1, node1, 20*time.Second)
-	waitHealthy(t, url2, node2, 20*time.Second)
-	waitHealthy(t, url3, node3, 20*time.Second)
 
 	// Write 50 keys to node1 (Epoch 1).
 	var lastWM KVWriteResponse
@@ -743,43 +1011,65 @@ func TestMultiProcess_ModeB_CloudHot_DisaggregatedSafekeeperFailover(t *testing.
 	s3Srv := newTestS3HTTPServer()
 	defer s3Srv.Close()
 
-	skAddrs := reserveLoopbackAddrs(t, 6)
-	skRaft := skAddrs[:3]
-	skHTTP := skAddrs[3:6]
-	peersFlag := fmt.Sprintf("1=%s,2=%s,3=%s", skRaft[0], skRaft[1], skRaft[2])
-
-	skProcs := make([]*managedProcess, 3)
-	skURLs := make([]string, 3)
-	for i := 0; i < 3; i++ {
-		skURLs[i] = "http://" + skHTTP[i]
-		skProcs[i] = startProcess(t, fmt.Sprintf("safekeeper-%d", i+1), builtSafekeeperBin,
-			fmt.Sprintf("--node-id=%d", i+1),
-			"--data-dir="+filepath.Join(baseDir, fmt.Sprintf("sk%d", i+1)),
-			"--http-addr="+skHTTP[i],
-			"--raft-addr="+skRaft[i],
-			"--peers="+peersFlag,
-			"--disable-wal-sync",
-		)
+	skDirs := []string{
+		filepath.Join(baseDir, "sk1"),
+		filepath.Join(baseDir, "sk2"),
+		filepath.Join(baseDir, "sk3"),
 	}
-	for i := 0; i < 3; i++ {
-		waitHealthy(t, skURLs[i], skProcs[i], 20*time.Second)
+	skProcs, skAddrs := startProcessGroupWithFreshPorts(t, 6, 20*time.Second, func(addrs []string) ([]processSpec, func()) {
+		skRaft := addrs[:3]
+		skHTTP := addrs[3:6]
+		peersFlag := fmt.Sprintf("1=%s,2=%s,3=%s", skRaft[0], skRaft[1], skRaft[2])
+		specs := make([]processSpec, 3)
+		for i := 0; i < 3; i++ {
+			specs[i] = processSpec{
+				Name:       fmt.Sprintf("safekeeper-%d", i+1),
+				Bin:        builtSafekeeperBin,
+				BaseURL:    "http://" + skHTTP[i],
+				HealthPath: "/healthz",
+				Args: []string{
+					fmt.Sprintf("--node-id=%d", i+1),
+					"--data-dir=" + skDirs[i],
+					"--http-addr=" + skHTTP[i],
+					"--raft-addr=" + skRaft[i],
+					"--peers=" + peersFlag,
+					"--disable-wal-sync",
+				},
+			}
+		}
+		return specs, func() {
+			for _, d := range skDirs {
+				_ = os.RemoveAll(d)
+			}
+		}
+	})
+	skURLs := []string{
+		"http://" + skAddrs[3],
+		"http://" + skAddrs[4],
+		"http://" + skAddrs[5],
 	}
 
-	nodeHTTP := reserveLoopbackAddr(t)
-	nodeURL := "http://" + nodeHTTP
-	computeNode := startProcess(t, "cloud-hot-node", builtNodeBin,
-		"--mode=cloud-hot",
-		"--owner-id=compute-hot-1",
-		"--partition=p-mode-b",
-		"--epoch=1",
-		"--role=primary",
-		"--data-dir="+filepath.Join(baseDir, "compute"),
-		"--http-addr="+nodeHTTP,
-		"--safekeeper-addrs="+strings.Join(skURLs, ","),
-		"--s3-endpoint="+s3Srv.URL(),
-		"--s3-prefix=cluster/p-mode-b",
+	computeDir := filepath.Join(baseDir, "compute")
+	_, nodeAddrs := startProcessWithFreshPorts(t, "cloud-hot-node", builtNodeBin, 1, "/healthz", 20*time.Second,
+		func(addrs []string) (string, []string, func()) {
+			nodeHTTP := addrs[0]
+			return "http://" + nodeHTTP, []string{
+					"--mode=cloud-hot",
+					"--owner-id=compute-hot-1",
+					"--partition=p-mode-b",
+					"--epoch=1",
+					"--role=primary",
+					"--data-dir=" + computeDir,
+					"--http-addr=" + nodeHTTP,
+					"--safekeeper-addrs=" + strings.Join(skURLs, ","),
+					"--s3-endpoint=" + s3Srv.URL(),
+					"--s3-prefix=cluster/p-mode-b",
+				}, func() {
+					_ = os.RemoveAll(computeDir)
+				}
+		},
 	)
-	waitHealthy(t, nodeURL, computeNode, 20*time.Second)
+	nodeURL := "http://" + nodeAddrs[0]
 
 	// Write 30 keys with all 3 safekeepers alive.
 	for i := 0; i < 30; i++ {
@@ -828,20 +1118,26 @@ func TestMultiProcess_ModeC_CloudCold_S3HTTP_CrashRecovery(t *testing.T) {
 	s3Srv := newTestS3HTTPServer()
 	defer s3Srv.Close()
 
-	http1 := reserveLoopbackAddr(t)
-	url1 := "http://" + http1
-	cold1 := startProcess(t, "cloud-cold-1", builtNodeBin,
-		"--mode=cloud-cold",
-		"--owner-id=cold-owner-1",
-		"--partition=p-mode-c",
-		"--epoch=1",
-		"--role=primary",
-		"--data-dir="+filepath.Join(baseDir, "cold1"),
-		"--http-addr="+http1,
-		"--s3-endpoint="+s3Srv.URL(),
-		"--s3-prefix=cluster/p-mode-c",
+	cold1Dir := filepath.Join(baseDir, "cold1")
+	cold1, cold1Addrs := startProcessWithFreshPorts(t, "cloud-cold-1", builtNodeBin, 1, "/healthz", 20*time.Second,
+		func(addrs []string) (string, []string, func()) {
+			http1 := addrs[0]
+			return "http://" + http1, []string{
+					"--mode=cloud-cold",
+					"--owner-id=cold-owner-1",
+					"--partition=p-mode-c",
+					"--epoch=1",
+					"--role=primary",
+					"--data-dir=" + cold1Dir,
+					"--http-addr=" + http1,
+					"--s3-endpoint=" + s3Srv.URL(),
+					"--s3-prefix=cluster/p-mode-c",
+				}, func() {
+					_ = os.RemoveAll(cold1Dir)
+				}
+		},
 	)
-	waitHealthy(t, url1, cold1, 20*time.Second)
+	url1 := "http://" + cold1Addrs[0]
 
 	// Write 30 keys, checkpoint to S3, then write 10 more uncheckpointed WAL tail keys.
 	for i := 0; i < 30; i++ {
@@ -865,20 +1161,23 @@ func TestMultiProcess_ModeC_CloudCold_S3HTTP_CrashRecovery(t *testing.T) {
 	// Restart treedb-node --mode=cloud-cold on the SAME existing non-empty data-dir
 	// (verifying stale local dbDir is cleanly replaced by the authoritative remote
 	// snapshot + S3 CAS WAL tail without failing with "already exists and is not empty").
-	http2 := reserveLoopbackAddr(t)
-	url2 := "http://" + http2
-	cold2 := startProcess(t, "cloud-cold-2-same-dir", builtNodeBin,
-		"--mode=cloud-cold",
-		"--owner-id=cold-owner-1",
-		"--partition=p-mode-c",
-		"--epoch=1",
-		"--role=primary",
-		"--data-dir="+filepath.Join(baseDir, "cold1"),
-		"--http-addr="+http2,
-		"--s3-endpoint="+s3Srv.URL(),
-		"--s3-prefix=cluster/p-mode-c",
+	cold2, cold2Addrs := startProcessWithFreshPorts(t, "cloud-cold-2-same-dir", builtNodeBin, 1, "/healthz", 20*time.Second,
+		func(addrs []string) (string, []string, func()) {
+			http2 := addrs[0]
+			return "http://" + http2, []string{
+				"--mode=cloud-cold",
+				"--owner-id=cold-owner-1",
+				"--partition=p-mode-c",
+				"--epoch=1",
+				"--role=primary",
+				"--data-dir=" + cold1Dir,
+				"--http-addr=" + http2,
+				"--s3-endpoint=" + s3Srv.URL(),
+				"--s3-prefix=cluster/p-mode-c",
+			}, nil
+		},
 	)
-	waitHealthy(t, url2, cold2, 20*time.Second)
+	url2 := "http://" + cold2Addrs[0]
 
 	// Verify 100% recovery of all 40 keys (30 from snapshot + 10 from S3 CAS WAL tail).
 	for i := 0; i < 40; i++ {
@@ -902,20 +1201,26 @@ func TestMultiProcess_ModeC_CloudCold_S3HTTP_CrashRecovery(t *testing.T) {
 	// Hard-crash cold2 and also verify fresh empty-dir cold recovery of all 41 keys.
 	cold2.Kill()
 
-	http3 := reserveLoopbackAddr(t)
-	url3 := "http://" + http3
-	cold3 := startProcess(t, "cloud-cold-3-fresh-dir", builtNodeBin,
-		"--mode=cloud-cold",
-		"--owner-id=cold-owner-1",
-		"--partition=p-mode-c",
-		"--epoch=1",
-		"--role=primary",
-		"--data-dir="+filepath.Join(baseDir, "cold3-fresh"),
-		"--http-addr="+http3,
-		"--s3-endpoint="+s3Srv.URL(),
-		"--s3-prefix=cluster/p-mode-c",
+	cold3Dir := filepath.Join(baseDir, "cold3-fresh")
+	_, cold3Addrs := startProcessWithFreshPorts(t, "cloud-cold-3-fresh-dir", builtNodeBin, 1, "/healthz", 20*time.Second,
+		func(addrs []string) (string, []string, func()) {
+			http3 := addrs[0]
+			return "http://" + http3, []string{
+					"--mode=cloud-cold",
+					"--owner-id=cold-owner-1",
+					"--partition=p-mode-c",
+					"--epoch=1",
+					"--role=primary",
+					"--data-dir=" + cold3Dir,
+					"--http-addr=" + http3,
+					"--s3-endpoint=" + s3Srv.URL(),
+					"--s3-prefix=cluster/p-mode-c",
+				}, func() {
+					_ = os.RemoveAll(cold3Dir)
+				}
+		},
 	)
-	waitHealthy(t, url3, cold3, 20*time.Second)
+	url3 := "http://" + cold3Addrs[0]
 
 	for i := 0; i <= 40; i++ {
 		k := fmt.Sprintf("cold-%02d", i)
@@ -924,5 +1229,86 @@ func TestMultiProcess_ModeC_CloudCold_S3HTTP_CrashRecovery(t *testing.T) {
 		if status != http.StatusOK || got != want {
 			t.Fatalf("cloud-cold fresh-dir recovery read %s: status=%d got=%q, want 200 %q", k, status, got, want)
 		}
+	}
+}
+
+func TestStartProcessWithFreshPorts_RetriesBindConflict(t *testing.T) {
+	occupiedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen occupied port: %v", err)
+	}
+	defer occupiedLn.Close()
+
+	dataDir := filepath.Join(t.TempDir(), "sk-retry")
+	var reserveCalls int
+	procs, addrs, attempts, err := startProcessGroupWithPortRetry(
+		t,
+		2,
+		15*time.Second,
+		func(n int) []string {
+			reserveCalls++
+			if reserveCalls == 1 {
+				// Simulate cross-process TOCTOU port theft on admin/HTTP port.
+				return []string{reserveLoopbackAddr(t), occupiedLn.Addr().String()}
+			}
+			return reserveLoopbackAddrs(t, n)
+		},
+		func(addrs []string) ([]processSpec, func()) {
+			raftAddr, adminAddr := addrs[0], addrs[1]
+			return []processSpec{{
+					Name:       "sk-bind-retry",
+					Bin:        builtSafekeeperBin,
+					BaseURL:    "http://" + adminAddr,
+					HealthPath: "/v1/health",
+					Args: []string{
+						"-node-id=sk-retry",
+						"-az=az-1",
+						"-data-dir=" + dataDir,
+						"-raft-addr=" + raftAddr,
+						"-admin-listen=" + adminAddr,
+						"-disable-wal-sync",
+					},
+				}}, func() {
+					_ = os.RemoveAll(dataDir)
+				}
+		},
+	)
+	if err != nil {
+		t.Fatalf("expected bind conflict retry to succeed, got error: %v", err)
+	}
+	if attempts < 2 || attempts > maxBindRetryAttempts || attempts != reserveCalls {
+		t.Fatalf("attempts=%d reserveCalls=%d, want 2..%d with attempts==reserveCalls", attempts, reserveCalls, maxBindRetryAttempts)
+	}
+	if len(procs) != 1 || len(addrs) != 2 || addrs[0] == addrs[1] {
+		t.Fatalf("unexpected result procs=%d addrs=%v", len(procs), addrs)
+	}
+	procs[0].Stop()
+}
+
+func TestStartProcessWithFreshPorts_DoesNotRetryNonBindFailure(t *testing.T) {
+	var reserveCalls int
+	_, _, attempts, err := startProcessGroupWithPortRetry(
+		t,
+		1,
+		10*time.Second,
+		func(n int) []string {
+			reserveCalls++
+			return reserveLoopbackAddrs(t, n)
+		},
+		func(addrs []string) ([]processSpec, func()) {
+			return []processSpec{{
+				Name:       "sk-bad-flag",
+				Bin:        builtSafekeeperBin,
+				BaseURL:    "http://" + addrs[0],
+				HealthPath: "/v1/health",
+				Args:       []string{"--definitely-not-a-valid-flag"},
+			}}, nil
+		},
+	)
+	if err == nil {
+		t.Fatalf("expected non-bind startup failure, got nil error")
+	}
+	if attempts != 1 || reserveCalls != 1 {
+		t.Fatalf("non-bind failure must fail immediately on attempt 1, got attempts=%d reserveCalls=%d (err=%v)", attempts, reserveCalls, err)
 	}
 }
