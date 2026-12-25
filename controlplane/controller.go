@@ -52,6 +52,23 @@ type ReplicaAwarePromoter interface {
 	PromoteReplicaWithReport(ctx context.Context, part *PartitionDescriptor, newPrimaryNodeID string, nextEpoch uint64) (PromoteReplicaResult, error)
 }
 
+// LearnerAwareExecutor is an optional interface implemented by ClusterExecutor
+// implementations that support two-phase non-voting Raft Learner replacement:
+// AddSafekeeperLearner -> WaitSafekeeperLearnerCaughtUp ->
+// PromoteSafekeeperLearner -> RemoveSafekeeperVoter.
+//
+// When Controller.executor implements LearnerAwareExecutor, ActionReplaceSafekeeper
+// executes each phase strictly outside MetadataStore locks while the
+// PartitionMigrating lease renewer persists lease heartbeats across learner
+// catch-up. Executors that do not implement LearnerAwareExecutor fall back to
+// ClusterExecutor.ReplaceSafekeeper unchanged.
+type LearnerAwareExecutor interface {
+	AddSafekeeperLearner(ctx context.Context, part *PartitionDescriptor, newNodeID string) error
+	WaitSafekeeperLearnerCaughtUp(ctx context.Context, part *PartitionDescriptor, newNodeID string) error
+	PromoteSafekeeperLearner(ctx context.Context, part *PartitionDescriptor, newNodeID string) error
+	RemoveSafekeeperVoter(ctx context.Context, part *PartitionDescriptor, oldNodeID, newNodeID string) error
+}
+
 // NoopExecutor is a default ClusterExecutor that succeeds without side effects,
 // useful for metadata-only unit tests and dry-run deployments.
 type NoopExecutor struct{}
@@ -976,10 +993,17 @@ func (c *Controller) validatePlannedActionLocked(st *ClusterState, part *Partiti
 		}
 
 	case ActionReplaceSafekeeper:
-		if act.OldNodeID == "" || !containsString(part.SafekeeperNodeIDs, act.OldNodeID) {
+		if act.NewNodeID == "" || !isHealthySafekeeper(act.NewNodeID) || containsString(part.SafekeeperNodeIDs, act.NewNodeID) {
 			return errStaleAction
 		}
-		if act.NewNodeID == "" || !isHealthySafekeeper(act.NewNodeID) || containsString(part.SafekeeperNodeIDs, act.NewNodeID) {
+		if act.OldNodeID == "" {
+			// Add-only under-replicated safekeeper voting quorum repair.
+			if (part.Tier != TierHot && part.Tier != TierSelfHosted) || len(part.SafekeeperNodeIDs) >= cfg.ReplicationFactor {
+				return errStaleAction
+			}
+			break
+		}
+		if !containsString(part.SafekeeperNodeIDs, act.OldNodeID) {
 			return errStaleAction
 		}
 		oldUnhealthy := !isHealthySafekeeper(act.OldNodeID)
@@ -1409,7 +1433,7 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 		}
 
 	case ActionReplaceSafekeeper:
-		execErr = c.executor.ReplaceSafekeeper(execCtx, prepared.Clone(), prepared.PendingOldNodeID, prepared.PendingNewNodeID)
+		execErr = c.executeReplaceSafekeeper(execCtx, prepared)
 
 	default:
 		execErr = fmt.Errorf("%w: unsupported pending action %q", ErrInvalidArgument, prepared.PendingAction)
@@ -1529,6 +1553,32 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 		return nil, commitErr
 	}
 	return committed, nil
+}
+
+func (c *Controller) executeReplaceSafekeeper(ctx context.Context, prepared *PartitionDescriptor) error {
+	lae, ok := c.executor.(LearnerAwareExecutor)
+	if !ok {
+		return c.executor.ReplaceSafekeeper(ctx, prepared.Clone(), prepared.PendingOldNodeID, prepared.PendingNewNodeID)
+	}
+	snap := prepared.Clone()
+	if err := lae.AddSafekeeperLearner(ctx, snap, prepared.PendingNewNodeID); err != nil {
+		return err
+	}
+	if err := lae.WaitSafekeeperLearnerCaughtUp(ctx, snap, prepared.PendingNewNodeID); err != nil {
+		// The replacement learner has been admitted to ConfState.Learners;
+		// keep PartitionMigrating so crash/retry resumes catch-up + promotion
+		// idempotently without rolling back metadata.
+		return WrapIrreversible(err)
+	}
+	if err := lae.PromoteSafekeeperLearner(ctx, snap, prepared.PendingNewNodeID); err != nil {
+		return WrapIrreversible(err)
+	}
+	if prepared.PendingOldNodeID != "" {
+		if err := lae.RemoveSafekeeperVoter(ctx, snap, prepared.PendingOldNodeID, prepared.PendingNewNodeID); err != nil {
+			return WrapIrreversible(err)
+		}
+	}
+	return nil
 }
 
 func (c *Controller) shouldMountFormerPrimaryAsReplica(ctx context.Context, prepared *PartitionDescriptor, droppedReplicas []string) bool {

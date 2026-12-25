@@ -34,6 +34,7 @@ const (
 	errCodeInvalidRequest  = "invalid_request"
 	errCodeNotFound        = "not_found"
 	errCodeNodeEvicted     = "node_evicted"
+	errCodeLearnerLagging  = "learner_lagging"
 	errCodeClosed          = "closed"
 	errCodeTimeout         = "timeout"
 	errCodeInternal        = "internal"
@@ -119,6 +120,22 @@ type SafekeeperAddVoterRequest struct {
 	Epoch       uint64 `json:"epoch"`
 	NodeID      uint64 `json:"node_id"`
 	Addr        string `json:"addr"`
+}
+
+// SafekeeperAddLearnerRequest is the JSON body for POST /v1/safekeeper/add-learner.
+type SafekeeperAddLearnerRequest struct {
+	PartitionID string `json:"partition_id"`
+	Epoch       uint64 `json:"epoch"`
+	NodeID      uint64 `json:"node_id"`
+	Addr        string `json:"addr"`
+}
+
+// SafekeeperPromoteLearnerRequest is the JSON body for POST /v1/safekeeper/promote-learner.
+type SafekeeperPromoteLearnerRequest struct {
+	PartitionID string `json:"partition_id"`
+	Epoch       uint64 `json:"epoch"`
+	NodeID      uint64 `json:"node_id"`
+	Addr        string `json:"addr,omitempty"`
 }
 
 // SafekeeperRemoveNodeRequest is the JSON body for POST /v1/safekeeper/remove-node.
@@ -279,6 +296,8 @@ func NewSafekeeperServer(cfg SafekeeperServerConfig) (*SafekeeperServer, error) 
 	mux.HandleFunc("/v1/admin/drain", s.withAdminAuth(s.handleV1AdminDrain))
 	mux.HandleFunc("/v1/safekeeper/open-group", s.withAdminAuth(s.handleOpenGroup))
 	mux.HandleFunc("/v1/safekeeper/add-voter", s.withAdminAuth(s.handleAddVoter))
+	mux.HandleFunc("/v1/safekeeper/add-learner", s.withAdminAuth(s.handleAddLearner))
+	mux.HandleFunc("/v1/safekeeper/promote-learner", s.withAdminAuth(s.handlePromoteLearner))
 	mux.HandleFunc("/v1/safekeeper/remove-node", s.withAdminAuth(s.handleRemoveNode))
 	mux.HandleFunc("/v1/safekeeper/members", s.withAdminAuth(s.handleMembers))
 	mux.HandleFunc("/v1/safekeeper/", s.handleSafekeeper)
@@ -918,6 +937,86 @@ func (s *SafekeeperServer) handleAddVoter(w http.ResponseWriter, r *http.Request
 	})
 }
 
+func (s *SafekeeperServer) handleAddLearner(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
+		return
+	}
+	var req SafekeeperAddLearnerRequest
+	if err := decodeJSONBody(w, r, defaultAdminMaxBodyBytes, &req); err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	if err := ValidatePartitionID(req.PartitionID); err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	if req.Epoch == 0 || req.NodeID == 0 {
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, "epoch and node_id must be >= 1")
+		return
+	}
+	sk, err := s.getOrCreateLoglet(req.PartitionID, req.Epoch)
+	if err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	if err := sk.AddLearner(r.Context(), req.NodeID, strings.TrimSpace(req.Addr)); err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	members, _ := sk.Members(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"partition_id": req.PartitionID,
+		"epoch":        req.Epoch,
+		"members":      members,
+	})
+}
+
+func (s *SafekeeperServer) handlePromoteLearner(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
+		return
+	}
+	var req SafekeeperPromoteLearnerRequest
+	if err := decodeJSONBody(w, r, defaultAdminMaxBodyBytes, &req); err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	if err := ValidatePartitionID(req.PartitionID); err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	if req.Epoch == 0 || req.NodeID == 0 {
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, "epoch and node_id must be >= 1")
+		return
+	}
+	sk, err := s.getOrCreateLoglet(req.PartitionID, req.Epoch)
+	if err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	var promoteErr error
+	if trimmedAddr := strings.TrimSpace(req.Addr); trimmedAddr != "" {
+		promoteErr = sk.PromoteLearner(r.Context(), req.NodeID, trimmedAddr)
+	} else {
+		promoteErr = sk.PromoteLearner(r.Context(), req.NodeID)
+	}
+	if promoteErr != nil {
+		writeMappedError(w, promoteErr)
+		return
+	}
+	members, _ := sk.Members(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"partition_id": req.PartitionID,
+		"epoch":        req.Epoch,
+		"members":      members,
+	})
+}
+
 func (s *SafekeeperServer) handleRemoveNode(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
@@ -1289,8 +1388,10 @@ func writeMappedError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, virtuallog.ErrNotLeader):
 		writeAPIErrorWithFlag(w, http.StatusConflict, errCodeNotLeader, err.Error(), irreversible)
-	case errors.Is(err, controlplane.ErrNotFound):
+	case errors.Is(err, controlplane.ErrNotFound), errors.Is(err, safekeeper.ErrNotFound):
 		writeAPIErrorWithFlag(w, http.StatusNotFound, errCodeNotFound, err.Error(), irreversible)
+	case errors.Is(err, safekeeper.ErrLearnerLagging):
+		writeAPIErrorWithFlag(w, http.StatusConflict, errCodeLearnerLagging, err.Error(), irreversible)
 	case errors.Is(err, safekeeper.ErrNodeEvicted):
 		writeAPIErrorWithFlag(w, http.StatusConflict, errCodeNodeEvicted, err.Error(), irreversible)
 	case errors.Is(err, safekeeper.ErrLastVoter):
