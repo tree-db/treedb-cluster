@@ -227,6 +227,11 @@ func waitProcessHealthyErr(ctx context.Context, baseURL, healthPath string, proc
 		case <-proc.doneCh:
 			return true, fmt.Errorf("process %s exited before %s ready:\n%s", proc.name, healthPath, proc.logs.String())
 		case <-ctx.Done():
+			select {
+			case <-proc.doneCh:
+				return true, fmt.Errorf("process %s exited before %s ready:\n%s", proc.name, healthPath, proc.logs.String())
+			default:
+			}
 			return false, ctx.Err()
 		default:
 		}
@@ -237,6 +242,11 @@ func waitProcessHealthyErr(ctx context.Context, baseURL, healthPath string, proc
 				_, _ = io.Copy(io.Discard, resp.Body)
 				_ = resp.Body.Close()
 				if resp.StatusCode == http.StatusOK {
+					select {
+					case <-proc.doneCh:
+						return true, fmt.Errorf("process %s exited before %s ready:\n%s", proc.name, healthPath, proc.logs.String())
+					default:
+					}
 					return false, nil
 				}
 			}
@@ -245,6 +255,11 @@ func waitProcessHealthyErr(ctx context.Context, baseURL, healthPath string, proc
 		case <-proc.doneCh:
 			return true, fmt.Errorf("process %s exited before %s ready:\n%s", proc.name, healthPath, proc.logs.String())
 		case <-ctx.Done():
+			select {
+			case <-proc.doneCh:
+				return true, fmt.Errorf("process %s exited before %s ready:\n%s", proc.name, healthPath, proc.logs.String())
+			default:
+			}
 			return false, ctx.Err()
 		case <-time.After(25 * time.Millisecond):
 		}
@@ -329,6 +344,19 @@ func startProcessGroupWithPortRetry(
 				continue
 			}
 			if errors.Is(res.err, context.Canceled) {
+				select {
+				case <-procs[res.idx].doneCh:
+					logs := procs[res.idx].logs.String()
+					exitErr := fmt.Errorf("process %s exited before %s ready:\n%s", specs[res.idx].Name, specs[res.idx].HealthPath, logs)
+					if isAddrInUseMessage(logs) {
+						if bindErr == nil {
+							bindErr = exitErr
+						}
+					} else if nonBindErr == nil {
+						nonBindErr = exitErr
+					}
+				default:
+				}
 				continue
 			}
 			if nonBindErr == nil {
@@ -336,6 +364,24 @@ func startProcessGroupWithPortRetry(
 			}
 		}
 		cancelWait()
+
+		if bindErr == nil && nonBindErr == nil {
+			for i, p := range procs {
+				select {
+				case <-p.doneCh:
+					logs := p.logs.String()
+					exitErr := fmt.Errorf("process %s exited before %s ready:\n%s", specs[i].Name, specs[i].HealthPath, logs)
+					if isAddrInUseMessage(logs) {
+						if bindErr == nil {
+							bindErr = exitErr
+						}
+					} else if nonBindErr == nil {
+						nonBindErr = exitErr
+					}
+				default:
+				}
+			}
+		}
 
 		if bindErr == nil && nonBindErr == nil {
 			for _, p := range procs {
