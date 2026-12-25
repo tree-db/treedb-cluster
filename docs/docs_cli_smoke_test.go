@@ -1,13 +1,18 @@
 package docs_test
 
 import (
+	"bufio"
 	"bytes"
+	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,10 +20,17 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	treedb "treedb.dev"
+	"treedb.dev/engine/mvcc"
 
 	"github.com/tree-db/treedb-distributed/controlplane"
+	"github.com/tree-db/treedb-distributed/dr"
 	"github.com/tree-db/treedb-distributed/gateway"
+	"github.com/tree-db/treedb-distributed/hlc"
 	"github.com/tree-db/treedb-distributed/node"
+	"github.com/tree-db/treedb-distributed/txn"
 	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
@@ -28,6 +40,17 @@ var requiredDocFiles = []string{
 	"multi-protocol-ha-mtls.md",
 	"sharding-and-autobalancing.md",
 	"s3-r2-cold-tiering.md",
+	"distributed-transactions-ssi-si.md",
+	"s3-r2-branching-and-query-workers.md",
+	"multi-region-topologies-and-dr.md",
+	"async-active-active-crdts.md",
+}
+
+var m4m6DocFiles = []string{
+	"distributed-transactions-ssi-si.md",
+	"s3-r2-branching-and-query-workers.md",
+	"multi-region-topologies-and-dr.md",
+	"async-active-active-crdts.md",
 }
 
 var cliBinaries = []string{
@@ -43,7 +66,7 @@ func TestDocs_CLIFlagsAndConfigSnippetsParseCleanly(t *testing.T) {
 	}
 	repoRoot := filepath.Dir(docsDir)
 
-	// 1. Verify all 5 required Markdown documents exist and are non-empty.
+	// 1. Verify all 9 required Markdown documents exist and are non-empty.
 	docContents := make(map[string]string, len(requiredDocFiles))
 	for _, rel := range requiredDocFiles {
 		fullPath := filepath.Join(docsDir, rel)
@@ -106,7 +129,7 @@ func TestDocs_CLIFlagsAndConfigSnippetsParseCleanly(t *testing.T) {
 
 	for _, bin := range cliBinaries {
 		if binaryCounts[bin] == 0 {
-			t.Errorf("expected at least one documented CLI command invoking %q across the 5 docs", bin)
+			t.Errorf("expected at least one documented CLI command invoking %q across the %d docs", bin, len(requiredDocFiles))
 		}
 	}
 	if verifiedFlagsTotal == 0 {
@@ -152,7 +175,46 @@ func buildAndInspectCLIFlags(t *testing.T, repoRoot string) map[string]map[strin
 		}
 		out[bin] = flags
 	}
+	out["treedb-controlplane dr-recover"] = extractDRRecoverFlags(t, repoRoot)
 	return out
+}
+
+func extractDRRecoverFlags(t *testing.T, repoRoot string) map[string]bool {
+	t.Helper()
+	drCmdPath := filepath.Join(repoRoot, "cmd", "treedb-controlplane", "dr_cmd.go")
+	fset := token.NewFileSet()
+	fileAST, err := parser.ParseFile(fset, drCmdPath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", drCmdPath, err)
+	}
+	flags := make(map[string]bool)
+	ast.Inspect(fileAST, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) < 1 {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		ident, ok := sel.X.(*ast.Ident)
+		if !ok || ident.Name != "fs" {
+			return true
+		}
+		switch sel.Sel.Name {
+		case "String", "Bool", "Duration", "Int", "Int64", "Uint", "Uint64", "Float64":
+			if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+				if name, err := strconv.Unquote(lit.Value); err == nil && name != "" {
+					flags[name] = true
+				}
+			}
+		}
+		return true
+	})
+	if len(flags) == 0 {
+		t.Fatalf("extracted 0 flags from %s", drCmdPath)
+	}
+	return flags
 }
 
 type fencedBlock struct {
@@ -334,9 +396,17 @@ func verifyShellBlock(
 				continue
 			}
 			binaryCounts[exe]++
+			flagStart := idx + 1
+			if exe == "treedb-controlplane" && flagStart < len(tokens) && tokens[flagStart] == "dr-recover" {
+				if subFlags, hasSub := validFlags["treedb-controlplane dr-recover"]; hasSub {
+					flagsMap = subFlags
+					exe = "treedb-controlplane dr-recover"
+					flagStart++
+				}
+			}
 
 			// Check every flag passed to this CLI binary.
-			for j := idx + 1; j < len(tokens); j++ {
+			for j := flagStart; j < len(tokens); j++ {
 				tok := tokens[j]
 				if tok == "--" || tok == "&" {
 					break
@@ -502,6 +572,14 @@ func newSchemaTarget(schema string) (any, bool) {
 		return new(controlplane.AutoBalancerConfig), true
 	case "controlplane.RangeLoadStats":
 		return new(controlplane.RangeLoadStats), true
+	case "controlplane.PlacementPolicy":
+		return new(controlplane.PlacementPolicy), true
+	case "controlplane.NodeInfo":
+		return new(controlplane.NodeInfo), true
+	case "dr.DREpochManifest":
+		return new(dr.DREpochManifest), true
+	case "dr.RangeDRManifest":
+		return new(dr.RangeDRManifest), true
 	case "virtuallog.RangeTieringPolicy":
 		return new(virtuallog.RangeTieringPolicy), true
 	case "virtuallog.RangeTierRecord":
@@ -1058,5 +1136,526 @@ func TestSmokeTestHelpers_StrictValidation(t *testing.T) {
 	}
 	if strings.Contains(stripped, "target_tier") || strings.Contains(stripped, "not-a-close") {
 		t.Fatalf("stripped markdown leaked fenced body: %q", stripped)
+	}
+
+	// Negative DDL and dr-recover flag checks ensure invalid docs fail closed.
+	if _, err := gateway.ParseLocalityDDL("ALTER TABLE orders SET LOCALITY BOGUS"); err == nil {
+		t.Fatalf("expected invalid locality DDL to fail")
+	}
+	if _, err := gateway.ParseAsyncConflictPolicyDDL("ALTER TABLE profiles SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (BOGUS)"); err == nil {
+		t.Fatalf("expected invalid async conflict policy DDL to fail")
+	}
+	drFlags := extractDRRecoverFlags(t, filepath.Dir(docsDir))
+	if drFlags["bogus-dr-flag"] {
+		t.Fatalf("unexpected bogus-dr-flag in dr-recover flags")
+	}
+	if !drFlags["objstore-dr-mirror"] || !drFlags["dry-run"] || !drFlags["restore-dir"] {
+		t.Fatalf("missing core dr-recover flags: %v", drFlags)
+	}
+}
+
+func TestDocs_SQLDDLAndDRCommandsParseCleanly(t *testing.T) {
+	docsDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	repoRoot := filepath.Dir(docsDir)
+
+	// 1. Verify all 4 M4-M6 Markdown documents exist and are non-empty.
+	docContents := make(map[string]string, len(m4m6DocFiles))
+	for _, rel := range m4m6DocFiles {
+		fullPath := filepath.Join(docsDir, rel)
+		raw, err := os.ReadFile(fullPath)
+		if err != nil {
+			t.Fatalf("required doc %q missing or unreadable: %v", rel, err)
+		}
+		if strings.TrimSpace(string(raw)) == "" {
+			t.Fatalf("required doc %q is empty", rel)
+		}
+		docContents[rel] = string(raw)
+	}
+
+	// 2. Build the real treedb-controlplane binary and extract dr-recover flags.
+	binDir := t.TempDir()
+	cpBin := filepath.Join(binDir, "treedb-controlplane")
+	buildCmd := exec.Command("go", "build", "-trimpath", "-o", cpBin, "./cmd/treedb-controlplane")
+	buildCmd.Dir = repoRoot
+	if raw, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build ./cmd/treedb-controlplane failed: %v\n%s", err, string(raw))
+	}
+	drFlags := extractDRRecoverFlags(t, repoRoot)
+
+	// 3. Spin up an in-process DistributedPGServer backed by a real multi-shard TxnCoordinator.
+	pgAddr, cleanupPG := startDocTestPGServer(t)
+	defer cleanupPG()
+
+	var (
+		drRecoverCmds     int
+		drRecoverFlags    int
+		localityDDLs      int
+		asyncConflictDDLs int
+		sqlTxnStmts       int
+		beginIsoStmts     int
+		asOfQueries       int
+		forUpdateQueries  int
+	)
+
+	for _, rel := range m4m6DocFiles {
+		blocks, _ := parseMarkdownFences(t, rel, docContents[rel])
+		for _, blk := range blocks {
+			switch blk.lang {
+			case "sh", "bash", "shell":
+				cmds, flags := verifyDRRecoverShellBlock(t, rel, blk, cpBin, drFlags)
+				drRecoverCmds += cmds
+				drRecoverFlags += flags
+			case "sql":
+				stmts := splitSQLStatements(blk.body)
+				if len(stmts) == 0 {
+					continue
+				}
+				// Use a fresh pgwire session per fenced SQL block so transaction state never leaks across blocks.
+				var pgCli *docPGClient
+				ensurePG := func() *docPGClient {
+					if pgCli == nil {
+						pgCli = dialDocPGClient(t, pgAddr)
+					}
+					return pgCli
+				}
+				closePG := func() {
+					if pgCli != nil {
+						_ = pgCli.SimpleQuery("ROLLBACK")
+						_ = pgCli.Close()
+						pgCli = nil
+					}
+				}
+				for _, stmt := range stmts {
+					upper := strings.ToUpper(strings.TrimSpace(stmt))
+					switch {
+					case strings.HasPrefix(upper, "ALTER TABLE") &&
+						(strings.Contains(upper, "ASYNC ACTIVE_ACTIVE") || strings.Contains(upper, "ASYNC ACTIVE-ACTIVE")):
+						if _, err := gateway.ParseAsyncConflictPolicyDDL(stmt); err != nil {
+							t.Errorf("%s:%d: gateway.ParseAsyncConflictPolicyDDL(%q) failed: %v", rel, blk.startLine, stmt, err)
+							continue
+						}
+						asyncConflictDDLs++
+					case strings.HasPrefix(upper, "ALTER TABLE") || strings.HasPrefix(upper, "ALTER DATABASE"):
+						if _, err := gateway.ParseLocalityDDL(stmt); err != nil {
+							t.Errorf("%s:%d: gateway.ParseLocalityDDL(%q) failed: %v", rel, blk.startLine, stmt, err)
+							continue
+						}
+						localityDDLs++
+					default:
+						if strings.HasPrefix(upper, "CREATE TABLE") {
+							constraints := gateway.ExtractTableConstraintsFromCreateSQL(stmt)
+							if constraints.TableName == "" {
+								t.Errorf("%s:%d: ExtractTableConstraintsFromCreateSQL(%q) returned empty table name", rel, blk.startLine, stmt)
+							}
+						}
+						if strings.HasPrefix(upper, "BEGIN") && strings.Contains(upper, "ISOLATION LEVEL") {
+							beginIsoStmts++
+						}
+						if strings.Contains(upper, "AS OF SYSTEM TIME") {
+							asOfQueries++
+						}
+						if strings.Contains(upper, "FOR UPDATE") {
+							forUpdateQueries++
+						}
+						cli := ensurePG()
+						if err := cli.SimpleQuery(stmt); err != nil {
+							t.Errorf("%s:%d: pgwire execution of %q failed: %v", rel, blk.startLine, stmt, err)
+							continue
+						}
+						sqlTxnStmts++
+					}
+				}
+				closePG()
+			}
+		}
+	}
+
+	if drRecoverCmds < 1 || drRecoverFlags < 3 {
+		t.Errorf("expected >=1 treedb-controlplane dr-recover command with >=3 flags across M4-M6 docs, got cmds=%d flags=%d", drRecoverCmds, drRecoverFlags)
+	}
+	if localityDDLs < 4 {
+		t.Errorf("expected >=4 parsed locality/survival DDL statements across M4-M6 docs, got %d", localityDDLs)
+	}
+	if asyncConflictDDLs < 3 {
+		t.Errorf("expected >=3 parsed async conflict policy DDL statements across M4-M6 docs, got %d", asyncConflictDDLs)
+	}
+	if beginIsoStmts < 2 {
+		t.Errorf("expected >=2 BEGIN ISOLATION LEVEL statements across M4-M6 docs, got %d", beginIsoStmts)
+	}
+	if asOfQueries < 1 {
+		t.Errorf("expected >=1 AS OF SYSTEM TIME query across M4-M6 docs, got %d", asOfQueries)
+	}
+	if forUpdateQueries < 1 {
+		t.Errorf("expected >=1 SELECT ... FOR UPDATE query across M4-M6 docs, got %d", forUpdateQueries)
+	}
+
+	t.Logf("verified M4-M6 docs: dr_recover_cmds=%d dr_recover_flags=%d locality_ddls=%d async_conflict_ddls=%d sql_txn_stmts=%d begin_iso=%d as_of=%d for_update=%d",
+		drRecoverCmds, drRecoverFlags, localityDDLs, asyncConflictDDLs, sqlTxnStmts, beginIsoStmts, asOfQueries, forUpdateQueries)
+}
+
+func verifyDRRecoverShellBlock(t *testing.T, docRel string, blk fencedBlock, cpBin string, validDRFlags map[string]bool) (int, int) {
+	t.Helper()
+	type joinedCmd struct {
+		lineNum int
+		text    string
+	}
+	var cmds []joinedCmd
+	var buf strings.Builder
+	cmdStart := 0
+	for i, raw := range strings.Split(blk.body, "\n") {
+		lineNum := blk.startLine + 1 + i
+		trimmed := strings.TrimSpace(raw)
+		if buf.Len() == 0 {
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			cmdStart = lineNum
+		}
+		if strings.HasSuffix(trimmed, `\`) {
+			buf.WriteString(strings.TrimSuffix(trimmed, `\`))
+			buf.WriteByte(' ')
+			continue
+		}
+		buf.WriteString(trimmed)
+		cmds = append(cmds, joinedCmd{lineNum: cmdStart, text: buf.String()})
+		buf.Reset()
+	}
+	if buf.Len() > 0 {
+		cmds = append(cmds, joinedCmd{lineNum: cmdStart, text: buf.String()})
+	}
+
+	cmdCount := 0
+	flagCount := 0
+	for _, cmd := range cmds {
+		for _, seg := range splitShellSegments(cmd.text) {
+			tokens := tokenizeShell(seg)
+			idx := 0
+			for idx < len(tokens) && strings.Contains(tokens[idx], "=") && !strings.HasPrefix(tokens[idx], "-") {
+				idx++
+			}
+			if idx+1 >= len(tokens) || filepath.Base(tokens[idx]) != "treedb-controlplane" || tokens[idx+1] != "dr-recover" {
+				continue
+			}
+			cmdCount++
+
+			// Build safe dry-run probe args to validate every flag against the real compiled binary's FlagSet.Parse.
+			probeArgs := []string{"dr-recover"}
+			hasDryRun := false
+			for j := idx + 2; j < len(tokens); j++ {
+				tok := tokens[j]
+				if tok == "--" || tok == "&" {
+					break
+				}
+				if !strings.HasPrefix(tok, "-") || tok == "-" {
+					continue
+				}
+				rawFlag := strings.TrimLeft(tok, "-")
+				name := rawFlag
+				val := ""
+				hasEq := false
+				if eq := strings.IndexByte(rawFlag, '='); eq >= 0 {
+					name = rawFlag[:eq]
+					val = rawFlag[eq+1:]
+					hasEq = true
+				}
+				if !validDRFlags[name] {
+					t.Errorf("%s:%d: treedb-controlplane dr-recover does not define flag %q (token %q)", docRel, cmd.lineNum, "-"+name, tok)
+					continue
+				}
+				flagCount++
+				if name == "dry-run" {
+					hasDryRun = true
+					probeArgs = append(probeArgs, "-dry-run")
+					continue
+				}
+				if !hasEq && j+1 < len(tokens) && !strings.HasPrefix(tokens[j+1], "-") {
+					val = tokens[j+1]
+					j++
+				}
+				switch name {
+				case "objstore", "objstore-dr-mirror":
+					probeArgs = append(probeArgs, "-"+name+"=file://"+filepath.Join(t.TempDir(), "probe-"+name))
+				case "restore-dir":
+					probeArgs = append(probeArgs, "-restore-dir="+filepath.Join(t.TempDir(), "restore"))
+				default:
+					if val == "" || isPlaceholderVal(val) {
+						probeArgs = append(probeArgs, "-"+name+"=probe")
+					} else {
+						probeArgs = append(probeArgs, "-"+name+"="+val)
+					}
+				}
+			}
+			if !hasDryRun {
+				probeArgs = append(probeArgs, "-dry-run")
+			}
+
+			out, _ := exec.Command(cpBin, probeArgs...).CombinedOutput()
+			outStr := string(out)
+			if strings.Contains(outStr, "flag provided but not defined") ||
+				strings.Contains(outStr, "invalid value") ||
+				strings.Contains(outStr, "invalid boolean") {
+				t.Errorf("%s:%d: compiled treedb-controlplane dr-recover rejected documented flags (%v): %s", docRel, cmd.lineNum, probeArgs, strings.TrimSpace(outStr))
+			}
+		}
+	}
+	return cmdCount, flagCount
+}
+
+func splitSQLStatements(body string) []string {
+	// Strip -- single-line comments outside single quotes, then split on ';'.
+	var cleaned strings.Builder
+	inSingle := false
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if c == '\'' {
+			inSingle = !inSingle
+			cleaned.WriteByte(c)
+			continue
+		}
+		if !inSingle && c == '-' && i+1 < len(body) && body[i+1] == '-' {
+			for i < len(body) && body[i] != '\n' {
+				i++
+			}
+			cleaned.WriteByte('\n')
+			continue
+		}
+		cleaned.WriteByte(c)
+	}
+	var out []string
+	var cur strings.Builder
+	inSingle = false
+	s := cleaned.String()
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\'' {
+			inSingle = !inSingle
+			cur.WriteByte(c)
+			continue
+		}
+		if !inSingle && c == ';' {
+			if stmt := strings.TrimSpace(cur.String()); stmt != "" {
+				out = append(out, stmt)
+			}
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	if stmt := strings.TrimSpace(cur.String()); stmt != "" {
+		out = append(out, stmt)
+	}
+	return out
+}
+
+func startDocTestPGServer(t *testing.T) (string, func()) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "pg-db")
+	db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, dir))
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	mvccStore := mvcc.New(db)
+	clk, err := hlc.NewClock(hlc.Config{})
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("hlc.NewClock: %v", err)
+	}
+	router := txn.NewLocalShardRouter(nil)
+	boundaries := [][]byte{[]byte("sql/m")}
+	var specs []txn.LocalRangeSpec
+	for i := 0; i <= len(boundaries); i++ {
+		var start, end []byte
+		if i > 0 {
+			start = boundaries[i-1]
+		}
+		if i < len(boundaries) {
+			end = boundaries[i]
+		}
+		sid := fmt.Sprintf("shard-%d", i)
+		st, err := txn.NewIntentStore(txn.IntentStoreConfig{
+			DB:    db,
+			MVCC:  mvccStore,
+			Clock: clk,
+			PushTxnFunc: func(ctx context.Context, pusher *txn.TxnRecord, targetAnchor []byte, targetID txn.TxnID, now hlc.Timestamp, ttl time.Duration) (txn.TxnRecord, error) {
+				tsid, rerr := router.RouteKey(targetAnchor)
+				if rerr != nil {
+					return txn.TxnRecord{}, rerr
+				}
+				return router.PushTxnRecord(ctx, tsid, pusher, targetAnchor, targetID, now, ttl)
+			},
+			OwnsAnchorFunc: func(anchorKey []byte) bool {
+				tsid, rerr := router.RouteKey(anchorKey)
+				return rerr == nil && tsid == sid
+			},
+		})
+		if err != nil {
+			_ = db.Close()
+			t.Fatalf("NewIntentStore: %v", err)
+		}
+		specs = append(specs, txn.LocalRangeSpec{ID: sid, Start: start, End: end, Store: st})
+	}
+	if err := router.SetRanges(specs); err != nil {
+		_ = db.Close()
+		t.Fatalf("SetRanges: %v", err)
+	}
+	coord, err := txn.NewTxnCoordinator(txn.CoordinatorConfig{RPC: router, Clock: clk})
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("NewTxnCoordinator: %v", err)
+	}
+	pgSrv, sqlDB, err := gateway.NewDistributedPGServer(coord)
+	if err != nil {
+		coord.Close()
+		_ = db.Close()
+		t.Fatalf("NewDistributedPGServer: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = pgSrv.Close()
+		_ = sqlDB.Close()
+		coord.Close()
+		_ = db.Close()
+		t.Fatalf("listen pgwire: %v", err)
+	}
+	go func() { _ = pgSrv.Serve(ln) }()
+	cleanup := func() {
+		_ = pgSrv.Close()
+		_ = ln.Close()
+		_ = sqlDB.Close()
+		coord.Close()
+		_ = db.Close()
+	}
+	return ln.Addr().String(), cleanup
+}
+
+type docPGClient struct {
+	conn net.Conn
+	r    *bufio.Reader
+	w    *bufio.Writer
+}
+
+func dialDocPGClient(t *testing.T, addr string) *docPGClient {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial pgwire %s: %v", addr, err)
+	}
+	c := &docPGClient{
+		conn: conn,
+		r:    bufio.NewReaderSize(conn, 32<<10),
+		w:    bufio.NewWriterSize(conn, 32<<10),
+	}
+	var payload bytes.Buffer
+	_ = binary.Write(&payload, binary.BigEndian, uint32(196608))
+	payload.WriteString("user\x00treedb\x00database\x00treedb\x00\x00")
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(4+payload.Len()))
+	if _, err := c.w.Write(hdr[:]); err != nil {
+		_ = conn.Close()
+		t.Fatalf("pg startup hdr: %v", err)
+	}
+	if _, err := c.w.Write(payload.Bytes()); err != nil {
+		_ = conn.Close()
+		t.Fatalf("pg startup payload: %v", err)
+	}
+	if err := c.w.Flush(); err != nil {
+		_ = conn.Close()
+		t.Fatalf("pg startup flush: %v", err)
+	}
+	for {
+		msgType, body, err := c.readMsg()
+		if err != nil {
+			_ = conn.Close()
+			t.Fatalf("pg startup read: %v", err)
+		}
+		if msgType == 'E' {
+			_ = conn.Close()
+			t.Fatalf("pg startup error: %s", parseDocPGError(body))
+		}
+		if msgType == 'Z' {
+			return c
+		}
+	}
+}
+
+func (c *docPGClient) Close() error {
+	if c == nil || c.conn == nil {
+		return nil
+	}
+	_, _ = c.w.Write([]byte{'X', 0, 0, 0, 4})
+	_ = c.w.Flush()
+	return c.conn.Close()
+}
+
+func (c *docPGClient) readMsg() (byte, []byte, error) {
+	var hdr [5]byte
+	if _, err := io.ReadFull(c.r, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	length := int(binary.BigEndian.Uint32(hdr[1:5]))
+	if length < 4 {
+		return 0, nil, fmt.Errorf("invalid pg message length %d", length)
+	}
+	body := make([]byte, length-4)
+	if len(body) > 0 {
+		if _, err := io.ReadFull(c.r, body); err != nil {
+			return 0, nil, err
+		}
+	}
+	return hdr[0], body, nil
+}
+
+func parseDocPGError(body []byte) string {
+	var parts []string
+	for len(body) > 0 {
+		code := body[0]
+		if code == 0 {
+			break
+		}
+		body = body[1:]
+		nul := bytes.IndexByte(body, 0)
+		if nul < 0 {
+			break
+		}
+		val := string(body[:nul])
+		body = body[nul+1:]
+		if code == 'C' || code == 'M' {
+			parts = append(parts, fmt.Sprintf("%c=%s", code, val))
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func (c *docPGClient) SimpleQuery(sql string) error {
+	var hdr [5]byte
+	hdr[0] = 'Q'
+	binary.BigEndian.PutUint32(hdr[1:5], uint32(4+len(sql)+1))
+	if _, err := c.w.Write(hdr[:]); err != nil {
+		return err
+	}
+	if _, err := c.w.WriteString(sql); err != nil {
+		return err
+	}
+	if err := c.w.WriteByte(0); err != nil {
+		return err
+	}
+	if err := c.w.Flush(); err != nil {
+		return err
+	}
+	var queryErr error
+	for {
+		msgType, body, err := c.readMsg()
+		if err != nil {
+			return err
+		}
+		if msgType == 'E' {
+			queryErr = errors.New(parseDocPGError(body))
+		}
+		if msgType == 'Z' {
+			return queryErr
+		}
 	}
 }

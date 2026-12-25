@@ -1,0 +1,131 @@
+# Multi-Region Topologies, WAN Prioritization, and Disaster Recovery
+
+Spreading a Raft cluster naively across continents forces every write to wait on cross-ocean round-trips, while streaming range snapshots over the same WAN socket as Raft heartbeats triggers spurious elections. `treedb-distributed` addresses multi-region deployments through hierarchical failure-domain localities (`controlplane.Locality`), four declarative placement modes (`REGIONAL`, `REGIONAL BY ROW`, `GLOBAL`, and `SURVIVE REGION` `2+2+1` witness quorums), dual-lane WAN priority transport (`transport/tcp`), and opt-in cross-region S3/R2 disaster recovery (`dr` and `treedb-controlplane dr-recover`).
+
+> **Standalone binaries vs. embedded Go library:** `treedb-controlplane dr-recover` is a standalone CLI subcommand for consistent cross-region DR frontier inspection and cutover recovery. Hierarchical node `Locality` (`controlplane.ParseLocality`), SQL locality DDL (`gateway.ParseLocalityDDL` / `gateway.ApplyLocalityDDL`), region-prefix range splitting (`rangedir.EnsureRegionPrefixSplits`), geo-pinned and follow-the-workload planners (`controlplane.PlanGeoPinnedPlacement`, `controlplane.PlanFollowTheWorkload`), WAN dual-lane transport (`tcp.TCPConfig.EnableWANLanes`), and `dr.AsyncWALShipper` are Go library APIs. `treedb-node` currently registers `-az` on the CLI rather than a `-locality` flag.
+
+## Hierarchical Failure-Domain Localities
+
+Nodes carry ordered `key=value` locality tiers parsed by `controlplane.ParseLocality` (for example, `region=us-east,zone=us-east-1a,rack=r3`). Empty locality slices remain valid for backward compatibility with single-region `-az` configurations, while malformed tokens, whitespace, or duplicate tier keys fail closed with `controlplane.ErrInvalidArgument`.
+
+## Four Declarative Multi-Region Placement Modes
+
+`gateway.ParseLocalityDDL` and `gateway.ApplyLocalityDDL` parse SQL locality statements and persist `controlplane.PlacementPolicy` records into `_meta` via CAS without blocking foreground OLTP writes. MongoDB and NativeWire callers configure identical policies via `gateway.ApplyCollectionPlacementPolicy`.
+
+| Placement mode | Voter / replica topology | Commit latency | Survives | Primary use case |
+|---|---|---|---|---|
+| `REGIONAL` (`SURVIVE ZONE`) | `3` voters + leaseholder across `3` distinct zones in `PrimaryRegion` | `0` WAN RTTs (local AZ RTT) | Single AZ failure | Region-local tables and tenants |
+| `REGIONAL BY ROW` | Automatic `O(1)` range splits on `<tablePrefix>/<region>/`; each region slice pins `3` local voters | `0` WAN RTTs per user's home region | Single AZ failure (or `REGION` with `2+2+1`) | GDPR/data-residency and geo-partitioned global user tables |
+| `GLOBAL` | `3` voters in home region + `1` non-voting learner/follower per remote region | Local home-region commit; local `SafeTime` follower reads everywhere | Single AZ failure | Low-write global reference/config tables read worldwide |
+| `MULTI REGION` (`SURVIVE REGION`) | `2` voters + leaseholder in `PrimaryRegion`, `2` voters in nearest `SecondaryRegion`, `1` WAL-only witness voter in `WitnessRegion` (`2+2+1 = 5` voters) | `1` shortest-WAN RTT (primary + secondary = `3/5` quorum) | Entire region loss with `RPO = 0` | Financial ledgers and payments requiring zero-data-loss region survival |
+
+Attempting to persist a `SURVIVE REGION` policy onto a cluster with fewer than `3` healthy distinct regions fails closed with `controlplane.ErrInsufficientRegions`.
+
+### Declarative SQL locality DDL
+
+All statements below are parsed by `gateway.ParseLocalityDDL`:
+
+```sql
+ALTER TABLE orders SET LOCALITY REGIONAL IN 'us-east';
+ALTER TABLE users SET LOCALITY REGIONAL BY ROW;
+ALTER TABLE events SET LOCALITY REGIONAL BY ROW AS home_region;
+ALTER TABLE config_flags SET LOCALITY GLOBAL;
+ALTER TABLE ledger SET LOCALITY MULTI REGION SURVIVE REGION FAILURE;
+ALTER DATABASE analytics SURVIVE ZONE FAILURE;
+ALTER DATABASE payments SURVIVE REGION FAILURE;
+```
+
+An equivalent persisted `controlplane.PlacementPolicy` for a `2+2+1` `SURVIVE REGION` payment table in JSON form:
+
+<!-- schema: controlplane.PlacementPolicy -->
+```json
+{
+  "target": "payments",
+  "mode": "MULTI_REGION",
+  "survival_goal": "REGION",
+  "primary_region": "us-east",
+  "secondary_region": "us-west",
+  "witness_region": "eu-central",
+  "regions": ["us-east", "us-west", "eu-central"]
+}
+```
+
+### Automatic region-prefix splits and follow-the-workload
+
+- **Zero-copy `REGIONAL BY ROW` splitting (`rangedir.EnsureRegionPrefixSplits`):** Computes sorted, non-overlapping `[<tablePrefix>/<region>/, PrefixEnd)` spans and executes `O(1)` `SplitBarrier` cuts so every row with a regional prefix routes straight to its home-region Raft group. `rangedir.CanMergeAdjacentPolicies` refuses to merge adjacent ranges whose `HomeRegion` or `PlacementPolicy` differ (`ErrPlacementAffinityMismatch`).
+- **Geo-pinned placement and follow-the-workload (`controlplane.PlanGeoPinnedPlacement`, `controlplane.PlanFollowTheWorkload`):** `PlanGeoPinnedPlacement` ranks secondary and witness regions using `RegionRTTMatrix`. When a table has no static `REGIONAL_BY_ROW`, `GLOBAL`, or explicit `PrimaryRegion` pin and a single origin region accounts for at least `70%` of traffic (`DefaultFollowWorkloadDominanceRatio`) continuously for `10m` (`DefaultFollowWorkloadWindow`, minimum `1.0 QPS`), `PlanFollowTheWorkload` emits an `O(1)` lease transfer (or learner-staged voter shift when policy permits) while honoring `MoveCooldown` hysteresis.
+
+## Dual-Lane WAN Priority Transport and RTT-Aware Bulk Pacing
+
+Setting `EnableWANLanes: true` on `tcp.TCPConfig` activates `tcp.MultiLanePeerPool` and `tcp.BulkPacer` per remote peer so heavy background traffic cannot starve Raft liveness:
+
+- **Express socket (`ClassControl` > `ClassOLTP`, default `512 KiB` `SO_SNDBUF`):** Carries `ClassControl` frames (Raft heartbeats, `ReadIndex`, elections, `TransferLeader`, `SafeTime` probes) in a non-droppable priority ring (`DefaultControlQueueSize = 2048`) ahead of `ClassOLTP` frames (small Raft proposals and appends `<= 64 KiB`).
+- **Bulk socket (`ClassBulk`, default `4 MiB` `SO_SNDBUF`/`SO_RCVBUF`):** Isolates Raft `MsgSnap`, large appends (`> 64 KiB`), and `P2PRangeStreamServer` range snapshot streams onto a separate TCP connection paced in `<= 64 KiB` chunks (`DefaultBulkChunkBytes`).
+- **Dynamic congestion backoff (`tcp.BulkPacer`):** Observes live `ClassControl` heartbeat RTT against an RFC 6298 EWMA baseline (`EWMAAlpha = 0.125`). Whenever control RTT exceeds `2.0×` baseline (`DefaultPacerCongestionRatio`), the pacer halves bulk bandwidth (`BackoffFactor = 0.5`) down to a `12.5%` liveness floor (`DefaultPacerMinRateFraction = 0.125`). Once control RTT recovers to `<= 1.5×` baseline (`DefaultPacerRecoveryRatio`), bandwidth ramps back smoothly by `+12.5%` per healthy sample.
+
+## Opt-In S3/R2 Cross-Region Disaster Recovery (`dr-recover`)
+
+Clusters that choose `SURVIVE ZONE` (`0` WAN RTTs) instead of `2+2+1` synchronous cross-region Raft can still survive total primary-region loss via opt-in asynchronous WAL and snapshot mirroring (`dr.AsyncWALShipper`) to a second region's object-store bucket:
+
+- **Zero foreground lock overhead:** `AsyncWALShipper` ingests committed range entries through a lock-free bounded Vyukov MPSC ring (`defaultRingCapacity = 4096`), flushing micro-batched CRC32C/SHA-256 WAL segments under `<prefix>/wal/<RangeID>/g<gen>/...` and mirroring range snapshots via `objstore.MirrorSnapshot`.
+- **Global consistent recovery frontier (`T_safe`):** Every range updates `<prefix>/wal/<RangeID>/dr_manifest.json` with its `ShippedClosedTimestamp`. During failover, `dr.ComputeConsistentDRFrontier` computes `T_safe = min_{r in ActiveRanges}(r.ShippedClosedTimestamp)` across all active ranges so restored cross-shard 1-RTT transactions never exhibit torn state.
+- **Zombie-region CAS fencing:** `dr.ExecuteDRRecover` advances `<prefix>/wal/_cluster/epoch.json` from `DRGeneration` to `DRGeneration + 1` via conditional `PutIfMatch` before materializing `ConsensusEpoch + 1` range directories. Any surviving old-region shipper fails closed with `dr.ErrFenced` on its next flush.
+
+### Checking the DR frontier (`-dry-run`) and executing cutover
+
+`treedb-controlplane dr-recover` accepts `-objstore` (optional primary bucket probed via `objstore.FailoverBackend` up to `-primary-timeout`, default `2s`), `-objstore-dr-mirror` (required DR bucket), `-prefix` (or alias `-objstore-prefix`), `-region`, `-restore-dir` (required unless `-dry-run`), `-concurrency` (default `16`), and `-dry-run`.
+
+*URI syntax and credential note:* Unlike `treedb-node -objstore` (which uses `r2://<bucket>?account=<id>` and `-config` JSON credentials), `treedb-controlplane dr-recover` parses `s3://<bucket>[/<prefix>]` and `r2://<account-id>/<bucket>[/<prefix>]`, and accepts optional `-s3-region`, `-s3-access-key`, `-s3-secret-key`, `-dr-s3-region`, `-dr-s3-access-key`, and `-dr-s3-secret-key` flags. Avoid embedding static secret keys in shell history on shared hosts; for automated production DR pipelines, invoke `dr.ExecuteDRRecover` from Go loading credentials from a mode `0600` secret file or KMS.
+
+Inspect the consistent `T_safe` frontier without mutating or fencing the DR bucket:
+
+```sh
+treedb-controlplane dr-recover \
+  -objstore="s3://prod-primary-us-east/cluster-a" \
+  -objstore-dr-mirror="s3://prod-dr-eu-central/cluster-a" \
+  -region=eu-central -primary-timeout=2s -dry-run
+```
+
+Execute fenced disaster-recovery cutover and materialize recovered ranges locally in the surviving region:
+
+```sh
+treedb-controlplane dr-recover \
+  -objstore="s3://prod-primary-us-east/cluster-a" \
+  -objstore-dr-mirror="s3://prod-dr-eu-central/cluster-a" \
+  -region=eu-central -restore-dir=/var/lib/treedb/dr-recovered \
+  -concurrency=16 -primary-timeout=2s
+```
+
+The command emits a JSON receipt containing `t_safe_string`, `limiting_range_id`, `fenced_generation`, `dr_generation`, `consensus_epoch`, `recovered_ranges`, `wal_segments_replayed`, `intents_rolled_forward`, `intents_stripped`, and `rto_ms`.
+
+### Cluster epoch manifest and DR cutover checklist
+
+The CAS-fenced cluster epoch manifest persisted under `<prefix>/wal/_cluster/epoch.json` tracks active range bounds, `dr_generation`, and `consensus_epoch` (`dr.DREpochManifest`):
+
+<!-- schema: dr.DREpochManifest -->
+```json
+{
+  "schema_version": 1,
+  "cluster_id": "cluster-a",
+  "region": "eu-central",
+  "dr_generation": 2,
+  "consensus_epoch": 2,
+  "active_ranges": [
+    {
+      "range_id": "r1"
+    }
+  ],
+  "updated_at_utc": "2026-12-25T10:05:00Z"
+}
+```
+
+Recommended operator cutover sequence during a primary-region outage:
+
+1. Run `treedb-controlplane dr-recover ... -dry-run` and verify `t_safe_string`, `limiting_range_id`, and `failover_stats` confirm that every active range has a recent `ShippedClosedTimestamp`.
+2. Execute `treedb-controlplane dr-recover ... -restore-dir=<path>` to advance `dr_generation` via conditional `PutIfMatch`, replay mirrored snapshots and WAL segments up to `T_safe`, and materialize `ConsensusEpoch + 1` range directories.
+3. Verify the JSON receipt reports `dr_generation == fenced_generation + 1`, `recovered_ranges` matches all expected active ranges, and `intents_rolled_forward` / `intents_stripped` completed without errors before routing client traffic to the surviving region.
+4. Keep the fenced primary region's old shipper stopped until you re-bootstrap it as a new secondary; if it wakes up first, its next flush fails closed with `dr.ErrFenced`.
+
+## Measured Multi-Region and Disaster Recovery Performance
+
+<!-- M5_BENCH_PLACEHOLDER -->
