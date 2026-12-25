@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/prince776/go-dst-kit/dst"
@@ -36,6 +35,7 @@ var (
 	ErrInvalidPolicy   = errors.New("asyncmm: invalid conflict policy")
 	ErrInvalidMutation = errors.New("asyncmm: invalid mutation")
 	ErrInvalidPayload  = errors.New("asyncmm: invalid CRDT payload")
+	ErrPartialBatchAck = errors.New("asyncmm: peer acknowledged fewer mutations than sent")
 	ErrClosed          = errors.New("asyncmm: shipper closed")
 )
 
@@ -221,7 +221,7 @@ func policyAllowsMagic(policy ConflictPolicy, magic byte) bool {
 	case ConflictPolicyLWWRow:
 		return magic == codecMagicWholeRow
 	case ConflictPolicyLWWField:
-		return magic == codecMagicFieldLWW || magic == codecMagicComposite
+		return magic == codecMagicFieldLWW
 	case ConflictPolicyCRDT:
 		return magic >= codecMagicWholeRow && magic <= codecMagicComposite
 	default:
@@ -367,6 +367,7 @@ type ReplicationLagStats struct {
 }
 
 type peerShipState struct {
+	shipMu                                                          dst.Mutex
 	lastAckedSeq, batchesSent, mutationsSent, bytesSent, sendErrors uint64
 	walGapReportedSeq, walGapsTotal                                 uint64
 	lastDeliveryLagMs                                               float64
@@ -403,15 +404,17 @@ type PeerReplicationShipper struct {
 	echoesSuppressedTotal, localWritesTotal      uint64
 	merkleSyncsTotal, merkleKeysRepaired         uint64
 
-	startMu sync.Mutex
+	startMu dst.Mutex
 	started bool
 	cancel  context.CancelFunc
-	wg      sync.WaitGroup
+	wg      dst.WaitGroup
 }
 
 // NewPeerReplicationShipper constructs a validated regional shipper.
 func NewPeerReplicationShipper(cfg ShipperConfig) (*PeerReplicationShipper, error) {
-	if strings.TrimSpace(cfg.Table) == "" || strings.TrimSpace(cfg.LocalRegion) == "" {
+	table := strings.TrimSpace(cfg.Table)
+	localRegion := strings.TrimSpace(cfg.LocalRegion)
+	if table == "" || localRegion == "" {
 		return nil, fmt.Errorf("%w: table and local region are required", ErrInvalidConfig)
 	}
 	if !cfg.Policy.Valid() {
@@ -432,7 +435,7 @@ func NewPeerReplicationShipper(cfg ShipperConfig) (*PeerReplicationShipper, erro
 	peers := make([]string, 0, len(cfg.Peers))
 	peerStates := make(map[string]*peerShipState, len(cfg.Peers))
 	for _, p := range cfg.Peers {
-		if p = strings.TrimSpace(p); p == "" || p == cfg.LocalRegion {
+		if p = strings.TrimSpace(p); p == "" || p == localRegion {
 			continue
 		}
 		if _, dup := seen[p]; !dup {
@@ -450,7 +453,7 @@ func NewPeerReplicationShipper(cfg ShipperConfig) (*PeerReplicationShipper, erro
 		}
 	}
 	return &PeerReplicationShipper{
-		table: strings.TrimSpace(cfg.Table), localRegion: strings.TrimSpace(cfg.LocalRegion),
+		table: table, localRegion: localRegion,
 		localNodeID: cfg.LocalNodeID, policy: cfg.Policy, peers: peers,
 		transport: cfg.Transport, pacer: cfg.Pacer, clock: clk, world: world,
 		commitHook: cfg.CommitHook, maxBatchMutations: maxMut, maxBatchBytes: maxBytes,
@@ -462,30 +465,50 @@ func NewPeerReplicationShipper(cfg ShipperConfig) (*PeerReplicationShipper, erro
 // RegionID returns the local region identifier.
 func (s *PeerReplicationShipper) RegionID() string { return s.localRegion }
 
-// Start launches background per-peer shipping goroutines.
+// World returns the go-dst-kit World used for virtual clocks and timers.
+func (s *PeerReplicationShipper) World() *dst.World { return s.world }
+
+// MarkPeerSynced clears the active WAL-gap flag for peerRegion once Merkle
+// anti-entropy has converged both peers (retaining historical WALGapsTotal).
+func (s *PeerReplicationShipper) MarkPeerSynced(peerRegion string) {
+	peerRegion = strings.TrimSpace(peerRegion)
+	s.mu.Lock()
+	if ps, ok := s.peerStates[peerRegion]; ok {
+		ps.walGapDetected = false
+	}
+	s.mu.Unlock()
+}
+
+// Start launches background per-peer shipping goroutines. Calling Start
+// concurrently with or after Close is a safe no-op with zero goroutine leaks.
 func (s *PeerReplicationShipper) Start(ctx context.Context) {
 	s.startMu.Lock()
 	defer s.startMu.Unlock()
-	if s.started {
+	s.mu.Lock()
+	if s.closed || s.started {
+		s.mu.Unlock()
 		return
 	}
+	s.started = true
+	s.mu.Unlock()
 	if ctx == nil {
-		ctx = context.Background()
+		ctx = dst.WithWorld(context.Background(), s.world)
 	}
-	runCtx, cancel := context.WithCancel(ctx)
-	s.cancel, s.started = cancel, true
+	runCtx, cancel := dst.WithCancel(s.world, ctx)
+	s.cancel = cancel
 	for _, peer := range s.peers {
+		p := peer
 		s.wg.Add(1)
-		go func(p string) { defer s.wg.Done(); s.shipLoop(runCtx, p) }(peer)
+		s.world.Go(func() { defer s.wg.Done(); s.shipLoop(runCtx, p) })
 	}
 }
 
 // Close stops background shippers and marks the shipper closed.
 func (s *PeerReplicationShipper) Close() error {
+	s.startMu.Lock()
 	s.mu.Lock()
 	s.closed = true
 	s.mu.Unlock()
-	s.startMu.Lock()
 	cancel := s.cancel
 	s.startMu.Unlock()
 	if cancel != nil {
@@ -537,7 +560,7 @@ func (s *PeerReplicationShipper) applyKVLocked(key, raw []byte) (merged []byte, 
 // merges into local KV + Merkle tree, and appends to the outbound local WAL.
 func (s *PeerReplicationShipper) ApplyLocalWrite(ctx context.Context, key, encodedCRDT []byte) (Mutation, error) {
 	if ctx == nil {
-		ctx = context.Background()
+		ctx = dst.WithWorld(context.Background(), s.world)
 	}
 	if err := ctx.Err(); err != nil {
 		return Mutation{}, err
@@ -549,6 +572,12 @@ func (s *PeerReplicationShipper) ApplyLocalWrite(ctx context.Context, key, encod
 	if err != nil {
 		return Mutation{}, err
 	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return Mutation{}, ErrClosed
+	}
+	s.mu.Unlock()
 	ts := s.clock.Now()
 	if s.commitHook != nil {
 		if err := s.commitHook(ctx, IdempotentMergeEnvelope{
@@ -582,16 +611,27 @@ func (s *PeerReplicationShipper) ApplyLocalWrite(ctx context.Context, key, encod
 // appending to the outbound WAL (guaranteeing 0 echo loops).
 func (s *PeerReplicationShipper) ApplyRemoteMergeBatch(ctx context.Context, batch ReplicationBatch) (BatchAck, error) {
 	if ctx == nil {
-		ctx = context.Background()
+		ctx = dst.WithWorld(context.Background(), s.world)
 	}
 	if err := ctx.Err(); err != nil {
 		return BatchAck{}, err
 	}
-	if strings.TrimSpace(batch.OriginRegion) == "" {
+	origin := strings.TrimSpace(batch.OriginRegion)
+	if origin == "" {
 		return BatchAck{}, fmt.Errorf("%w: empty OriginRegion", ErrInvalidMutation)
 	}
-	if batch.OriginRegion == s.localRegion {
+	if tbl := strings.TrimSpace(batch.Table); tbl != "" && tbl != s.table {
+		return BatchAck{}, fmt.Errorf("%w: batch table %q does not match shipper table %q", ErrInvalidMutation, tbl, s.table)
+	}
+	if batch.Policy != "" && batch.Policy != s.policy {
+		return BatchAck{}, fmt.Errorf("%w: batch policy %q does not match shipper policy %q", ErrInvalidPolicy, batch.Policy, s.policy)
+	}
+	if origin == s.localRegion {
 		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return BatchAck{}, ErrClosed
+		}
 		s.echoesSuppressedTotal++
 		s.mu.Unlock()
 		return BatchAck{ReceiverRegion: s.localRegion, AppliedAt: s.world.Now()}, nil
@@ -601,7 +641,7 @@ func (s *PeerReplicationShipper) ApplyRemoteMergeBatch(ctx context.Context, batc
 		s.mu.Unlock()
 		return BatchAck{}, ErrClosed
 	}
-	prevWM := s.peerAppliedWatermark[batch.OriginRegion]
+	prevWM := s.peerAppliedWatermark[origin]
 	s.mu.Unlock()
 
 	var mergedCount, conflictsCount int
@@ -610,11 +650,15 @@ func (s *PeerReplicationShipper) ApplyRemoteMergeBatch(ctx context.Context, batc
 		if err := ctx.Err(); err != nil {
 			return BatchAck{}, err
 		}
-		if mut.OriginRegion == s.localRegion {
+		mutOrigin := strings.TrimSpace(mut.OriginRegion)
+		if mutOrigin == s.localRegion {
 			s.mu.Lock()
 			s.echoesSuppressedTotal++
 			s.mu.Unlock()
 			continue
+		}
+		if mutOrigin != "" && mutOrigin != origin {
+			return BatchAck{}, fmt.Errorf("%w: mutation origin %q mismatches batch origin %q", ErrInvalidMutation, mutOrigin, origin)
 		}
 		if len(mut.Key) == 0 {
 			return BatchAck{}, fmt.Errorf("%w: empty mutation key", ErrInvalidMutation)
@@ -623,8 +667,14 @@ func (s *PeerReplicationShipper) ApplyRemoteMergeBatch(ctx context.Context, batc
 			_, _ = s.clock.Update(mut.HLC)
 		}
 		if s.commitHook != nil {
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				return BatchAck{}, ErrClosed
+			}
+			s.mu.Unlock()
 			if err := s.commitHook(ctx, IdempotentMergeEnvelope{
-				Table: s.table, OriginRegion: mut.OriginRegion, OriginNodeID: mut.OriginNodeID,
+				Table: s.table, OriginRegion: origin, OriginNodeID: mut.OriginNodeID,
 				Key: cloneBytes(mut.Key), Value: cloneBytes(mut.Value), HLC: mut.HLC, IsRemote: true,
 			}); err != nil {
 				return BatchAck{}, err
@@ -649,10 +699,10 @@ func (s *PeerReplicationShipper) ApplyRemoteMergeBatch(ctx context.Context, batc
 	}
 	now := s.world.Now()
 	s.mu.Lock()
-	if maxAppliedSeq > s.peerAppliedWatermark[batch.OriginRegion] {
-		s.peerAppliedWatermark[batch.OriginRegion] = maxAppliedSeq
+	if maxAppliedSeq > s.peerAppliedWatermark[origin] {
+		s.peerAppliedWatermark[origin] = maxAppliedSeq
 	}
-	applied := s.peerAppliedWatermark[batch.OriginRegion]
+	applied := s.peerAppliedWatermark[origin]
 	s.mu.Unlock()
 	return BatchAck{ReceiverRegion: s.localRegion, AppliedMaxSeq: applied, MergedCount: mergedCount, ConflictsCount: conflictsCount, AppliedAt: now}, nil
 }
@@ -663,20 +713,32 @@ func (s *PeerReplicationShipper) ShipOnce(ctx context.Context, peerRegion string
 		return 0, nil
 	}
 	if ctx == nil {
-		ctx = context.Background()
+		ctx = dst.WithWorld(context.Background(), s.world)
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	peerRegion = strings.TrimSpace(peerRegion)
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return 0, ErrClosed
 	}
 	ps, ok := s.peerStates[peerRegion]
+	s.mu.Unlock()
 	if !ok {
-		s.mu.Unlock()
 		return 0, fmt.Errorf("%w: unknown peer %q", ErrInvalidConfig, peerRegion)
+	}
+
+	// Serialize concurrent ShipOnce calls for the same peer without blocking
+	// other peers or local foreground writers.
+	ps.shipMu.Lock()
+	defer ps.shipMu.Unlock()
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return 0, ErrClosed
 	}
 	nextSeq := ps.lastAckedSeq + 1
 	if nextSeq > s.localHeadSeq {
@@ -736,13 +798,26 @@ func (s *PeerReplicationShipper) ShipOnce(ctx context.Context, peerRegion string
 	now := s.world.Now()
 
 	s.mu.Lock()
-	ps = s.peerStates[peerRegion]
 	if err != nil {
 		ps.sendErrors++
 		s.mu.Unlock()
 		return 0, err
 	}
-	ps.lastAckedSeq = max(ps.lastAckedSeq, batch.MaxSeq)
+	appliedSeq := min(batch.MaxSeq, ack.AppliedMaxSeq)
+	if appliedSeq > ps.lastAckedSeq {
+		ps.lastAckedSeq = appliedSeq
+	}
+	if ack.AppliedMaxSeq < batch.MaxSeq {
+		ps.sendErrors++
+		s.mu.Unlock()
+		ackedCount := 0
+		for _, m := range batch.Mutations {
+			if m.Seq <= appliedSeq {
+				ackedCount++
+			}
+		}
+		return ackedCount, fmt.Errorf("%w: peer %s acked seq %d < batch max %d", ErrPartialBatchAck, peerRegion, ack.AppliedMaxSeq, batch.MaxSeq)
+	}
 	ps.batchesSent++
 	ps.mutationsSent += uint64(len(batch.Mutations))
 	ps.bytesSent += uint64(batchBytes)
@@ -854,8 +929,14 @@ func (s *PeerReplicationShipper) BucketEntries(buckets []uint8) []KVEntry {
 // appending to the outbound replication WAL.
 func (s *PeerReplicationShipper) ApplyMerkleRepairEntries(ctx context.Context, entries []KVEntry) (mergedCount, conflictsCount int, err error) {
 	if ctx == nil {
-		ctx = context.Background()
+		ctx = dst.WithWorld(context.Background(), s.world)
 	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return 0, 0, ErrClosed
+	}
+	s.mu.Unlock()
 	for _, ent := range entries {
 		if err := ctx.Err(); err != nil {
 			return mergedCount, conflictsCount, err
@@ -864,6 +945,12 @@ func (s *PeerReplicationShipper) ApplyMerkleRepairEntries(ctx context.Context, e
 			continue
 		}
 		if s.commitHook != nil {
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				return mergedCount, conflictsCount, ErrClosed
+			}
+			s.mu.Unlock()
 			if err := s.commitHook(ctx, IdempotentMergeEnvelope{
 				Table: s.table, OriginRegion: "merkle-repair", Key: cloneBytes(ent.Key), Value: cloneBytes(ent.Value), IsRemote: true,
 			}); err != nil {
@@ -894,7 +981,6 @@ func (s *PeerReplicationShipper) ApplyMerkleRepairEntries(ctx context.Context, e
 
 // LagStats returns a thread-safe snapshot of per-peer lag and merge telemetry.
 func (s *PeerReplicationShipper) LagStats() ReplicationLagStats {
-	now := s.world.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	wm := make(map[string]uint64, len(s.peerAppliedWatermark))
@@ -910,8 +996,10 @@ func (s *PeerReplicationShipper) LagStats() ReplicationLagStats {
 		lagMs := ps.lastDeliveryLagMs
 		if pending > 0 && len(s.wal) > 0 {
 			idx := sort.Search(len(s.wal), func(i int) bool { return s.wal[i].Seq >= ps.lastAckedSeq+1 })
-			if idx < len(s.wal) && now.After(s.wal[idx].CommittedAt) {
-				lagMs = float64(now.Sub(s.wal[idx].CommittedAt)) / float64(time.Millisecond)
+			if idx < len(s.wal) {
+				if d := s.world.Since(s.wal[idx].CommittedAt); d > 0 {
+					lagMs = float64(d) / float64(time.Millisecond)
+				}
 			}
 		}
 		peers[peer] = PeerLagStats{

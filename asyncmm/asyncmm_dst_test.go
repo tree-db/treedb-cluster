@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -17,8 +19,8 @@ import (
 func checkIncrementalMatchesFullBuild(s *asyncmm.PeerReplicationShipper) error {
 	snap := s.SnapshotState()
 	entries := make([]asyncmm.KVEntry, 0, len(snap))
-	for k, v := range snap {
-		entries = append(entries, asyncmm.KVEntry{Key: []byte(k), Value: v})
+	for _, k := range slices.Sorted(maps.Keys(snap)) {
+		entries = append(entries, asyncmm.KVEntry{Key: []byte(k), Value: snap[k]})
 	}
 	rebuilt := asyncmm.BuildRangeMerkleTree(entries).Digest()
 	inc := s.MerkleDigest()
@@ -33,7 +35,8 @@ func checkBitIdenticalStores(a, b *asyncmm.PeerReplicationShipper) error {
 	if len(sa) != len(sb) {
 		return fmt.Errorf("store key counts differ: %s=%d vs %s=%d", a.RegionID(), len(sa), b.RegionID(), len(sb))
 	}
-	for k, va := range sa {
+	for _, k := range slices.Sorted(maps.Keys(sa)) {
+		va := sa[k]
 		vb, ok := sb[k]
 		if !ok {
 			return fmt.Errorf("key %q missing on %s", k, b.RegionID())
@@ -226,7 +229,9 @@ func TestDST_AsyncActiveActive_ProlongedSplitBrainWALPruneAndMerkleHeal(t *testi
 			mesh.setSevered(false)
 			for _, reg := range regions {
 				_ = shippers[reg].ShipAllOnce(ctx)
-				for _, ps := range shippers[reg].LagStats().Peers {
+				peersMap := shippers[reg].LagStats().Peers
+				for _, peerName := range slices.Sorted(maps.Keys(peersMap)) {
+					ps := peersMap[peerName]
 					if ps.WALGapDetected || ps.WALGapsTotal > 0 {
 						markWALGap()
 					}
@@ -243,6 +248,18 @@ func TestDST_AsyncActiveActive_ProlongedSplitBrainWALPruneAndMerkleHeal(t *testi
 				if _, err := asyncmm.DiffAndRepairBuckets(ctx, shippers[pair[0]], shippers[pair[1]], nil); err != nil {
 					h.Failf("DiffAndRepairBuckets(%s, %s): %v", pair[0], pair[1], err)
 					return
+				}
+			}
+
+			// Verify WALGapDetected is cleared once Merkle anti-entropy has converged peers
+			// (while preserving historical WALGapsTotal).
+			for _, reg := range regions {
+				peersMap := shippers[reg].LagStats().Peers
+				for _, peerName := range slices.Sorted(maps.Keys(peersMap)) {
+					if peersMap[peerName].WALGapDetected {
+						h.Failf("region %s peer %s still has WALGapDetected=true after Merkle repair", reg, peerName)
+						return
+					}
 				}
 			}
 
@@ -277,9 +294,17 @@ func TestDST_AsyncActiveActive_ProlongedSplitBrainWALPruneAndMerkleHeal(t *testi
 					}
 				}
 			}
-			for _, pair := range pairs {
-				if _, err := asyncmm.DiffAndRepairBuckets(ctx, shippers[pair[0]], shippers[pair[1]], nil); err != nil {
-					h.Failf("final DiffAndRepairBuckets(%s, %s): %v", pair[0], pair[1], err)
+
+			// Assert Phase-5 streaming alone converged all 3 regions (InSyncBefore=true, 0 bytes exchanged)
+			// so post-heal streaming regressions cannot hide behind Merkle repair!
+			for _, pair := range pairs[:3] {
+				res, err := asyncmm.DiffAndRepairBuckets(ctx, shippers[pair[0]], shippers[pair[1]], nil)
+				if err != nil {
+					h.Failf("post-heal DiffAndRepairBuckets(%s, %s): %v", pair[0], pair[1], err)
+					return
+				}
+				if !res.InSyncBefore || res.BytesExchanged != 0 {
+					h.Failf("post-heal streaming failed to converge (%s, %s) without Merkle repair: res=%+v", pair[0], pair[1], res)
 					return
 				}
 			}
@@ -311,7 +336,8 @@ func TestDST_AsyncActiveActive_ProlongedSplitBrainWALPruneAndMerkleHeal(t *testi
 			}
 
 			snap := ref.SnapshotState()
-			for k, wantSum := range expectedCounters {
+			for _, k := range slices.Sorted(maps.Keys(expectedCounters)) {
+				wantSum := expectedCounters[k]
 				raw, ok := snap[k]
 				if !ok {
 					h.Failf("expected key %q to exist after convergence", k)
@@ -329,12 +355,6 @@ func TestDST_AsyncActiveActive_ProlongedSplitBrainWALPruneAndMerkleHeal(t *testi
 			}
 			if expectedCounters["user:00"] != 0 {
 				markCounterSummed()
-			}
-
-			res, err := asyncmm.DiffAndRepairBuckets(ctx, shippers["us-east"], shippers["ap-northeast"], nil)
-			if err != nil || !res.InSyncBefore || res.BytesExchanged != 0 {
-				h.Failf("expected 0-byte in-sync post-heal Merkle check, got res=%+v err=%v", res, err)
-				return
 			}
 		})
 	})

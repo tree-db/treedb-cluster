@@ -142,39 +142,44 @@ func ValidateAsyncConflictPolicyGuardrails(schema *TableSchemaConstraints, force
 		ErrConflictPolicyGuardrail, tbl, strings.Join(reasons, "; "))
 }
 
-// ExtractTableConstraintsFromCreateSQL scans CREATE TABLE DDL for FOREIGN KEY, secondary UNIQUE, and CHECK constraints.
+// ExtractTableConstraintsFromCreateSQL lexes CREATE TABLE DDL (stripping SQL
+// comments and string literals before matching keyword sequences) to extract
+// FOREIGN KEY / REFERENCES, secondary UNIQUE, and CHECK constraints fail-closed.
 func ExtractTableConstraintsFromCreateSQL(createDDL string) TableSchemaConstraints {
 	var out TableSchemaConstraints
-	openIdx, closeIdx := strings.IndexByte(createDDL, '('), strings.LastIndexByte(createDDL, ')')
-	if openIdx <= 0 || closeIdx <= openIdx {
+	sanitized := stripSQLCommentsAndLiterals(createDDL)
+	openIdx, closeIdx, tableName := findCreateTableBody(sanitized)
+	if openIdx < 0 || closeIdx <= openIdx {
 		return out
 	}
-	if fields := strings.Fields(createDDL[:openIdx]); len(fields) >= 3 {
-		out.TableName = strings.ToLower(unquoteDDLIdent(fields[len(fields)-1]))
-	}
-	for _, clause := range splitTopLevelCommas(createDDL[openIdx+1 : closeIdx]) {
+	out.TableName = tableName
+	for _, clause := range splitTopLevelCommas(sanitized[openIdx+1 : closeIdx]) {
 		clean := strings.TrimSpace(clause)
 		if clean == "" {
 			continue
 		}
-		upper := strings.ToUpper(clean)
-		if hasSQLKeyword(upper, "FOREIGN KEY") || hasSQLKeyword(upper, "REFERENCES") {
+		toks := sqlUpperWordTokens(clean)
+		if hasTokenSeq(toks, "FOREIGN", "KEY") || hasTokenSeq(toks, "REFERENCES") {
 			out.ForeignKeys = append(out.ForeignKeys, clean)
 		}
-		if hasSQLKeyword(upper, "UNIQUE") && !hasSQLKeyword(upper, "PRIMARY KEY") {
+		if hasTokenSeq(toks, "UNIQUE") && !hasTokenSeq(toks, "PRIMARY", "KEY") {
 			out.UniqueSecondaryIndexes = append(out.UniqueSecondaryIndexes, clean)
 		}
-		if hasSQLKeyword(upper, "CHECK") {
+		if hasTokenSeq(toks, "CHECK") {
 			out.StrictCheckConstraints = append(out.StrictCheckConstraints, clean)
 		}
 	}
 	return out
 }
 
-// ApplyAsyncConflictPolicyDDL parses ddl, enforces guardrails, and persists into _meta via CAS.
+// ApplyAsyncConflictPolicyDDL parses ddl, verifies schema/target match and
+// enforces fail-closed guardrails, and persists into _meta via CAS.
 func ApplyAsyncConflictPolicyDDL(ctx context.Context, store controlplane.MetadataStore, schema *TableSchemaConstraints, ddl string) (*AsyncConflictPolicy, error) {
 	pol, err := ParseAsyncConflictPolicyDDL(ddl)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateSchemaTargetMatch(schema, pol.Target, ""); err != nil {
 		return nil, err
 	}
 	if err := ValidateAsyncConflictPolicyGuardrails(schema, pol.Forced); err != nil {
@@ -193,16 +198,32 @@ func ApplyCollectionConflictPolicy(ctx context.Context, store controlplane.Metad
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidConflictPolicy, err)
 	}
-	if err := ValidateAsyncConflictPolicyGuardrails(opts.Schema, opts.Force); err != nil {
-		return nil, err
-	}
 	target := coll
 	if db := strings.TrimSpace(opts.Database); db != "" {
 		target = db + "." + coll
 	}
+	if err := validateSchemaTargetMatch(opts.Schema, target, coll); err != nil {
+		return nil, err
+	}
+	if err := ValidateAsyncConflictPolicyGuardrails(opts.Schema, opts.Force); err != nil {
+		return nil, err
+	}
 	return persistAsyncConflictPolicyCAS(ctx, store, AsyncConflictPolicy{
 		Target: target, Policy: policy, Regions: append([]string(nil), opts.Regions...), Forced: opts.Force,
 	})
+}
+
+func validateSchemaTargetMatch(schema *TableSchemaConstraints, target, altName string) error {
+	if schema == nil || strings.TrimSpace(schema.TableName) == "" {
+		return nil
+	}
+	schemaNorm := strings.ToLower(unquoteDDLIdent(schema.TableName))
+	targetNorm := strings.ToLower(strings.TrimSpace(target))
+	altNorm := strings.ToLower(strings.TrimSpace(altName))
+	if schemaNorm != targetNorm && (altNorm == "" || schemaNorm != altNorm) {
+		return fmt.Errorf("%w: schema constraints belong to %q, not target %q", ErrInvalidConflictPolicy, schema.TableName, target)
+	}
+	return nil
 }
 
 // GetAsyncConflictPolicy loads the persisted opt-in AsyncConflictPolicy for target.
@@ -284,39 +305,231 @@ func decodeAsyncReadConsistency(raw string) (asyncmm.ConflictPolicy, bool, error
 	return pol, forced, nil
 }
 
-func hasSQLKeyword(upper, kw string) bool {
-	isIdent := func(c byte) bool { return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
-	for off := 0; off <= len(upper)-len(kw); {
-		idx := strings.Index(upper[off:], kw)
-		if idx < 0 {
-			return false
+// stripSQLCommentsAndLiterals strips SQL `--` and `/* ... */` comments (replacing
+// them with spaces) and replaces single-quoted string literals (handling `”`
+// escapes) with empty `”` placeholders while preserving double-quoted identifiers.
+func stripSQLCommentsAndLiterals(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		switch {
+		case s[i] == '-' && i+1 < len(s) && s[i+1] == '-':
+			b.WriteByte(' ')
+			i += 2
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+		case s[i] == '/' && i+1 < len(s) && s[i+1] == '*':
+			b.WriteByte(' ')
+			i += 2
+			depth := 1
+			for i < len(s) && depth > 0 {
+				if s[i] == '/' && i+1 < len(s) && s[i+1] == '*' {
+					depth++
+					i += 2
+				} else if s[i] == '*' && i+1 < len(s) && s[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+		case s[i] == '\'':
+			b.WriteString("''")
+			i++
+			for i < len(s) {
+				if s[i] == '\'' {
+					if i+1 < len(s) && s[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+		case s[i] == '"':
+			b.WriteByte('"')
+			i++
+			for i < len(s) {
+				c := s[i]
+				b.WriteByte(c)
+				i++
+				if c == '"' {
+					if i < len(s) && s[i] == '"' {
+						b.WriteByte('"')
+						i++
+						continue
+					}
+					break
+				}
+			}
+		default:
+			b.WriteByte(s[i])
+			i++
 		}
-		pos := off + idx
-		leftOK := pos == 0 || !isIdent(upper[pos-1])
-		rightOK := pos+len(kw) == len(upper) || !isIdent(upper[pos+len(kw)])
-		if leftOK && rightOK {
+	}
+	return b.String()
+}
+
+// findCreateTableBody locates CREATE [...] TABLE [IF NOT EXISTS] <name> (...)
+// and returns the balanced opening/closing paren indices and normalized table name.
+func findCreateTableBody(sanitized string) (openIdx, closeIdx int, tableName string) {
+	openIdx = -1
+	inQuote := false
+	for i := 0; i < len(sanitized); i++ {
+		if sanitized[i] == '"' {
+			if inQuote && i+1 < len(sanitized) && sanitized[i+1] == '"' {
+				i++
+				continue
+			}
+			inQuote = !inQuote
+			continue
+		}
+		if !inQuote && sanitized[i] == '(' {
+			openIdx = i
+			break
+		}
+	}
+	if openIdx <= 0 {
+		return -1, -1, ""
+	}
+	headerTokens, err := tokenizeLocalityDDL(strings.TrimSpace(sanitized[:openIdx]))
+	if err != nil || len(headerTokens) < 3 {
+		return -1, -1, ""
+	}
+	tableIdx := -1
+	for i, tok := range headerTokens {
+		if strings.EqualFold(tok, "TABLE") {
+			tableIdx = i
+			break
+		}
+	}
+	if tableIdx < 0 || tableIdx+1 >= len(headerTokens) {
+		return -1, -1, ""
+	}
+	tableName = strings.ToLower(unquoteDDLIdent(headerTokens[len(headerTokens)-1]))
+
+	depth := 0
+	inQuote = false
+	for i := openIdx; i < len(sanitized); i++ {
+		c := sanitized[i]
+		if c == '"' {
+			if inQuote && i+1 < len(sanitized) && sanitized[i+1] == '"' {
+				i++
+				continue
+			}
+			inQuote = !inQuote
+			continue
+		}
+		if inQuote {
+			continue
+		}
+		if c == '(' {
+			depth++
+		} else if c == ')' {
+			depth--
+			if depth == 0 {
+				return openIdx, i, tableName
+			}
+		}
+	}
+	return -1, -1, ""
+}
+
+func sqlUpperWordTokens(s string) []string {
+	var out []string
+	var cur strings.Builder
+	inQuote := false
+	flush := func() {
+		if cur.Len() > 0 {
+			out = append(out, strings.ToUpper(cur.String()))
+			cur.Reset()
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inQuote {
+			if c == '"' {
+				if i+1 < len(s) && s[i+1] == '"' {
+					i++
+					continue
+				}
+				inQuote = false
+			}
+			continue
+		}
+		if c == '"' {
+			flush()
+			out = append(out, `""`) // placeholder so quoted ident cannot fuse adjacent keywords
+			inQuote = true
+			continue
+		}
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+			cur.WriteByte(c)
+		} else {
+			flush()
+			if c == '(' || c == ')' || c == ',' {
+				out = append(out, string(c))
+			}
+		}
+	}
+	flush()
+	return out
+}
+
+func hasTokenSeq(tokens []string, seq ...string) bool {
+	if len(seq) == 0 || len(tokens) < len(seq) {
+		return false
+	}
+	for i := 0; i <= len(tokens)-len(seq); i++ {
+		match := true
+		for j, want := range seq {
+			if tokens[i+j] != want {
+				match = false
+				break
+			}
+		}
+		if match {
 			return true
 		}
-		off = pos + 1
 	}
 	return false
 }
 
+// splitParenTokens splits unquoted '(' and ')' characters anywhere inside
+// tokens so both "POLICY (LWW_ROW)" and "POLICY(LWW_ROW)" tokenize identically.
 func splitParenTokens(tokens []string) []string {
 	out := make([]string, 0, len(tokens))
 	for _, tok := range tokens {
-		for len(tok) > 1 && tok[0] == '(' {
-			out, tok = append(out, "("), tok[1:]
+		var cur strings.Builder
+		var quote byte
+		for i := 0; i < len(tok); i++ {
+			c := tok[i]
+			if quote != 0 {
+				cur.WriteByte(c)
+				if c == quote {
+					quote = 0
+				}
+				continue
+			}
+			if c == '\'' || c == '"' {
+				quote = c
+				cur.WriteByte(c)
+				continue
+			}
+			if c == '(' || c == ')' {
+				if cur.Len() > 0 {
+					out = append(out, cur.String())
+					cur.Reset()
+				}
+				out = append(out, string(c))
+				continue
+			}
+			cur.WriteByte(c)
 		}
-		trailing := 0
-		for len(tok) > 1 && tok[len(tok)-1] == ')' {
-			trailing, tok = trailing+1, tok[:len(tok)-1]
-		}
-		if tok != "" {
-			out = append(out, tok)
-		}
-		for i := 0; i < trailing; i++ {
-			out = append(out, ")")
+		if cur.Len() > 0 {
+			out = append(out, cur.String())
 		}
 	}
 	return out
@@ -327,15 +540,20 @@ func splitTopLevelCommas(s string) []string {
 	depth, start := 0, 0
 	var quote byte
 	for i := 0; i < len(s); i++ {
+		c := s[i]
 		if quote != 0 {
-			if s[i] == quote {
+			if c == quote {
+				if i+1 < len(s) && s[i+1] == quote {
+					i++
+					continue
+				}
 				quote = 0
 			}
 			continue
 		}
-		switch s[i] {
+		switch c {
 		case '\'', '"':
-			quote = s[i]
+			quote = c
 		case '(':
 			depth++
 		case ')':

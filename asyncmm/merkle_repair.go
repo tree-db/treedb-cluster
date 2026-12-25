@@ -8,6 +8,8 @@ import (
 	"math/bits"
 	"sort"
 	"time"
+
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 const (
@@ -191,6 +193,32 @@ type MerkleRepairResult struct {
 	Duration                                                                  time.Duration
 }
 
+type worldProvider interface{ World() *dst.World }
+type merkleSyncMarker interface{ MarkPeerSynced(peerRegion string) }
+
+func resolveMerkleWorld(local, remote MerklePeer) *dst.World {
+	if wp, ok := local.(worldProvider); ok {
+		if w := wp.World(); w != nil {
+			return w
+		}
+	}
+	if wp, ok := remote.(worldProvider); ok {
+		if w := wp.World(); w != nil {
+			return w
+		}
+	}
+	return dst.Or(nil)
+}
+
+func markPeersSynced(local, remote MerklePeer) {
+	if m, ok := local.(merkleSyncMarker); ok {
+		m.MarkPeerSynced(remote.RegionID())
+	}
+	if m, ok := remote.(merkleSyncMarker); ok {
+		m.MarkPeerSynced(local.RegionID())
+	}
+}
+
 // DiffAndRepairBuckets exchanges hierarchical 256-bucket digests, transfers ONLY
 // diverged bucket keys (O(diverged-buckets)), and applies idempotent CRDT merges
 // bidirectionally without echoing mutations to outbound WALs.
@@ -198,16 +226,18 @@ func DiffAndRepairBuckets(ctx context.Context, local, remote MerklePeer, pacer B
 	if local == nil || remote == nil {
 		return MerkleRepairResult{}, fmt.Errorf("%w: nil MerklePeer", ErrInvalidConfig)
 	}
+	world := resolveMerkleWorld(local, remote)
 	if ctx == nil {
-		ctx = context.Background()
+		ctx = dst.WithWorld(context.Background(), world)
 	}
 	if err := ctx.Err(); err != nil {
 		return MerkleRepairResult{}, err
 	}
-	start := time.Now()
+	start := world.Now()
 	divBranches, divBuckets := DiffMerkleDigests(local.MerkleDigest(), remote.MerkleDigest())
 	if len(divBuckets) == 0 {
-		return MerkleRepairResult{InSyncBefore: true, Duration: time.Since(start)}, nil
+		markPeersSynced(local, remote)
+		return MerkleRepairResult{InSyncBefore: true, Duration: world.Since(start)}, nil
 	}
 	remoteEntries, localEntries := remote.BucketEntries(divBuckets), local.BucketEntries(divBuckets)
 	sortKVEntries(remoteEntries)
@@ -226,11 +256,12 @@ func DiffAndRepairBuckets(ctx context.Context, local, remote MerklePeer, pacer B
 	if err != nil {
 		return MerkleRepairResult{}, fmt.Errorf("asyncmm: merkle apply to %s: %w", remote.RegionID(), err)
 	}
+	markPeersSynced(local, remote)
 	return MerkleRepairResult{
 		DivergedBranches: divBranches, DivergedBuckets: divBuckets,
 		KeysPulled: len(remoteEntries), KeysPushed: len(localEntries),
 		KeysMergedLocal: mergedLocal, KeysMergedRemote: mergedRemote,
-		BytesExchanged: bytesExchanged, Duration: time.Since(start),
+		BytesExchanged: bytesExchanged, Duration: world.Since(start),
 	}, nil
 }
 

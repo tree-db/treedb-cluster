@@ -250,11 +250,15 @@ func TestConflictPolicyDDL_Guardrails(t *testing.T) {
 	}
 
 	// 6. Mongo / Native collection conflict policy (lww_row | lww_field | crdt) + guardrail.
+	collFKSchema := &gateway.TableSchemaConstraints{
+		TableName:   "ledger.entries",
+		ForeignKeys: []string{"fk_ledger_account_id REFERENCES accounts(id)"},
+	}
 	if _, err := gateway.ApplyCollectionConflictPolicy(ctx, store, gateway.CollectionConflictPolicyOptions{
 		Database:   "ledger",
 		Collection: "entries",
 		Policy:     "lww_field",
-		Schema:     fkSchema,
+		Schema:     collFKSchema,
 	}); !errors.Is(err, gateway.ErrConflictPolicyGuardrail) {
 		t.Fatalf("expected collection guardrail error, got: %v", err)
 	}
@@ -881,5 +885,279 @@ func assertBitIdenticalStores(t *testing.T, a, b *asyncmm.PeerReplicationShipper
 		if !bytes.Equal(va, vb) {
 			t.Fatalf("key %q bytes differ between %s and %s: %x != %x", k, a.RegionID(), b.RegionID(), va, vb)
 		}
+	}
+}
+
+func TestConflictPolicyDDL_GuardrailBypassVectorsAndTargetMatch(t *testing.T) {
+	ctx := context.Background()
+	store := controlplane.NewMemoryStore()
+
+	// 1. Leading SQL comment with '(' must NOT confuse CREATE TABLE body extraction.
+	leadCommentSQL := `
+		-- users (v2) migration
+		CREATE TABLE users (
+			id BIGINT PRIMARY KEY,
+			email TEXT UNIQUE
+		);
+	`
+	s1 := gateway.ExtractTableConstraintsFromCreateSQL(leadCommentSQL)
+	if s1.TableName != "users" || len(s1.UniqueSecondaryIndexes) != 1 {
+		t.Fatalf("leading comment bypass: got %+v", s1)
+	}
+	if _, err := gateway.ApplyAsyncConflictPolicyDDL(ctx, store, &s1,
+		"ALTER TABLE users SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY LWW_FIELD"); !errors.Is(err, gateway.ErrConflictPolicyGuardrail) {
+		t.Fatalf("expected guardrail failure for leading-comment UNIQUE table, got %v", err)
+	}
+
+	// 2. Comment with apostrophe must NOT break quote parsing and hide UNIQUE.
+	aposCommentSQL := `
+		CREATE TABLE profiles (
+			id BIGINT PRIMARY KEY -- user's id
+			, email TEXT UNIQUE
+		);
+	`
+	s2 := gateway.ExtractTableConstraintsFromCreateSQL(aposCommentSQL)
+	if len(s2.UniqueSecondaryIndexes) != 1 {
+		t.Fatalf("apostrophe comment bypass: got %+v", s2)
+	}
+
+	// 3. Comment or string literal containing PRIMARY KEY must NOT exempt secondary UNIQUE.
+	pkBypassSQL := `
+		CREATE TABLE accounts (
+			id BIGINT PRIMARY KEY,
+			email TEXT UNIQUE -- separate from primary key
+			, handle TEXT UNIQUE /* not a primary key */ DEFAULT 'primary key'
+		);
+	`
+	s3 := gateway.ExtractTableConstraintsFromCreateSQL(pkBypassSQL)
+	if len(s3.UniqueSecondaryIndexes) != 2 {
+		t.Fatalf("comment/literal PRIMARY KEY bypass: got %+v", s3)
+	}
+
+	// 4. Multi-whitespace PRIMARY\nKEY is recognized as PK (no false positive),
+	//    while multi-whitespace FOREIGN\nKEY is caught fail-closed!
+	wsSQL := `
+		CREATE TABLE orders_ws (
+			id BIGINT PRIMARY
+			  KEY,
+			acct_id BIGINT,
+			FOREIGN
+			  KEY (acct_id) REFERENCES accounts(id)
+		);
+	`
+	s4 := gateway.ExtractTableConstraintsFromCreateSQL(wsSQL)
+	if len(s4.UniqueSecondaryIndexes) != 0 || len(s4.ForeignKeys) != 1 {
+		t.Fatalf("multi-whitespace keyword handling failed: got %+v", s4)
+	}
+
+	// 5. String literals with 'check'/'references' and escaped '' must NOT false-positive.
+	litSQL := `
+		CREATE TABLE safe_defaults (
+			id TEXT PRIMARY KEY,
+			status TEXT DEFAULT 'check''s references unique foreign key'
+		);
+	`
+	s5 := gateway.ExtractTableConstraintsFromCreateSQL(litSQL)
+	if len(s5.ForeignKeys) != 0 || len(s5.UniqueSecondaryIndexes) != 0 || len(s5.StrictCheckConstraints) != 0 {
+		t.Fatalf("string literal false positive: got %+v", s5)
+	}
+	if _, err := gateway.ApplyAsyncConflictPolicyDDL(ctx, store, &s5,
+		"ALTER TABLE safe_defaults SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY(LWW_ROW)"); err != nil {
+		t.Fatalf("expected POLICY(LWW_ROW) without space on safe table to succeed, got: %v", err)
+	}
+
+	// 6. Schema target mismatch must fail closed.
+	if _, err := gateway.ApplyAsyncConflictPolicyDDL(ctx, store, &s5,
+		"ALTER TABLE other_table SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY LWW_ROW"); !errors.Is(err, gateway.ErrInvalidConflictPolicy) {
+		t.Fatalf("expected schema/target mismatch to fail with ErrInvalidConflictPolicy, got: %v", err)
+	}
+}
+
+type stubBatchTransport struct {
+	fn func(ctx context.Context, peer string, batch asyncmm.ReplicationBatch) (asyncmm.BatchAck, error)
+}
+
+func (s *stubBatchTransport) SendBatch(ctx context.Context, peer string, batch asyncmm.ReplicationBatch) (asyncmm.BatchAck, error) {
+	return s.fn(ctx, peer, batch)
+}
+
+func TestShipper_PartialAck_OriginValidation_PolicyRestriction_AndLifecycleRaces(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Whitespace-padded LocalRegion must not add self to Peers.
+	var partialCalls atomic.Int32
+	var receivedSeqs []uint64
+	var seqMu sync.Mutex
+	stubTr := &stubBatchTransport{
+		fn: func(_ context.Context, _ string, batch asyncmm.ReplicationBatch) (asyncmm.BatchAck, error) {
+			seqMu.Lock()
+			for _, m := range batch.Mutations {
+				receivedSeqs = append(receivedSeqs, m.Seq)
+			}
+			seqMu.Unlock()
+			if partialCalls.Add(1) == 1 {
+				// Acknowledge only the first mutation (partial ack < batch.MaxSeq).
+				return asyncmm.BatchAck{ReceiverRegion: "eu-central", AppliedMaxSeq: batch.MinSeq}, nil
+			}
+			return asyncmm.BatchAck{ReceiverRegion: "eu-central", AppliedMaxSeq: batch.MaxSeq}, nil
+		},
+	}
+
+	shipper, err := asyncmm.NewPeerReplicationShipper(asyncmm.ShipperConfig{
+		Table:       "items",
+		LocalRegion: "  us-east  ",
+		LocalNodeID: 1,
+		Policy:      asyncmm.ConflictPolicyLWWRow,
+		Peers:       []string{"us-east", " eu-central "},
+		Transport:   stubTr,
+	})
+	if err != nil {
+		t.Fatalf("NewPeerReplicationShipper: %v", err)
+	}
+	if _, selfPresent := shipper.LagStats().Peers["us-east"]; selfPresent {
+		t.Fatalf("whitespace-padded LocalRegion allowed self into Peers")
+	}
+
+	// Write 3 mutations; first ShipOnce gets partial ack (seq 1 of 3) -> must return ErrPartialBatchAck
+	// and keep seq 2..3 pending until the next ShipOnce!
+	for i := 1; i <= 3; i++ {
+		raw := crdt.EncodeWholeRow(crdt.WholeRowLWW{
+			Stamp:   crdt.OriginStamp{Timestamp: hlc.Timestamp{WallTime: int64(1000 * i)}, RegionID: "us-east", NodeID: 1},
+			Payload: []byte(fmt.Sprintf("v%d", i)),
+		})
+		if _, err := shipper.ApplyLocalWrite(ctx, []byte(fmt.Sprintf("k%d", i)), raw); err != nil {
+			t.Fatalf("ApplyLocalWrite %d: %v", i, err)
+		}
+	}
+	if _, err := shipper.ShipOnce(ctx, "eu-central"); !errors.Is(err, asyncmm.ErrPartialBatchAck) {
+		t.Fatalf("expected ErrPartialBatchAck, got: %v", err)
+	}
+	if got := shipper.LagStats().Peers["eu-central"].LastAckedSeq; got != 1 {
+		t.Fatalf("LastAckedSeq after partial ack = %d, want 1", got)
+	}
+	if n, err := shipper.ShipOnce(ctx, "eu-central"); err != nil || n != 2 {
+		t.Fatalf("second ShipOnce = (%d, %v), want (2, nil)", n, err)
+	}
+	if got := shipper.LagStats().Peers["eu-central"].LastAckedSeq; got != 3 {
+		t.Fatalf("LastAckedSeq after retry = %d, want 3", got)
+	}
+
+	// 2. Whitespace-padded self-origin batch/mutation must be suppressed as echo; mismatched Table/Policy must fail closed.
+	rawRow := crdt.EncodeWholeRow(crdt.WholeRowLWW{
+		Stamp:   crdt.OriginStamp{Timestamp: hlc.Timestamp{WallTime: 9999}, RegionID: "us-east", NodeID: 1},
+		Payload: []byte("echo"),
+	})
+	ack, err := shipper.ApplyRemoteMergeBatch(ctx, asyncmm.ReplicationBatch{
+		Table:        "items",
+		OriginRegion: " us-east ",
+		Policy:       asyncmm.ConflictPolicyLWWRow,
+		Mutations:    []asyncmm.Mutation{{Seq: 1, OriginRegion: " us-east ", Key: []byte("k1"), Value: rawRow}},
+	})
+	if err != nil || ack.MergedCount != 0 || ack.AppliedMaxSeq != 0 {
+		t.Fatalf("whitespace self-origin echo was not suppressed: ack=%+v err=%v", ack, err)
+	}
+	if shipper.LagStats().EchoesSuppressedTotal != 1 {
+		t.Fatalf("expected EchoesSuppressedTotal=1, got %d", shipper.LagStats().EchoesSuppressedTotal)
+	}
+	if _, err := shipper.ApplyRemoteMergeBatch(ctx, asyncmm.ReplicationBatch{
+		Table:        "wrong_table",
+		OriginRegion: "eu-central",
+		Policy:       asyncmm.ConflictPolicyLWWRow,
+	}); !errors.Is(err, asyncmm.ErrInvalidMutation) {
+		t.Fatalf("expected table mismatch to fail with ErrInvalidMutation, got: %v", err)
+	}
+	if _, err := shipper.ApplyRemoteMergeBatch(ctx, asyncmm.ReplicationBatch{
+		Table:        "items",
+		OriginRegion: "eu-central",
+		Policy:       asyncmm.ConflictPolicyCRDT,
+	}); !errors.Is(err, asyncmm.ErrInvalidPolicy) {
+		t.Fatalf("expected policy mismatch to fail with ErrInvalidPolicy, got: %v", err)
+	}
+
+	// 3. ConflictPolicyLWWField must reject CompositeCRDT (0x05) fail-closed.
+	fieldOnlyShipper, err := asyncmm.NewPeerReplicationShipper(asyncmm.ShipperConfig{
+		Table:       "profiles",
+		LocalRegion: "us-east",
+		LocalNodeID: 1,
+		Policy:      asyncmm.ConflictPolicyLWWField,
+	})
+	if err != nil {
+		t.Fatalf("NewPeerReplicationShipper LWW_FIELD: %v", err)
+	}
+	compRaw := asyncmm.EncodeCompositeCRDT(asyncmm.CompositeCRDT{})
+	if _, err := fieldOnlyShipper.ApplyLocalWrite(ctx, []byte("u1"), compRaw); !errors.Is(err, asyncmm.ErrInvalidPayload) {
+		t.Fatalf("expected ConflictPolicyLWWField to reject CompositeCRDT with ErrInvalidPayload, got: %v", err)
+	}
+
+	// 4. Lifecycle race test: concurrent Start/Close + concurrent ShipOnce + no commitHook after Close.
+	var hookAfterClose atomic.Int64
+	var closedFlag atomic.Bool
+	var sendCalls atomic.Int64
+	slowTr := &stubBatchTransport{
+		fn: func(_ context.Context, _ string, batch asyncmm.ReplicationBatch) (asyncmm.BatchAck, error) {
+			sendCalls.Add(1)
+			time.Sleep(2 * time.Millisecond)
+			return asyncmm.BatchAck{ReceiverRegion: "eu-central", AppliedMaxSeq: batch.MaxSeq}, nil
+		},
+	}
+	raceShipper, err := asyncmm.NewPeerReplicationShipper(asyncmm.ShipperConfig{
+		Table:        "race_tbl",
+		LocalRegion:  "us-east",
+		LocalNodeID:  1,
+		Policy:       asyncmm.ConflictPolicyLWWRow,
+		Peers:        []string{"eu-central"},
+		Transport:    slowTr,
+		ShipInterval: 2 * time.Millisecond,
+		CommitHook: func(_ context.Context, _ asyncmm.IdempotentMergeEnvelope) error {
+			if closedFlag.Load() {
+				hookAfterClose.Add(1)
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPeerReplicationShipper race: %v", err)
+	}
+	if _, err := raceShipper.ApplyLocalWrite(ctx, []byte("k1"), rawRow); err != nil {
+		t.Fatalf("seed raceShipper: %v", err)
+	}
+	// Concurrent ShipOnce calls on the same peer must serialize cleanly (single send of seq 1).
+	var shipWG sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		shipWG.Add(1)
+		go func() {
+			defer shipWG.Done()
+			_, _ = raceShipper.ShipOnce(ctx, "eu-central")
+		}()
+	}
+	shipWG.Wait()
+	if got := sendCalls.Load(); got != 1 {
+		t.Fatalf("concurrent ShipOnce sent %d batches for 1 mutation, want 1", got)
+	}
+
+	// Concurrent Start + Close must never leak goroutines or race.
+	var lifeWG sync.WaitGroup
+	lifeWG.Add(2)
+	go func() {
+		defer lifeWG.Done()
+		raceShipper.Start(ctx)
+	}()
+	go func() {
+		defer lifeWG.Done()
+		_ = raceShipper.Close()
+	}()
+	lifeWG.Wait()
+	_ = raceShipper.Close()
+	raceShipper.Start(ctx) // Start after Close must be a safe no-op!
+	closedFlag.Store(true)
+
+	if _, err := raceShipper.ApplyLocalWrite(ctx, []byte("k2"), rawRow); !errors.Is(err, asyncmm.ErrClosed) {
+		t.Fatalf("ApplyLocalWrite after Close err = %v, want ErrClosed", err)
+	}
+	if _, _, err := raceShipper.ApplyMerkleRepairEntries(ctx, []asyncmm.KVEntry{{Key: []byte("k2"), Value: rawRow}}); !errors.Is(err, asyncmm.ErrClosed) {
+		t.Fatalf("ApplyMerkleRepairEntries after Close err = %v, want ErrClosed", err)
+	}
+	if hookAfterClose.Load() != 0 {
+		t.Fatalf("CommitHook was invoked %d times after Close", hookAfterClose.Load())
 	}
 }
