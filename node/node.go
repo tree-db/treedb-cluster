@@ -132,6 +132,7 @@ type Node struct {
 	p2pSrv        *tcp.P2PSnapshotServer
 	objBackend    objstore.Backend
 	host          *virtuallog.PartitionHost
+	queryOnly     *QueryOnlyHostManager
 	p2pRestoredWM *replication.Watermark
 
 	cpClient            *controlplane.Client
@@ -251,6 +252,9 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 				_ = n.p2pSrv.Close(context.Background())
 			}
 			_ = n.closeAllCollectionStates()
+			if n.queryOnly != nil {
+				_ = n.queryOnly.Close()
+			}
 			if n.host != nil {
 				_ = n.host.Close()
 			}
@@ -274,7 +278,26 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		TLSConfig:  n.tls.protocolServerTLS(),
 	}
 
-	if normCfg.isDynamicControlPlane() {
+	if normCfg.Role == RoleQueryOnly {
+		// Stateless --role=query-only worker: mounts S3/R2 manifests lazily via
+		// QueryOnlyHostManager + NodeColdCache with ZERO Raft transport, ZERO
+		// PartitionHost, and ZERO local WAL writes.
+		backend, err := buildObjstoreBackend(normCfg.S3)
+		if err != nil {
+			return nil, err
+		}
+		n.objBackend = backend
+		qo, err := NewQueryOnlyHostManager(ctx, QueryOnlyConfig{
+			NodeID:        normCfg.ControlPlaneNodeID,
+			Backend:       backend,
+			Prefix:        normCfg.S3.Prefix,
+			LocalCacheDir: filepath.Join(normCfg.DataDir, "query-only-cache"),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("node: init query-only host manager: %w", err)
+		}
+		n.queryOnly = qo
+	} else if normCfg.isDynamicControlPlane() {
 		if normCfg.S3.Endpoint != "" || normCfg.S3.FSDir != "" {
 			backend, err := buildObjstoreBackend(normCfg.S3)
 			if err != nil {
@@ -406,7 +429,7 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	// For dynamic control-plane compute nodes, reclaim any orphaned mount-*
 	// directories left behind by a prior crash/SIGKILL (while preserving
 	// mount_meta.json) under NODE.LOCK before restoring assigned partitions.
-	if normCfg.isDynamicControlPlane() {
+	if normCfg.Role != RoleQueryOnly && normCfg.isDynamicControlPlane() {
 		n.reclaimStaleMountDirs()
 	}
 
@@ -415,7 +438,7 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	// restart after SIGKILL never revives an empty node while still primary or
 	// warm standby in control-plane metadata.
 	initialRestored := true
-	if normCfg.isDynamicControlPlane() && n.cpClient != nil {
+	if normCfg.Role != RoleQueryOnly && normCfg.isDynamicControlPlane() && n.cpClient != nil {
 		restoreCtx, restoreCancel := context.WithTimeout(ctx, 10*time.Second)
 		reachable, rerr := n.restoreAssignedPartitions(restoreCtx)
 		restoreCancel()
@@ -465,13 +488,13 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	// Phase 2 Jepsen-wire-compatible HTTP/JSON data API
 	mux.HandleFunc("/v1/health", n.handleV1Health)
 	mux.HandleFunc("/v1/kv/read", n.handleJepsenRead)
-	mux.HandleFunc("/v1/kv/write", n.handleJepsenWrite)
-	mux.HandleFunc("/v1/kv/delete", n.handleJepsenDelete)
-	mux.HandleFunc("/v1/kv/cas", n.handleJepsenCAS)
-	mux.HandleFunc("/v1/txn/append", n.handleJepsenTxnAppend)
+	mux.HandleFunc("/v1/kv/write", n.rejectQueryOnlyWrite(n.handleJepsenWrite))
+	mux.HandleFunc("/v1/kv/delete", n.rejectQueryOnlyWrite(n.handleJepsenDelete))
+	mux.HandleFunc("/v1/kv/cas", n.rejectQueryOnlyWrite(n.handleJepsenCAS))
+	mux.HandleFunc("/v1/txn/append", n.rejectQueryOnlyWrite(n.handleJepsenTxnAppend))
 
 	// Phase 2 Control Plane Node Admin API
-	mux.HandleFunc("/v1/admin/mount", n.handleV1AdminMount)
+	mux.HandleFunc("/v1/admin/mount", n.rejectQueryOnlyWrite(n.handleV1AdminMount))
 	mux.HandleFunc("/v1/admin/promote-replica", n.handleV1AdminPromoteReplica)
 	mux.HandleFunc("/v1/admin/follow-epoch", n.handleV1AdminFollowEpoch)
 	mux.HandleFunc("/v1/admin/demote-to-cold", n.handleV1AdminDemoteToCold)
@@ -841,12 +864,18 @@ func (n *Node) isClosed() bool {
 }
 
 func (n *Node) startControlPlaneHeartbeat(restored bool) {
+	regRole := controlplane.NodeRoleCompute
+	capParts := n.cfg.CapacityPartitions
+	if n.cfg.Role == RoleQueryOnly {
+		regRole = controlplane.NodeRoleQueryOnly
+		capParts = 0
+	}
 	regInfo := controlplane.NodeInfo{
 		NodeID:             n.cfg.ControlPlaneNodeID,
 		AZ:                 n.cfg.AZ,
 		Addr:               n.AdvertiseHTTPURL(),
-		Role:               controlplane.NodeRoleCompute,
-		CapacityPartitions: n.cfg.CapacityPartitions,
+		Role:               regRole,
+		CapacityPartitions: capParts,
 	}
 
 	registered := false
@@ -869,7 +898,7 @@ func (n *Node) startControlPlaneHeartbeat(restored bool) {
 				return
 			case <-ticker.C:
 				hbCtx, hbCancel := context.WithTimeout(n.baseCtx, 5*time.Second)
-				if !restored && n.cfg.isDynamicControlPlane() {
+				if !restored && n.cfg.Role != RoleQueryOnly && n.cfg.isDynamicControlPlane() {
 					if _, rerr := n.restoreAssignedPartitions(hbCtx); rerr != nil {
 						hbCancel()
 						continue
@@ -1033,6 +1062,15 @@ func (n *Node) Host() *virtuallog.PartitionHost {
 	return n.host
 }
 
+// QueryOnlyManager returns the stateless QueryOnlyHostManager when the node is
+// running with RoleQueryOnly (nil for OLTP compute nodes).
+func (n *Node) QueryOnlyManager() *QueryOnlyHostManager {
+	if n == nil {
+		return nil
+	}
+	return n.queryOnly
+}
+
 // Status returns a snapshot of the node's current role, epoch, watermark, and endpoints.
 func (n *Node) Status() (NodeStatus, error) {
 	if n.host == nil {
@@ -1040,6 +1078,7 @@ func (n *Node) Status() (NodeStatus, error) {
 			NodeID:         n.cfg.NodeID,
 			OwnerID:        n.cfg.OwnerID,
 			Mode:           n.cfg.Mode,
+			Role:           n.cfg.Role,
 			PartitionID:    n.cfg.PartitionID,
 			HTTPAddr:       n.HTTPAddr(),
 			NativeAddr:     n.NativeAddr(),
@@ -1251,6 +1290,11 @@ func (n *Node) Close(ctx context.Context) error {
 		}
 		if n.p2pSrv != nil {
 			if err := n.p2pSrv.Close(ctx); err != nil && n.closeErr == nil {
+				n.closeErr = err
+			}
+		}
+		if n.queryOnly != nil {
+			if err := n.queryOnly.Close(); err != nil && n.closeErr == nil {
 				n.closeErr = err
 			}
 		}
@@ -1714,7 +1758,37 @@ func (n *Node) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 }
 
+func (n *Node) rejectQueryOnlyWrite(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if n.cfg.Role == RoleQueryOnly {
+			n.writeQueryOnlyReject(w, r, "")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (n *Node) writeQueryOnlyReject(w http.ResponseWriter, r *http.Request, key string) {
+	var err error = ErrQueryOnlyReadOnly
+	if n.queryOnly != nil {
+		err = n.queryOnly.RouteWrite(r.Context(), []byte(key), nil)
+		if err == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "forwarded": true})
+			return
+		}
+	}
+	var redir *WriteRedirectError
+	if errors.As(err, &redir) && redir.PrimaryAddr != "" {
+		w.Header().Set("X-TreeDB-Leader-Hint", redir.PrimaryAddr)
+	}
+	writeAPIError(w, http.StatusConflict, errCodeReadOnlyReplica, err.Error())
+}
+
 func (n *Node) handleKV(w http.ResponseWriter, r *http.Request) {
+	if n.cfg.Role == RoleQueryOnly && (r.Method == http.MethodPut || r.Method == http.MethodDelete) {
+		n.writeQueryOnlyReject(w, r, strings.TrimPrefix(r.URL.Path, "/kv/"))
+		return
+	}
 	if n.host == nil {
 		writeAPIError(w, http.StatusNotFound, errCodeNotFound, "no default partition mounted on this node; use /v1/kv/*")
 		return
