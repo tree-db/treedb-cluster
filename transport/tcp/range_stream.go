@@ -126,6 +126,12 @@ type P2PRangeStreamServerConfig struct {
 	TLSConfig            *tls.Config
 	AllowedClientRoles   []tlsconfig.Role
 	World                *dst.World
+	// BulkPacer optionally paces outbound RangeFrameData chunks using a shared
+	// RTT-aware ClassBulk token bucket (e.g. from TCPTransport.BulkPacer()).
+	BulkPacer *BulkPacer
+	// MaxBulkBytesPerSec creates a dedicated BulkPacer when BulkPacer is nil
+	// and > 0, capping outbound range snapshot throughput.
+	MaxBulkBytesPerSec int64
 	// BeforeFrameWrite is an optional hook invoked immediately before each
 	// outbound frame is written to conn (used by deterministic fault-injection
 	// tests to trigger mid-stream resets or concurrent RangeEpoch bumps).
@@ -146,6 +152,7 @@ type P2PRangeStreamServer struct {
 	readTimeout      time.Duration
 	writeTimeout     time.Duration
 	allowedRoles     []tlsconfig.Role
+	bulkPacer        *BulkPacer
 	beforeFrameWrite func(frameIdx int, frameType byte, conn net.Conn) error
 	sem              dst.Chan[struct{}]
 
@@ -204,6 +211,19 @@ func NewP2PRangeStreamServer(cfg P2PRangeStreamServerConfig) (*P2PRangeStreamSer
 	}
 
 	world := dst.Or(cfg.World)
+	bulkPacer := cfg.BulkPacer
+	if bulkPacer == nil && cfg.MaxBulkBytesPerSec > 0 {
+		bulkPacer = NewBulkPacer(BulkPacerConfig{
+			MaxBytesPerSec: cfg.MaxBulkBytesPerSec,
+			World:          world,
+		})
+	}
+	if cfg.ChunkBytes <= 0 && bulkPacer != nil {
+		chunkBytes = bulkPacer.ChunkSize()
+		if chunkBytes > maxFrameBytes {
+			chunkBytes = maxFrameBytes
+		}
+	}
 	ln, err := world.Net().Listen("tcp", listenAddr)
 	if err == nil && cfg.TLSConfig != nil {
 		srvCfg := cfg.TLSConfig.Clone()
@@ -243,6 +263,7 @@ func NewP2PRangeStreamServer(cfg P2PRangeStreamServerConfig) (*P2PRangeStreamSer
 		readTimeout:      readTimeout,
 		writeTimeout:     writeTimeout,
 		allowedRoles:     append([]tlsconfig.Role(nil), cfg.AllowedClientRoles...),
+		bulkPacer:        bulkPacer,
 		beforeFrameWrite: cfg.BeforeFrameWrite,
 		sem:              dst.MakeChan[struct{}](world, maxConcurrent),
 		ctx:              ctx,
@@ -448,6 +469,11 @@ func (s *P2PRangeStreamServer) handleConn(conn net.Conn) {
 		partID:     req.PartitionID,
 		provider:   s.provider,
 		writeData: func(chunk []byte) error {
+			if s.bulkPacer != nil {
+				if err := s.bulkPacer.Wait(s.ctx, len(chunk)); err != nil {
+					return err
+				}
+			}
 			return writeFrame(RangeFrameData, chunk)
 		},
 	}
