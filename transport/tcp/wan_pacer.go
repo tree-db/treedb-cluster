@@ -114,30 +114,30 @@ func NewBulkPacer(cfg BulkPacerConfig) *BulkPacer {
 		burstBytes = int64(chunkBytes)
 	}
 	minFrac := cfg.MinRateFraction
-	if minFrac <= 0 || minFrac > 1.0 {
+	if !(minFrac > 0 && minFrac <= 1.0) {
 		minFrac = DefaultPacerMinRateFraction
 	}
 	congRatio := cfg.CongestionRatio
-	if congRatio <= 1.0 {
+	if !(congRatio > 1.0) {
 		congRatio = DefaultPacerCongestionRatio
 	}
 	recRatio := cfg.RecoveryRatio
-	if recRatio <= 1.0 || recRatio > congRatio {
+	if !(recRatio > 1.0 && recRatio <= congRatio) {
 		recRatio = DefaultPacerRecoveryRatio
 		if recRatio > congRatio {
 			recRatio = congRatio
 		}
 	}
 	backoff := cfg.BackoffFactor
-	if backoff <= 0 || backoff >= 1.0 {
+	if !(backoff > 0 && backoff < 1.0) {
 		backoff = DefaultPacerBackoffFactor
 	}
 	recStep := cfg.RecoveryStep
-	if recStep <= 0 || recStep > 1.0 {
+	if !(recStep > 0 && recStep <= 1.0) {
 		recStep = DefaultPacerRecoveryStep
 	}
 	alpha := cfg.EWMAAlpha
-	if alpha <= 0 || alpha > 1.0 {
+	if !(alpha > 0 && alpha <= 1.0) {
 		alpha = DefaultPacerEWMAAlpha
 	}
 	world := dst.Or(cfg.World)

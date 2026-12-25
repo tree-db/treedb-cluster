@@ -46,14 +46,14 @@ const (
 	DefaultOLTPMaxPayloadBytes = 64 << 10
 	// DefaultControlQueueSize is the minimum bounded priority ring size for ClassControl.
 	DefaultControlQueueSize = 2048
-	// DefaultWANControlBufferBytes is the default Express socket SO_SNDBUF/SO_RCVBUF hint.
+	// DefaultWANControlBufferBytes is the default outbound Express socket SO_SNDBUF hint.
 	DefaultWANControlBufferBytes = 512 << 10
 	// DefaultWANBulkBufferBytes is the default high-BDP Bulk socket SO_SNDBUF/SO_RCVBUF hint.
 	DefaultWANBulkBufferBytes = 4 << 20
 
 	maxExpressCoalesceBytes = 64 << 10
 	hbProbeExpireTimeout    = 5 * time.Second
-	hbProbeRingCap          = 16
+	hbProbeRingCap          = 256
 )
 
 // ClassifyRaftMessage deterministically classifies a Raft message into
@@ -311,18 +311,22 @@ type multiLanePeer struct {
 	// responses in FIFO order for one group yields exact RTTs even with hundreds
 	// of multiplexed groups or when congested RTT exceeds the heartbeat interval.
 	hbProbeMu           dst.Mutex
+	hbProbeSelected     bool
 	hbProbeGroup        string
 	hbProbeRing         [hbProbeRingCap]int64
 	hbProbeHead         int
 	hbProbeSize         int
+	hbProbeSkipHead     int
 	hbProbeLastActiveNs int64
 }
 
 func (p *multiLanePeer) resetHBProbe() {
 	p.hbProbeMu.Lock()
+	p.hbProbeSelected = false
 	p.hbProbeGroup = ""
 	p.hbProbeHead = 0
 	p.hbProbeSize = 0
+	p.hbProbeSkipHead = 0
 	p.hbProbeLastActiveNs = 0
 	p.hbProbeMu.Unlock()
 }
@@ -332,36 +336,52 @@ func (p *multiLanePeer) recordHBProbeSend(groupKey string, nowNs int64) {
 	defer p.hbProbeMu.Unlock()
 	if p.hbProbeSize > 0 && nowNs-p.hbProbeRing[p.hbProbeHead] > int64(hbProbeExpireTimeout) {
 		// Stale unacknowledged probe (e.g. dropped or group stopped): reset selection.
+		p.hbProbeSelected = false
 		p.hbProbeGroup = ""
 		p.hbProbeHead = 0
 		p.hbProbeSize = 0
+		p.hbProbeSkipHead = 0
 	}
-	if p.hbProbeGroup == "" || (p.hbProbeSize == 0 && nowNs-p.hbProbeLastActiveNs > int64(hbProbeExpireTimeout)) {
+	if !p.hbProbeSelected || (p.hbProbeSize == 0 && p.hbProbeSkipHead == 0 && nowNs-p.hbProbeLastActiveNs > int64(hbProbeExpireTimeout)) {
+		p.hbProbeSelected = true
 		p.hbProbeGroup = groupKey
 		p.hbProbeHead = 0
 		p.hbProbeSize = 0
+		p.hbProbeSkipHead = 0
 	}
 	if p.hbProbeGroup != groupKey {
 		return
 	}
 	p.hbProbeLastActiveNs = nowNs
-	if p.hbProbeSize < hbProbeRingCap {
-		tail := (p.hbProbeHead + p.hbProbeSize) % hbProbeRingCap
-		p.hbProbeRing[tail] = nowNs
-		p.hbProbeSize++
+	if p.hbProbeSize == hbProbeRingCap {
+		// Evict oldest timestamp and skip its matching response on receipt so
+		// 1-to-1 FIFO pairing remains exact after burst overflows.
+		p.hbProbeHead = (p.hbProbeHead + 1) % hbProbeRingCap
+		p.hbProbeSize--
+		p.hbProbeSkipHead++
 	}
+	tail := (p.hbProbeHead + p.hbProbeSize) % hbProbeRingCap
+	p.hbProbeRing[tail] = nowNs
+	p.hbProbeSize++
 }
 
 func (p *multiLanePeer) consumeHBProbeResp(groupKey string, nowNs int64) int64 {
 	p.hbProbeMu.Lock()
 	defer p.hbProbeMu.Unlock()
-	if p.hbProbeGroup != groupKey || p.hbProbeSize == 0 {
+	if !p.hbProbeSelected || p.hbProbeGroup != groupKey {
+		return 0
+	}
+	p.hbProbeLastActiveNs = nowNs
+	if p.hbProbeSkipHead > 0 {
+		p.hbProbeSkipHead--
+		return 0
+	}
+	if p.hbProbeSize == 0 {
 		return 0
 	}
 	sentNs := p.hbProbeRing[p.hbProbeHead]
 	p.hbProbeHead = (p.hbProbeHead + 1) % hbProbeRingCap
 	p.hbProbeSize--
-	p.hbProbeLastActiveNs = nowNs
 	return sentNs
 }
 
@@ -694,19 +714,20 @@ func (t *TCPTransport) sendScopedWAN(ctx context.Context, groupKey string, msg *
 			t.recordClassDrops(ClassControl, 1)
 			return nil
 		}
+		if msg.GetType() == raftpb.MsgHeartbeat {
+			if _, hasTDST := parseSafeTimeProbeSentNs(msg.GetContext()); !hasTDST {
+				peer.recordHBProbeSend(groupKey, t.world.Now().UnixNano())
+			}
+		}
 		enqueued, evicted := peer.express.enqueueControl(frame)
 		if !enqueued {
+			peer.resetHBProbe()
 			t.recordClassDrops(ClassControl, 1)
 			return nil
 		}
 		if evicted {
 			t.controlEvicted.Add(1)
 			peer.resetHBProbe()
-		}
-		if msg.GetType() == raftpb.MsgHeartbeat {
-			if _, hasTDST := parseSafeTimeProbeSentNs(msg.GetContext()); !hasTDST {
-				peer.recordHBProbeSend(groupKey, t.world.Now().UnixNano())
-			}
 		}
 	case ClassOLTP:
 		if peer.express.ctx.Err() != nil {
@@ -771,14 +792,15 @@ func (t *TCPTransport) expressWriteLoop(peer *multiLanePeer) {
 	defer lane.closeConn()
 
 	var (
-		conn         net.Conn
-		backoff      = minReconnectBackoff
-		pendingFrame outboundFrame
-		pendingClass TrafficClass
-		coalesceBuf  []byte
+		conn           net.Conn
+		backoff        = minReconnectBackoff
+		pendingControl outboundFrame
+		pendingOLTP    outboundFrame
+		coalesceBuf    []byte
 	)
 	defer func() {
-		pendingFrame.release()
+		pendingControl.release()
+		pendingOLTP.release()
 		lane.drainAndRelease()
 	}()
 
@@ -791,18 +813,12 @@ func (t *TCPTransport) expressWriteLoop(peer *multiLanePeer) {
 			class TrafficClass
 			ok    bool
 		)
-		if pendingFrame.data != nil {
-			// Avoid 1-frame priority inversion if a ClassControl frame arrived while
-			// a ClassOLTP frame was deferred across a coalesce boundary.
-			if pendingClass == ClassOLTP {
-				if ctrlFrame, gotCtrl := lane.popForCoalesce(ClassControl); gotCtrl {
-					frame, class, ok = ctrlFrame, ClassControl, true
-				} else {
-					frame, class, pendingFrame, ok = pendingFrame, pendingClass, outboundFrame{}, true
-				}
-			} else {
-				frame, class, pendingFrame, ok = pendingFrame, pendingClass, outboundFrame{}, true
-			}
+		if pendingControl.data != nil {
+			frame, class, pendingControl, ok = pendingControl, ClassControl, outboundFrame{}, true
+		} else if ctrlFrame, gotCtrl := lane.popForCoalesce(ClassControl); gotCtrl {
+			frame, class, ok = ctrlFrame, ClassControl, true
+		} else if pendingOLTP.data != nil {
+			frame, class, pendingOLTP, ok = pendingOLTP, ClassOLTP, outboundFrame{}, true
 		} else {
 			frame, class, ok = lane.popNext()
 		}
@@ -845,7 +861,11 @@ func (t *TCPTransport) expressWriteLoop(peer *multiLanePeer) {
 					break
 				}
 				if totalBytes+len(next.data) > maxExpressCoalesceBytes {
-					pendingFrame, pendingClass = next, class
+					if class == ClassControl {
+						pendingControl = next
+					} else {
+						pendingOLTP = next
+					}
 					break
 				}
 				if frameCount == 1 {

@@ -871,6 +871,25 @@ func TestBulkPacer_OverflowEdgeCases(t *testing.T) {
 				h.Failf("tiny rate Wait returned too early (%v), possible duration overflow", elapsed)
 				return
 			}
+
+			// 3. NaN config fields must fall back cleanly to valid defaults.
+			nan := math.NaN()
+			nanPacer := tcp.NewBulkPacer(tcp.BulkPacerConfig{
+				MaxBytesPerSec:  10 << 20,
+				MinRateFraction: nan,
+				CongestionRatio: nan,
+				RecoveryRatio:   nan,
+				BackoffFactor:   nan,
+				RecoveryStep:    nan,
+				EWMAAlpha:       nan,
+				World:           w,
+			})
+			nanPacer.ObserveControlRTT(50 * time.Millisecond)
+			nanPacer.ObserveControlRTT(150 * time.Millisecond)
+			if nanPacer.EffectiveBytesPerSec() >= 10<<20 {
+				h.Failf("NaN-configured pacer failed to fall back to default congestion backoff: %+v", nanPacer.Stats())
+				return
+			}
 			markOverflow()
 		})
 	})
@@ -880,6 +899,11 @@ func TestWANMux_ControlRingEvictsOldestPreservesNewest(t *testing.T) {
 	// Gate outbound Express connection so frames accumulate in controlRing before writing.
 	gate := make(chan struct{})
 	var gateOpened atomic.Bool
+	var gateCloseOnce sync.Once
+	openGate := func() {
+		gateOpened.Store(true)
+		gateCloseOnce.Do(func() { close(gate) })
+	}
 	var connCount atomic.Int32
 
 	receiver, err := tcp.NewTCPTransport(tcp.TCPConfig{
@@ -920,6 +944,7 @@ func TestWANMux_ControlRingEvictsOldestPreservesNewest(t *testing.T) {
 		t.Fatalf("NewTCPTransport(sender): %v", err)
 	}
 	defer func() { _ = sender.Close() }()
+	defer openGate()
 
 	sender.AddPeer(2, receiver.Addr())
 	scoped := sender.ScopedTransport("ring")
@@ -964,8 +989,7 @@ func TestWANMux_ControlRingEvictsOldestPreservesNewest(t *testing.T) {
 	}
 
 	// Release Express write gate and verify newest frames (17..20) are delivered intact.
-	gateOpened.Store(true)
-	close(gate)
+	openGate()
 
 	waitDeadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(waitDeadline) {
@@ -1012,6 +1036,11 @@ func (g *gatedWriteConn) Write(p []byte) (int, error) {
 func TestWANMux_ControlStrictlyPreemptsQueuedOLTP(t *testing.T) {
 	gate := make(chan struct{})
 	var gateOpened atomic.Bool
+	var gateCloseOnce sync.Once
+	openGate := func() {
+		gateOpened.Store(true)
+		gateCloseOnce.Do(func() { close(gate) })
+	}
 	var connCount atomic.Int32
 
 	receiver, err := tcp.NewTCPTransport(tcp.TCPConfig{
@@ -1066,6 +1095,7 @@ func TestWANMux_ControlStrictlyPreemptsQueuedOLTP(t *testing.T) {
 		t.Fatalf("NewTCPTransport(sender): %v", err)
 	}
 	defer func() { _ = sender.Close() }()
+	defer openGate()
 
 	sender.AddPeer(2, receiver.Addr())
 	scoped := sender.ScopedTransport("prio")
@@ -1107,8 +1137,7 @@ func TestWANMux_ControlStrictlyPreemptsQueuedOLTP(t *testing.T) {
 
 	// Open the gate; after in-flight init frame (index=1000), ALL 4 Control frames MUST
 	// be delivered strictly BEFORE any of the 12 queued OLTP frames!
-	gateOpened.Store(true)
-	close(gate)
+	openGate()
 
 	select {
 	case <-doneCh:
@@ -1318,6 +1347,307 @@ func TestWANMux_EndToEndHeartbeatRTTBackoffMultiGroup(t *testing.T) {
 				return
 			}
 			markRTT()
+		})
+	})
+}
+
+func TestWANMux_PreemptingControlOverflowPreservesDeferredOLTP(t *testing.T) {
+	// Exercise the exact dual-overflow path:
+	// 1) Coalescing two 40 KiB OLTP frames overflows maxExpressCoalesceBytes (64 KiB)
+	//    and defers the 2nd OLTP frame into pendingOLTP.
+	// 2) While the 1st OLTP write is paused in pauseFirstWriteConn, enqueue three 30 KiB
+	//    ClassControl frames (> 64 KiB total) so preemption overflows into pendingControl.
+	// 3) Verify ZERO frames are dropped or leaked — both pendingOLTP and pendingControl
+	//    deliver cleanly with DecodeErrors == 0!
+	var writeCount atomic.Int32
+	gate := make(chan struct{})
+	var gateOpened atomic.Bool
+	var gateCloseOnce sync.Once
+	openGate := func() {
+		gateOpened.Store(true)
+		gateCloseOnce.Do(func() { close(gate) })
+	}
+
+	receiver, err := tcp.NewTCPTransport(tcp.TCPConfig{
+		ListenAddr:     "127.0.0.1:0",
+		EnableWANLanes: true,
+	})
+	if err != nil {
+		t.Fatalf("NewTCPTransport(receiver): %v", err)
+	}
+	defer func() { _ = receiver.Close() }()
+
+	var (
+		mu       sync.Mutex
+		gotOLTP  = make(map[uint64]bool)
+		gotCtrl  = make(map[uint64]bool)
+		doneCh   = make(chan struct{})
+		doneOnce sync.Once
+	)
+	const (
+		oltpCount = 3 // 3 x 40 KiB -> 1st written, 2nd deferred into pendingOLTP, 3rd in oltpRing
+		ctrlCount = 3 // 3 x 30 KiB -> 1st+2nd coalesced (60 KiB), 3rd deferred into pendingControl
+	)
+	receiver.ScopedTransport("dual-overflow").Register(2, func(_ context.Context, msg *raftpb.Message) error {
+		mu.Lock()
+		if tcp.ClassifyRaftMessage(msg) == tcp.ClassControl {
+			gotCtrl[msg.GetIndex()] = true
+		} else {
+			gotOLTP[msg.GetIndex()] = true
+		}
+		if len(gotOLTP) == oltpCount && len(gotCtrl) == ctrlCount {
+			doneOnce.Do(func() { close(doneCh) })
+		}
+		mu.Unlock()
+		return nil
+	})
+
+	sender, err := tcp.NewTCPTransport(tcp.TCPConfig{
+		ListenAddr:       "127.0.0.1:0",
+		EnableWANLanes:   true,
+		SendQueueSize:    32,
+		ControlQueueSize: 32,
+		WriteTimeout:     5 * time.Second,
+		WrapOutboundConn: func(lane tcp.TrafficClass, _ string, conn net.Conn) net.Conn {
+			if lane != tcp.ClassBulk {
+				return &pauseFirstWriteConn{Conn: conn, writes: &writeCount, gate: gate, opened: &gateOpened}
+			}
+			return conn
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTCPTransport(sender): %v", err)
+	}
+	defer func() { _ = sender.Close() }()
+	defer openGate()
+
+	sender.AddPeer(2, receiver.Addr())
+	scoped := sender.ScopedTransport("dual-overflow")
+	ctx := context.Background()
+
+	// Enqueue 3 x 40 KiB OLTP frames at once: expressWriteLoop pops #1, tries to coalesce #2
+	// (40+40=80 KiB > 64 KiB) -> stores #2 in pendingOLTP, then blocks inside Write(#1).
+	oltpPad := bytes.Repeat([]byte("L"), 40<<10)
+	for i := uint64(1); i <= oltpCount; i++ {
+		if err := scoped.Send(ctx, &raftpb.Message{
+			Type:    raftpb.MsgApp.Enum(),
+			From:    proto.Uint64(1),
+			To:      proto.Uint64(2),
+			Index:   proto.Uint64(i),
+			Entries: []*raftpb.Entry{{Data: oltpPad}},
+		}); err != nil {
+			t.Fatalf("Send OLTP(%d): %v", i, err)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for writeCount.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if writeCount.Load() == 0 {
+		t.Fatal("expressWriteLoop never entered first OLTP write")
+	}
+
+	// Now enqueue 3 x 30 KiB ClassControl frames (90 KiB > 64 KiB coalesce cap) while
+	// Write(#1) is blocked and #2 sits in pendingOLTP.
+	ctrlPad := bytes.Repeat([]byte("C"), 30<<10)
+	for i := uint64(1); i <= ctrlCount; i++ {
+		if err := scoped.Send(ctx, &raftpb.Message{
+			Type:    raftpb.MsgHeartbeat.Enum(),
+			From:    proto.Uint64(1),
+			To:      proto.Uint64(2),
+			Term:    proto.Uint64(1),
+			Index:   proto.Uint64(100 + i),
+			Context: ctrlPad,
+		}); err != nil {
+			t.Fatalf("Send Control(%d): %v", i, err)
+		}
+	}
+
+	openGate()
+
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		mu.Lock()
+		t.Fatalf("timed out waiting for dual-overflow frames: gotOLTP=%v gotCtrl=%v senderStats=%+v", gotOLTP, gotCtrl, sender.Stats())
+		mu.Unlock()
+	}
+	if st := sender.Stats(); st.Dropped != 0 {
+		t.Fatalf("unexpected sender drops: %+v", st)
+	}
+	if st := receiver.Stats(); st.DecodeErrors != 0 {
+		t.Fatalf("unexpected receiver DecodeErrors: %+v", st)
+	}
+}
+
+type pauseFirstWriteConn struct {
+	net.Conn
+	writes *atomic.Int32
+	gate   <-chan struct{}
+	opened *atomic.Bool
+}
+
+func (p *pauseFirstWriteConn) Write(b []byte) (int, error) {
+	if p.writes.Add(1) == 1 && !p.opened.Load() {
+		<-p.gate
+	}
+	return p.Conn.Write(b)
+}
+
+func TestWANMux_UnscopedHeartbeatRTTBackoffAndRingOverflow(t *testing.T) {
+	dsttest.Run(t, dsttest.Options{Seeds: 1, ExactTime: true}, func(h *dsttest.Harness) {
+		markUnscoped := h.Sometimes("unscoped_rtt_backoff_and_overflow_exact_pairing")
+		const (
+			addr1   = "u1:7610"
+			addr2   = "u2:7610"
+			maxRate = int64(20 << 20)
+		)
+		var (
+			started     atomic.Int32
+			done        atomic.Bool
+			respDelayNs atomic.Int64
+		)
+		respDelayNs.Store(int64(40 * time.Millisecond))
+
+		h.Host("u2", func(w *dst.World) {
+			ctx := dst.WithWorld(context.Background(), w)
+			tr2, err := tcp.NewTCPTransport(tcp.TCPConfig{
+				ListenAddr:     addr2,
+				EnableWANLanes: true,
+				World:          w,
+			})
+			if err != nil {
+				h.Failf("u2 NewTCPTransport: %v", err)
+				return
+			}
+			defer func() { _ = tr2.Close() }()
+			tr2.AddPeer(1, addr1)
+
+			// Unscoped registration (groupKey == "").
+			tr2.Register(2, func(_ context.Context, msg *raftpb.Message) error {
+				if msg.GetType() != raftpb.MsgHeartbeat {
+					return nil
+				}
+				delay := time.Duration(respDelayNs.Load())
+				idx := msg.GetIndex()
+				w.Go(func() {
+					w.Sleep(delay)
+					_ = tr2.Send(ctx, &raftpb.Message{
+						Type:  raftpb.MsgHeartbeatResp.Enum(),
+						From:  proto.Uint64(2),
+						To:    proto.Uint64(1),
+						Term:  proto.Uint64(1),
+						Index: proto.Uint64(idx),
+					})
+				})
+				return nil
+			})
+
+			started.Add(1)
+			for !done.Load() {
+				w.Sleep(10 * time.Millisecond)
+			}
+		})
+
+		h.Host("u1", func(w *dst.World) {
+			ctx := dst.WithWorld(context.Background(), w)
+			tr1, err := tcp.NewTCPTransport(tcp.TCPConfig{
+				ListenAddr:         addr1,
+				EnableWANLanes:     true,
+				MaxBulkBytesPerSec: maxRate,
+				ControlQueueSize:   1024,
+				World:              w,
+			})
+			if err != nil {
+				h.Failf("u1 NewTCPTransport: %v", err)
+				return
+			}
+			defer func() {
+				done.Store(true)
+				_ = tr1.Close()
+			}()
+			tr1.AddPeer(2, addr2)
+			tr1.Register(1, func(_ context.Context, _ *raftpb.Message) error { return nil })
+
+			started.Add(1)
+			for started.Load() < 2 {
+				w.Sleep(2 * time.Millisecond)
+			}
+
+			// 1. Unscoped TCPTransport.Send (groupKey == "") with 40ms RTT > 15ms interval.
+			for i := uint64(1); i <= 15; i++ {
+				_ = tr1.Send(ctx, &raftpb.Message{
+					Type:  raftpb.MsgHeartbeat.Enum(),
+					From:  proto.Uint64(1),
+					To:    proto.Uint64(2),
+					Term:  proto.Uint64(1),
+					Index: proto.Uint64(i),
+				})
+				w.Sleep(15 * time.Millisecond)
+			}
+			w.Sleep(80 * time.Millisecond)
+
+			pacer := tr1.BulkPacer()
+			st1 := pacer.Stats()
+			if st1.BaselineRTT < 35*time.Millisecond || st1.BaselineRTT > 55*time.Millisecond {
+				h.Failf("unscoped Phase 1 BaselineRTT = %v, want ~40ms", st1.BaselineRTT)
+				return
+			}
+			if st1.CongestionEvents != 0 {
+				h.Failf("unscoped Phase 1 unexpected congestion: %+v", st1)
+				return
+			}
+
+			// 2. Burst > hbProbeRingCap (300 heartbeats) during congested 150ms RTT so the
+			// probe ring overflows and exercises hbProbeSkipHead FIFO preservation!
+			respDelayNs.Store(int64(150 * time.Millisecond))
+			for i := uint64(16); i <= 315; i++ {
+				_ = tr1.Send(ctx, &raftpb.Message{
+					Type:  raftpb.MsgHeartbeat.Enum(),
+					From:  proto.Uint64(1),
+					To:    proto.Uint64(2),
+					Term:  proto.Uint64(1),
+					Index: proto.Uint64(i),
+				})
+				if i%30 == 0 {
+					w.Sleep(1 * time.Millisecond)
+				}
+			}
+			w.Sleep(300 * time.Millisecond)
+
+			st2 := pacer.Stats()
+			if st2.CongestionEvents == 0 || st2.EffectiveBytesPerSec >= maxRate {
+				h.Failf("unscoped Phase 2 failed to detect 150ms congestion after ring overflow: %+v", st2)
+				return
+			}
+
+			// 3. Return to normal 40ms RTT -> verify exact post-overflow FIFO pairing produces
+			// accurate ~40ms RTT (NOT poisoned downward) and smoothly recovers to maxRate.
+			respDelayNs.Store(int64(40 * time.Millisecond))
+			for i := uint64(316); i <= 345; i++ {
+				_ = tr1.Send(ctx, &raftpb.Message{
+					Type:  raftpb.MsgHeartbeat.Enum(),
+					From:  proto.Uint64(1),
+					To:    proto.Uint64(2),
+					Term:  proto.Uint64(1),
+					Index: proto.Uint64(i),
+				})
+				w.Sleep(25 * time.Millisecond)
+			}
+			w.Sleep(100 * time.Millisecond)
+
+			st3 := pacer.Stats()
+			if st3.BaselineRTT < 32*time.Millisecond || st3.BaselineRTT > 55*time.Millisecond {
+				h.Failf("post-overflow Phase 3 BaselineRTT drifted/poisoned: %v (stats=%+v)", st3.BaselineRTT, st3)
+				return
+			}
+			if st3.EffectiveBytesPerSec != maxRate {
+				h.Failf("post-overflow Phase 3 rate did not recover to maxRate: got %d want %d (stats=%+v)",
+					st3.EffectiveBytesPerSec, maxRate, st3)
+				return
+			}
+			markUnscoped()
 		})
 	})
 }
