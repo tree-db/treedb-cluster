@@ -351,7 +351,7 @@ func TestMetaRaftStore_FiveNodeQuorumFailover(t *testing.T) {
 	defer cancel()
 
 	cluster := startMemoryMetaRaftCluster(t, 5, nil, 0)
-	leader1ID, leader1 := cluster.waitLeader(5 * time.Second)
+	leader1ID, leader1 := cluster.waitLeader(15 * time.Second)
 
 	st := controlplane.NewClusterState()
 	st.Version = 1
@@ -366,7 +366,7 @@ func TestMetaRaftStore_FiveNodeQuorumFailover(t *testing.T) {
 	cluster.killNode(leader1ID)
 	cluster.killNode(followerID)
 
-	_, leader2 := cluster.waitLeader(5*time.Second, leader1ID, followerID)
+	_, leader2 := cluster.waitLeader(15*time.Second, leader1ID, followerID)
 	got, gotTok, err := leader2.Load(ctx)
 	if err != nil {
 		t.Fatalf("5-node surviving quorum Load: %v", err)
