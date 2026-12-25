@@ -246,6 +246,10 @@ func quantizeWallTick(wallNano int64) int64 {
 }
 
 func quantizeWallNano(wallNano int64) int64 {
+	const minQuantizedWall = (math.MinInt64 / mvccTickNanos) * mvccTickNanos
+	if wallNano <= minQuantizedWall {
+		return minQuantizedWall
+	}
 	return quantizeWallTick(wallNano) * mvccTickNanos
 }
 
@@ -289,7 +293,7 @@ func (c *Clock) unpackFast(v uint64) Timestamp {
 	}
 }
 
-func (c *Clock) transitionToSlow(curPacked uint64) {
+func (c *Clock) transitionToSlow() {
 	c.slowMu.Lock()
 	defer c.slowMu.Unlock()
 	if c.packed.Load() == packedSlowMarker {
@@ -367,7 +371,7 @@ func (c *Clock) Now() Timestamp {
 
 		nextPacked, ok := c.packFast(nextWall, nextLog)
 		if !ok {
-			c.transitionToSlow(cur)
+			c.transitionToSlow()
 			return c.nowSlow(qPhys)
 		}
 		if c.packed.CompareAndSwap(cur, nextPacked) {
@@ -395,7 +399,7 @@ func (c *Clock) nowSlow(qPhys int64) Timestamp {
 // mutating local state.
 func (c *Clock) Update(remote Timestamp) (Timestamp, error) {
 	physWall, _, _ := c.source.NowUnixNano()
-	if c.maxOffset > 0 && remote.WallTime > physWall && remote.WallTime-physWall > c.maxOffset {
+	if c.maxOffset > 0 && physWall < math.MaxInt64-c.maxOffset && remote.WallTime > physWall+c.maxOffset {
 		return Timestamp{}, fmt.Errorf(
 			"%w: remote wall %d ahead of local %d by %s (max %s)",
 			ErrClockSkewExceeded,
@@ -420,7 +424,7 @@ func (c *Clock) Update(remote Timestamp) (Timestamp, error) {
 		nextWall, nextLog := computeUpdatedHLC(qPhys, curTS, remote)
 		nextPacked, ok := c.packFast(nextWall, nextLog)
 		if !ok {
-			c.transitionToSlow(cur)
+			c.transitionToSlow()
 			return c.updateSlow(qPhys, remote), nil
 		}
 		if c.packed.CompareAndSwap(cur, nextPacked) {
@@ -545,9 +549,10 @@ func (u *UncertaintySet) AdvanceReadTS(ts Timestamp) {
 	}
 }
 
-// ObserveNode records the highest HLC timestamp observed on nodeID so versions
-// written after nodeTS on nodeID are known to be causally after our visit and
-// need not trigger redundant uncertainty restarts.
+// ObserveNode records the earliest HLC timestamp observed on nodeID (tightening
+// nodeID's uncertainty ceiling) so versions written after nodeTS on nodeID are
+// known to be causally after our visit and need not trigger redundant
+// uncertainty restarts.
 func (u *UncertaintySet) ObserveNode(nodeID string, nodeTS Timestamp) {
 	if nodeID == "" {
 		return

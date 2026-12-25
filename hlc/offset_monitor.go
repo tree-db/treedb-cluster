@@ -128,27 +128,23 @@ func (m *OffsetMonitor) CheckHealthy(now time.Time) error {
 		return fmt.Errorf("%w: estimated local drift %s exceeds threshold %s", ErrSelfFenced, est, m.fenceThreshold)
 	}
 
-	// Collect conservative absolute offset magnitudes (shrunk by half-RTT so
-	// transient WAN jitter cannot cause false positives) and signed offsets for
-	// median estimation.
+	// Collect signed offsets and count strict-majority same-sign exceedances
+	// after subtracting half-RTT so transient WAN jitter or opposing-sign rogue
+	// peers (e.g. -5s and +5s) cannot falsely fence a healthy node.
 	offsets := make([]time.Duration, 0, len(m.samples))
-	conservativeAbs := make([]time.Duration, 0, len(m.samples))
+	posExceed := 0
+	negExceed := 0
 	for peerID, s := range m.samples {
 		if now.Sub(s.recordedAt) > m.sampleTTL {
 			delete(m.samples, peerID)
 			continue
 		}
 		offsets = append(offsets, s.offset)
-		absOff := s.offset
-		if absOff < 0 {
-			absOff = -absOff
+		if s.offset > s.halfRTT && s.offset-s.halfRTT > m.fenceThreshold {
+			posExceed++
+		} else if s.offset < -s.halfRTT && s.offset+s.halfRTT < -m.fenceThreshold {
+			negExceed++
 		}
-		if absOff > s.halfRTT {
-			absOff -= s.halfRTT
-		} else {
-			absOff = 0
-		}
-		conservativeAbs = append(conservativeAbs, absOff)
 	}
 
 	if len(offsets) < m.minPeersForFence {
@@ -156,23 +152,16 @@ func (m *OffsetMonitor) CheckHealthy(now time.Time) error {
 		return nil
 	}
 
-	sort.Slice(offsets, func(i, j int) bool { return offsets[i] < offsets[j] })
-	sort.Slice(conservativeAbs, func(i, j int) bool { return conservativeAbs[i] < conservativeAbs[j] })
-
-	// Require a strict majority of fresh peers (> N/2) to agree that
-	// |offset| - halfRTT exceeds fenceThreshold so isolated rogue peers are
-	// ignored while genuine local drift self-fences promptly.
-	exceedCount := 0
-	for _, a := range conservativeAbs {
-		if a > m.fenceThreshold {
-			exceedCount++
-		}
+	exceedCount := posExceed
+	if negExceed > exceedCount {
+		exceedCount = negExceed
 	}
-	if exceedCount*2 <= len(conservativeAbs) {
+	if exceedCount*2 <= len(offsets) {
 		m.mu.Unlock()
 		return nil
 	}
 
+	sort.Slice(offsets, func(i, j int) bool { return offsets[i] < offsets[j] })
 	medianOffset := offsets[len(offsets)/2]
 	m.fenced = true
 	m.fencedEstimated = medianOffset
@@ -182,5 +171,5 @@ func (m *OffsetMonitor) CheckHealthy(now time.Time) error {
 	if cb != nil {
 		cb(medianOffset)
 	}
-	return fmt.Errorf("%w: %d/%d peers report local drift %s > threshold %s", ErrSelfFenced, exceedCount, len(conservativeAbs), medianOffset, m.fenceThreshold)
+	return fmt.Errorf("%w: %d/%d peers report local drift %s > threshold %s", ErrSelfFenced, exceedCount, len(offsets), medianOffset, m.fenceThreshold)
 }

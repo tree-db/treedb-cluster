@@ -154,6 +154,24 @@ func TestHLC_BackwardWallJumpMonotonicityAndRoguePeerRejection(t *testing.T) {
 		t.Fatalf("unexpected self-fence with isolated rogue peer")
 	}
 
+	// Opposing-sign rogue peers (-5s and +5s) must NEVER count as a majority
+	// and falsely self-fence a healthy node (with 2 or 3 peer samples).
+	oppMon := NewOffsetMonitor(OffsetMonitorConfig{MaxOffset: DefaultMaxOffset})
+	oppMon.RecordPeerSample("peer-pos", 5*time.Second, 2*time.Millisecond, now)
+	oppMon.RecordPeerSample("peer-neg", -5*time.Second, 2*time.Millisecond, now)
+	if err := oppMon.CheckHealthy(now); err != nil {
+		t.Fatalf("opposing-sign peers (+5s, -5s) falsely fenced healthy node: %v", err)
+	}
+	oppMon.RecordPeerSample("peer-zero", 0, 2*time.Millisecond, now)
+	if err := oppMon.CheckHealthy(now); err != nil {
+		t.Fatalf("opposing-sign peers (+5s, 0ms, -5s) falsely fenced healthy node: %v", err)
+	}
+	// Extreme MinInt64 offset must not overflow signed arithmetic.
+	oppMon.RecordPeerSample("peer-min", time.Duration(math.MinInt64), 2*time.Millisecond, now)
+	if err := oppMon.CheckHealthy(now); err != nil {
+		t.Fatalf("2/4 negative vs 1/4 positive should not exceed strict majority: %v", err)
+	}
+
 	// Now 3 of 4 peers report local clock drifted +220ms (> 80% of 250ms = 200ms).
 	mon.RecordPeerSample("peer-1", 220*time.Millisecond, 2*time.Millisecond, now.Add(time.Second))
 	mon.RecordPeerSample("peer-2", 215*time.Millisecond, 2*time.Millisecond, now.Add(time.Second))
