@@ -2015,6 +2015,45 @@ func (n *Node) promoteRemoteStandby(ctx context.Context, targetURL string, mp *m
 	return nil
 }
 
+// finalizeDrainedFollowEpoch attaches a pre-opened successor epoch Loglet to a
+// freshly stepped-down follower host, ensuring that:
+//   - preOpenedNext is closed on FollowEpoch error ONLY if PartitionHost did
+//     not already bind it (e.g. via partialTransitionFollow),
+//   - mp.epoch and mp.retiredLoglets stay consistent whenever preOpenedNext is
+//     bound, and
+//   - background tailing is ALWAYS started on the stepped-down follower.
+//
+// Caller MUST hold mp.mu.
+func finalizeDrainedFollowEpoch(
+	ctx context.Context,
+	mp *managedPartition,
+	oldVL *virtuallog.VirtualLog,
+	curEpoch uint64,
+	preOpenedNext virtuallog.Loglet,
+) {
+	var oldLoglet virtuallog.Loglet
+	if oldVL != nil {
+		oldLoglet = oldVL.ActiveLoglet()
+	}
+	if ferr := mp.host.FollowEpoch(ctx, preOpenedNext); ferr != nil {
+		cur := mp.host.VirtualLog()
+		if cur != nil && cur.ActiveLoglet() == preOpenedNext {
+			mp.epoch = curEpoch + 1
+			if oldLoglet != nil && oldLoglet != preOpenedNext {
+				mp.retiredLoglets = append(mp.retiredLoglets, oldLoglet)
+			}
+		} else {
+			_ = preOpenedNext.Close()
+		}
+	} else {
+		mp.epoch = curEpoch + 1
+		if oldLoglet != nil && oldLoglet != preOpenedNext {
+			mp.retiredLoglets = append(mp.retiredLoglets, oldLoglet)
+		}
+	}
+	_ = mp.host.StartTailing()
+}
+
 // AdminDrain iterates all primary partitions hosted on this Node, transfers
 // Raft leadership and primary epoch ownership to caught-up standbys, and
 // returns nil (HTTP 200 OK) ONLY when 0 primary partitions remain locally.
@@ -2087,27 +2126,25 @@ func (n *Node) AdminDrain(ctx context.Context, req AdminDrainRequest) (AdminDrai
 		}
 
 		// In static ModeSelfHosted with a standby HTTP target, pre-open the
-		// successor epoch local Raft member so draining node + standby form an
-		// immediate quorum when the standby promotes to curEpoch+1.
+		// successor epoch local Raft member BEFORE HandOffPrimary acquires
+		// appendMu.Lock() (so disk WAL creation happens outside the write-pause
+		// critical section) and with DisableInitialCampaign=true so the
+		// draining node registers its TCPTransport group handler passively
+		// without burning a premature Vote before the standby opens curEpoch+1
+		// and campaigns immediately upon Promote.
 		var preOpenedNext virtuallog.Loglet
 		var verifyCatchUp func(context.Context, replication.Watermark) error
 		if targetURL != "" {
+			if !n.cfg.isDynamicControlPlane() && n.cfg.Mode == ModeSelfHosted {
+				nl, oerr := n.openLogletWithCampaign(ctx, curEpoch+1, true, 0, true)
+				if oerr != nil {
+					mp.mu.Unlock()
+					return AdminDrainResponse{}, fmt.Errorf("drain partition %q: pre-open successor epoch %d on draining node: %w", mp.partID, curEpoch+1, oerr)
+				}
+				preOpenedNext = nl
+			}
 			verifyCatchUp = func(vctx context.Context, _ replication.Watermark) error {
-				if !n.cfg.isDynamicControlPlane() && n.cfg.Mode == ModeSelfHosted {
-					nl, oerr := n.openLoglet(vctx, curEpoch+1, true)
-					if oerr != nil {
-						return fmt.Errorf("pre-open successor epoch %d on draining node: %w", curEpoch+1, oerr)
-					}
-					preOpenedNext = nl
-				}
-				if perr := n.promoteRemoteStandby(vctx, targetURL, mp, curEpoch); perr != nil {
-					if preOpenedNext != nil {
-						_ = preOpenedNext.Close()
-						preOpenedNext = nil
-					}
-					return perr
-				}
-				return nil
+				return n.promoteRemoteStandby(vctx, targetURL, mp, curEpoch)
 			}
 		}
 
@@ -2138,16 +2175,7 @@ func (n *Node) AdminDrain(ctx context.Context, req AdminDrainRequest) (AdminDrai
 
 		mp.role = virtuallog.RoleFollower
 		if preOpenedNext != nil {
-			oldLoglet := vl.ActiveLoglet()
-			if ferr := mp.host.FollowEpoch(ctx, preOpenedNext); ferr != nil {
-				_ = preOpenedNext.Close()
-			} else {
-				mp.epoch = curEpoch + 1
-				if oldLoglet != nil && oldLoglet != preOpenedNext {
-					mp.retiredLoglets = append(mp.retiredLoglets, oldLoglet)
-				}
-				_ = mp.host.StartTailing()
-			}
+			finalizeDrainedFollowEpoch(ctx, mp, vl, curEpoch, preOpenedNext)
 		}
 		mp.mu.Unlock()
 
