@@ -17,11 +17,13 @@ import (
 	"time"
 
 	treedb "treedb.dev"
+	"treedb.dev/objstore"
 	"treedb.dev/replication"
 
 	"github.com/tree-db/treedb-distributed/controlplane"
 	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
 	"github.com/tree-db/treedb-distributed/rangedir"
+	"github.com/tree-db/treedb-distributed/transport/tcp"
 	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
@@ -759,6 +761,556 @@ func TestSharedDB_RangeBoundsConfigValidation(t *testing.T) {
 		ApplyFunc:   makeRangeTestApplyFunc(db),
 	}); !errors.Is(err, virtuallog.ErrInvalidConfig) {
 		t.Fatalf("expected ErrInvalidConfig for inverted RangeBounds, got %v", err)
+	}
+
+	// 4. SharedDB + RangeBounds + Backend != nil -> fail closed until M2-5.
+	if _, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: "p-val",
+		OwnerID:     "o1",
+		SharedDB:    db,
+		RangeBounds: &b,
+		Backend:     objstore.NewMemoryBackend(),
+		Prefix:      "cluster/p-val",
+		Loglet:      skLoglet,
+		ApplyFunc:   makeRangeTestApplyFunc(db),
+	}); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for SharedDB + RangeBounds + Backend != nil, got %v", err)
+	}
+}
+
+// TestSharedDB_InstallRangePreCommitValidationRejectsWithoutMutatingDB verifies
+// that InstallRangeFromReader validates PartitionID, Epoch <= active loglet
+// epoch, and non-regression of applied watermark BEFORE mutating SharedDB.
+func TestSharedDB_InstallRangePreCommitValidationRejectsWithoutMutatingDB(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Build a follower SharedDB with Range 1 already at (Epoch=1, Index>=5) and existing keys.
+	rm, err := NewRangeManager(ctx, RangeManagerConfig{
+		NodeID:           1,
+		OwnerID:          "precommit-node",
+		DataDir:          filepath.Join(t.TempDir(), "rm"),
+		EngineWorkers:    2,
+		ApplyFuncFactory: makeRangeTestApplyFunc,
+		CanBatchApply:    canBatchKVCommand,
+	})
+	if err != nil {
+		t.Fatalf("NewRangeManager: %v", err)
+	}
+	defer func() { _ = rm.Close() }()
+
+	bounds := replication.RangeBounds{StartKey: []byte("k00"), EndKey: []byte("k10")}
+	skLoglet, err := rm.Engine().OpenLoglet(ctx, safekeeper.Config{
+		PartitionID: "range-1",
+		Epoch:       1,
+		NodeIDs:     []uint64{1},
+		LocalNodeID: 1,
+	})
+	if err != nil {
+		t.Fatalf("OpenLoglet: %v", err)
+	}
+	defer func() { _ = skLoglet.Close() }()
+
+	// Commit 5 entries through Raft so follower applies indices up to >= 5.
+	for i := 1; i <= 5; i++ {
+		payload, _ := encodeKVCommand(kvOpPut, fmt.Sprintf("k00/exist-%02d", i), []byte(fmt.Sprintf("orig-%02d", i)))
+		if _, err := skLoglet.Append(ctx, replication.CommandEnvelope{
+			Version:        replication.EnvelopeVersionV1,
+			Watermark:      replication.Watermark{PartitionID: "range-1", Epoch: 1},
+			IdempotencyKey: fmt.Sprintf("init-%d", i),
+			Payload:        payload,
+		}); err != nil {
+			t.Fatalf("Append %d: %v", i, err)
+		}
+	}
+
+	follower, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            "range-1",
+		OwnerID:                "follower-1",
+		SharedDB:               rm.DB(),
+		RangeBounds:            &bounds,
+		RangeEpoch:             2,
+		Loglet:                 skLoglet,
+		ApplyFuncFactory:       makeRangeTestApplyFunc,
+		CanBatchApply:          canBatchKVCommand,
+		AllowNoSnapshotBackend: true,
+	}, virtuallog.ReplicaOptions{})
+	if err != nil {
+		t.Fatalf("OpenReplicaHost: %v", err)
+	}
+	defer func() { _ = follower.Close() }()
+
+	origWM, err := follower.Watermark()
+	if err != nil || origWM.Index < 5 {
+		t.Fatalf("initial follower watermark = %+v (err=%v), want index >= 5", origWM, err)
+	}
+
+	// Helper to synthesize a valid ExportRangeSnapshotCutStream byte buffer for any (partID, epoch, index).
+	buildStream := func(partID string, epoch, index uint64, key, val string) []byte {
+		tmpDB, oerr := treedb.Open(treedb.Options{Dir: filepath.Join(t.TempDir(), fmt.Sprintf("src-%s-%d-%d", partID, epoch, index))})
+		if oerr != nil {
+			t.Fatalf("open src db: %v", oerr)
+		}
+		defer func() { _ = tmpDB.Close() }()
+		bCopy := bounds.Clone()
+		ap, aerr := replication.NewStateApplier(tmpDB, replication.Options{
+			UseSystemRangeNamespace: true,
+			Bounds:                  &bCopy,
+		})
+		if aerr != nil {
+			t.Fatalf("NewStateApplier: %v", aerr)
+		}
+		wm := replication.Watermark{PartitionID: partID, Epoch: epoch, Term: 1, Index: index}
+		if _, aerr := ap.Apply(ctx, replication.CommandEnvelope{
+			Version:        replication.EnvelopeVersionV1,
+			Watermark:      wm,
+			IdempotencyKey: fmt.Sprintf("k-%s-%d-%d", partID, epoch, index),
+			Payload:        []byte(val),
+		}, func(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
+			return nil, batch.Set([]byte(key), env.Payload)
+		}); aerr != nil {
+			t.Fatalf("Apply src: %v", aerr)
+		}
+		var buf bytes.Buffer
+		if _, eerr := replication.ExportRangeSnapshotCutStream(ctx, tmpDB, &buf, wm, replication.RangeSnapshotCutOptions{
+			Bounds:                  bounds.Clone(),
+			UseSystemRangeNamespace: true,
+			Applier:                 ap,
+		}); eerr != nil {
+			t.Fatalf("ExportRangeSnapshotCutStream: %v", eerr)
+		}
+		return buf.Bytes()
+	}
+
+	verifyUnchanged := func(label string) {
+		t.Helper()
+		wm, werr := follower.Watermark()
+		if werr != nil || wm != origWM {
+			t.Fatalf("%s: follower watermark mutated to %+v (err=%v), want %+v", label, wm, werr, origWM)
+		}
+		for i := 1; i <= 5; i++ {
+			k := fmt.Sprintf("k00/exist-%02d", i)
+			want := fmt.Sprintf("orig-%02d", i)
+			got, gerr := rm.DB().Get([]byte(k))
+			if gerr != nil || string(got) != want {
+				t.Fatalf("%s: existing key %s damaged: got %q (err=%v), want %q", label, k, string(got), gerr, want)
+			}
+		}
+		if has, gerr := rm.DB().Has([]byte("k00/poison")); gerr != nil || has {
+			t.Fatalf("%s: poison key leaked into SharedDB (has=%v err=%v)", label, has, gerr)
+		}
+	}
+
+	// (a) Wrong partition ID MUST fail closed BEFORE purging/mutating SharedDB!
+	wrongPartStream := buildStream("range-999", 1, origWM.Index+10, "k00/poison", "bad-part")
+	if _, err := follower.InstallRangeFromReader(ctx, bytes.NewReader(wrongPartStream)); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for wrong partition stream, got %v", err)
+	}
+	verifyUnchanged("wrong-partition")
+
+	// (b) Future epoch (Epoch=5 > active loglet Epoch=1) MUST fail closed BEFORE mutating SharedDB!
+	futureEpochStream := buildStream("range-1", 5, 1, "k00/poison", "bad-epoch")
+	if _, err := follower.InstallRangeFromReader(ctx, bytes.NewReader(futureEpochStream)); !errors.Is(err, virtuallog.ErrStaleEpoch) {
+		t.Fatalf("expected ErrStaleEpoch for future epoch stream, got %v", err)
+	}
+	verifyUnchanged("future-epoch")
+
+	// (c) Regressing watermark (Index=2 < origWM.Index) MUST fail closed BEFORE mutating SharedDB!
+	staleWMStream := buildStream("range-1", 1, 2, "k00/poison", "stale-wm")
+	if _, err := follower.InstallRangeFromReader(ctx, bytes.NewReader(staleWMStream)); !errors.Is(err, virtuallog.ErrStaleEpoch) {
+		t.Fatalf("expected ErrStaleEpoch for regressing watermark stream, got %v", err)
+	}
+	verifyUnchanged("regressing-watermark")
+}
+
+// TestSharedDB_ConcurrentMountAndRemoveOverlapIsolation verifies RangeManager
+// fences concurrent overlapping MountRange calls and in-flight RemoveRange
+// PurgeRangeKeys spans against race/TOCTOU collisions.
+func TestSharedDB_ConcurrentMountAndRemoveOverlapIsolation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	rm, err := NewRangeManager(ctx, RangeManagerConfig{
+		NodeID:           1,
+		OwnerID:          "overlap-node",
+		DataDir:          filepath.Join(t.TempDir(), "overlap"),
+		EngineWorkers:    4,
+		ApplyFuncFactory: makeRangeTestApplyFunc,
+		CanBatchApply:    canBatchKVCommand,
+	})
+	if err != nil {
+		t.Fatalf("NewRangeManager: %v", err)
+	}
+	defer func() { _ = rm.Close() }()
+
+	// Race 8 concurrent MountRange calls on overlapping spans [a0, b0) / [a5, b5) / same RangeID.
+	const racers = 8
+	start := make(chan struct{})
+	var succeeded atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			desc := rangedir.RangeDescriptor{
+				RangeID:        rangedir.RangeID(idx + 1),
+				StartKey:       []byte(fmt.Sprintf("a%d", idx%2)),
+				EndKey:         []byte("b9"),
+				RangeEpoch:     1,
+				ConsensusEpoch: 1,
+				Voters:         []uint64{1},
+			}
+			if _, merr := rm.MountRange(ctx, MountRangeConfig{
+				Descriptor: desc,
+				Role:       virtuallog.RolePrimary,
+			}); merr == nil {
+				succeeded.Add(1)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if got := succeeded.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 winning overlapping MountRange, got %d", got)
+	}
+	if got := rm.RangeCount(); got != 1 {
+		t.Fatalf("expected RangeCount() == 1, got %d", got)
+	}
+
+	// Find the winning range, populate keys, remove it while concurrently
+	// attempting overlapping remounts, and verify clean post-removal remount!
+	var winnerID rangedir.RangeID
+	for i := 1; i <= racers; i++ {
+		if h := rm.Host(rangedir.RangeID(i)); h != nil {
+			winnerID = rangedir.RangeID(i)
+			for k := 0; k < 20; k++ {
+				payload, _ := encodeKVCommand(kvOpPut, fmt.Sprintf("a5/key-%03d", k), []byte("val"))
+				if _, err := h.Propose(ctx, fmt.Sprintf("p-%d", k), payload, nil); err != nil {
+					t.Fatalf("Propose: %v", err)
+				}
+			}
+			break
+		}
+	}
+	if winnerID == 0 {
+		t.Fatalf("could not locate winning mounted range")
+	}
+
+	removeDone := make(chan error, 1)
+	go func() {
+		removeDone <- rm.RemoveRange(ctx, winnerID)
+	}()
+
+	// Attempt concurrent duplicate RemoveRange (must wait idempotently and return nil).
+	if err := rm.RemoveRange(ctx, winnerID); err != nil {
+		t.Fatalf("concurrent duplicate RemoveRange: %v", err)
+	}
+	if err := <-removeDone; err != nil {
+		t.Fatalf("RemoveRange: %v", err)
+	}
+
+	// After RemoveRange finishes, mounting a fresh non-conflicting range on the
+	// cleaned span MUST succeed cleanly with 0 leftover keys!
+	reHost, err := rm.MountRange(ctx, MountRangeConfig{
+		Descriptor: rangedir.RangeDescriptor{
+			RangeID:        winnerID,
+			StartKey:       []byte("a0"),
+			EndKey:         []byte("b9"),
+			RangeEpoch:     2,
+			ConsensusEpoch: 2,
+			Voters:         []uint64{1},
+		},
+		Role: virtuallog.RolePrimary,
+	})
+	if err != nil {
+		t.Fatalf("remount after RemoveRange: %v", err)
+	}
+	if err := reHost.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(db *treedb.DB) error {
+		if has, gerr := db.Has([]byte("a5/key-000")); gerr != nil || has {
+			return fmt.Errorf("expected purged key a5/key-000 absent after remount, got has=%v err=%v", has, gerr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify clean remount: %v", err)
+	}
+}
+
+// TestDedicatedDB_ZeroS3RangeBoundsLiveWALCompactionCatchUp verifies that a
+// dedicated-DB (SharedDB == nil) zero-S3 RoleFollower host configured with
+// RangeBounds + RangeSnapshotSource catches up cleanly via P2P range streaming
+// when it encounters live WAL compaction during SyncOnce.
+func TestDedicatedDB_ZeroS3RangeBoundsLiveWALCompactionCatchUp(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Start a 1-node source RangeManager serving range-1 over P2PRangeStreamServer.
+	srcRM, err := NewRangeManager(ctx, RangeManagerConfig{
+		NodeID:           1,
+		OwnerID:          "src-ded",
+		DataDir:          filepath.Join(t.TempDir(), "src"),
+		EngineWorkers:    2,
+		ApplyFuncFactory: makeRangeTestApplyFunc,
+		CanBatchApply:    canBatchKVCommand,
+	})
+	if err != nil {
+		t.Fatalf("src NewRangeManager: %v", err)
+	}
+	defer func() { _ = srcRM.Close() }()
+
+	desc := rangedir.RangeDescriptor{
+		RangeID:        1,
+		StartKey:       []byte("k00"),
+		EndKey:         []byte("k10"),
+		RangeEpoch:     1,
+		ConsensusEpoch: 1,
+		Voters:         []uint64{1},
+	}
+	srcHost, err := srcRM.MountRange(ctx, MountRangeConfig{
+		Descriptor: desc,
+		Role:       virtuallog.RolePrimary,
+	})
+	if err != nil {
+		t.Fatalf("src MountRange: %v", err)
+	}
+
+	// Write baseline 3 keys so both primary and dedicated-DB follower start at index >= 3.
+	for i := 0; i < 3; i++ {
+		payload, _ := encodeKVCommand(kvOpPut, fmt.Sprintf("k00/base-%02d", i), []byte(fmt.Sprintf("b-%02d", i)))
+		if _, err := srcHost.Propose(ctx, fmt.Sprintf("b-%d", i), payload, nil); err != nil {
+			t.Fatalf("base Propose %d: %v", i, err)
+		}
+	}
+
+	// Open a dedicated-DB (SharedDB == nil, Backend == nil) RoleFollower sharing
+	// srcHost's Loglet + pointing RangeSnapshotSource at srcRM's P2P stream server.
+	bounds := replication.RangeBounds{StartKey: []byte("k00"), EndKey: []byte("k10")}
+	streamCli := tcp.NewP2PRangeStreamClient(tcp.P2PRangeStreamClientConfig{
+		PeerAddrs: []string{srcRM.StreamAddr()},
+	})
+	dedFollower, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            "range-1",
+		OwnerID:                "ded-follower",
+		DBDir:                  filepath.Join(t.TempDir(), "ded-follower-db"),
+		RangeBounds:            &bounds,
+		RangeEpoch:             1,
+		RangeSnapshotSource:    streamCli,
+		Loglet:                 srcHost.VirtualLog().ActiveLoglet(),
+		ApplyFuncFactory:       makeRangeTestApplyFunc,
+		CanBatchApply:          canBatchKVCommand,
+		AllowNoSnapshotBackend: true,
+	}, virtuallog.ReplicaOptions{})
+	if err != nil {
+		t.Fatalf("OpenReplicaHost dedicated-DB zero-S3: %v", err)
+	}
+	defer func() { _ = dedFollower.CloseLocalOnly() }()
+
+	// Write 15 more keys and compact WAL on srcRM past the follower's watermark!
+	var compactWM replication.Watermark
+	for i := 0; i < 15; i++ {
+		payload, _ := encodeKVCommand(kvOpPut, fmt.Sprintf("k00/comp-%02d", i), []byte(fmt.Sprintf("c-%02d", i)))
+		res, err := srcHost.Propose(ctx, fmt.Sprintf("c-%d", i), payload, nil)
+		if err != nil {
+			t.Fatalf("comp Propose %d: %v", i, err)
+		}
+		compactWM = res.Watermark
+	}
+	if err := srcRM.CompactRangeWAL(ctx, 1, compactWM.Index); err != nil {
+		t.Fatalf("CompactRangeWAL: %v", err)
+	}
+	// Write 3 post-compaction tail keys.
+	var finalWM replication.Watermark
+	for i := 0; i < 3; i++ {
+		payload, _ := encodeKVCommand(kvOpPut, fmt.Sprintf("k00/tail-%02d", i), []byte(fmt.Sprintf("t-%02d", i)))
+		res, err := srcHost.Propose(ctx, fmt.Sprintf("t-%d", i), payload, nil)
+		if err != nil {
+			t.Fatalf("tail Propose %d: %v", i, err)
+		}
+		finalWM = res.Watermark
+	}
+
+	// Live SyncOnce on dedicated-DB zero-S3 follower MUST catch up via P2P range
+	// streaming AND replay the post-compaction WAL tail!
+	gotWM, err := dedFollower.SyncOnce(ctx)
+	if err != nil {
+		t.Fatalf("dedicated-DB zero-S3 SyncOnce after live WAL compaction: %v", err)
+	}
+	if gotWM != finalWM {
+		t.Fatalf("dedicated-DB follower watermark = %+v, want %+v", gotWM, finalWM)
+	}
+	if srcRM.StreamsServed() == 0 {
+		t.Fatalf("expected P2P stream to be served for dedicated-DB zero-S3 catch-up")
+	}
+	if err := dedFollower.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(db *treedb.DB) error {
+		got, gerr := db.Get([]byte("k00/comp-14"))
+		if gerr != nil || string(got) != "c-14" {
+			return fmt.Errorf("comp-14 = %q (err=%v)", string(got), gerr)
+		}
+		got, gerr = db.Get([]byte("k00/tail-02"))
+		if gerr != nil || string(got) != "t-02" {
+			return fmt.Errorf("tail-02 = %q (err=%v)", string(got), gerr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify dedicated-DB follower data: %v", err)
+	}
+}
+
+// TestAdminAPI_PromoteReplicaRejectsInvalidPrevEpoch verifies upfront
+// fail-closed validation when PrevEpoch >= NextEpoch AND verifies that
+// zero-S3 unmounted AdminPromoteReplica drains committed PrevEpoch Safekeeper
+// writes on top of the P2P-hydrated range snapshot before opening NextEpoch.
+func TestAdminAPI_PromoteReplicaRejectsInvalidPrevEpoch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	skSrv, err := NewSafekeeperServer(SafekeeperServerConfig{
+		NodeID:   1,
+		DataDir:  filepath.Join(t.TempDir(), "sk-prev"),
+		HTTPAddr: "127.0.0.1:0",
+		RaftAddr: "127.0.0.1:0",
+		Peers:    map[uint64]string{1: "127.0.0.1:0"},
+	})
+	if err != nil {
+		t.Fatalf("NewSafekeeperServer: %v", err)
+	}
+	defer func() { _ = skSrv.Close(context.Background()) }()
+
+	// Seed a source peer at Epoch=1 with base keys in [k00, k10).
+	srcRM, err := NewRangeManager(ctx, RangeManagerConfig{
+		NodeID:           11,
+		OwnerID:          "src-prev",
+		DataDir:          filepath.Join(t.TempDir(), "src-prev"),
+		EngineWorkers:    2,
+		ApplyFuncFactory: makeRangeTestApplyFunc,
+		CanBatchApply:    canBatchKVCommand,
+	})
+	if err != nil {
+		t.Fatalf("NewRangeManager src: %v", err)
+	}
+	defer func() { _ = srcRM.Close() }()
+
+	srcHost, err := srcRM.MountRange(ctx, MountRangeConfig{
+		Descriptor: rangedir.RangeDescriptor{
+			RangeID:        1,
+			StartKey:       []byte("k00"),
+			EndKey:         []byte("k10"),
+			RangeEpoch:     1,
+			ConsensusEpoch: 1,
+			Voters:         []uint64{11},
+		},
+		Role: virtuallog.RolePrimary,
+	})
+	if err != nil {
+		t.Fatalf("src MountRange: %v", err)
+	}
+	basePayload, _ := encodeKVCommand(kvOpPut, "k00/from-e1", []byte("e1-val"))
+	if _, err := srcHost.Propose(ctx, "e1-k", basePayload, nil); err != nil {
+		t.Fatalf("src Propose: %v", err)
+	}
+
+	// Append a committed Epoch-2 write directly onto skSrv (ahead of the Epoch-1 P2P snapshot).
+	// Note: Node's default makeNodeApplyFunc writes KV keys under "kv/<key>", so use a key
+	// inside [k00, k10) via a valid range [kv/, kw) or verify with the matching range!
+	dynNode, err := NewNode(ctx, NodeConfig{
+		Mode:               ModeCloudHot,
+		ControlPlaneNodeID: "dyn-prev-check",
+		ControlPlaneURL:    "http://127.0.0.1:1",
+		OwnerID:            "dyn-owner",
+		DataDir:            filepath.Join(t.TempDir(), "dyn-prev"),
+		HTTPAddr:           "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	defer func() { _ = dynNode.Close(context.Background()) }()
+
+	// 1. PrevEpoch >= NextEpoch MUST fail closed upfront with ErrInvalidConfig.
+	for _, prev := range []uint64{3, 4} {
+		if _, err := dynNode.AdminPromoteReplica(ctx, AdminPromoteReplicaRequest{
+			PartitionID:     "range-1",
+			PrevEpoch:       prev,
+			NextEpoch:       3,
+			Tier:            controlplane.TierHot,
+			SafekeeperAddrs: []string{skSrv.HTTPURL()},
+			StartKey:        []byte("k00"),
+			EndKey:          []byte("k10"),
+			RangeBoundsSet:  true,
+			PeerStreamAddrs: []string{srcRM.StreamAddr()},
+		}); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+			t.Fatalf("PrevEpoch=%d >= NextEpoch=3: expected ErrInvalidConfig, got %v", prev, err)
+		}
+	}
+
+	// 2. Append an Epoch-2 write whose "kv/..." key falls inside [k00, kz) and verify
+	// unmounted zero-S3 AdminPromoteReplica(PrevEpoch=2, NextEpoch=3) drains Epoch 2
+	// completely on top of the Epoch-1 P2P snapshot!
+	srcHost2, err := srcRM.MountRange(ctx, MountRangeConfig{
+		Descriptor: rangedir.RangeDescriptor{
+			RangeID:        2,
+			StartKey:       []byte("ka"),
+			EndKey:         []byte("kz"),
+			RangeEpoch:     1,
+			ConsensusEpoch: 1,
+			Voters:         []uint64{11},
+		},
+		Role: virtuallog.RolePrimary,
+	})
+	if err != nil {
+		t.Fatalf("src MountRange 2: %v", err)
+	}
+	p1, _ := encodeKVCommand(kvOpPut, "ka-e1", []byte("v1"))
+	if _, err := srcHost2.Propose(ctx, "r2-e1", p1, nil); err != nil {
+		t.Fatalf("src2 Propose: %v", err)
+	}
+	rsl2, err := NewRemoteSafekeeperLoglet(ctx, RemoteSafekeeperConfig{
+		PartitionID: "range-2",
+		Epoch:       2,
+		Addrs:       []string{skSrv.HTTPURL()},
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteSafekeeperLoglet e2: %v", err)
+	}
+	e2Payload, _ := encodeKVCommand(kvOpPut, "e2-only", []byte("drained-e2"))
+	e2WM, err := rsl2.Append(ctx, replication.CommandEnvelope{
+		Version:        replication.EnvelopeVersionV1,
+		Watermark:      replication.Watermark{PartitionID: "range-2", Epoch: 2},
+		IdempotencyKey: "r2-e2-1",
+		Payload:        e2Payload,
+	})
+	_ = rsl2.Close()
+	if err != nil {
+		t.Fatalf("append e2: %v", err)
+	}
+
+	st, err := dynNode.AdminPromoteReplica(ctx, AdminPromoteReplicaRequest{
+		PartitionID:     "range-2",
+		PrevEpoch:       2,
+		NextEpoch:       3,
+		Tier:            controlplane.TierHot,
+		SafekeeperAddrs: []string{skSrv.HTTPURL()},
+		StartKey:        []byte("ka"),
+		EndKey:          []byte("kz"),
+		RangeBoundsSet:  true,
+		RangeEpoch:      1,
+		PeerStreamAddrs: []string{srcRM.StreamAddr()},
+	})
+	if err != nil {
+		t.Fatalf("AdminPromoteReplica with PrevEpoch=2 drain: %v", err)
+	}
+	if st.Epoch != 3 || st.Watermark.Epoch != 2 || st.Watermark.Index < e2WM.Index {
+		t.Fatalf("expected drained Epoch-2 watermark >= %+v under Epoch 3, got %+v", e2WM, st)
+	}
+	mp := dynNode.getPartition("range-2")
+	if err := mp.host.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(db *treedb.DB) error {
+		got, gerr := db.Get([]byte("kv/e2-only"))
+		if gerr != nil || string(got) != "drained-e2" {
+			return fmt.Errorf("kv/e2-only = %q (err=%v), want drained-e2", string(got), gerr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify drained Epoch-2 write on dynNode: %v", err)
 	}
 }
 

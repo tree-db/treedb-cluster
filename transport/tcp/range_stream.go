@@ -207,8 +207,23 @@ func NewP2PRangeStreamServer(cfg P2PRangeStreamServerConfig) (*P2PRangeStreamSer
 	ln, err := world.Net().Listen("tcp", listenAddr)
 	if err == nil && cfg.TLSConfig != nil {
 		srvCfg := cfg.TLSConfig.Clone()
-		if dst.Simulated(world) && srvCfg.Time == nil {
-			srvCfg.Time = world.Now
+		if dst.Simulated(world) {
+			if srvCfg.Time == nil {
+				srvCfg.Time = world.Now
+			}
+			if origGetConfig := srvCfg.GetConfigForClient; origGetConfig != nil {
+				srvCfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+					selected, cerr := origGetConfig(hello)
+					if cerr != nil || selected == nil {
+						return selected, cerr
+					}
+					cloned := selected.Clone()
+					if cloned.Time == nil {
+						cloned.Time = world.Now
+					}
+					return cloned, nil
+				}
+			}
 		}
 		ln = tls.NewListener(ln, srvCfg)
 	}
@@ -318,11 +333,12 @@ func (s *P2PRangeStreamServer) acceptLoop() {
 
 func (s *P2PRangeStreamServer) handleConn(conn net.Conn) {
 	if tc, ok := conn.(*tls.Conn); ok {
-		_ = conn.SetDeadline(s.world.Now().Add(s.handshakeTimeout))
-		if err := tc.HandshakeContext(s.ctx); err != nil {
+		hsCtx, hsCancel := dst.WithTimeout(s.world, s.ctx, s.handshakeTimeout)
+		err := handshakeWithWorld(s.world, hsCtx, tc)
+		hsCancel()
+		if err != nil {
 			return
 		}
-		_ = conn.SetDeadline(time.Time{})
 		if len(s.allowedRoles) > 0 {
 			st := tc.ConnectionState()
 			if _, err := tlsconfig.AuthorizeConnectionState(&st, s.allowedRoles...); err != nil {
@@ -436,7 +452,7 @@ func (s *P2PRangeStreamServer) handleConn(conn net.Conn) {
 		},
 	}
 
-	_, exportErr := s.provider.ExportRangeSnapshot(s.ctx, req.PartitionID, cw)
+	exportStats, exportErr := s.provider.ExportRangeSnapshot(s.ctx, req.PartitionID, cw)
 	if exportErr != nil {
 		if errors.Is(exportErr, ErrRangeEpochMismatch) {
 			curEpoch := meta.RangeEpoch
@@ -457,6 +473,28 @@ func (s *P2PRangeStreamServer) handleConn(conn net.Conn) {
 			}
 			sendErr("epoch_mismatch", err.Error(), curEpoch)
 		}
+		return
+	}
+
+	// Enforce MaxEpoch, PartitionID, and Bounds consistently against the
+	// actually exported snapshot watermark before emitting RangeFrameEOF so
+	// header metadata and exported bytes can never drift past req.MaxEpoch.
+	if req.MaxEpoch > 0 && exportStats.Watermark.Epoch > req.MaxEpoch {
+		sendErr("epoch_mismatch",
+			fmt.Sprintf("exported consensus epoch %d > requested max epoch %d", exportStats.Watermark.Epoch, req.MaxEpoch),
+			meta.RangeEpoch)
+		return
+	}
+	if exportStats.Watermark.PartitionID != "" && exportStats.Watermark.PartitionID != req.PartitionID {
+		sendErr("internal",
+			fmt.Sprintf("exported partition %q != requested %q", exportStats.Watermark.PartitionID, req.PartitionID),
+			meta.RangeEpoch)
+		return
+	}
+	if !bytes.Equal(exportStats.Bounds.StartKey, req.StartKey) || !bytes.Equal(exportStats.Bounds.EndKey, req.EndKey) {
+		sendErr("bounds_mismatch",
+			fmt.Sprintf("exported bounds [%x,%x) != requested [%x,%x)", exportStats.Bounds.StartKey, exportStats.Bounds.EndKey, req.StartKey, req.EndKey),
+			meta.RangeEpoch)
 		return
 	}
 
@@ -691,8 +729,13 @@ func (c *P2PRangeStreamClient) dial(ctx context.Context, addr string) (net.Conn,
 	if dst.Simulated(c.world) && clientTLS.Time == nil {
 		clientTLS.Time = c.world.Now
 	}
+	if clientTLS.ServerName == "" {
+		if host, _, herr := net.SplitHostPort(addr); herr == nil {
+			clientTLS.ServerName = host
+		}
+	}
 	tc := tls.Client(rawConn, clientTLS)
-	if err := tc.HandshakeContext(dialCtx); err != nil {
+	if err := handshakeWithWorld(c.world, dialCtx, tc); err != nil {
 		_ = rawConn.Close()
 		return nil, err
 	}

@@ -575,6 +575,9 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 	if req.NextEpoch == 0 {
 		return AdminPartitionStatus{}, fmt.Errorf("%w: next_epoch must be >= 1", virtuallog.ErrInvalidConfig)
 	}
+	if req.PrevEpoch > 0 && req.PrevEpoch >= req.NextEpoch {
+		return AdminPartitionStatus{}, fmt.Errorf("%w: prev_epoch %d must be < next_epoch %d", virtuallog.ErrInvalidConfig, req.PrevEpoch, req.NextEpoch)
+	}
 	if !req.Tier.Valid() {
 		return AdminPartitionStatus{}, fmt.Errorf("%w: invalid tier %q", virtuallog.ErrInvalidConfig, req.Tier)
 	}
@@ -736,7 +739,8 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 		if dirErr != nil {
 			return AdminPartitionStatus{}, dirErr
 		}
-		if _, herr := hydrateZeroS3RangeDir(
+		hydrateMaxEpoch := req.NextEpoch
+		hydratedWM, herr := hydrateZeroS3RangeDir(
 			ctx,
 			dbDir,
 			n.hostDBOptions(),
@@ -744,17 +748,24 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 			req.PartitionID,
 			*promoteRangeBoundsPtr,
 			req.RangeEpoch,
-			req.NextEpoch,
+			hydrateMaxEpoch,
 			promoteStreamCli,
-		); herr != nil {
+		)
+		if herr != nil {
 			n.reclaimPartitionDir(dbDir)
 			return AdminPartitionStatus{}, fmt.Errorf("p2p range snapshot hydrate before promote: %w", herr)
 		}
 		preHydratedDBDir = dbDir
 
-		// Seal and drain any remaining predecessor-epoch Safekeeper WAL records
-		// directly into the P2P-hydrated local DB before opening NextEpoch.
-		if req.PrevEpoch > 0 && req.PrevEpoch < req.NextEpoch {
+		// If the hydrated range snapshot is not already at NextEpoch, seal and
+		// drain any remaining predecessor-epoch Safekeeper WAL records directly
+		// into the P2P-hydrated local DB and verify completeness before opening
+		// NextEpoch.
+		if hydratedWM.Epoch < req.NextEpoch && req.PrevEpoch > 0 && req.PrevEpoch < req.NextEpoch {
+			if hydratedWM.Epoch > req.PrevEpoch {
+				n.reclaimPartitionDir(preHydratedDBDir)
+				return AdminPartitionStatus{}, fmt.Errorf("%w: hydrated range epoch %d > prev_epoch %d", virtuallog.ErrStaleEpoch, hydratedWM.Epoch, req.PrevEpoch)
+			}
 			prevAddrs := req.PrevSafekeeperAddrs
 			if len(prevAddrs) == 0 {
 				prevAddrs = req.SafekeeperAddrs
@@ -781,10 +792,15 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 				n.reclaimPartitionDir(preHydratedDBDir)
 				return AdminPartitionStatus{}, controlplane.WrapIrreversible(fmt.Errorf("read sealed watermark epoch %d: %w", req.PrevEpoch, wmErr))
 			}
+			if sealedWM.Epoch == 0 {
+				sealedWM.Epoch = req.PrevEpoch
+			}
 			if sealedIdx > sealedWM.Index {
 				sealedWM.Index = sealedIdx
 			}
-			if sealedWM.Index > 0 {
+			alreadyCovered := hydratedWM.Epoch > sealedWM.Epoch ||
+				(hydratedWM.Epoch == sealedWM.Epoch && hydratedWM.Index >= sealedWM.Index)
+			if sealedWM.Index > 0 && !alreadyCovered {
 				drainHost, derr := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
 					PartitionID:            req.PartitionID,
 					OwnerID:                n.cfg.OwnerID,
@@ -804,8 +820,23 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 					n.reclaimPartitionDir(preHydratedDBDir)
 					return AdminPartitionStatus{}, controlplane.WrapIrreversible(fmt.Errorf("drain sealed predecessor epoch %d into P2P-hydrated range: %w", req.PrevEpoch, derr))
 				}
+				drainWM, werr := drainHost.Watermark()
 				_ = n.closeCollectionStateForDB(drainHost.DB())
 				_ = drainHost.CloseLocalOnly()
+				if werr != nil {
+					_ = oldLoglet.Close()
+					n.reclaimPartitionDir(preHydratedDBDir)
+					return AdminPartitionStatus{}, controlplane.WrapIrreversible(fmt.Errorf("read drained watermark epoch %d: %w", req.PrevEpoch, werr))
+				}
+				complete := drainWM.Epoch > sealedWM.Epoch ||
+					(drainWM.Epoch == sealedWM.Epoch && drainWM.Index >= sealedWM.Index)
+				if !complete {
+					_ = oldLoglet.Close()
+					n.reclaimPartitionDir(preHydratedDBDir)
+					return AdminPartitionStatus{}, controlplane.WrapIrreversible(
+						fmt.Errorf("incomplete predecessor epoch %d drain: applied %+v < sealed %+v", req.PrevEpoch, drainWM, sealedWM),
+					)
+				}
 			}
 			_ = oldLoglet.Close()
 		}

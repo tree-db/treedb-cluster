@@ -102,6 +102,9 @@ type RangeManager struct {
 	peerStreamAddrs map[uint64]string
 	rangesByPartID  map[string]*managedRange
 	rangesByID      map[rangedir.RangeID]*managedRange
+	mountingSpans   map[rangedir.RangeID]rangedir.RangeDescriptor
+	removingSpans   map[rangedir.RangeID]rangedir.RangeDescriptor
+	removingDone    map[rangedir.RangeID]chan struct{}
 }
 
 var _ tcp.RangeSnapshotProvider = (*RangeManager)(nil)
@@ -284,6 +287,9 @@ func NewRangeManager(ctx context.Context, cfg RangeManagerConfig) (*RangeManager
 		peerStreamAddrs:  peerStreamCopy,
 		rangesByPartID:   make(map[string]*managedRange),
 		rangesByID:       make(map[rangedir.RangeID]*managedRange),
+		mountingSpans:    make(map[rangedir.RangeID]rangedir.RangeDescriptor),
+		removingSpans:    make(map[rangedir.RangeID]rangedir.RangeDescriptor),
+		removingDone:     make(map[rangedir.RangeID]chan struct{}),
 	}
 
 	p2pAddr := cfg.P2PStreamAddr
@@ -461,6 +467,14 @@ func (rm *RangeManager) MountRange(ctx context.Context, mcfg MountRangeConfig) (
 		rm.mu.Unlock()
 		return nil, fmt.Errorf("%w: range %d already mounted", virtuallog.ErrInvalidConfig, desc.RangeID)
 	}
+	if _, dup := rm.mountingSpans[desc.RangeID]; dup {
+		rm.mu.Unlock()
+		return nil, fmt.Errorf("%w: range %d mount already in progress", virtuallog.ErrInvalidConfig, desc.RangeID)
+	}
+	if _, rem := rm.removingSpans[desc.RangeID]; rem {
+		rm.mu.Unlock()
+		return nil, fmt.Errorf("%w: range %d removal/purge still in progress", virtuallog.ErrInvalidConfig, desc.RangeID)
+	}
 	for _, existing := range rm.rangesByID {
 		if existing.desc.OverlapsSpan(desc.StartKey, desc.EndKey) {
 			rm.mu.Unlock()
@@ -469,6 +483,23 @@ func (rm *RangeManager) MountRange(ctx context.Context, mcfg MountRangeConfig) (
 				existing.rangeID, existing.desc.StartKey, existing.desc.EndKey)
 		}
 	}
+	for id, inflight := range rm.mountingSpans {
+		if inflight.OverlapsSpan(desc.StartKey, desc.EndKey) {
+			rm.mu.Unlock()
+			return nil, fmt.Errorf("%w: range %d [%x,%x) overlaps mounting range %d [%x,%x)",
+				virtuallog.ErrInvalidConfig, desc.RangeID, desc.StartKey, desc.EndKey,
+				id, inflight.StartKey, inflight.EndKey)
+		}
+	}
+	for id, removing := range rm.removingSpans {
+		if removing.OverlapsSpan(desc.StartKey, desc.EndKey) {
+			rm.mu.Unlock()
+			return nil, fmt.Errorf("%w: range %d [%x,%x) overlaps removing/purging range %d [%x,%x)",
+				virtuallog.ErrInvalidConfig, desc.RangeID, desc.StartKey, desc.EndKey,
+				id, removing.StartKey, removing.EndKey)
+		}
+	}
+	rm.mountingSpans[desc.RangeID] = desc.Clone()
 	peerAddrs := append([]string(nil), mcfg.PeerStreamAddrs...)
 	customPeers := len(peerAddrs) > 0
 	if !customPeers {
@@ -479,6 +510,15 @@ func (rm *RangeManager) MountRange(ctx context.Context, mcfg MountRangeConfig) (
 		peerRaftSnap[id] = addr
 	}
 	rm.mu.Unlock()
+
+	committed := false
+	defer func() {
+		if !committed {
+			rm.mu.Lock()
+			delete(rm.mountingSpans, desc.RangeID)
+			rm.mu.Unlock()
+		}
+	}()
 
 	skLoglet, err := rm.engine.OpenLoglet(ctx, safekeeper.Config{
 		PartitionID:   partID,
@@ -549,18 +589,15 @@ func (rm *RangeManager) MountRange(ctx context.Context, mcfg MountRangeConfig) (
 	}
 
 	rm.mu.Lock()
+	delete(rm.mountingSpans, desc.RangeID)
 	if rm.closed {
 		rm.mu.Unlock()
 		_ = host.Close()
 		return nil, virtuallog.ErrClosed
 	}
-	if _, dup := rm.rangesByID[desc.RangeID]; dup {
-		rm.mu.Unlock()
-		_ = host.Close()
-		return nil, fmt.Errorf("%w: range %d concurrently mounted", virtuallog.ErrInvalidConfig, desc.RangeID)
-	}
 	rm.rangesByID[desc.RangeID] = mr
 	rm.rangesByPartID[partID] = mr
+	committed = true
 	rm.mu.Unlock()
 
 	return host, nil
@@ -599,21 +636,46 @@ func (rm *RangeManager) CompactRangeWAL(ctx context.Context, rangeID rangedir.Ra
 // RemoveRange closes ONLY rangeID's PartitionHost and Raft group (NEVER closing
 // SharedDB), purges [StartKey, EndKey) and its "\x00sys/range/<partID>/"
 // metadata via replication.PurgeRangeKeys, and compacts its GroupWALStore group
-// cleanly. Idempotent if rangeID is not mounted.
+// cleanly. While removal and PurgeRangeKeys are in flight, rangeID and its
+// [StartKey, EndKey) span remain fenced against concurrent MountRange calls.
+// Idempotent if rangeID is not mounted.
 func (rm *RangeManager) RemoveRange(ctx context.Context, rangeID rangedir.RangeID) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	rm.mu.Lock()
-	mr, ok := rm.rangesByID[rangeID]
-	if ok {
-		delete(rm.rangesByID, rangeID)
-		delete(rm.rangesByPartID, mr.partID)
+	if _, mounting := rm.mountingSpans[rangeID]; mounting {
+		rm.mu.Unlock()
+		return fmt.Errorf("%w: range %d mount is in progress", virtuallog.ErrInvalidConfig, rangeID)
 	}
-	rm.mu.Unlock()
+	if waitCh, removing := rm.removingDone[rangeID]; removing {
+		rm.mu.Unlock()
+		select {
+		case <-waitCh:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	mr, ok := rm.rangesByID[rangeID]
 	if !ok || mr == nil {
+		rm.mu.Unlock()
 		return nil
 	}
+	delete(rm.rangesByID, rangeID)
+	delete(rm.rangesByPartID, mr.partID)
+	doneCh := make(chan struct{})
+	rm.removingSpans[rangeID] = mr.desc.Clone()
+	rm.removingDone[rangeID] = doneCh
+	rm.mu.Unlock()
+
+	defer func() {
+		rm.mu.Lock()
+		delete(rm.removingSpans, rangeID)
+		delete(rm.removingDone, rangeID)
+		rm.mu.Unlock()
+		close(doneCh)
+	}()
 
 	if mr.host != nil {
 		mr.host.StopTailing()
@@ -722,7 +784,15 @@ func (rm *RangeManager) Close() error {
 		delete(rm.rangesByID, id)
 		delete(rm.rangesByPartID, mr.partID)
 	}
+	inFlightRemovals := make([]chan struct{}, 0, len(rm.removingDone))
+	for _, ch := range rm.removingDone {
+		inFlightRemovals = append(inFlightRemovals, ch)
+	}
 	rm.mu.Unlock()
+
+	for _, ch := range inFlightRemovals {
+		<-ch
+	}
 
 	var firstErr error
 	record := func(err error) {

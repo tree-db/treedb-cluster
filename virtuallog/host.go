@@ -52,8 +52,9 @@ type PartitionHostConfig struct {
 	//   - Either ApplierOpts.KeyPrefix != "" OR RangeBounds != nil MUST be set
 	//     (setting neither or BOTH fails closed with ErrInvalidConfig).
 	//   - HybridMount MUST be false (fails closed with ErrInvalidConfig).
-	//   - Legacy KeyPrefix-only SharedDB rejects non-nil Backend; RangeBounds
-	//     mode permits nil Backend (zero-S3 P2P) or optional range-scoped Backend.
+	//   - Backend MUST be nil on SharedDB hosts (whole-DB snapshot adapters are
+	//     incompatible with shared multi-range DBs; range-scoped object-store
+	//     staging is deferred to M2-5).
 	//   - DBDir is optional and not opened or swapped.
 	//   - Close and CloseLocalOnly do NOT close SharedDB.
 	SharedDB *treedb.DB
@@ -344,7 +345,7 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		if cfg.HybridMount {
 			return nil, fmt.Errorf("%w: SharedDB cannot be combined with HybridMount", ErrInvalidConfig)
 		}
-		if !rangeBoundsEnabled && cfg.Backend != nil {
+		if cfg.Backend != nil {
 			return nil, fmt.Errorf("%w: SharedDB cannot be combined with whole-DB snapshot Backend", ErrInvalidConfig)
 		}
 		if cfg.DefaultDBProfile != "" {
@@ -584,7 +585,7 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 
 	if err := host.replayFromLogletUnderApplyMu(ctx, cfg.Loglet, 0); err != nil {
 		if isWALPrunedErr(err) && host.canCatchUpRangeFromSnapshot() {
-			if _, catchErr := host.catchUpRangeFromSnapshot(ctx, cfg.Loglet.Epoch(), initWM); catchErr != nil {
+			if _, catchErr := host.catchUpRangeFromSnapshot(ctx, cfg.Loglet.Epoch(), initWM, true); catchErr != nil {
 				closeOpened()
 				return nil, fmt.Errorf("virtuallog: range snapshot catch-up on mount (%v): %w", err, catchErr)
 			}

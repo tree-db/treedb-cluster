@@ -195,6 +195,8 @@ func TestRangeStream_InterruptedTCPAndEpochFence(t *testing.T) {
 	var (
 		injectResetAfterDataFrame atomic.Int32
 		bumpSenderEpochAtFrame    atomic.Int32
+		bumpReceiverEpochAtFrame  atomic.Int32
+		receiverLocalEpoch        atomic.Uint64
 		dataFramesSeen            atomic.Int32
 	)
 
@@ -228,6 +230,9 @@ func TestRangeStream_InterruptedTCPAndEpochFence(t *testing.T) {
 						}
 						if bump := bumpSenderEpochAtFrame.Load(); bump > 0 && seen == bump {
 							hr1.epoch.Store(6)
+						}
+						if rbump := bumpReceiverEpochAtFrame.Load(); rbump > 0 && seen == rbump {
+							receiverLocalEpoch.Store(7)
 						}
 					}
 					return nil
@@ -323,19 +328,26 @@ func TestRangeStream_InterruptedTCPAndEpochFence(t *testing.T) {
 				return
 			}
 
-			// 4. Concurrent receiver RangeEpoch bump while stream is in flight -> MUST fence before commit with ZERO partial keys!
+			// 4. Concurrent receiver RangeEpoch bump mid-stream (6 -> 7 after 4 data
+			// frames have already streamed!) -> MUST fence at EOF before commit with ZERO partial keys!
 			dataFramesSeen.Store(0)
+			receiverLocalEpoch.Store(6)
+			bumpReceiverEpochAtFrame.Store(4)
 			_, err = client.FetchAndInstall(ctx, srvAddr, tcp.RangeStreamRequest{
 				PartitionID: "range-1",
 				StartKey:    r1Bounds.StartKey,
 				EndKey:      r1Bounds.EndKey,
 				RangeEpoch:  6,
 			}, dstDB, installOpts, func() uint64 {
-				// Simulate concurrent RangeEpoch bump on receiver before commit.
-				return 7
+				return receiverLocalEpoch.Load()
 			})
+			bumpReceiverEpochAtFrame.Store(0)
 			if !errors.Is(err, tcp.ErrRangeEpochMismatch) {
-				h.Failf("expected ErrRangeEpochMismatch on receiver epoch bump, got %v", err)
+				h.Failf("expected ErrRangeEpochMismatch on mid-stream receiver epoch bump, got %v", err)
+				return
+			}
+			if gotFrames := dataFramesSeen.Load(); gotFrames < 4 {
+				h.Failf("expected >= 4 data frames streamed before mid-stream receiver EOF fence, got %d", gotFrames)
 				return
 			}
 			if n := countRangeKeys(t, dstDB, r1Bounds.StartKey, r1Bounds.EndKey); n != 0 {
