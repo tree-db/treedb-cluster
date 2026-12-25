@@ -19,6 +19,7 @@ const (
 type catalogDocument struct {
 	SchemaVersion uint32            `json:"schema_version"`
 	Version       uint64            `json:"version"`
+	MaxRangeID    uint64            `json:"max_range_id,omitempty"`
 	Ranges        []RangeDescriptor `json:"ranges"`
 }
 
@@ -209,6 +210,63 @@ func (d *Directory) UpdateRangeReplicas(
 	return outUpdated.Clone(), ver, nil
 }
 
+// AllocateRangeID atomically reserves and persists the next strictly monotonic
+// RangeID in _meta so retired IDs are never reused even after merges and
+// coordinator restarts.
+func (d *Directory) AllocateRangeID(ctx context.Context) (RangeID, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for attempt := 0; attempt < maxCASRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		state, token, doc, exists, err := d.loadCatalog(ctx)
+		if err != nil {
+			return 0, err
+		}
+		if !exists {
+			return 0, ErrRangeNotFound
+		}
+		maxID := maxRangeIDInDoc(doc)
+		nextID := maxID + 1
+		nextDoc := catalogDocument{
+			SchemaVersion: catalogSchemaVersion,
+			Version:       doc.Version + 1,
+			MaxRangeID:    nextID,
+			Ranges:        doc.Ranges,
+		}
+		nextState, err := encodeCatalogIntoState(state, nextDoc)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := d.store.CompareAndSwap(ctx, token, nextState); err != nil {
+			if errors.Is(err, controlplane.ErrConflict) {
+				continue
+			}
+			return 0, err
+		}
+		return RangeID(nextID), nil
+	}
+	return 0, fmt.Errorf("rangedir: allocate range_id CAS exceeded %d retries: %w", maxCASRetries, controlplane.ErrConflict)
+}
+
+func maxRangeIDInDoc(doc *catalogDocument) uint64 {
+	var m uint64
+	if doc == nil {
+		return 0
+	}
+	if doc.MaxRangeID > m {
+		m = doc.MaxRangeID
+	}
+	for i := range doc.Ranges {
+		if uint64(doc.Ranges[i].RangeID) > m {
+			m = uint64(doc.Ranges[i].RangeID)
+		}
+	}
+	return m
+}
+
 func (d *Directory) runCAS(
 	ctx context.Context, allowMissing bool,
 	fn func(doc *catalogDocument, exists bool) ([]RangeDescriptor, bool, error),
@@ -238,11 +296,18 @@ func (d *Directory) runCAS(
 			return nil, 0, err
 		}
 		var nextVer uint64 = 1
+		var nextMaxID uint64
 		if exists {
 			nextVer = doc.Version + 1
+			nextMaxID = maxRangeIDInDoc(doc)
+		}
+		for i := range nextRanges {
+			if uint64(nextRanges[i].RangeID) > nextMaxID {
+				nextMaxID = uint64(nextRanges[i].RangeID)
+			}
 		}
 		nextState, err := encodeCatalogIntoState(state, catalogDocument{
-			SchemaVersion: catalogSchemaVersion, Version: nextVer, Ranges: nextRanges,
+			SchemaVersion: catalogSchemaVersion, Version: nextVer, MaxRangeID: nextMaxID, Ranges: nextRanges,
 		})
 		if err != nil {
 			return nil, 0, err
