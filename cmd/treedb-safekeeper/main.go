@@ -45,6 +45,11 @@ func run(args []string) error {
 		electionTick       = fs.Int("election-tick", 10, "Raft election timeout in ticks")
 		heartbeatTick      = fs.Int("heartbeat-tick", 1, "Raft heartbeat interval in ticks")
 		disableWALSync     = fs.Bool("disable-wal-sync", false, "disable per-batch WAL fsync (testing only)")
+		tlsCertFile        = fs.String("tls-cert", "", "path to PEM-encoded TLS certificate for cluster mTLS 1.3")
+		tlsKeyFile         = fs.String("tls-key", "", "path to PEM-encoded TLS private key for cluster mTLS 1.3")
+		tlsCAFile          = fs.String("tls-ca", "", "path to PEM-encoded root CA bundle for verifying cluster peers/clients")
+		tlsRequireClient   = fs.Bool("tls-require-client-cert", false, "require and verify client X.509 certificates on HTTP endpoints")
+		tlsReloadInterval  = fs.Duration("tls-reload-interval", 5*time.Second, "background check interval for hot-reloading rotated TLS certificates on disk")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -127,6 +132,21 @@ func run(args []string) error {
 	}
 	if setFlags["disable-wal-sync"] {
 		cfg.DisableWALSync = *disableWALSync
+	}
+	if setFlags["tls-cert"] {
+		cfg.TLS.CertFile = *tlsCertFile
+	}
+	if setFlags["tls-key"] {
+		cfg.TLS.KeyFile = *tlsKeyFile
+	}
+	if setFlags["tls-ca"] {
+		cfg.TLS.CAFile = *tlsCAFile
+	}
+	if setFlags["tls-require-client-cert"] {
+		cfg.TLS.RequireClientCert = *tlsRequireClient
+	}
+	if setFlags["tls-reload-interval"] {
+		cfg.TLS.ReloadCheckInterval = *tlsReloadInterval
 	}
 
 	srv, err := node.NewSafekeeperServer(cfg)
