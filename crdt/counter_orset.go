@@ -3,6 +3,7 @@ package crdt
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 	"slices"
 
 	"github.com/tree-db/treedb-distributed/hlc"
@@ -36,7 +37,15 @@ func cmpSlot(a, b PNCounterSlot) int {
 	}
 }
 
-// Add increments (delta > 0) or decrements (delta < 0) the accumulator owned by (regionID, nodeID).
+func addSatUint64(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
+		return math.MaxUint64
+	}
+	return a + b
+}
+
+// Add increments (delta > 0) or decrements (delta < 0) the accumulator owned by
+// (regionID, nodeID), using saturating uint64 addition to preserve monotonicity.
 func (c *PNCounter) Add(regionID string, nodeID uint64, delta int64) {
 	if delta == 0 {
 		return
@@ -50,8 +59,8 @@ func (c *PNCounter) Add(regionID string, nodeID uint64, delta int64) {
 	}
 	key := PNCounterSlot{RegionID: regionID, NodeID: nodeID, Pos: addPos, Neg: addNeg}
 	if idx, ok := slices.BinarySearchFunc(c.Slots, key, cmpSlot); ok {
-		c.Slots[idx].Pos += addPos
-		c.Slots[idx].Neg += addNeg
+		c.Slots[idx].Pos = addSatUint64(c.Slots[idx].Pos, addPos)
+		c.Slots[idx].Neg = addSatUint64(c.Slots[idx].Neg, addNeg)
 	} else {
 		c.Slots = slices.Insert(c.Slots, idx, key)
 	}
@@ -104,21 +113,34 @@ func normalizePNCounter(c PNCounter) PNCounter {
 // MergePNCounter computes the bit-deterministic join-semilattice merge of two PNCounters.
 func MergePNCounter(a, b PNCounter) PNCounter { return mergePNCounter(nil, a, b) }
 
-// MergePNCounter merges two PNCounters reusing scratch buffers in s.
-func (s *MergeScratch) MergePNCounter(a, b PNCounter) PNCounter { return mergePNCounter(s, a, b) }
+// MergePNCounter merges two PNCounters reusing a non-overlapping double-buffered
+// scratch bank in s, safe for acc = s.MergePNCounter(acc, delta).
+func (s *MergeScratch) MergePNCounter(a, b PNCounter) PNCounter {
+	idx := s.slotIdx & 1
+	alt := idx ^ 1
+	if !slicesOverlap(a.Slots, s.slotBank[idx]) && !slicesOverlap(b.Slots, s.slotBank[idx]) {
+		s.slotIdx = alt
+		return mergePNCounter(&s.slotBank[idx], a, b)
+	}
+	if !slicesOverlap(a.Slots, s.slotBank[alt]) && !slicesOverlap(b.Slots, s.slotBank[alt]) {
+		s.slotIdx = idx
+		return mergePNCounter(&s.slotBank[alt], a, b)
+	}
+	return mergePNCounter(nil, a, b)
+}
 
-func mergePNCounter(s *MergeScratch, a, b PNCounter) PNCounter {
+func mergePNCounter(bank *[]PNCounterSlot, a, b PNCounter) PNCounter {
 	var base []PNCounterSlot
-	if s != nil {
-		base = s.slots
+	if bank != nil {
+		base = *bank
 	}
 	slots, ok := mergePNSlotsFast(allocBuf(base, max(len(a.Slots), len(b.Slots))), a.Slots, b.Slots)
 	if !ok {
 		a, b = normalizePNCounter(a), normalizePNCounter(b)
 		slots, _ = mergePNSlotsFast(allocBuf(base, max(len(a.Slots), len(b.Slots))), a.Slots, b.Slots)
 	}
-	if s != nil {
-		s.slots = slots
+	if bank != nil {
+		*bank = slots
 	}
 	return PNCounter{Slots: nilIfEmpty(slots)}
 }
@@ -183,6 +205,14 @@ func DecodePNCounter(raw []byte) (PNCounter, error) {
 	return ensureCanonicalPNCounter(PNCounter{Slots: slots}), nil
 }
 
+// ORSetTombstone pairs a removed add-tag with the HLC timestamp at which the
+// removal occurred so CompactMetadata never prunes a live delete before all
+// replicas have observed it.
+type ORSetTombstone struct {
+	Tag       OriginStamp
+	RemovedAt hlc.Timestamp
+}
+
 // ORSetEntry stores a live element and its canonically sorted unique add-tags.
 type ORSetEntry struct {
 	Element []byte
@@ -192,16 +222,23 @@ type ORSetEntry struct {
 // ORSet is an Add-Wins Observed-Remove Set CRDT.
 type ORSet struct {
 	Entries []ORSetEntry
-	Removed []OriginStamp
+	Removed []ORSetTombstone
 }
 
 func cmpOREntryElem(e ORSetEntry, target []byte) int { return bytes.Compare(e.Element, target) }
 
-func containsStamp(sorted []OriginStamp, target OriginStamp) bool {
+func maxHLC(a, b hlc.Timestamp) hlc.Timestamp {
+	if a.Compare(b) >= 0 {
+		return a
+	}
+	return b
+}
+
+func containsTombstone(sorted []ORSetTombstone, target *OriginStamp) bool {
 	lo, hi := 0, len(sorted)
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
-		if c := sorted[mid].Compare(target); c == 0 {
+		if c := compareStampPtr(&sorted[mid].Tag, target); c == 0 {
 			return true
 		} else if c < 0 {
 			lo = mid + 1
@@ -215,7 +252,7 @@ func containsStamp(sorted []OriginStamp, target OriginStamp) bool {
 // Add inserts elem tagged with a unique causal OriginStamp tag.
 func (s *ORSet) Add(elem []byte, tag OriginStamp) {
 	*s = ensureCanonicalORSet(*s)
-	if containsStamp(s.Removed, tag) {
+	if containsTombstone(s.Removed, &tag) {
 		return
 	}
 	if idx, ok := slices.BinarySearchFunc(s.Entries, elem, cmpOREntryElem); ok {
@@ -227,13 +264,19 @@ func (s *ORSet) Add(elem []byte, tag OriginStamp) {
 	}
 }
 
-// Remove moves all currently observed add-tags of elem into the Removed set.
-func (s *ORSet) Remove(elem []byte) {
+// Remove moves all currently observed add-tags of elem into Removed stamped with removeTS.
+func (s *ORSet) Remove(elem []byte, removeTS hlc.Timestamp) {
 	*s = ensureCanonicalORSet(*s)
-	if idx, ok := slices.BinarySearchFunc(s.Entries, elem, cmpOREntryElem); ok {
-		s.Removed = dedupSortedStamps(append(slices.Clone(s.Removed), s.Entries[idx].Tags...))
-		s.Entries = nilIfEmpty(slices.Delete(s.Entries, idx, idx+1))
+	idx, ok := slices.BinarySearchFunc(s.Entries, elem, cmpOREntryElem)
+	if !ok {
+		return
 	}
+	added := make([]ORSetTombstone, len(s.Entries[idx].Tags))
+	for i, tag := range s.Entries[idx].Tags {
+		added[i] = ORSetTombstone{Tag: tag, RemovedAt: removeTS}
+	}
+	s.Removed = dedupSortedTombstones(append(slices.Clone(s.Removed), added...))
+	s.Entries = nilIfEmpty(slices.Delete(s.Entries, idx, idx+1))
 }
 
 // Contains reports whether elem is currently present in the set.
@@ -255,12 +298,14 @@ func (s ORSet) Elements() [][]byte {
 // Clone returns a deep copy of s in canonical form.
 func (s ORSet) Clone() ORSet { return MergeORSet(s, ORSet{}) }
 
-// CompactMetadata prunes Removed tombstone tags strictly older than safeGlobalHLC.
+// CompactMetadata prunes Removed tombstones only when BOTH RemovedAt and
+// Tag.Timestamp are strictly older than safeGlobalHLC, preventing zombie
+// resurrection of long-lived elements removed at or after safeGlobalHLC.
 func (s *ORSet) CompactMetadata(safeGlobalHLC hlc.Timestamp) int {
 	*s = ensureCanonicalORSet(*s)
 	pruned, kept := 0, s.Removed[:0]
 	for _, t := range s.Removed {
-		if t.Timestamp.Less(safeGlobalHLC) {
+		if t.RemovedAt.Less(safeGlobalHLC) && t.Tag.Timestamp.Less(safeGlobalHLC) {
 			pruned++
 			continue
 		}
@@ -278,7 +323,41 @@ func orSetSizing(entries []ORSetEntry) (totalTags, totalBytes int) {
 	return totalTags, totalBytes
 }
 
-func unionSortedStampsMinusFast(dst, a, b, removed []OriginStamp) ([]OriginStamp, bool) {
+func unionSortedTombstonesFast(dst, a, b []ORSetTombstone) ([]ORSetTombstone, bool) {
+	i, j := 0, 0
+	for i < len(a) || j < len(b) {
+		c := 0
+		if i == len(a) {
+			c = 1
+		} else if j == len(b) {
+			c = -1
+		} else {
+			c = compareStampPtr(&a[i].Tag, &b[j].Tag)
+		}
+		var out ORSetTombstone
+		if c <= 0 {
+			if i > 0 && compareStampPtr(&a[i-1].Tag, &a[i].Tag) >= 0 {
+				return nil, false
+			}
+			out, i = a[i], i+1
+		}
+		if c >= 0 {
+			if j > 0 && compareStampPtr(&b[j-1].Tag, &b[j].Tag) >= 0 {
+				return nil, false
+			}
+			if c == 0 {
+				out.RemovedAt = maxHLC(out.RemovedAt, b[j].RemovedAt)
+			} else {
+				out = b[j]
+			}
+			j++
+		}
+		dst = append(dst, out)
+	}
+	return dst, true
+}
+
+func unionSortedStampsMinusFast(dst, a, b []OriginStamp, removed []ORSetTombstone) ([]OriginStamp, bool) {
 	i, j, hasRem := 0, 0, len(removed) > 0
 	for i < len(a) || j < len(b) {
 		c := 0
@@ -287,23 +366,23 @@ func unionSortedStampsMinusFast(dst, a, b, removed []OriginStamp) ([]OriginStamp
 		} else if j == len(b) {
 			c = -1
 		} else {
-			c = a[i].Compare(b[j])
+			c = compareStampPtr(&a[i], &b[j])
 		}
-		var t OriginStamp
+		var tp *OriginStamp
 		if c <= 0 {
-			if i > 0 && a[i-1].Compare(a[i]) >= 0 {
+			if i > 0 && compareStampPtr(&a[i-1], &a[i]) >= 0 {
 				return nil, false
 			}
-			t, i = a[i], i+1
+			tp, i = &a[i], i+1
 		}
 		if c >= 0 {
-			if j > 0 && b[j-1].Compare(b[j]) >= 0 {
+			if j > 0 && compareStampPtr(&b[j-1], &b[j]) >= 0 {
 				return nil, false
 			}
-			t, j = b[j], j+1
+			tp, j = &b[j], j+1
 		}
-		if !hasRem || !containsStamp(removed, t) {
-			dst = append(dst, t)
+		if !hasRem || !containsTombstone(removed, tp) {
+			dst = append(dst, *tp)
 		}
 	}
 	return dst, true
@@ -311,7 +390,7 @@ func unionSortedStampsMinusFast(dst, a, b, removed []OriginStamp) ([]OriginStamp
 
 func ensureCanonicalORSet(s ORSet) ORSet {
 	for i := 1; i < len(s.Removed); i++ {
-		if s.Removed[i-1].Compare(s.Removed[i]) >= 0 {
+		if s.Removed[i-1].Tag.Compare(s.Removed[i].Tag) >= 0 {
 			return normalizeORSet(s)
 		}
 	}
@@ -322,7 +401,7 @@ func ensureCanonicalORSet(s ORSet) ORSet {
 			return normalizeORSet(s)
 		}
 		for j := range e.Tags {
-			if (j > 0 && e.Tags[j-1].Compare(e.Tags[j]) >= 0) || (hasRem && containsStamp(s.Removed, e.Tags[j])) {
+			if (j > 0 && compareStampPtr(&e.Tags[j-1], &e.Tags[j]) >= 0) || (hasRem && containsTombstone(s.Removed, &e.Tags[j])) {
 				return normalizeORSet(s)
 			}
 		}
@@ -331,7 +410,7 @@ func ensureCanonicalORSet(s ORSet) ORSet {
 }
 
 func normalizeORSet(s ORSet) ORSet {
-	rem := dedupSortedStamps(slices.Clone(s.Removed))
+	rem := dedupSortedTombstones(slices.Clone(s.Removed))
 	if len(s.Entries) == 0 {
 		return ORSet{Removed: rem}
 	}
@@ -346,7 +425,7 @@ func normalizeORSet(s ORSet) ORSet {
 		var tags []OriginStamp
 		for k := i; k < j; k++ {
 			for _, t := range tmp[k].Tags {
-				if !containsStamp(rem, t) {
+				if !containsTombstone(rem, &t) {
 					tags = append(tags, t)
 				}
 			}
@@ -373,25 +452,72 @@ func dedupSortedStamps(s []OriginStamp) []OriginStamp {
 	return out
 }
 
+func dedupSortedTombstones(s []ORSetTombstone) []ORSetTombstone {
+	if len(s) == 0 {
+		return nil
+	}
+	slices.SortFunc(s, func(a, b ORSetTombstone) int { return a.Tag.Compare(b.Tag) })
+	out := s[:0]
+	for _, t := range s {
+		if n := len(out); n > 0 && out[n-1].Tag.Equal(t.Tag) {
+			out[n-1].RemovedAt = maxHLC(out[n-1].RemovedAt, t.RemovedAt)
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+func orBankOverlaps(bank *orSetScratchBank, s *ORSet) bool {
+	if slicesOverlap(s.Removed, bank.removed) || slicesOverlap(s.Entries, bank.entries) {
+		return true
+	}
+	tStart, tEnd, checkTags := sliceCapBounds(bank.tags)
+	eStart, eEnd, checkElem := sliceCapBounds(bank.elemBuf)
+	if checkTags || checkElem {
+		for i := range s.Entries {
+			if (checkTags && sliceOverlapsRange(s.Entries[i].Tags, tStart, tEnd)) ||
+				(checkElem && sliceOverlapsRange(s.Entries[i].Element, eStart, eEnd)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // MergeORSet computes the bit-deterministic add-wins join-semilattice merge of two ORSets.
 func MergeORSet(a, b ORSet) ORSet { return mergeORSet(nil, a, b) }
 
-// MergeORSet merges two ORSets reusing scratch buffers in s.
-func (s *MergeScratch) MergeORSet(a, b ORSet) ORSet { return mergeORSet(s, a, b) }
+// MergeORSet merges two ORSets reusing a non-overlapping double-buffered scratch
+// bank in s for zero steady-state allocations, safe for acc = s.MergeORSet(acc, delta).
+func (s *MergeScratch) MergeORSet(a, b ORSet) ORSet {
+	idx := s.orIdx & 1
+	alt := idx ^ 1
+	if !orBankOverlaps(&s.orBank[idx], &a) && !orBankOverlaps(&s.orBank[idx], &b) {
+		s.orIdx = alt
+		return mergeORSet(&s.orBank[idx], a, b)
+	}
+	if !orBankOverlaps(&s.orBank[alt], &a) && !orBankOverlaps(&s.orBank[alt], &b) {
+		s.orIdx = idx
+		return mergeORSet(&s.orBank[alt], a, b)
+	}
+	return mergeORSet(nil, a, b)
+}
 
-func mergeORSet(s *MergeScratch, a, b ORSet) ORSet {
-	var remBase, tagBase []OriginStamp
+func mergeORSet(bank *orSetScratchBank, a, b ORSet) ORSet {
+	var remBase []ORSetTombstone
 	var entBase []ORSetEntry
+	var tagBase []OriginStamp
 	var elemBase []byte
-	if s != nil {
-		remBase, entBase, tagBase, elemBase = s.orRemoved, s.orEntries, s.orTags, s.orElemBuf
+	if bank != nil {
+		remBase, entBase, tagBase, elemBase = bank.removed, bank.entries, bank.tags, bank.elemBuf
 	}
-	rem, ok := unionSortedStampsMinusFast(allocBuf(remBase, len(a.Removed)+len(b.Removed)), a.Removed, b.Removed, nil)
+	rem, ok := unionSortedTombstonesFast(allocBuf(remBase, len(a.Removed)+len(b.Removed)), a.Removed, b.Removed)
 	if !ok {
-		return mergeORSet(s, normalizeORSet(a), normalizeORSet(b))
+		return mergeORSet(bank, normalizeORSet(a), normalizeORSet(b))
 	}
-	if s != nil {
-		s.orRemoved = rem
+	if bank != nil {
+		bank.removed = rem
 	}
 	if len(a.Entries)+len(b.Entries) == 0 {
 		return ORSet{Removed: nilIfEmpty(rem)}
@@ -399,20 +525,20 @@ func mergeORSet(s *MergeScratch, a, b ORSet) ORSet {
 	ta, ba := orSetSizing(a.Entries)
 	tb, bb := orSetSizing(b.Entries)
 	entCap := max(len(a.Entries), len(b.Entries))
-	if s != nil {
+	if bank != nil {
 		entCap = len(a.Entries) + len(b.Entries)
 	}
 	entries, tags, elemBuf, ok := mergeOREntriesFast(allocBuf(entBase, entCap), allocBuf(tagBase, ta+tb), allocBuf(elemBase, ba+bb), a.Entries, b.Entries, rem)
 	if !ok {
-		return mergeORSet(s, normalizeORSet(a), normalizeORSet(b))
+		return mergeORSet(bank, normalizeORSet(a), normalizeORSet(b))
 	}
-	if s != nil {
-		s.orEntries, s.orTags, s.orElemBuf = entries, tags, elemBuf
+	if bank != nil {
+		bank.entries, bank.tags, bank.elemBuf = entries, tags, elemBuf
 	}
 	return ORSet{Entries: nilIfEmpty(entries), Removed: nilIfEmpty(rem)}
 }
 
-func mergeOREntriesFast(dst []ORSetEntry, tagSlab []OriginStamp, elemSlab []byte, ae, be []ORSetEntry, rem []OriginStamp) ([]ORSetEntry, []OriginStamp, []byte, bool) {
+func mergeOREntriesFast(dst []ORSetEntry, tagSlab []OriginStamp, elemSlab []byte, ae, be []ORSetEntry, rem []ORSetTombstone) ([]ORSetEntry, []OriginStamp, []byte, bool) {
 	i, j := 0, 0
 	for i < len(ae) || j < len(be) {
 		c := 0
@@ -459,9 +585,9 @@ func mergeOREntriesFast(dst []ORSetEntry, tagSlab []OriginStamp, elemSlab []byte
 // EncodeORSet returns the canonical deterministic binary encoding of s.
 func EncodeORSet(s ORSet) []byte {
 	s = ensureCanonicalORSet(s)
-	dst := binary.AppendUvarint(append(make([]byte, 0, 16+len(s.Removed)*24+len(s.Entries)*48), codecMagicORSet, codecVersion1), uint64(len(s.Removed)))
+	dst := binary.AppendUvarint(append(make([]byte, 0, 16+len(s.Removed)*36+len(s.Entries)*48), codecMagicORSet, codecVersion1), uint64(len(s.Removed)))
 	for i := range s.Removed {
-		dst = appendOriginStamp(dst, s.Removed[i])
+		dst = s.Removed[i].RemovedAt.AppendBytes(appendOriginStamp(dst, s.Removed[i].Tag))
 	}
 	dst = binary.AppendUvarint(dst, uint64(len(s.Entries)))
 	for i := range s.Entries {
@@ -477,9 +603,9 @@ func EncodeORSet(s ORSet) []byte {
 // DecodeORSet decodes an ORSet encoded by EncodeORSet.
 func DecodeORSet(raw []byte) (ORSet, error) {
 	r := newBinReader(raw, codecMagicORSet)
-	rem := nilIfEmpty(make([]OriginStamp, r.count()))
+	rem := nilIfEmpty(make([]ORSetTombstone, r.count()))
 	for i := 0; i < len(rem) && r.err == nil; i++ {
-		rem[i] = r.stamp()
+		rem[i] = ORSetTombstone{Tag: r.stamp(), RemovedAt: r.hlcTS()}
 	}
 	entries := nilIfEmpty(make([]ORSetEntry, r.count()))
 	for i := 0; i < len(entries) && r.err == nil; i++ {

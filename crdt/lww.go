@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"unsafe"
 
 	"github.com/tree-db/treedb-distributed/hlc"
 )
@@ -26,21 +27,49 @@ var (
 
 // OriginStamp is a total-order causal version identifier combining an HLC
 // timestamp with deterministic (RegionID, NodeID) tie-breakers.
+// The zero OriginStamp{} is the unique minimum (bottom) element strictly less
+// than every non-zero OriginStamp, including stamps with negative WallTime.
 type OriginStamp struct {
 	Timestamp hlc.Timestamp
 	RegionID  string
 	NodeID    uint64
 }
 
-// IsZero reports whether s is the zero OriginStamp.
+// IsZero reports whether s is the zero OriginStamp (the lattice bottom element).
 func (s OriginStamp) IsZero() bool { return s == (OriginStamp{}) }
 
 // Equal reports whether s and other are identical across all components.
 func (s OriginStamp) Equal(other OriginStamp) bool { return s == other }
 
-// Compare returns -1, 0, or +1 under the strict total order
-// (Timestamp.WallTime, Timestamp.Logical, RegionID, NodeID).
+// Compare returns -1, 0, or +1 under the strict total order where zero
+// OriginStamp{} is the unique minimum element and all non-zero stamps are
+// ordered by (Timestamp.WallTime, Timestamp.Logical, RegionID, NodeID).
 func (s OriginStamp) Compare(other OriginStamp) int {
+	return compareStampPtr(&s, &other)
+}
+
+func compareStampPtr(s, other *OriginStamp) int {
+	sw, ow := s.Timestamp.WallTime, other.Timestamp.WallTime
+	if sw > 0 && ow > 0 && sw != ow {
+		if sw < ow {
+			return -1
+		}
+		return 1
+	}
+	return compareOriginStampSlow(s, other)
+}
+
+func compareOriginStampSlow(s, other *OriginStamp) int {
+	sZero, oZero := s.IsZero(), other.IsZero()
+	if sZero || oZero {
+		if sZero && oZero {
+			return 0
+		}
+		if sZero {
+			return -1
+		}
+		return 1
+	}
 	switch {
 	case s.Timestamp.WallTime < other.Timestamp.WallTime:
 		return -1
@@ -63,18 +92,15 @@ func (s OriginStamp) Compare(other OriginStamp) int {
 	}
 }
 
-func maxOptionalStamp(a, b OriginStamp) OriginStamp {
-	if a.IsZero() {
-		return b
-	}
-	if b.IsZero() || a.Compare(b) >= 0 {
+func maxStamp(a, b OriginStamp) OriginStamp {
+	if a.Compare(b) >= 0 {
 		return a
 	}
 	return b
 }
 
 func supersededByRowDelete(stamp, rowDel OriginStamp) bool {
-	return !rowDel.IsZero() && (stamp.IsZero() || stamp.Compare(rowDel) <= 0)
+	return !rowDel.IsZero() && stamp.Compare(rowDel) <= 0
 }
 
 // WholeRowLWW is a whole-row HLC Last-Write-Wins register with tombstone preservation.
@@ -146,16 +172,57 @@ func DecodeWholeRow(raw []byte) (WholeRowLWW, error) {
 	return WholeRowLWW{Stamp: stamp, Deleted: flag == 1, Payload: payload}, nil
 }
 
-// MergeScratch holds reusable, caller-owned scratch buffers enabling lock-free,
-// zero-allocation hot-path merges across FieldLWWEnvelope, PNCounter, and ORSet.
+type fieldScratchBank struct {
+	fields []FieldEntry
+	valBuf []byte
+}
+
+type orSetScratchBank struct {
+	entries []ORSetEntry
+	tags    []OriginStamp
+	removed []ORSetTombstone
+	elemBuf []byte
+}
+
+// MergeScratch holds double-buffered, caller-owned ping-pong scratch banks
+// enabling lock-free, zero-allocation hot-path merges across FieldLWWEnvelope,
+// PNCounter, and ORSet, including accumulator folds such as acc = s.Merge*(acc, delta).
+//
+// Returned values borrow memory from one of two internal scratch banks and remain
+// valid for the next merge on the same MergeScratch instance (the second subsequent
+// merge of the same CRDT type reuses that bank). Call Clone() or Encode*() before
+// retaining a merged result beyond that two-bank window.
 type MergeScratch struct {
-	fields    []FieldEntry
-	valBuf    []byte
-	slots     []PNCounterSlot
-	orEntries []ORSetEntry
-	orTags    []OriginStamp
-	orRemoved []OriginStamp
-	orElemBuf []byte
+	fieldBank [2]fieldScratchBank
+	fieldIdx  uint8
+	slotBank  [2][]PNCounterSlot
+	slotIdx   uint8
+	orBank    [2]orSetScratchBank
+	orIdx     uint8
+}
+
+func sliceCapBounds[T any](bank []T) (start, end uintptr, ok bool) {
+	if cap(bank) == 0 {
+		return 0, 0, false
+	}
+	full := bank[:cap(bank)]
+	return uintptr(unsafe.Pointer(&full[0])), uintptr(unsafe.Pointer(&full[len(full)-1])), true
+}
+
+func sliceOverlapsRange[T any](a []T, bStart, bEnd uintptr) bool {
+	if len(a) == 0 {
+		return false
+	}
+	aStart := uintptr(unsafe.Pointer(&a[0]))
+	aEnd := uintptr(unsafe.Pointer(&a[len(a)-1]))
+	return aStart <= bEnd && bStart <= aEnd
+}
+
+func slicesOverlap[T any](a, bank []T) bool {
+	if bStart, bEnd, ok := sliceCapBounds(bank); ok {
+		return sliceOverlapsRange(a, bStart, bEnd)
+	}
+	return false
 }
 
 func allocBuf[T any](buf []T, n int) []T {
@@ -258,14 +325,22 @@ func (r *binReader) uint64() uint64 {
 func (r *binReader) bytesSlice() []byte { return r.take(r.count()) }
 func (r *binReader) str() string        { return string(r.bytesSlice()) }
 
-func (r *binReader) stamp() OriginStamp {
+func (r *binReader) hlcTS() hlc.Timestamp {
 	rawTS := r.take(hlc.EncodedBytesLen)
 	if r.err != nil {
-		return OriginStamp{}
+		return hlc.Timestamp{}
 	}
 	ts, err := hlc.DecodeBytes(rawTS)
 	if err != nil {
 		r.fail(err.Error())
+		return hlc.Timestamp{}
+	}
+	return ts
+}
+
+func (r *binReader) stamp() OriginStamp {
+	ts := r.hlcTS()
+	if r.err != nil {
 		return OriginStamp{}
 	}
 	return OriginStamp{Timestamp: ts, RegionID: r.str(), NodeID: r.uint64()}

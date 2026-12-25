@@ -11,15 +11,8 @@ import (
 	"github.com/tree-db/treedb-distributed/hlc"
 )
 
-// FieldValue represents a single field's CRDT timestamp, tombstone bit, and
+// FieldEntry binds a field name to its CRDT timestamp, tombstone bit, and
 // format-agnostic value bytes (JSON, BSON, RowSchema, or raw binary).
-type FieldValue struct {
-	Stamp   OriginStamp
-	Deleted bool
-	Value   []byte
-}
-
-// FieldEntry binds a field name to its CRDT value in canonical sorted-slice order.
 type FieldEntry struct {
 	Name    string
 	Stamp   OriginStamp
@@ -28,7 +21,11 @@ type FieldEntry struct {
 }
 
 // FieldLWWEnvelope represents a row's field-level HLC-LWW CRDT state.
+// RowAliveStamp records the highest live row/field creation or update stamp
+// surviving RowDeleteStamp, guaranteeing consistent liveness across asynchronous
+// tombstone compaction and field-only deletes.
 type FieldLWWEnvelope struct {
+	RowAliveStamp  OriginStamp
 	RowDeleteStamp OriginStamp
 	Fields         []FieldEntry
 }
@@ -36,10 +33,10 @@ type FieldLWWEnvelope struct {
 func cmpFieldName(a, b FieldEntry) int          { return cmp.Compare(a.Name, b.Name) }
 func cmpFieldTarget(f FieldEntry, k string) int { return cmp.Compare(f.Name, k) }
 
-// NewFieldLWW constructs a canonical FieldLWWEnvelope from format-agnostic raw field bytes.
+// NewFieldLWW constructs a canonical live FieldLWWEnvelope from format-agnostic raw field bytes.
 func NewFieldLWW(fields map[string][]byte, stamp OriginStamp) FieldLWWEnvelope {
 	if len(fields) == 0 {
-		return FieldLWWEnvelope{}
+		return FieldLWWEnvelope{RowAliveStamp: stamp}
 	}
 	entries, total := make([]FieldEntry, 0, len(fields)), 0
 	for name, val := range fields {
@@ -48,10 +45,10 @@ func NewFieldLWW(fields map[string][]byte, stamp OriginStamp) FieldLWWEnvelope {
 	}
 	slices.SortFunc(entries, cmpFieldName)
 	copyFieldValuesInto(entries, total, nil)
-	return FieldLWWEnvelope{Fields: entries}
+	return FieldLWWEnvelope{RowAliveStamp: stamp, Fields: entries}
 }
 
-// FromJSON parses a top-level JSON object into a canonical FieldLWWEnvelope.
+// FromJSON parses a top-level JSON object into a canonical live FieldLWWEnvelope.
 func FromJSON(raw []byte, stamp OriginStamp) (FieldLWWEnvelope, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -71,24 +68,17 @@ func FromJSON(raw []byte, stamp OriginStamp) (FieldLWWEnvelope, error) {
 		entries = append(entries, FieldEntry{Name: k, Stamp: stamp, Value: cloneBytes(compactBuf.Bytes())})
 	}
 	slices.SortFunc(entries, cmpFieldName)
-	return FieldLWWEnvelope{Fields: nilIfEmpty(entries)}, nil
+	return FieldLWWEnvelope{RowAliveStamp: stamp, Fields: nilIfEmpty(entries)}, nil
 }
 
 // Clone returns a deep copy of e in canonical form.
 func (e FieldLWWEnvelope) Clone() FieldLWWEnvelope { return MergeFieldLWW(e, FieldLWWEnvelope{}) }
 
-// IsDeleted reports whether RowDeleteStamp is non-zero and no live (!Deleted)
-// field survives with Stamp > RowDeleteStamp.
+// IsDeleted reports whether the row is logically absent or deleted (no live
+// RowAliveStamp or live field survives RowDeleteStamp).
 func (e FieldLWWEnvelope) IsDeleted() bool {
-	if e.RowDeleteStamp.IsZero() {
-		return false
-	}
-	for i := range e.Fields {
-		if f := &e.Fields[i]; !f.Deleted && !supersededByRowDelete(f.Stamp, e.RowDeleteStamp) {
-			return false
-		}
-	}
-	return true
+	e = ensureCanonicalFieldLWW(e)
+	return e.RowAliveStamp.IsZero() || supersededByRowDelete(e.RowAliveStamp, e.RowDeleteStamp)
 }
 
 // GetField returns a defensive copy of field name's entry if present and not superseded.
@@ -110,12 +100,12 @@ func (e FieldLWWEnvelope) Field(name string) ([]byte, bool) {
 	return nil, false
 }
 
-// SetField applies a field update to e using semilattice ordering.
+// SetField applies a field update to e using semilattice ordering and advances RowAliveStamp.
 func (e *FieldLWWEnvelope) SetField(name string, value []byte, stamp OriginStamp) {
 	e.applyFieldEntry(FieldEntry{Name: name, Stamp: stamp, Value: cloneBytes(value)})
 }
 
-// DeleteField applies a field-level tombstone to e using semilattice ordering.
+// DeleteField applies a field-level tombstone to e without resurrecting a deleted row.
 func (e *FieldLWWEnvelope) DeleteField(name string, stamp OriginStamp) {
 	e.applyFieldEntry(FieldEntry{Name: name, Stamp: stamp, Deleted: true})
 }
@@ -127,6 +117,8 @@ func (e *FieldLWWEnvelope) applyFieldEntry(entry FieldEntry) {
 	}
 	if entry.Deleted {
 		entry.Value = nil
+	} else {
+		e.RowAliveStamp = maxStamp(e.RowAliveStamp, entry.Stamp)
 	}
 	if idx, ok := slices.BinarySearchFunc(e.Fields, entry.Name, cmpFieldTarget); ok {
 		if compareFieldEntry(&entry, &e.Fields[idx]) > 0 {
@@ -137,7 +129,7 @@ func (e *FieldLWWEnvelope) applyFieldEntry(entry FieldEntry) {
 	}
 }
 
-// DeleteRow records a whole-row delete tombstone at stamp and drops superseded fields.
+// DeleteRow records a whole-row delete tombstone at stamp and drops superseded state.
 func (e *FieldLWWEnvelope) DeleteRow(stamp OriginStamp) {
 	*e = MergeFieldLWW(*e, FieldLWWEnvelope{RowDeleteStamp: stamp})
 }
@@ -188,9 +180,11 @@ func (e FieldLWWEnvelope) MaterializeMap() map[string][]byte {
 	return out
 }
 
-// CompactMetadata prunes field tombstones and superseded RowDeleteStamp values
-// strictly older than safeGlobalHLC. Returns pruned count and purgeable=true
-// when a fully deleted row tombstone can be physically removed from storage.
+// CompactMetadata prunes field tombstones and RowDeleteStamp strictly older than
+// safeGlobalHLC while preserving RowAliveStamp. Because RowAliveStamp tracks row
+// liveness independently of RowDeleteStamp, replicas compacting asynchronously
+// converge bit-for-bit on all operations >= safeGlobalHLC. Returns pruned count
+// and purgeable=true when a deleted row has no remaining tombstones.
 func (e *FieldLWWEnvelope) CompactMetadata(safeGlobalHLC hlc.Timestamp) (pruned int, purgeable bool) {
 	*e = ensureCanonicalFieldLWW(*e)
 	wasDeleted := e.IsDeleted()
@@ -203,16 +197,16 @@ func (e *FieldLWWEnvelope) CompactMetadata(safeGlobalHLC hlc.Timestamp) (pruned 
 		kept = append(kept, f)
 	}
 	e.Fields = nilIfEmpty(kept)
-	if !e.RowDeleteStamp.IsZero() && e.RowDeleteStamp.Timestamp.Less(safeGlobalHLC) && (!wasDeleted || len(e.Fields) == 0) {
+	if !e.RowDeleteStamp.IsZero() && e.RowDeleteStamp.Timestamp.Less(safeGlobalHLC) {
 		e.RowDeleteStamp = OriginStamp{}
 		pruned++
-		purgeable = wasDeleted
 	}
+	purgeable = wasDeleted && e.RowDeleteStamp.IsZero() && len(e.Fields) == 0
 	return pruned, purgeable
 }
 
 func compareFieldEntry(a, b *FieldEntry) int {
-	if c := a.Stamp.Compare(b.Stamp); c != 0 {
+	if c := compareStampPtr(&a.Stamp, &b.Stamp); c != 0 {
 		return c
 	}
 	if a.Deleted != b.Deleted {
@@ -226,9 +220,15 @@ func compareFieldEntry(a, b *FieldEntry) int {
 
 func ensureCanonicalFieldLWW(e FieldLWWEnvelope) FieldLWWEnvelope {
 	rowDel, hasDel := e.RowDeleteStamp, !e.RowDeleteStamp.IsZero()
+	if hasDel && !e.RowAliveStamp.IsZero() && supersededByRowDelete(e.RowAliveStamp, rowDel) {
+		return normalizeFieldLWW(e)
+	}
 	for i := range e.Fields {
 		f := &e.Fields[i]
-		if (i > 0 && e.Fields[i-1].Name >= f.Name) || (f.Deleted && len(f.Value) != 0) || (hasDel && supersededByRowDelete(f.Stamp, rowDel)) {
+		if (i > 0 && e.Fields[i-1].Name >= f.Name) ||
+			(f.Deleted && len(f.Value) != 0) ||
+			(hasDel && supersededByRowDelete(f.Stamp, rowDel)) ||
+			(!f.Deleted && e.RowAliveStamp.Compare(f.Stamp) < 0) {
 			return normalizeFieldLWW(e)
 		}
 	}
@@ -236,8 +236,12 @@ func ensureCanonicalFieldLWW(e FieldLWWEnvelope) FieldLWWEnvelope {
 }
 
 func normalizeFieldLWW(e FieldLWWEnvelope) FieldLWWEnvelope {
+	alive := e.RowAliveStamp
 	tmp := make([]FieldEntry, 0, len(e.Fields))
 	for _, f := range e.Fields {
+		if !f.Deleted && f.Stamp.Compare(alive) > 0 {
+			alive = f.Stamp
+		}
 		if supersededByRowDelete(f.Stamp, e.RowDeleteStamp) {
 			continue
 		}
@@ -245,6 +249,9 @@ func normalizeFieldLWW(e FieldLWWEnvelope) FieldLWWEnvelope {
 			f.Value = nil
 		}
 		tmp = append(tmp, f)
+	}
+	if supersededByRowDelete(alive, e.RowDeleteStamp) {
+		alive = OriginStamp{}
 	}
 	slices.SortFunc(tmp, cmpFieldName)
 	dedup := tmp[:0]
@@ -257,37 +264,72 @@ func normalizeFieldLWW(e FieldLWWEnvelope) FieldLWWEnvelope {
 		}
 		dedup = append(dedup, tmp[i])
 	}
-	return FieldLWWEnvelope{RowDeleteStamp: e.RowDeleteStamp, Fields: nilIfEmpty(dedup)}
+	return FieldLWWEnvelope{RowAliveStamp: alive, RowDeleteStamp: e.RowDeleteStamp, Fields: nilIfEmpty(dedup)}
+}
+
+func fieldBankOverlaps(bank *fieldScratchBank, e *FieldLWWEnvelope) bool {
+	if slicesOverlap(e.Fields, bank.fields) {
+		return true
+	}
+	if bStart, bEnd, ok := sliceCapBounds(bank.valBuf); ok {
+		for i := range e.Fields {
+			if sliceOverlapsRange(e.Fields[i].Value, bStart, bEnd) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // MergeFieldLWW computes the bit-deterministic join-semilattice merge of two FieldLWWEnvelopes.
 func MergeFieldLWW(a, b FieldLWWEnvelope) FieldLWWEnvelope { return mergeFieldLWW(nil, a, b) }
 
-// MergeFieldLWW merges two FieldLWWEnvelopes reusing scratch buffers in s.
+// MergeFieldLWW merges two FieldLWWEnvelopes reusing a non-overlapping double-buffered
+// scratch bank in s for zero steady-state allocations, safe for acc = s.MergeFieldLWW(acc, delta).
 func (s *MergeScratch) MergeFieldLWW(a, b FieldLWWEnvelope) FieldLWWEnvelope {
-	return mergeFieldLWW(s, a, b)
+	idx := s.fieldIdx & 1
+	alt := idx ^ 1
+	if !fieldBankOverlaps(&s.fieldBank[idx], &a) && !fieldBankOverlaps(&s.fieldBank[idx], &b) {
+		s.fieldIdx = alt
+		return mergeFieldLWW(&s.fieldBank[idx], a, b)
+	}
+	if !fieldBankOverlaps(&s.fieldBank[alt], &a) && !fieldBankOverlaps(&s.fieldBank[alt], &b) {
+		s.fieldIdx = idx
+		return mergeFieldLWW(&s.fieldBank[alt], a, b)
+	}
+	return mergeFieldLWW(nil, a, b)
 }
 
-func mergeFieldLWW(s *MergeScratch, a, b FieldLWWEnvelope) FieldLWWEnvelope {
-	outDel := maxOptionalStamp(a.RowDeleteStamp, b.RowDeleteStamp)
+func mergeFieldLWW(bank *fieldScratchBank, a, b FieldLWWEnvelope) FieldLWWEnvelope {
+	outDel := maxStamp(a.RowDeleteStamp, b.RowDeleteStamp)
+	outAlive := maxStamp(a.RowAliveStamp, b.RowAliveStamp)
+	if supersededByRowDelete(outAlive, outDel) {
+		outAlive = OriginStamp{}
+	}
 	var base []FieldEntry
 	var valBase []byte
-	if s != nil {
-		base, valBase = s.fields, s.valBuf
+	if bank != nil {
+		base, valBase = bank.fields, bank.valBuf
 	}
-	fields, total, ok := mergeFieldSlicesFast(allocBuf(base, max(len(a.Fields), len(b.Fields))), a.Fields, b.Fields, outDel)
+	fields, total, ok := mergeFieldSlicesFast(allocBuf(base, max(len(a.Fields), len(b.Fields))), &a, &b, outDel)
 	if !ok {
 		a, b = normalizeFieldLWW(a), normalizeFieldLWW(b)
-		fields, total, _ = mergeFieldSlicesFast(allocBuf(base, max(len(a.Fields), len(b.Fields))), a.Fields, b.Fields, outDel)
+		outAlive = maxStamp(a.RowAliveStamp, b.RowAliveStamp)
+		if supersededByRowDelete(outAlive, outDel) {
+			outAlive = OriginStamp{}
+		}
+		fields, total, _ = mergeFieldSlicesFast(allocBuf(base, max(len(a.Fields), len(b.Fields))), &a, &b, outDel)
 	}
 	arena := copyFieldValuesInto(fields, total, valBase)
-	if s != nil {
-		s.fields, s.valBuf = fields, arena
+	if bank != nil {
+		bank.fields, bank.valBuf = fields, arena
 	}
-	return FieldLWWEnvelope{RowDeleteStamp: outDel, Fields: nilIfEmpty(fields)}
+	return FieldLWWEnvelope{RowAliveStamp: outAlive, RowDeleteStamp: outDel, Fields: nilIfEmpty(fields)}
 }
 
-func mergeFieldSlicesFast(dst, af, bf []FieldEntry, outDel OriginStamp) ([]FieldEntry, int, bool) {
+func mergeFieldSlicesFast(dst []FieldEntry, a, b *FieldLWWEnvelope, outDel OriginStamp) ([]FieldEntry, int, bool) {
+	af, bf := a.Fields, b.Fields
+	aAlive, bAlive := &a.RowAliveStamp, &b.RowAliveStamp
 	hasDel, i, j, total := !outDel.IsZero(), 0, 0, 0
 	for i < len(af) || j < len(bf) {
 		c := 0
@@ -305,14 +347,14 @@ func mergeFieldSlicesFast(dst, af, bf []FieldEntry, outDel OriginStamp) ([]Field
 		var win *FieldEntry
 		if c <= 0 {
 			fa := &af[i]
-			if (i > 0 && af[i-1].Name >= fa.Name) || (fa.Deleted && len(fa.Value) != 0) {
+			if (i > 0 && af[i-1].Name >= fa.Name) || (fa.Deleted && len(fa.Value) != 0) || (!fa.Deleted && compareStampPtr(aAlive, &fa.Stamp) < 0) {
 				return nil, 0, false
 			}
 			win, i = fa, i+1
 		}
 		if c >= 0 {
 			fb := &bf[j]
-			if (j > 0 && bf[j-1].Name >= fb.Name) || (fb.Deleted && len(fb.Value) != 0) {
+			if (j > 0 && bf[j-1].Name >= fb.Name) || (fb.Deleted && len(fb.Value) != 0) || (!fb.Deleted && compareStampPtr(bAlive, &fb.Stamp) < 0) {
 				return nil, 0, false
 			}
 			if win == nil || compareFieldEntry(fb, win) > 0 {
@@ -352,7 +394,10 @@ func copyFieldValuesInto(fields []FieldEntry, total int, base []byte) []byte {
 // EncodeFieldLWW returns the canonical deterministic binary encoding of env.
 func EncodeFieldLWW(env FieldLWWEnvelope) []byte {
 	env = ensureCanonicalFieldLWW(env)
-	dst := binary.AppendUvarint(appendOriginStamp(append(make([]byte, 0, 32+len(env.Fields)*48), codecMagicFieldLWW, codecVersion1), env.RowDeleteStamp), uint64(len(env.Fields)))
+	dst := append(make([]byte, 0, 56+len(env.Fields)*48), codecMagicFieldLWW, codecVersion1)
+	dst = appendOriginStamp(dst, env.RowAliveStamp)
+	dst = appendOriginStamp(dst, env.RowDeleteStamp)
+	dst = binary.AppendUvarint(dst, uint64(len(env.Fields)))
 	for i := range env.Fields {
 		f := &env.Fields[i]
 		dst = appendOriginStamp(appendString(dst, f.Name), f.Stamp)
@@ -368,7 +413,7 @@ func EncodeFieldLWW(env FieldLWWEnvelope) []byte {
 // DecodeFieldLWW decodes a FieldLWWEnvelope encoded by EncodeFieldLWW.
 func DecodeFieldLWW(raw []byte) (FieldLWWEnvelope, error) {
 	r := newBinReader(raw, codecMagicFieldLWW)
-	rowDel, count := r.stamp(), r.count()
+	rowAlive, rowDel, count := r.stamp(), r.stamp(), r.count()
 	fields, total := nilIfEmpty(make([]FieldEntry, count)), 0
 	for i := 0; i < count && r.err == nil; i++ {
 		name, stamp, flag := r.str(), r.stamp(), r.byte()
@@ -385,5 +430,5 @@ func DecodeFieldLWW(raw []byte) (FieldLWWEnvelope, error) {
 		return FieldLWWEnvelope{}, err
 	}
 	copyFieldValuesInto(fields, total, nil)
-	return ensureCanonicalFieldLWW(FieldLWWEnvelope{RowDeleteStamp: rowDel, Fields: fields}), nil
+	return ensureCanonicalFieldLWW(FieldLWWEnvelope{RowAliveStamp: rowAlive, RowDeleteStamp: rowDel, Fields: fields}), nil
 }

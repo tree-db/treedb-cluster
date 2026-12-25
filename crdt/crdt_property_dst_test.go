@@ -3,7 +3,9 @@ package crdt
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"math"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/prince776/go-dst-kit/dst"
@@ -28,7 +30,6 @@ func TestCRDT_WholeRowTombstoneOrdering(t *testing.T) {
 	delRow := WholeRowLWW{Stamp: t2, Deleted: true}
 	resurrect := WholeRowLWW{Stamp: t3, Payload: []byte("v3")}
 
-	// Delete at t2 beats late older write at t1 in both merge orders.
 	m1 := MergeWholeRow(oldWrite, delRow)
 	m2 := MergeWholeRow(delRow, oldWrite)
 	if !m1.Deleted || !m1.Stamp.Equal(t2) || len(m1.Payload) != 0 {
@@ -38,7 +39,6 @@ func TestCRDT_WholeRowTombstoneOrdering(t *testing.T) {
 		t.Fatalf("MergeWholeRow not commutative: %x != %x", EncodeWholeRow(m1), EncodeWholeRow(m2))
 	}
 
-	// Newer write at t3 resurrects cleanly over t2 tombstone.
 	r1 := MergeWholeRow(m1, resurrect)
 	r2 := MergeWholeRow(resurrect, m1)
 	if r1.Deleted || !r1.Stamp.Equal(t3) || string(r1.Payload) != "v3" {
@@ -48,7 +48,6 @@ func TestCRDT_WholeRowTombstoneOrdering(t *testing.T) {
 		t.Fatalf("MergeWholeRow resurrection not commutative")
 	}
 
-	// Deterministic tie-breaking on identical HLC: RegionID then NodeID.
 	sameHLCRegionA := WholeRowLWW{Stamp: makeStamp(4000, 5, "ap-south", 9), Payload: []byte("ap")}
 	sameHLCRegionB := WholeRowLWW{Stamp: makeStamp(4000, 5, "us-west", 1), Payload: []byte("us")}
 	if got := MergeWholeRow(sameHLCRegionA, sameHLCRegionB); string(got.Payload) != "us" {
@@ -61,7 +60,6 @@ func TestCRDT_WholeRowTombstoneOrdering(t *testing.T) {
 		t.Fatalf("expected NodeID tie-break 2 > 1, got %+v", got)
 	}
 
-	// Exact same OriginStamp tie-break: Deleted wins over live; higher lexicographical payload wins over lower.
 	exactLiveA := WholeRowLWW{Stamp: t2, Deleted: false, Payload: []byte("aaa")}
 	exactLiveB := WholeRowLWW{Stamp: t2, Deleted: false, Payload: []byte("bbb")}
 	exactDel := WholeRowLWW{Stamp: t2, Deleted: true, Payload: []byte("ignored-tombstone-junk")}
@@ -75,7 +73,6 @@ func TestCRDT_WholeRowTombstoneOrdering(t *testing.T) {
 		t.Fatalf("expected exact-stamp tombstone to win and have empty payload, got %+v", got)
 	}
 
-	// Binary round-trip and defensive copy.
 	enc := EncodeWholeRow(r1)
 	dec, err := DecodeWholeRow(enc)
 	if err != nil {
@@ -92,7 +89,6 @@ func TestCRDT_WholeRowTombstoneOrdering(t *testing.T) {
 		t.Fatalf("expected error on truncated WholeRowLWW encoding")
 	}
 
-	// CompactWholeRow purges tombstones strictly < safeGlobalHLC only.
 	if kept, purged := CompactWholeRow(delRow, hlc.Timestamp{WallTime: 2000, Logical: 0}); purged || !kept.Deleted {
 		t.Fatalf("tombstone at exact safeGlobalHLC must not be purged: kept=%+v purged=%v", kept, purged)
 	}
@@ -105,7 +101,7 @@ func TestCRDT_WholeRowTombstoneOrdering(t *testing.T) {
 }
 
 func TestCRDT_ConcurrentDisjointFieldsCountersAndTombstones(t *testing.T) {
-	// 1. Field-Level HLC-LWW: NYC updates bio while Tokyo concurrently updates avatar -> BOTH survive!
+	// 1. Field-Level HLC-LWW: NYC updates bio while Tokyo concurrently updates avatar -> BOTH survive.
 	nycStamp := makeStamp(5000, 0, "us-nyc", 1)
 	tokyoStamp := makeStamp(5000, 0, "ap-tokyo", 2)
 
@@ -151,7 +147,6 @@ func TestCRDT_ConcurrentDisjointFieldsCountersAndTombstones(t *testing.T) {
 		t.Fatalf("expected nil MaterializeJSON on deleted row, got (%q, %v)", mat, err)
 	}
 
-	// Now resurrect with T_new > T_del updating only nickname -> row is live with only nickname.
 	tNew := makeStamp(7000, 0, "us-nyc", 1)
 	resurrectEnv, err := FromJSON([]byte(`{"nickname": "phoenix"}`), tNew)
 	if err != nil {
@@ -169,7 +164,6 @@ func TestCRDT_ConcurrentDisjointFieldsCountersAndTombstones(t *testing.T) {
 		t.Fatalf("resurrected JSON = %s, want {\"nickname\":\"phoenix\"}", resJSON)
 	}
 
-	// Field-level tombstone compaction & row tombstone compaction.
 	afterRes.DeleteField("temp", makeStamp(7100, 0, "us-nyc", 1))
 	pruned, purgeable := afterRes.CompactMetadata(hlc.Timestamp{WallTime: 7200, Logical: 0})
 	if purgeable {
@@ -185,7 +179,6 @@ func TestCRDT_ConcurrentDisjointFieldsCountersAndTombstones(t *testing.T) {
 		t.Fatalf("expected old field tombstone temp to be pruned")
 	}
 
-	// Fully deleted row becomes purgeable once safeGlobalHLC > RowDeleteStamp.
 	prunedDel, purgeableDel := afterDel.CompactMetadata(hlc.Timestamp{WallTime: 6001, Logical: 0})
 	if !purgeableDel || prunedDel == 0 {
 		t.Fatalf("expected fully deleted row < safeGlobalHLC to be purgeable (pruned=%d, purgeable=%v)", prunedDel, purgeableDel)
@@ -214,7 +207,6 @@ func TestCRDT_ConcurrentDisjointFieldsCountersAndTombstones(t *testing.T) {
 	cEU.Add("eu-fra", 2, -3)
 	cAP.Add("ap-tok", 3, 5)
 
-	// Duplicate & reordered deliveries across 2 orders.
 	sum1 := MergePNCounter(MergePNCounter(MergePNCounter(cUS, cEU), cUS), MergePNCounter(cAP, cEU))
 	sum2 := MergePNCounter(MergePNCounter(cAP, cUS), MergePNCounter(cEU, cAP))
 	if sum1.Value() != 12 || sum2.Value() != 12 {
@@ -228,14 +220,7 @@ func TestCRDT_ConcurrentDisjointFieldsCountersAndTombstones(t *testing.T) {
 		t.Fatalf("DecodePNCounter failed: err=%v val=%d", err, decC.Value())
 	}
 
-	// Verify math.MinInt64 delta does not overflow.
-	var edgeC PNCounter
-	edgeC.Add("us-east", 1, math.MinInt64)
-	if len(edgeC.Slots) != 1 || edgeC.Slots[0].Neg != (uint64(1)<<63) {
-		t.Fatalf("unexpected MinInt64 Neg accumulator: %+v", edgeC.Slots)
-	}
-
-	// 4. OR-Set: concurrent Add(tag2) + Remove(observed tag1) resolves Add-Wins!
+	// 4. OR-Set: concurrent Add(tag2) + Remove(observed tag1) resolves Add-Wins.
 	tag1 := makeStamp(9000, 0, "us-nyc", 1)
 	tag2 := makeStamp(9000, 0, "ap-tokyo", 2)
 	var baseSet ORSet
@@ -244,12 +229,11 @@ func TestCRDT_ConcurrentDisjointFieldsCountersAndTombstones(t *testing.T) {
 	replicaA := baseSet.Clone()
 	replicaB := baseSet.Clone()
 
-	// Replica A removes item-a (observes tag1).
-	replicaA.Remove([]byte("item-a"))
+	removeTS := hlc.Timestamp{WallTime: 9005, Logical: 0}
+	replicaA.Remove([]byte("item-a"), removeTS)
 	if replicaA.Contains([]byte("item-a")) {
 		t.Fatalf("replicaA should not contain item-a after Remove")
 	}
-	// Concurrently, Replica B adds item-a with fresh tag2.
 	replicaB.Add([]byte("item-a"), tag2)
 
 	mergedSetAB := MergeORSet(replicaA, replicaB)
@@ -261,20 +245,19 @@ func TestCRDT_ConcurrentDisjointFieldsCountersAndTombstones(t *testing.T) {
 		t.Fatalf("ORSet concurrent Add+Remove must resolve Add-Wins")
 	}
 
-	// CompactMetadata prunes removed tag1 once safeGlobalHLC > tag1 while preserving live tag2.
-	prunedTags := mergedSetAB.CompactMetadata(hlc.Timestamp{WallTime: 9001, Logical: 0})
-	if prunedTags != 1 {
-		t.Fatalf("expected 1 pruned ORSet removed-tag, got %d", prunedTags)
+	// CompactMetadata MUST NOT prune tag1 at safeGlobalHLC <= removeTS (9005).
+	if prunedEarly := mergedSetAB.CompactMetadata(hlc.Timestamp{WallTime: 9001, Logical: 0}); prunedEarly != 0 {
+		t.Fatalf("ORSet pruned tombstone with RemovedAt=9005 at safeGlobalHLC=9001: pruned=%d", prunedEarly)
 	}
-	if !mergedSetAB.Contains([]byte("item-a")) {
-		t.Fatalf("ORSet live element lost during CompactMetadata")
+	// Once safeGlobalHLC > max(Tag.Timestamp, RemovedAt), tombstone is safely pruned.
+	if prunedTags := mergedSetAB.CompactMetadata(hlc.Timestamp{WallTime: 9006, Logical: 0}); prunedTags != 1 {
+		t.Fatalf("expected 1 pruned ORSet tombstone at safeGlobalHLC=9006, got %d", prunedTags)
 	}
-	if len(mergedSetAB.Removed) != 0 {
-		t.Fatalf("expected Removed tags to be empty after compaction, got %+v", mergedSetAB.Removed)
+	if !mergedSetAB.Contains([]byte("item-a")) || len(mergedSetAB.Removed) != 0 {
+		t.Fatalf("ORSet state corrupted after CompactMetadata: %+v", mergedSetAB)
 	}
 
-	// 5. Dirty/non-canonical hand-constructed inputs still satisfy bit-exact semilattice laws,
-	//    cross-magic decoding fails closed, and FromJSON / MaterializeMap / Elements behave safely.
+	// 5. Dirty/non-canonical inputs, MaterializeMap, Elements, cross-magic decode rejection.
 	dirtyA := FieldLWWEnvelope{
 		RowDeleteStamp: makeStamp(100, 0, "r1", 1),
 		Fields: []FieldEntry{
@@ -309,7 +292,11 @@ func TestCRDT_ConcurrentDisjointFieldsCountersAndTombstones(t *testing.T) {
 	}
 
 	dirtyOS1 := ORSet{
-		Removed: []OriginStamp{tag2, tag1, tag2},
+		Removed: []ORSetTombstone{
+			{Tag: tag2, RemovedAt: hlc.Timestamp{WallTime: 9010}},
+			{Tag: tag1, RemovedAt: hlc.Timestamp{WallTime: 9005}},
+			{Tag: tag2, RemovedAt: hlc.Timestamp{WallTime: 9020}},
+		},
 		Entries: []ORSetEntry{
 			{Element: []byte("b"), Tags: []OriginStamp{tag2, tag1}},
 			{Element: []byte("a"), Tags: []OriginStamp{makeStamp(9500, 0, "us", 1), tag1}},
@@ -323,13 +310,11 @@ func TestCRDT_ConcurrentDisjointFieldsCountersAndTombstones(t *testing.T) {
 	if len(elems) != 1 || string(elems[0]) != "item-a" {
 		t.Fatalf("unexpected ORSet.Elements(): %q", elems)
 	}
-	// Re-adding an already-removed tag must remain a no-op.
 	replicaA.Add([]byte("item-a"), tag1)
 	if replicaA.Contains([]byte("item-a")) {
 		t.Fatalf("ORSet Add with already-removed tag must not resurrect element")
 	}
 
-	// Cross-magic & invalid JSON rejection.
 	if _, err := FromJSON([]byte(`[1,2,3]`), nycStamp); err == nil {
 		t.Fatalf("expected FromJSON to reject JSON array")
 	}
@@ -341,6 +326,368 @@ func TestCRDT_ConcurrentDisjointFieldsCountersAndTombstones(t *testing.T) {
 	}
 	if _, err := DecodeORSet(EncodeFieldLWW(mergedAB)); err == nil {
 		t.Fatalf("expected DecodeORSet to reject FieldLWW bytes")
+	}
+}
+
+func TestCRDT_MergeScratchAccumulatorFoldNoAliasing(t *testing.T) {
+	// Exercise multi-step acc = s.Merge*(acc, delta) with prepended smaller keys,
+	// interleaved keys, and growing/shrinking value payloads, plus double-bank overlap fallback.
+	var sc MergeScratch
+
+	// 1. FieldLWWEnvelope accumulator fold (reverse key insertion + growing/shrinking values).
+	var fieldDeltas []FieldLWWEnvelope
+	for i := 40; i >= 0; i-- {
+		var d FieldLWWEnvelope
+		key := fmt.Sprintf("f_%02d", i)
+		val := bytes.Repeat([]byte{byte('a' + (i % 26))}, 1+(i%17)*3)
+		d.SetField(key, val, makeStamp(int64(1000+i), 0, "us-nyc", uint64(i%3+1)))
+		if i%5 == 0 {
+			// Also update an already-inserted higher key with a longer payload.
+			d.SetField("f_39", bytes.Repeat([]byte("Z"), 64+i), makeStamp(int64(2000+i), 0, "eu-fra", 2))
+		}
+		fieldDeltas = append(fieldDeltas, d)
+	}
+	var accField, refField FieldLWWEnvelope
+	for _, d := range fieldDeltas {
+		accField = sc.MergeFieldLWW(accField, d)
+		refField = MergeFieldLWW(refField, d)
+		if !bytes.Equal(EncodeFieldLWW(accField), EncodeFieldLWW(refField)) {
+			t.Fatalf("FieldLWW scratch fold diverged from stateless merge")
+		}
+	}
+	// Verify simultaneous double-bank overlap fallback (merging two borrowed results from s).
+	b0 := sc.MergeFieldLWW(fieldDeltas[0], fieldDeltas[1])
+	b1 := sc.MergeFieldLWW(fieldDeltas[2], fieldDeltas[3])
+	bBoth := sc.MergeFieldLWW(b0, b1)
+	refBoth := MergeFieldLWW(MergeFieldLWW(fieldDeltas[0], fieldDeltas[1]), MergeFieldLWW(fieldDeltas[2], fieldDeltas[3]))
+	if !bytes.Equal(EncodeFieldLWW(bBoth), EncodeFieldLWW(refBoth)) {
+		t.Fatalf("FieldLWW double-bank overlap fallback diverged")
+	}
+
+	// 2. PNCounter accumulator fold (reverse origin insertion + updates).
+	var pcDeltas []PNCounter
+	for i := 30; i >= 0; i-- {
+		var d PNCounter
+		d.Add(fmt.Sprintf("reg_%02d", i), uint64(i%4+1), int64(i+1))
+		d.Add("reg_29", 2, -int64(i+1))
+		pcDeltas = append(pcDeltas, d)
+	}
+	var accPC, refPC PNCounter
+	for _, d := range pcDeltas {
+		accPC = sc.MergePNCounter(accPC, d)
+		refPC = MergePNCounter(refPC, d)
+		if !bytes.Equal(EncodePNCounter(accPC), EncodePNCounter(refPC)) {
+			t.Fatalf("PNCounter scratch fold diverged from stateless merge")
+		}
+	}
+	p0 := sc.MergePNCounter(pcDeltas[0], pcDeltas[1])
+	p1 := sc.MergePNCounter(pcDeltas[2], pcDeltas[3])
+	pBoth := sc.MergePNCounter(p0, p1)
+	refPBoth := MergePNCounter(MergePNCounter(pcDeltas[0], pcDeltas[1]), MergePNCounter(pcDeltas[2], pcDeltas[3]))
+	if !bytes.Equal(EncodePNCounter(pBoth), EncodePNCounter(refPBoth)) {
+		t.Fatalf("PNCounter double-bank overlap fallback diverged")
+	}
+
+	// 3. ORSet accumulator fold (reverse element insertion + removals + multi-tag entries).
+	var osDeltas []ORSet
+	for i := 30; i >= 0; i-- {
+		var d ORSet
+		elem := []byte(fmt.Sprintf("elem_%02d_%s", i, bytes.Repeat([]byte("x"), i%11)))
+		tag := makeStamp(int64(5000+i), uint32(i), "us-nyc", uint64(i%3+1))
+		d.Add(elem, tag)
+		if i%4 == 0 {
+			d.Remove(elem, hlc.Timestamp{WallTime: int64(6000 + i)})
+			d.Add([]byte("elem_29_xxxxxxx"), makeStamp(int64(7000+i), 0, "ap-tok", 2))
+		}
+		osDeltas = append(osDeltas, d)
+	}
+	var accOS, refOS ORSet
+	for _, d := range osDeltas {
+		accOS = sc.MergeORSet(accOS, d)
+		refOS = MergeORSet(refOS, d)
+		if !bytes.Equal(EncodeORSet(accOS), EncodeORSet(refOS)) {
+			t.Fatalf("ORSet scratch fold diverged from stateless merge")
+		}
+	}
+	o0 := sc.MergeORSet(osDeltas[0], osDeltas[1])
+	o1 := sc.MergeORSet(osDeltas[2], osDeltas[3])
+	oBoth := sc.MergeORSet(o0, o1)
+	refOBoth := MergeORSet(MergeORSet(osDeltas[0], osDeltas[1]), MergeORSet(osDeltas[2], osDeltas[3]))
+	if !bytes.Equal(EncodeORSet(oBoth), EncodeORSet(refOBoth)) {
+		t.Fatalf("ORSet double-bank overlap fallback diverged")
+	}
+}
+
+func TestCRDT_AsyncCompactionConvergence(t *testing.T) {
+	safeHLC := hlc.Timestamp{WallTime: 500, Logical: 0}
+
+	// 1. ORSet: Long-lived element added at T_add=100 (< safeHLC=500), removed at T_remove=600 (>= safeHLC).
+	//    Compacting at 500 MUST NOT prune the tombstone, so merging stale live state never resurrects it.
+	oldTag := makeStamp(100, 0, "us-nyc", 1)
+	var repA, repB ORSet
+	repA.Add([]byte("long-lived"), oldTag)
+	repB.Add([]byte("long-lived"), oldTag)
+
+	repA.Remove([]byte("long-lived"), hlc.Timestamp{WallTime: 600, Logical: 0})
+	if pruned := repA.CompactMetadata(safeHLC); pruned != 0 {
+		t.Fatalf("ORSet prematurely pruned live delete tombstone (RemovedAt=600 >= safe=500): pruned=%d", pruned)
+	}
+	// Stale repB still has live element added at 100 and gossips with repA.
+	repA = MergeORSet(repA, repB)
+	if repA.Contains([]byte("long-lived")) {
+		t.Fatalf("ORSet zombie resurrection of long-lived element removed at 600!")
+	}
+	repB = MergeORSet(repB, repA)
+	if !bytes.Equal(EncodeORSet(repA), EncodeORSet(repB)) {
+		t.Fatalf("ORSet replicas diverged after gossip")
+	}
+	// Once safeGlobalHLC advances past 600, both prune identically.
+	if repA.CompactMetadata(hlc.Timestamp{WallTime: 601}) != 1 || repB.CompactMetadata(hlc.Timestamp{WallTime: 601}) != 1 {
+		t.Fatalf("expected both replicas to prune tombstone once safeGlobalHLC > 600")
+	}
+	if !bytes.Equal(EncodeORSet(repA), EncodeORSet(repB)) {
+		t.Fatalf("ORSet replicas diverged after safe compaction")
+	}
+
+	// 2. FieldLWWEnvelope: Async compaction before vs after SetField(>=safe) + DeleteField(>=safe).
+	var fA, fB FieldLWWEnvelope
+	fA.DeleteRow(makeStamp(100, 0, "eu-fra", 1))
+	fB = fA.Clone()
+
+	// Replica A compacts at safeHLC=500 FIRST (row becomes purgeable zero envelope).
+	_, purgeA := fA.CompactMetadata(safeHLC)
+	if !purgeA || !fA.IsDeleted() {
+		t.Fatalf("expected deleted row < safeHLC to be purgeable and deleted on repA")
+	}
+	// Both replicas now receive SetField("x", 600) and DeleteField("x", 650).
+	var deltaSet, deltaDel FieldLWWEnvelope
+	deltaSet.SetField("x", []byte(`"v"`), makeStamp(600, 0, "us-nyc", 2))
+	deltaDel.DeleteField("x", makeStamp(650, 0, "us-nyc", 2))
+
+	fA = MergeFieldLWW(MergeFieldLWW(fA, deltaSet), deltaDel)
+	fB = MergeFieldLWW(MergeFieldLWW(fB, deltaSet), deltaDel)
+	if fA.IsDeleted() || fB.IsDeleted() {
+		t.Fatalf("expected resurrected empty-field row to remain live on both replicas: fA=%v fB=%v", fA.IsDeleted(), fB.IsDeleted())
+	}
+	jA, errA := fA.MaterializeJSON()
+	jB, errB := fB.MaterializeJSON()
+	if errA != nil || errB != nil || string(jA) != "{}" || string(jB) != "{}" {
+		t.Fatalf("expected live empty JSON {} on both replicas, got (%q,%v) (%q,%v)", jA, errA, jB, errB)
+	}
+	// Now Replica B compacts at safeHLC=500 later -> MUST match Replica A bit-for-bit!
+	fB.CompactMetadata(safeHLC)
+	if !bytes.Equal(EncodeFieldLWW(fA), EncodeFieldLWW(fB)) {
+		t.Fatalf("FieldLWW async compaction diverged: %+v != %+v", fA, fB)
+	}
+
+	// 3. FieldLWWEnvelope: DeleteField alone on a purged/deleted row MUST NOT resurrect {}.
+	var gA, gB FieldLWWEnvelope
+	gA.DeleteRow(makeStamp(100, 0, "eu-fra", 1))
+	gB = gA.Clone()
+	gA.CompactMetadata(safeHLC) // gA compacted early -> zero envelope
+	gA = MergeFieldLWW(gA, deltaDel)
+	gB = MergeFieldLWW(gB, deltaDel)
+	if !gA.IsDeleted() || !gB.IsDeleted() {
+		t.Fatalf("DeleteField alone must never resurrect a deleted row: gA.IsDeleted=%v gB.IsDeleted=%v", gA.IsDeleted(), gB.IsDeleted())
+	}
+	gB.CompactMetadata(safeHLC)
+	if !bytes.Equal(EncodeFieldLWW(gA), EncodeFieldLWW(gB)) {
+		t.Fatalf("FieldLWW DeleteField-only async compaction diverged: %+v != %+v", gA, gB)
+	}
+
+	// Empty JSON object {} with stamp > RowDeleteStamp resurrects cleanly.
+	emptyLive, err := FromJSON([]byte(`{}`), makeStamp(700, 0, "us-nyc", 1))
+	if err != nil {
+		t.Fatalf("FromJSON {}: %v", err)
+	}
+	resEmpty := MergeFieldLWW(gB, emptyLive)
+	if resEmpty.IsDeleted() {
+		t.Fatalf("FromJSON({}, 700) must resurrect row deleted at 100")
+	}
+	if mat, err := resEmpty.MaterializeJSON(); err != nil || string(mat) != "{}" {
+		t.Fatalf("expected {}, got (%q, %v)", mat, err)
+	}
+
+	// 4. Randomized 500-trial async compaction convergence for FieldLWW + ORSet.
+	rng := rand.New(rand.NewPCG(136, 2026))
+	regions := []string{"us-nyc", "eu-fra", "ap-tok"}
+	fields := []string{"a", "b", "c", "d"}
+	elems := [][]byte{[]byte("e1"), []byte("e2"), []byte("e3")}
+	for trial := 0; trial < 500; trial++ {
+		var preF FieldLWWEnvelope
+		var preOS ORSet
+		// Phase 1: mutations strictly < safeHLC (100..490).
+		for k := 0; k < 5; k++ {
+			st := makeStamp(int64(100+rng.IntN(390)), uint32(k), regions[rng.IntN(3)], uint64(k%3+1))
+			switch rng.IntN(3) {
+			case 0:
+				preF.SetField(fields[rng.IntN(4)], []byte(`"old"`), st)
+			case 1:
+				preF.DeleteField(fields[rng.IntN(4)], st)
+			case 2:
+				preF.DeleteRow(st)
+			}
+			el := elems[rng.IntN(3)]
+			if rng.IntN(3) == 0 {
+				preOS.Remove(el, hlc.Timestamp{WallTime: int64(100 + rng.IntN(390))})
+			} else {
+				preOS.Add(el, st)
+			}
+		}
+
+		// Fork into Replica A (compacts at safeHLC=500 NOW) and Replica B (compacts LATER).
+		rAF, rBF := preF.Clone(), preF.Clone()
+		rAO, rBO := preOS.Clone(), preOS.Clone()
+		rAF.CompactMetadata(safeHLC)
+		rAO.CompactMetadata(safeHLC)
+
+		// Phase 2: mutations >= safeHLC (500..900) applied to both replicas.
+		for k := 0; k < 5; k++ {
+			st := makeStamp(int64(500+rng.IntN(400)), uint32(k), regions[rng.IntN(3)], uint64(k%3+1))
+			var df FieldLWWEnvelope
+			switch rng.IntN(3) {
+			case 0:
+				df.SetField(fields[rng.IntN(4)], []byte(`"new"`), st)
+			case 1:
+				df.DeleteField(fields[rng.IntN(4)], st)
+			case 2:
+				df.DeleteRow(st)
+			}
+			rAF = MergeFieldLWW(rAF, df)
+			rBF = MergeFieldLWW(rBF, df)
+
+			el := elems[rng.IntN(3)]
+			if rng.IntN(2) == 0 {
+				var dOS ORSet
+				dOS.Add(el, st)
+				rAO = MergeORSet(rAO, dOS)
+				rBO = MergeORSet(rBO, dOS)
+			} else {
+				remTS := hlc.Timestamp{WallTime: int64(500 + rng.IntN(400))}
+				var dRem ORSet
+				for _, ent := range rBO.Entries {
+					if bytes.Equal(ent.Element, el) {
+						for _, tag := range ent.Tags {
+							dRem.Removed = append(dRem.Removed, ORSetTombstone{Tag: tag, RemovedAt: remTS})
+						}
+					}
+				}
+				rAO = MergeORSet(rAO, dRem)
+				rBO = MergeORSet(rBO, dRem)
+			}
+		}
+
+		// Replica B now compacts at safeHLC=500; both MUST agree bit-for-bit!
+		rBF.CompactMetadata(safeHLC)
+		rBO.CompactMetadata(safeHLC)
+		if rAF.IsDeleted() != rBF.IsDeleted() || !bytes.Equal(EncodeFieldLWW(rAF), EncodeFieldLWW(rBF)) {
+			t.Fatalf("trial %d: FieldLWW async compaction diverged: A=%+v B=%+v", trial, rAF, rBF)
+		}
+		if !bytes.Equal(EncodeORSet(rAO), EncodeORSet(rBO)) {
+			t.Fatalf("trial %d: ORSet async compaction diverged: A=%+v B=%+v", trial, rAO, rBO)
+		}
+	}
+}
+
+func TestCRDT_ZeroAndNegativeStampAssociativity_DirtyIsDeleted_PNCounterSaturation(t *testing.T) {
+	// 1. OriginStamp{} (bottom) < negative WallTime < positive WallTime across all CRDT types.
+	zero := OriginStamp{}
+	negOld := makeStamp(-500, 0, "us-east", 1)
+	negNew := makeStamp(-10, 0, "eu-west", 2)
+	pos := makeStamp(100, 0, "ap-tok", 3)
+
+	if zero.Compare(negOld) >= 0 || negOld.Compare(zero) <= 0 {
+		t.Fatalf("zero OriginStamp must be strictly less than negative WallTime stamp")
+	}
+	if negOld.Compare(negNew) >= 0 || negNew.Compare(pos) >= 0 {
+		t.Fatalf("negative/positive OriginStamp total order violated")
+	}
+
+	var sc MergeScratch
+	wStates := []WholeRowLWW{
+		{Stamp: zero, Payload: []byte("z")},
+		{Stamp: negOld, Deleted: true},
+		{Stamp: negNew, Payload: []byte("neg")},
+		{Stamp: pos, Payload: []byte("pos")},
+	}
+	for _, a := range wStates {
+		for _, b := range wStates {
+			for _, c := range wStates {
+				if err := checkWholeRowLaws(a, b, c); err != nil {
+					t.Fatalf("WholeRowLWW negative/zero law failed: %v", err)
+				}
+			}
+		}
+	}
+
+	fStates := []FieldLWWEnvelope{
+		{RowDeleteStamp: zero, Fields: []FieldEntry{{Name: "k", Stamp: negOld, Value: []byte(`1`)}}},
+		{RowDeleteStamp: negOld, Fields: []FieldEntry{{Name: "k", Stamp: zero, Value: []byte(`0`)}}},
+		{RowDeleteStamp: negNew},
+		{RowAliveStamp: pos, Fields: []FieldEntry{{Name: "k", Stamp: pos, Value: []byte(`2`)}}},
+	}
+	for _, a := range fStates {
+		for _, b := range fStates {
+			for _, c := range fStates {
+				if err := checkFieldLWWLaws(a, b, c, &sc); err != nil {
+					t.Fatalf("FieldLWW negative/zero law failed: %v (a=%+v b=%+v c=%+v)", err, a, b, c)
+				}
+			}
+		}
+	}
+
+	oStates := []ORSet{
+		{Entries: []ORSetEntry{{Element: []byte("x"), Tags: []OriginStamp{zero, negOld}}}},
+		{Removed: []ORSetTombstone{{Tag: negOld, RemovedAt: hlc.Timestamp{WallTime: -5}}}},
+		{Entries: []ORSetEntry{{Element: []byte("x"), Tags: []OriginStamp{negNew, pos}}}},
+	}
+	for _, a := range oStates {
+		for _, b := range oStates {
+			for _, c := range oStates {
+				if err := checkORSetLaws(a, b, c, &sc); err != nil {
+					t.Fatalf("ORSet negative/zero law failed: %v", err)
+				}
+			}
+		}
+	}
+
+	// 2. Dirty IsDeleted() canonicalization: superseded live field + missing RowAliveStamp.
+	dirtyLive := FieldLWWEnvelope{
+		RowDeleteStamp: makeStamp(100, 0, "r1", 1),
+		Fields: []FieldEntry{
+			{Name: "b", Stamp: makeStamp(200, 0, "r1", 1), Value: []byte(`"live"`)},
+			{Name: "a", Stamp: makeStamp(50, 0, "r1", 1), Value: []byte(`"old"`)},
+		},
+	}
+	if dirtyLive.IsDeleted() {
+		t.Fatalf("dirtyLive with field@200 > RowDeleteStamp@100 must NOT report deleted")
+	}
+	dirtyDead := FieldLWWEnvelope{
+		RowAliveStamp:  makeStamp(50, 0, "r1", 1),
+		RowDeleteStamp: makeStamp(100, 0, "r1", 1),
+		Fields: []FieldEntry{
+			{Name: "a", Stamp: makeStamp(80, 0, "r1", 1), Value: []byte(`"superseded"`)},
+		},
+	}
+	if !dirtyDead.IsDeleted() {
+		t.Fatalf("dirtyDead with only fields <= RowDeleteStamp must report deleted")
+	}
+
+	// 3. PNCounter saturating uint64 addition on repeated MinInt64 / MaxInt64 deltas.
+	var satC PNCounter
+	satC.Add("us-east", 1, math.MinInt64)
+	if len(satC.Slots) != 1 || satC.Slots[0].Neg != (uint64(1)<<63) {
+		t.Fatalf("unexpected first MinInt64 Neg: %+v", satC.Slots)
+	}
+	satC.Add("us-east", 1, math.MinInt64)
+	if len(satC.Slots) != 1 || satC.Slots[0].Neg != math.MaxUint64 {
+		t.Fatalf("expected saturating Neg == MaxUint64 on second MinInt64, got %+v", satC.Slots)
+	}
+	satC.Add("us-east", 1, math.MaxInt64)
+	satC.Add("us-east", 1, math.MaxInt64)
+	satC.Add("us-east", 1, math.MaxInt64)
+	if satC.Slots[0].Pos != math.MaxUint64 {
+		t.Fatalf("expected saturating Pos == MaxUint64 on repeated MaxInt64, got %+v", satC.Slots)
 	}
 }
 
@@ -370,14 +717,11 @@ func TestDST_CRDTSemilatticeLaws_10000Permutations(t *testing.T) {
 			var scratch MergeScratch
 
 			for dag := 0; dag < dagsPerSeed; dag++ {
-				// Build 3 independent randomized states (A, B, C) for explicit algebraic laws
-				// PLUS a pool of 8-12 causal/concurrent deltas delivered across 5 replicas.
 				wholeDeltas := make([]WholeRowLWW, 0, 10)
 				fieldDeltas := make([]FieldLWWEnvelope, 0, 10)
 				counterDeltas := make([]PNCounter, 0, 10)
 				orSetDeltas := make([]ORSet, 0, 10)
 
-				// Shared base ORSet state so concurrent Remove + Add actually occurs!
 				var sharedORBase ORSet
 				baseWall := int64(10_000 + rng.IntN(500))
 				for k := 0; k < 2; k++ {
@@ -391,12 +735,10 @@ func TestDST_CRDTSemilatticeLaws_10000Permutations(t *testing.T) {
 				for i := 0; i < deltaCount; i++ {
 					reg := regions[rng.IntN(len(regions))]
 					node := uint64(1 + rng.IntN(3))
-					// Deliberately cluster wall times so ties & concurrent updates happen frequently!
 					wall := baseWall + int64(rng.IntN(8))
 					logical := uint32(rng.IntN(3))
 					st := makeStamp(wall, logical, reg, node)
 
-					// WholeRow delta
 					var wr WholeRowLWW
 					wr.Stamp = st
 					if rng.IntN(4) == 0 {
@@ -405,13 +747,11 @@ func TestDST_CRDTSemilatticeLaws_10000Permutations(t *testing.T) {
 						wr.Payload = []byte{byte('a' + rng.IntN(26)), byte('0' + rng.IntN(10))}
 					}
 					if i > 0 && rng.IntN(6) == 0 {
-						// Inject exact-stamp tie with previous delta!
 						wr.Stamp = wholeDeltas[i-1].Stamp
 						markWholeRowTie()
 					}
 					wholeDeltas = append(wholeDeltas, wr)
 
-					// FieldLWW delta
 					var fl FieldLWWEnvelope
 					if i > 0 && rng.IntN(3) == 0 {
 						fl = fieldDeltas[rng.IntN(len(fieldDeltas))].Clone()
@@ -431,17 +771,14 @@ func TestDST_CRDTSemilatticeLaws_10000Permutations(t *testing.T) {
 					}
 					fieldDeltas = append(fieldDeltas, fl)
 
-					// PNCounter delta (cumulative from base or independent origin)
 					var pc PNCounter
 					if rng.IntN(2) == 0 {
 						pc = baseCounter.Clone()
 					}
-					deltaVal := int64(rng.IntN(21) - 10)
-					pc.Add(reg, node, deltaVal)
+					pc.Add(reg, node, int64(rng.IntN(21)-10))
 					baseCounter = MergePNCounter(baseCounter, pc)
 					counterDeltas = append(counterDeltas, pc)
 
-					// ORSet delta (branch from shared base or previous delta to exercise concurrent Add+Remove)
 					var os ORSet
 					if i == 0 || rng.IntN(2) == 0 {
 						os = sharedORBase.Clone()
@@ -450,17 +787,14 @@ func TestDST_CRDTSemilatticeLaws_10000Permutations(t *testing.T) {
 					}
 					elem := setElems[rng.IntN(len(setElems))]
 					if rng.IntN(3) == 0 {
-						os.Remove(elem)
+						os.Remove(elem, hlc.Timestamp{WallTime: wall + int64(i+1), Logical: uint32(i)})
 					} else {
-						// Unique causal add-tag
 						addTag := makeStamp(wall+int64(i+1), uint32(i), reg, node)
 						os.Add(elem, addTag)
 					}
 					orSetDeltas = append(orSetDeltas, os)
 				}
 
-				// Explicit (A, B, C) semilattice law checks on first 3 deltas:
-				// Commutativity, Associativity, Idempotence + Scratch equivalence.
 				if err := checkWholeRowLaws(wholeDeltas[0], wholeDeltas[1], wholeDeltas[2]); err != nil {
 					h.Failf("dag %d WholeRowLWW law failed: %v", dag, err)
 					return
@@ -478,14 +812,12 @@ func TestDST_CRDTSemilatticeLaws_10000Permutations(t *testing.T) {
 					return
 				}
 
-				// 5-Replica randomized permutation + duplicate delivery convergence check!
 				var wrReps [numReplicas]WholeRowLWW
 				var flReps [numReplicas]FieldLWWEnvelope
 				var pcReps [numReplicas]PNCounter
 				var osReps [numReplicas]ORSet
 
 				for rep := 0; rep < numReplicas; rep++ {
-					// Build a random permutation of [0..deltaCount) PLUS random duplicates.
 					order := permWithDuplicates(rng, deltaCount)
 					for step, idx := range order {
 						if step == 0 {
@@ -502,7 +834,6 @@ func TestDST_CRDTSemilatticeLaws_10000Permutations(t *testing.T) {
 					}
 				}
 
-				// All 5 replicas MUST converge bit-for-bit identically!
 				refWR := EncodeWholeRow(wrReps[0])
 				refFL := EncodeFieldLWW(flReps[0])
 				refPC := EncodePNCounter(pcReps[0])
@@ -527,7 +858,6 @@ func TestDST_CRDTSemilatticeLaws_10000Permutations(t *testing.T) {
 					}
 				}
 
-				// Track coverage of interesting converged states.
 				if !flReps[0].RowDeleteStamp.IsZero() && !flReps[0].IsDeleted() {
 					markFieldResurrect()
 				}
@@ -535,7 +865,6 @@ func TestDST_CRDTSemilatticeLaws_10000Permutations(t *testing.T) {
 					markORSetAddWins()
 				}
 
-				// Periodically verify CompactMetadata preserves convergence across all 5 replicas.
 				if dag%10 == 0 {
 					safeHLC := hlc.Timestamp{WallTime: baseWall + 4, Logical: 0}
 					for rep := 0; rep < numReplicas; rep++ {
@@ -577,17 +906,14 @@ func permWithDuplicates(rng dst.Rand, n int) []int {
 }
 
 func checkWholeRowLaws(a, b, c WholeRowLWW) error {
-	// Commutativity
 	if !bytes.Equal(EncodeWholeRow(MergeWholeRow(a, b)), EncodeWholeRow(MergeWholeRow(b, a))) {
 		return errLaw("commutativity")
 	}
-	// Associativity
 	lhs := EncodeWholeRow(MergeWholeRow(a, MergeWholeRow(b, c)))
 	rhs := EncodeWholeRow(MergeWholeRow(MergeWholeRow(a, b), c))
 	if !bytes.Equal(lhs, rhs) {
 		return errLaw("associativity")
 	}
-	// Idempotence
 	if !bytes.Equal(EncodeWholeRow(MergeWholeRow(a, a)), EncodeWholeRow(a)) {
 		return errLaw("idempotence")
 	}
@@ -671,13 +997,12 @@ func makeBenchFieldEnvelopes(format string) (FieldLWWEnvelope, FieldLWWEnvelope)
 		case "JSON":
 			return []byte{'"', 'v', 'a', 'l', '_', byte('a' + i), '_', rev, '"'}
 		case "BSON":
-			// Compact BSON-style string/int64 tagged payload.
 			var b [12]byte
-			b[0] = 0x12 // int64 tag
+			b[0] = 0x12
 			binary.LittleEndian.PutUint64(b[1:9], uint64(i)*1000+uint64(rev))
 			b[9] = rev
 			return b[:]
-		default: // RowSchema fixed binary column cell
+		default:
 			var b [16]byte
 			binary.BigEndian.PutUint64(b[0:8], uint64(i))
 			binary.BigEndian.PutUint64(b[8:16], uint64(rev))
@@ -696,16 +1021,12 @@ func makeBenchFieldEnvelopes(format string) (FieldLWWEnvelope, FieldLWWEnvelope)
 		} else {
 			wallB += 5
 		}
-		a.Fields[i] = FieldEntry{
-			Name:  colNames[i],
-			Stamp: makeStamp(wallA, 0, "us-nyc", 1),
-			Value: makeVal(i, 'A'),
-		}
-		b.Fields[i] = FieldEntry{
-			Name:  colNames[i],
-			Stamp: makeStamp(wallB, 0, "ap-tok", 2),
-			Value: makeVal(i, 'B'),
-		}
+		stA := makeStamp(wallA, 0, "us-nyc", 1)
+		stB := makeStamp(wallB, 0, "ap-tok", 2)
+		a.Fields[i] = FieldEntry{Name: colNames[i], Stamp: stA, Value: makeVal(i, 'A')}
+		b.Fields[i] = FieldEntry{Name: colNames[i], Stamp: stB, Value: makeVal(i, 'B')}
+		a.RowAliveStamp = maxStamp(a.RowAliveStamp, stA)
+		b.RowAliveStamp = maxStamp(b.RowAliveStamp, stB)
 	}
 	return a, b
 }
@@ -715,7 +1036,8 @@ func BenchmarkMerge_FieldLevelLWW16Cols(b *testing.B) {
 		envA, envB := makeBenchFieldEnvelopes(format)
 		b.Run(format+"/Scratch", func(b *testing.B) {
 			var scratch MergeScratch
-			// Warm scratch buffers once outside the measured loop.
+			// Warm both double-buffered scratch banks outside the measured loop.
+			_ = scratch.MergeFieldLWW(envA, envB)
 			_ = scratch.MergeFieldLWW(envA, envB)
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -756,7 +1078,7 @@ func BenchmarkMerge_PNCounterORSet(b *testing.B) {
 		osA.Add(elem, t1)
 		osB.Add(elem, t1)
 		if i%3 == 0 {
-			osA.Remove(elem)
+			osA.Remove(elem, hlc.Timestamp{WallTime: 51_000 + int64(i)})
 		}
 		if i%2 == 0 {
 			osB.Add(elem, t2)
@@ -765,6 +1087,7 @@ func BenchmarkMerge_PNCounterORSet(b *testing.B) {
 
 	b.Run("PNCounter/Scratch", func(b *testing.B) {
 		var scratch MergeScratch
+		_ = scratch.MergePNCounter(pcA, pcB)
 		_ = scratch.MergePNCounter(pcA, pcB)
 		b.ReportAllocs()
 		b.ResetTimer()
@@ -787,6 +1110,7 @@ func BenchmarkMerge_PNCounterORSet(b *testing.B) {
 	})
 	b.Run("ORSet/Scratch", func(b *testing.B) {
 		var scratch MergeScratch
+		_ = scratch.MergeORSet(osA, osB)
 		_ = scratch.MergeORSet(osA, osB)
 		b.ReportAllocs()
 		b.ResetTimer()
