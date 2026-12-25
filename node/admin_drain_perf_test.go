@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +16,10 @@ import (
 	"testing"
 	"time"
 
+	treedb "treedb.dev"
+	"treedb.dev/replication"
+
+	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
 	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
@@ -460,6 +465,257 @@ func TestSafekeeperServer_OpenGroupInitialCampaignNodeID(t *testing.T) {
 	if !isRaceDetectorEnabled() && elapsed > 25*time.Millisecond {
 		t.Fatalf("designated campaigner election + ReadIndex took %v > 25ms", elapsed)
 	}
+}
+
+func TestInitialCampaignNodeID_RejectsOutOfQuorumMember(t *testing.T) {
+	// 1. Direct safekeeper.NewClusterLoglet must fail closed with ErrInvalidConfig.
+	if sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:           "p-invalid-campaign",
+		Epoch:                 1,
+		NodeIDs:               []uint64{1, 2, 3},
+		LocalNodeID:           1,
+		InitialCampaignNodeID: 99,
+	}); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		if sk != nil {
+			_ = sk.Close()
+		}
+		t.Fatalf("NewClusterLoglet(InitialCampaignNodeID=99) err=%v, want virtuallog.ErrInvalidConfig", err)
+	}
+
+	// 2. SafekeeperServer.OpenGroup + HTTP /v1/safekeeper/open-group must fail closed (HTTP 400).
+	skServers, skURLs := startInProcessSafekeeperServers(t, 0)
+	peers := map[uint64]string{
+		1: skServers[0].RaftAddr(),
+		2: skServers[1].RaftAddr(),
+		3: skServers[2].RaftAddr(),
+	}
+	badReq := SafekeeperOpenGroupRequest{
+		PartitionID:           "p-invalid-campaign-srv",
+		Epoch:                 1,
+		Peers:                 peers,
+		NodeIDs:               []uint64{1, 2, 3},
+		InitialCampaignNodeID: 99,
+	}
+	if _, err := skServers[0].OpenGroup(badReq); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("SafekeeperServer.OpenGroup(InitialCampaignNodeID=99) err=%v, want virtuallog.ErrInvalidConfig", err)
+	}
+	code, raw := postAdminJSON(t, skURLs[0]+"/v1/safekeeper/open-group", badReq, nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("POST /v1/safekeeper/open-group status=%d body=%s, want 400", code, string(raw))
+	}
+}
+
+type closeTrackingLoglet struct {
+	*safekeeper.Loglet
+	closed atomic.Bool
+}
+
+func (c *closeTrackingLoglet) Close() error {
+	c.closed.Store(true)
+	return c.Loglet.Close()
+}
+
+func TestAdminDrain_FollowEpochErrorGuardsBoundLogletAndStartsTailing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Case A: FollowEpoch fails BEFORE binding preOpenedNext (e.g., wrong epoch 3
+	// when current epoch is 1). finalizeDrainedFollowEpoch MUST close preOpenedNext
+	// AND start background tailing on the stepped-down follower!
+	t.Run("unbound_error_closes_and_tails", func(t *testing.T) {
+		oldSK, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID: "p-follow-unbound",
+			Epoch:       1,
+			NodeIDs:     []uint64{1, 2, 3},
+		})
+		if err != nil {
+			t.Fatalf("NewClusterLoglet(e1): %v", err)
+		}
+		defer func() { _ = oldSK.Close() }()
+
+		badNextSK, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID: "p-follow-unbound",
+			Epoch:       3, // non-consecutive -> FollowEpoch fails before binding
+			NodeIDs:     []uint64{1, 2, 3},
+		})
+		if err != nil {
+			t.Fatalf("NewClusterLoglet(e3): %v", err)
+		}
+		trackedNext := &closeTrackingLoglet{Loglet: badNextSK}
+		defer func() { _ = trackedNext.Close() }()
+
+		host, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID:            "p-follow-unbound",
+			OwnerID:                "owner-unbound",
+			DBDir:                  filepath.Join(t.TempDir(), "db"),
+			Loglet:                 oldSK,
+			ApplyFuncFactory:       makeKVApplyFunc,
+			AllowNoSnapshotBackend: true,
+		}, virtuallog.ReplicaOptions{
+			PollInterval:     5 * time.Millisecond,
+			AutoStartTailing: false,
+		})
+		if err != nil {
+			t.Fatalf("OpenReplicaHost: %v", err)
+		}
+		defer func() { _ = host.Close() }()
+
+		mp := &managedPartition{
+			partID: "p-follow-unbound",
+			epoch:  1,
+			role:   virtuallog.RoleFollower,
+			host:   host,
+		}
+		finalizeDrainedFollowEpoch(ctx, mp, host.VirtualLog(), 1, trackedNext)
+
+		if !trackedNext.closed.Load() {
+			t.Fatalf("expected unbound preOpenedNext to be closed on FollowEpoch error")
+		}
+		if mp.epoch != 1 {
+			t.Fatalf("mp.epoch = %d, want 1", mp.epoch)
+		}
+		if host.VirtualLog().ActiveLoglet() != oldSK {
+			t.Fatalf("active loglet changed unexpectedly on unbound FollowEpoch error")
+		}
+
+		// Prove background tailing IS active by appending to oldSK and observing
+		// automatic application without any manual SyncOnce call.
+		payload, err := encodeKVCommand(kvOpPut, "k-tail", []byte("v-tail"))
+		if err != nil {
+			t.Fatalf("encodeKVCommand: %v", err)
+		}
+		wm, err := oldSK.Append(ctx, replication.CommandEnvelope{
+			Version:        replication.EnvelopeVersionV1,
+			Watermark:      replication.Watermark{PartitionID: "p-follow-unbound", Epoch: 1},
+			IdempotencyKey: "idem-tail-1",
+			Payload:        payload,
+		})
+		if err != nil {
+			t.Fatalf("oldSK.Append: %v", err)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			applied, _ := host.Watermark()
+			if applied.Epoch == 1 && applied.Index >= wm.Index {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("follower did not tail new record after FollowEpoch error (applied=%+v want=%+v)", applied, wm)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
+
+	// Case B: FollowEpoch fails AFTER partially binding preOpenedNext
+	// (partialTransitionFollow: record 1 applies, record 2 fails transiently).
+	// finalizeDrainedFollowEpoch MUST NOT close preOpenedNext, MUST advance
+	// mp.epoch & retire oldLoglet, AND MUST start tailing so record 2 applies
+	// automatically once the transient apply error clears!
+	t.Run("bound_partial_error_preserves_loglet_and_tails", func(t *testing.T) {
+		oldSK, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID: "p-follow-bound",
+			Epoch:       1,
+			NodeIDs:     []uint64{1, 2, 3},
+		})
+		if err != nil {
+			t.Fatalf("NewClusterLoglet(e1): %v", err)
+		}
+		defer func() { _ = oldSK.Close() }()
+
+		nextSK, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+			PartitionID: "p-follow-bound",
+			Epoch:       2,
+			NodeIDs:     []uint64{1, 2, 3},
+		})
+		if err != nil {
+			t.Fatalf("NewClusterLoglet(e2): %v", err)
+		}
+		trackedNext := &closeTrackingLoglet{Loglet: nextSK}
+		defer func() { _ = trackedNext.Close() }()
+
+		if _, err := oldSK.Seal(ctx); err != nil {
+			t.Fatalf("oldSK.Seal: %v", err)
+		}
+		p1, _ := encodeKVCommand(kvOpPut, "k-1", []byte("v-1"))
+		p2, _ := encodeKVCommand(kvOpPut, "k-2", []byte("v-2"))
+		if _, err := nextSK.Append(ctx, replication.CommandEnvelope{
+			Version:        replication.EnvelopeVersionV1,
+			Watermark:      replication.Watermark{PartitionID: "p-follow-bound", Epoch: 2},
+			IdempotencyKey: "e2-1",
+			Payload:        p1,
+		}); err != nil {
+			t.Fatalf("nextSK.Append(1): %v", err)
+		}
+		wm2, err := nextSK.Append(ctx, replication.CommandEnvelope{
+			Version:        replication.EnvelopeVersionV1,
+			Watermark:      replication.Watermark{PartitionID: "p-follow-bound", Epoch: 2},
+			IdempotencyKey: "e2-2",
+			Payload:        p2,
+		})
+		if err != nil {
+			t.Fatalf("nextSK.Append(2): %v", err)
+		}
+
+		var failSecondOnce atomic.Bool
+		failSecondOnce.Store(true)
+		host, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID: "p-follow-bound",
+			OwnerID:     "owner-bound",
+			DBDir:       filepath.Join(t.TempDir(), "db"),
+			Loglet:      oldSK,
+			ApplyFuncFactory: func(db *treedb.DB) replication.ApplyFunc {
+				base := makeKVApplyFunc(db)
+				return func(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
+					if env.IdempotencyKey == "e2-2" && failSecondOnce.Swap(false) {
+						return nil, errors.New("injected transient apply failure on e2-2")
+					}
+					return base(batch, env)
+				}
+			},
+			AllowNoSnapshotBackend: true,
+		}, virtuallog.ReplicaOptions{
+			PollInterval:     5 * time.Millisecond,
+			AutoStartTailing: false,
+		})
+		if err != nil {
+			t.Fatalf("OpenReplicaHost: %v", err)
+		}
+		defer func() { _ = host.Close() }()
+
+		mp := &managedPartition{
+			partID: "p-follow-bound",
+			epoch:  1,
+			role:   virtuallog.RoleFollower,
+			host:   host,
+		}
+		finalizeDrainedFollowEpoch(ctx, mp, host.VirtualLog(), 1, trackedNext)
+
+		if trackedNext.closed.Load() {
+			t.Fatalf("preOpenedNext was closed despite being bound via partialTransitionFollow!")
+		}
+		if host.VirtualLog().ActiveLoglet() != trackedNext {
+			t.Fatalf("expected active loglet to remain bound to trackedNext")
+		}
+		if mp.epoch != 2 {
+			t.Fatalf("mp.epoch = %d, want 2", mp.epoch)
+		}
+		if len(mp.retiredLoglets) != 1 || mp.retiredLoglets[0] != oldSK {
+			t.Fatalf("mp.retiredLoglets = %v, want [oldSK]", mp.retiredLoglets)
+		}
+
+		// Background tailing must now automatically retry and apply e2-2!
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			applied, _ := host.Watermark()
+			if applied.Epoch == 2 && applied.Index >= wm2.Index {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("follower tailing did not converge to e2-2 after partialTransitionFollow (applied=%+v want=%+v)", applied, wm2)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
 }
 
 func BenchmarkModeSelfHosted_AdminDrain(b *testing.B) {

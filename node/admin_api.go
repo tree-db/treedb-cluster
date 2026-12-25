@@ -2015,6 +2015,45 @@ func (n *Node) promoteRemoteStandby(ctx context.Context, targetURL string, mp *m
 	return nil
 }
 
+// finalizeDrainedFollowEpoch attaches a pre-opened successor epoch Loglet to a
+// freshly stepped-down follower host, ensuring that:
+//   - preOpenedNext is closed on FollowEpoch error ONLY if PartitionHost did
+//     not already bind it (e.g. via partialTransitionFollow),
+//   - mp.epoch and mp.retiredLoglets stay consistent whenever preOpenedNext is
+//     bound, and
+//   - background tailing is ALWAYS started on the stepped-down follower.
+//
+// Caller MUST hold mp.mu.
+func finalizeDrainedFollowEpoch(
+	ctx context.Context,
+	mp *managedPartition,
+	oldVL *virtuallog.VirtualLog,
+	curEpoch uint64,
+	preOpenedNext virtuallog.Loglet,
+) {
+	var oldLoglet virtuallog.Loglet
+	if oldVL != nil {
+		oldLoglet = oldVL.ActiveLoglet()
+	}
+	if ferr := mp.host.FollowEpoch(ctx, preOpenedNext); ferr != nil {
+		cur := mp.host.VirtualLog()
+		if cur != nil && cur.ActiveLoglet() == preOpenedNext {
+			mp.epoch = curEpoch + 1
+			if oldLoglet != nil && oldLoglet != preOpenedNext {
+				mp.retiredLoglets = append(mp.retiredLoglets, oldLoglet)
+			}
+		} else {
+			_ = preOpenedNext.Close()
+		}
+	} else {
+		mp.epoch = curEpoch + 1
+		if oldLoglet != nil && oldLoglet != preOpenedNext {
+			mp.retiredLoglets = append(mp.retiredLoglets, oldLoglet)
+		}
+	}
+	_ = mp.host.StartTailing()
+}
+
 // AdminDrain iterates all primary partitions hosted on this Node, transfers
 // Raft leadership and primary epoch ownership to caught-up standbys, and
 // returns nil (HTTP 200 OK) ONLY when 0 primary partitions remain locally.
@@ -2097,7 +2136,7 @@ func (n *Node) AdminDrain(ctx context.Context, req AdminDrainRequest) (AdminDrai
 		var verifyCatchUp func(context.Context, replication.Watermark) error
 		if targetURL != "" {
 			if !n.cfg.isDynamicControlPlane() && n.cfg.Mode == ModeSelfHosted {
-				nl, oerr := n.openLogletWithCampaign(ctx, curEpoch+1, true, targetRaftID, true)
+				nl, oerr := n.openLogletWithCampaign(ctx, curEpoch+1, true, 0, true)
 				if oerr != nil {
 					mp.mu.Unlock()
 					return AdminDrainResponse{}, fmt.Errorf("drain partition %q: pre-open successor epoch %d on draining node: %w", mp.partID, curEpoch+1, oerr)
@@ -2136,16 +2175,7 @@ func (n *Node) AdminDrain(ctx context.Context, req AdminDrainRequest) (AdminDrai
 
 		mp.role = virtuallog.RoleFollower
 		if preOpenedNext != nil {
-			oldLoglet := vl.ActiveLoglet()
-			if ferr := mp.host.FollowEpoch(ctx, preOpenedNext); ferr != nil {
-				_ = preOpenedNext.Close()
-			} else {
-				mp.epoch = curEpoch + 1
-				if oldLoglet != nil && oldLoglet != preOpenedNext {
-					mp.retiredLoglets = append(mp.retiredLoglets, oldLoglet)
-				}
-				_ = mp.host.StartTailing()
-			}
+			finalizeDrainedFollowEpoch(ctx, mp, vl, curEpoch, preOpenedNext)
 		}
 		mp.mu.Unlock()
 

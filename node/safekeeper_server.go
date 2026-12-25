@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -643,6 +644,10 @@ func (s *SafekeeperServer) OpenGroup(req SafekeeperOpenGroupRequest) (*safekeepe
 		}
 		if err != nil {
 			return nil, err
+		}
+		if req.InitialCampaignNodeID != 0 && !slices.Contains(nodeIDs, req.InitialCampaignNodeID) {
+			return nil, fmt.Errorf("%w: initial_campaign_node_id %d not in node_ids %v",
+				virtuallog.ErrInvalidConfig, req.InitialCampaignNodeID, nodeIDs)
 		}
 	}
 	meta := &persistedGroupMeta{

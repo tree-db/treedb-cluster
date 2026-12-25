@@ -986,6 +986,11 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 		}
 		startIDs = []uint64{localNodeID}
 	}
+	if !cfg.Join && cfg.InitialCampaignNodeID != 0 {
+		if _, ok := seen[cfg.InitialCampaignNodeID]; !ok {
+			return nil, fmt.Errorf("%w: initial_campaign_node_id %d not in node_ids", virtuallog.ErrInvalidConfig, cfg.InitialCampaignNodeID)
+		}
+	}
 
 	workerCount := cfg.WorkerCount
 	if workerCount <= 0 {
