@@ -22,6 +22,7 @@ import (
 	treedb "treedb.dev"
 	"treedb.dev/replication"
 
+	"github.com/tree-db/treedb-distributed/transport/tlsconfig"
 	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
@@ -84,12 +85,19 @@ func ParseRaftNodeID(raw string) uint64 {
 // NormalizeHTTPURL ensures raw is a clean http(s) base URL without trailing
 // slashes, prepending "http://" when no scheme is supplied.
 func NormalizeHTTPURL(raw string) (string, error) {
+	return normalizeHTTPURLWithDefaultScheme(raw, "http")
+}
+
+func normalizeHTTPURLWithDefaultScheme(raw, defaultScheme string) (string, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if trimmed == "" {
 		return "", nil
 	}
 	if !strings.Contains(trimmed, "://") {
-		trimmed = "http://" + trimmed
+		if defaultScheme == "" {
+			defaultScheme = "http"
+		}
+		trimmed = defaultScheme + "://" + trimmed
 	}
 	if err := validateHTTPBaseURL(trimmed); err != nil {
 		return "", err
@@ -178,6 +186,47 @@ type S3Config struct {
 	Service         string `json:"service,omitempty"`
 }
 
+// TLSConfig configures optional cluster-wide TLS 1.3 / mTLS and zero-downtime
+// certificate hot-reloading across Raft TCPTransport, P2P snapshots, and HTTP
+// channels. Leaving all fields empty preserves plaintext loopback defaults.
+type TLSConfig struct {
+	CertFile            string        `json:"cert_file,omitempty"`
+	KeyFile             string        `json:"key_file,omitempty"`
+	CAFile              string        `json:"ca_file,omitempty"`
+	RequireClientCert   bool          `json:"require_client_cert,omitempty"`
+	ServerName          string        `json:"server_name,omitempty"`
+	ReloadCheckInterval time.Duration `json:"reload_check_interval,omitempty"`
+}
+
+// Enabled reports whether any TLS parameter is configured.
+func (c TLSConfig) Enabled() bool {
+	return c.toTLSConfig().Enabled()
+}
+
+func (c TLSConfig) toTLSConfig() tlsconfig.Config {
+	return tlsconfig.Config{
+		CertFile:            c.CertFile,
+		KeyFile:             c.KeyFile,
+		CAFile:              c.CAFile,
+		RequireClientCert:   c.RequireClientCert,
+		ServerName:          c.ServerName,
+		ReloadCheckInterval: c.ReloadCheckInterval,
+	}
+}
+
+func (c TLSConfig) validateServer() error {
+	if !c.Enabled() {
+		return nil
+	}
+	if err := c.toTLSConfig().Validate(); err != nil {
+		return fmt.Errorf("%w: %v", virtuallog.ErrInvalidConfig, err)
+	}
+	if strings.TrimSpace(c.CertFile) == "" || strings.TrimSpace(c.KeyFile) == "" {
+		return fmt.Errorf("%w: TLS requires both tls.cert_file and tls.key_file on server daemons", virtuallog.ErrInvalidConfig)
+	}
+	return nil
+}
+
 // SafekeeperServerConfig configures a standalone disaggregated Safekeeper Raft
 // WAL daemon (cmd/treedb-safekeeper) for Mode B cloud-hot pools.
 type SafekeeperServerConfig struct {
@@ -203,11 +252,19 @@ type SafekeeperServerConfig struct {
 	ReadHeaderTimeout    time.Duration     `json:"read_header_timeout,omitempty"`
 	MaxBodyBytes         int64             `json:"max_body_bytes,omitempty"`
 	MaxReadResponseBytes int               `json:"max_read_response_bytes,omitempty"`
+	TLS                  TLSConfig         `json:"tls,omitempty"`
 }
 
 // Validate checks cfg and fills in safe defaults on a returned copy.
 func (cfg SafekeeperServerConfig) withDefaultsAndValidate() (SafekeeperServerConfig, error) {
 	out := cfg
+	if err := out.TLS.validateServer(); err != nil {
+		return SafekeeperServerConfig{}, err
+	}
+	defaultScheme := "http"
+	if out.TLS.Enabled() {
+		defaultScheme = "https"
+	}
 	out.ControlPlaneNodeID = strings.TrimSpace(out.ControlPlaneNodeID)
 	if out.NodeID == 0 && out.ControlPlaneNodeID != "" {
 		out.NodeID = ParseRaftNodeID(out.ControlPlaneNodeID)
@@ -219,7 +276,7 @@ func (cfg SafekeeperServerConfig) withDefaultsAndValidate() (SafekeeperServerCon
 		out.ControlPlaneNodeID = strconv.FormatUint(out.NodeID, 10)
 	}
 	if strings.TrimSpace(out.ControlPlaneURL) != "" {
-		u, err := NormalizeHTTPURL(out.ControlPlaneURL)
+		u, err := normalizeHTTPURLWithDefaultScheme(out.ControlPlaneURL, defaultScheme)
 		if err != nil {
 			return SafekeeperServerConfig{}, fmt.Errorf("%w: invalid controlplane_url: %v", virtuallog.ErrInvalidConfig, err)
 		}
@@ -236,7 +293,7 @@ func (cfg SafekeeperServerConfig) withDefaultsAndValidate() (SafekeeperServerCon
 	out.AdminAddr = strings.TrimSpace(out.AdminAddr)
 	out.AdminBearerToken = strings.TrimSpace(out.AdminBearerToken)
 	if strings.TrimSpace(out.AdvertiseAdminAddr) != "" {
-		u, err := NormalizeHTTPURL(out.AdvertiseAdminAddr)
+		u, err := normalizeHTTPURLWithDefaultScheme(out.AdvertiseAdminAddr, defaultScheme)
 		if err != nil {
 			return SafekeeperServerConfig{}, fmt.Errorf("%w: invalid advertise_admin_addr: %v", virtuallog.ErrInvalidConfig, err)
 		}
@@ -329,6 +386,7 @@ type NodeConfig struct {
 	DBProfile          string            `json:"db_profile,omitempty"`
 	ReadHeaderTimeout  time.Duration     `json:"read_header_timeout,omitempty"`
 	MaxBodyBytes       int64             `json:"max_body_bytes,omitempty"`
+	TLS                TLSConfig         `json:"tls,omitempty"`
 }
 
 func (cfg NodeConfig) isDynamicControlPlane() bool {
@@ -337,8 +395,15 @@ func (cfg NodeConfig) isDynamicControlPlane() bool {
 
 func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 	out := cfg
+	if err := out.TLS.validateServer(); err != nil {
+		return NodeConfig{}, err
+	}
+	defaultScheme := "http"
+	if out.TLS.Enabled() {
+		defaultScheme = "https"
+	}
 	if strings.TrimSpace(out.ControlPlaneURL) != "" {
-		u, err := NormalizeHTTPURL(out.ControlPlaneURL)
+		u, err := normalizeHTTPURLWithDefaultScheme(out.ControlPlaneURL, defaultScheme)
 		if err != nil {
 			return NodeConfig{}, fmt.Errorf("%w: invalid controlplane_url: %v", virtuallog.ErrInvalidConfig, err)
 		}
@@ -356,7 +421,7 @@ func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 		out.HeartbeatInterval = defaultHeartbeatInterval
 	}
 	if strings.TrimSpace(out.AdvertiseHTTPAddr) != "" {
-		u, err := NormalizeHTTPURL(out.AdvertiseHTTPAddr)
+		u, err := normalizeHTTPURLWithDefaultScheme(out.AdvertiseHTTPAddr, defaultScheme)
 		if err != nil {
 			return NodeConfig{}, fmt.Errorf("%w: invalid advertise_http_addr: %v", virtuallog.ErrInvalidConfig, err)
 		}

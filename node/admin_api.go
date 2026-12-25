@@ -265,6 +265,7 @@ func (n *Node) openTierLoglet(
 			PartitionID: partID,
 			Epoch:       epoch,
 			Addrs:       safekeeperAddrs,
+			Client:      n.tls.safekeeperHTTPClient(),
 		})
 	case controlplane.TierCold:
 		if n.objBackend == nil {
@@ -1335,6 +1336,7 @@ func (n *Node) AdminPromoteToHot(ctx context.Context, req AdminPromoteToHotReque
 			PartitionID: req.PartitionID,
 			Epoch:       ep,
 			Addrs:       req.SafekeeperAddrs,
+			Client:      n.tls.safekeeperHTTPClient(),
 		})
 	})
 	if err != nil {

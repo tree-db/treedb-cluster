@@ -171,6 +171,9 @@ type PartitionHost struct {
 	recentResults      map[uint64]AppendResult
 	appliedWM          replication.Watermark
 	hasAppliedWM       bool
+	appliedWMFast      atomic.Pointer[appliedWMCompact]
+	safeTimeState      atomic.Pointer[safeTimeSnapshot]
+	closedFlag         atomic.Bool
 
 	partitionID          string
 	ownerID              string
@@ -513,6 +516,7 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		closeOpened()
 		return nil, fmt.Errorf("virtuallog: replay committed tail on mount: %w", err)
 	}
+	host.refreshSafeTimeFromLoglet(cfg.Loglet)
 	return host, nil
 }
 
@@ -641,12 +645,14 @@ func (h *PartitionHost) Watermark() (replication.Watermark, error) {
 func (h *PartitionHost) setAppliedWMLocked(wm replication.Watermark) {
 	h.appliedWM = wm
 	h.hasAppliedWM = true
+	h.appliedWMFast.Store(&appliedWMCompact{epoch: wm.Epoch, index: wm.Index})
 }
 
 func (h *PartitionHost) advanceAppliedWMLocked(wm replication.Watermark) {
 	if !h.hasAppliedWM || watermarkStrictlyAfter(wm, h.appliedWM) {
 		h.appliedWM = wm
 		h.hasAppliedWM = true
+		h.appliedWMFast.Store(&appliedWMCompact{epoch: wm.Epoch, index: wm.Index})
 	}
 }
 
@@ -2506,6 +2512,7 @@ func (h *PartitionHost) closeHost(localOnly bool) error {
 		return nil
 	}
 	h.closed = true
+	h.closedFlag.Store(true)
 	h.abortReadyAppliesLocked(ErrClosed)
 	h.opMu.Unlock()
 
