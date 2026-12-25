@@ -358,28 +358,32 @@ func TestNodeCLI_DBProfileFlagAndConfigPrecedence(t *testing.T) {
 
 	// 2. JSON config db_profile is honored when --db-profile flag is omitted.
 	dataDirJSON := filepath.Join(t.TempDir(), "cli-json")
-	httpAddrJSON := reserveLoopbackAddr(t)
-	raftAddrJSON := reserveLoopbackAddr(t)
 	cfgJSONPath := filepath.Join(t.TempDir(), "cfg-durable.json")
-	rawCfg, err := json.Marshal(NodeConfig{
-		Mode:               ModeSelfHosted,
-		NodeID:             1,
-		PartitionID:        "p-cli-json",
-		Epoch:              1,
-		DataDir:            dataDirJSON,
-		HTTPAddr:           httpAddrJSON,
-		RaftAddr:           raftAddrJSON,
-		DisableP2PSnapshot: true,
-		DBProfile:          string(treedb.ProfileCommandWALDurable),
-	})
-	if err != nil {
-		t.Fatalf("marshal json config: %v", err)
-	}
-	if err := os.WriteFile(cfgJSONPath, rawCfg, 0o644); err != nil {
-		t.Fatalf("write json config: %v", err)
-	}
-	procJSON := startProcess(t, "node-cli-json", builtNodeBin, "--config="+cfgJSONPath)
-	waitV1Healthy(t, "http://"+httpAddrJSON, procJSON, 15*time.Second)
+	procJSON, _ := startProcessWithFreshPorts(t, "node-cli-json", builtNodeBin, 2, "/v1/health", 15*time.Second,
+		func(addrs []string) (string, []string, func()) {
+			httpAddrJSON, raftAddrJSON := addrs[0], addrs[1]
+			rawCfg, err := json.Marshal(NodeConfig{
+				Mode:               ModeSelfHosted,
+				NodeID:             1,
+				PartitionID:        "p-cli-json",
+				Epoch:              1,
+				DataDir:            dataDirJSON,
+				HTTPAddr:           httpAddrJSON,
+				RaftAddr:           raftAddrJSON,
+				DisableP2PSnapshot: true,
+				DBProfile:          string(treedb.ProfileCommandWALDurable),
+			})
+			if err != nil {
+				t.Fatalf("marshal json config: %v", err)
+			}
+			if err := os.WriteFile(cfgJSONPath, rawCfg, 0o644); err != nil {
+				t.Fatalf("write json config: %v", err)
+			}
+			return "http://" + httpAddrJSON, []string{"--config=" + cfgJSONPath}, func() {
+				_ = os.RemoveAll(dataDirJSON)
+			}
+		},
+	)
 	procJSON.Stop()
 	if got := inspectPersistedProfile(t, filepath.Join(dataDirJSON, "db")); got != treedb.ProfileCommandWALDurable {
 		t.Fatalf("JSON config db_profile persisted = %q, want %q", got, treedb.ProfileCommandWALDurable)
@@ -387,16 +391,20 @@ func TestNodeCLI_DBProfileFlagAndConfigPrecedence(t *testing.T) {
 
 	// 3. Explicit --db-profile CLI flag overrides JSON config db_profile.
 	dataDirOverride := filepath.Join(t.TempDir(), "cli-override")
-	httpAddrOverride := reserveLoopbackAddr(t)
-	raftAddrOverride := reserveLoopbackAddr(t)
-	procOverride := startProcess(t, "node-cli-override", builtNodeBin,
-		"--config="+cfgJSONPath,
-		"--data-dir="+dataDirOverride,
-		"--http-addr="+httpAddrOverride,
-		"--raft-addr="+raftAddrOverride,
-		"--db-profile=no_wal_fast",
+	procOverride, _ := startProcessWithFreshPorts(t, "node-cli-override", builtNodeBin, 2, "/v1/health", 15*time.Second,
+		func(addrs []string) (string, []string, func()) {
+			httpAddrOverride, raftAddrOverride := addrs[0], addrs[1]
+			return "http://" + httpAddrOverride, []string{
+					"--config=" + cfgJSONPath,
+					"--data-dir=" + dataDirOverride,
+					"--http-addr=" + httpAddrOverride,
+					"--raft-addr=" + raftAddrOverride,
+					"--db-profile=no_wal_fast",
+				}, func() {
+					_ = os.RemoveAll(dataDirOverride)
+				}
+		},
 	)
-	waitV1Healthy(t, "http://"+httpAddrOverride, procOverride, 15*time.Second)
 	procOverride.Stop()
 	if got := inspectPersistedProfile(t, filepath.Join(dataDirOverride, "db")); got != treedb.ProfileNoWALFast {
 		t.Fatalf("CLI override db_profile persisted = %q, want %q", got, treedb.ProfileNoWALFast)

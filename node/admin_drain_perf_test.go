@@ -79,76 +79,103 @@ func startSelfHostedThreeNodeCluster(t testing.TB, partitionID string) ([]*Node,
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	addrs := reserveLoopbackAddrsTB(t, 6)
-	raftAddrs := map[uint64]string{
-		1: addrs[0],
-		2: addrs[1],
-		3: addrs[2],
-	}
-	httpAddrs := map[uint64]string{
-		1: addrs[3],
-		2: addrs[4],
-		3: addrs[5],
-	}
-	peerHTTP := map[uint64]string{
-		1: "http://" + httpAddrs[1],
-		2: "http://" + httpAddrs[2],
-		3: "http://" + httpAddrs[3],
-	}
 	baseDir := t.TempDir()
 	nodeIDs := []uint64{1, 2, 3}
 
-	nodes := make([]*Node, 3)
-	errs := make([]error, 3)
-	var startWG sync.WaitGroup
-	for i, id := range nodeIDs {
-		startWG.Add(1)
-		go func(idx int, nodeID uint64) {
-			defer startWG.Done()
-			role := virtuallog.RoleFollower
-			if nodeID == 1 {
-				role = virtuallog.RolePrimary
+	for attempt := 1; attempt <= maxBindRetryAttempts; attempt++ {
+		addrs := reserveLoopbackAddrsTB(t, 6)
+		raftAddrs := map[uint64]string{
+			1: addrs[0],
+			2: addrs[1],
+			3: addrs[2],
+		}
+		httpAddrs := map[uint64]string{
+			1: addrs[3],
+			2: addrs[4],
+			3: addrs[5],
+		}
+		peerHTTP := map[uint64]string{
+			1: "http://" + httpAddrs[1],
+			2: "http://" + httpAddrs[2],
+			3: "http://" + httpAddrs[3],
+		}
+		attemptDir := filepath.Join(baseDir, fmt.Sprintf("attempt-%d", attempt))
+
+		nodes := make([]*Node, 3)
+		errs := make([]error, 3)
+		var startWG sync.WaitGroup
+		for i, id := range nodeIDs {
+			startWG.Add(1)
+			go func(idx int, nodeID uint64) {
+				defer startWG.Done()
+				role := virtuallog.RoleFollower
+				if nodeID == 1 {
+					role = virtuallog.RolePrimary
+				}
+				nd, err := NewNode(ctx, NodeConfig{
+					Mode:           ModeSelfHosted,
+					OwnerID:        fmt.Sprintf("selfhosted-node-%d", nodeID),
+					NodeID:         nodeID,
+					NodeIDs:        nodeIDs,
+					PartitionID:    partitionID,
+					Epoch:          1,
+					Role:           role,
+					DataDir:        filepath.Join(attemptDir, fmt.Sprintf("node-%d", nodeID)),
+					HTTPAddr:       httpAddrs[nodeID],
+					RaftAddr:       raftAddrs[nodeID],
+					Peers:          raftAddrs,
+					PeerHTTPAddrs:  peerHTTP,
+					PollInterval:   5 * time.Millisecond,
+					DisableWALSync: true,
+				})
+				nodes[idx] = nd
+				errs[idx] = err
+			}(i, id)
+		}
+		startWG.Wait()
+
+		var (
+			firstErr   error
+			bindErr    bool
+			nonBindErr bool
+			failedIdx  int
+		)
+		for i, err := range errs {
+			if err == nil {
+				continue
 			}
-			nd, err := NewNode(ctx, NodeConfig{
-				Mode:           ModeSelfHosted,
-				OwnerID:        fmt.Sprintf("selfhosted-node-%d", nodeID),
-				NodeID:         nodeID,
-				NodeIDs:        nodeIDs,
-				PartitionID:    partitionID,
-				Epoch:          1,
-				Role:           role,
-				DataDir:        filepath.Join(baseDir, fmt.Sprintf("node-%d", nodeID)),
-				HTTPAddr:       httpAddrs[nodeID],
-				RaftAddr:       raftAddrs[nodeID],
-				Peers:          raftAddrs,
-				PeerHTTPAddrs:  peerHTTP,
-				PollInterval:   5 * time.Millisecond,
-				DisableWALSync: true,
-			})
-			nodes[idx] = nd
-			errs[idx] = err
-		}(i, id)
-	}
-	startWG.Wait()
-	for i, err := range errs {
-		if err != nil {
-			for _, nd := range nodes {
-				if nd != nil {
-					_ = nd.Close(context.Background())
+			if firstErr == nil {
+				firstErr = err
+				failedIdx = i
+			}
+			if isAddrInUseErr(err) {
+				bindErr = true
+			} else {
+				nonBindErr = true
+			}
+		}
+		if firstErr == nil {
+			cleanup := func() {
+				for _, nd := range nodes {
+					if nd != nil {
+						_ = nd.Close(context.Background())
+					}
 				}
 			}
-			t.Fatalf("NewNode(selfhosted %d): %v", nodeIDs[i], err)
+			return nodes, cleanup
 		}
-	}
-
-	cleanup := func() {
 		for _, nd := range nodes {
 			if nd != nil {
 				_ = nd.Close(context.Background())
 			}
 		}
+		if nonBindErr || !bindErr || attempt == maxBindRetryAttempts {
+			t.Fatalf("NewNode(selfhosted %d): %v", nodeIDs[failedIdx], firstErr)
+		}
+		t.Logf("retrying self-hosted cluster startup (attempt %d/%d) after ephemeral port bind conflict: %v", attempt+1, maxBindRetryAttempts, firstErr)
 	}
-	return nodes, cleanup
+	t.Fatalf("unreachable")
+	return nil, nil
 }
 
 func percentileDuration(samples []time.Duration, pct float64) time.Duration {
