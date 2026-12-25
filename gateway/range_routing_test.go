@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prince776/go-dst-kit/dsttest"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
@@ -663,4 +664,244 @@ func TestRangeRouter_ReadKeyExhaustionAndRemoteForwarding(t *testing.T) {
 	if string(res.Response) != "fwd-ok" || targetDesc.RangeID != 1 || fwdHits.Load() != 1 {
 		t.Fatalf("unexpected remote forward outcome: resp=%q desc=%+v hits=%d", res.Response, targetDesc, fwdHits.Load())
 	}
+}
+
+type delayedLocalSplitProvider struct {
+	*rangeGatewayHostProvider
+	targetPartID      string
+	targetRangeID     rangedir.RangeID
+	pendingHost       *virtuallog.PartitionHost
+	registerDelay     time.Duration
+	firstNilMu        sync.Mutex
+	firstNilAt        time.Time
+	registered        bool
+	nilLookups        atomic.Int32
+	candidateLookups  atomic.Int32
+	forceRefreshCalls atomic.Int32
+}
+
+func (p *delayedLocalSplitProvider) LocalHost(partitionID string) *virtuallog.PartitionHost {
+	if partitionID == p.targetPartID {
+		p.firstNilMu.Lock()
+		if !p.registered {
+			now := time.Now()
+			if p.firstNilAt.IsZero() {
+				p.firstNilAt = now
+				p.nilLookups.Add(1)
+				p.firstNilMu.Unlock()
+				return nil
+			}
+			if now.Sub(p.firstNilAt) < p.registerDelay {
+				p.nilLookups.Add(1)
+				p.firstNilMu.Unlock()
+				return nil
+			}
+			p.registered = true
+			p.rangeGatewayHostProvider.mu.Lock()
+			p.rangeGatewayHostProvider.hosts[p.targetPartID] = p.pendingHost
+			p.rangeGatewayHostProvider.byID[p.targetRangeID] = p.pendingHost
+			p.rangeGatewayHostProvider.mu.Unlock()
+		}
+		p.firstNilMu.Unlock()
+	}
+	return p.rangeGatewayHostProvider.LocalHost(partitionID)
+}
+
+func (p *delayedLocalSplitProvider) PrimaryCandidates(ctx context.Context, partitionID string, forceRefresh bool) ([]string, error) {
+	p.candidateLookups.Add(1)
+	if forceRefresh {
+		p.forceRefreshCalls.Add(1)
+	}
+	return p.rangeGatewayHostProvider.PrimaryCandidates(ctx, partitionID, forceRefresh)
+}
+
+// TestRangeRouter_SubmitKey_FastLocalSplitRecovery verifies that when
+// RangeCache publishes a newly split R_right whose LocalHost registers 500µs
+// later, RangeRouter.SubmitKey stays on the sub-millisecond local re-check path
+// with 0 remote-forwarding / 10ms retryBackoff escalations (and see
+// TestRangeRouter_SubmitKey_FastLocalSplitRecovery_SimulatedClock for the exact
+// < 2ms simulated-clock bound).
+func TestRangeRouter_SubmitKey_FastLocalSplitRecovery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	provider := newRangeGatewayHostProvider(t)
+	defer provider.CloseAll()
+
+	dir, err := rangedir.NewDirectory(controlplane.NewMemoryStore())
+	if err != nil {
+		t.Fatalf("NewDirectory: %v", err)
+	}
+	initDesc, _, err := dir.BootstrapInitialRange(ctx, rangedir.RangeDescriptor{
+		RangeID:           1,
+		RangeEpoch:        1,
+		ConsensusEpoch:    1,
+		Voters:            []uint64{1},
+		LeaseholderNodeID: 1,
+		Tier:              virtuallog.TierHotSafekeeper,
+	})
+	if err != nil {
+		t.Fatalf("BootstrapInitialRange: %v", err)
+	}
+	if _, err := provider.mountRange(ctx, initDesc); err != nil {
+		t.Fatalf("mountRange(R1): %v", err)
+	}
+
+	// Publish split [R1("", "m"), R2("m", +inf)) to directory & RangeCache
+	// BEFORE mounting R2 locally so SubmitKey observes LocalHost(R2) == nil.
+	splitLeft, splitRight, _, err := dir.CommitSplitDescriptors(ctx, initDesc.RangeID, initDesc.RangeEpoch, []byte("m"), 2)
+	if err != nil {
+		t.Fatalf("CommitSplitDescriptors: %v", err)
+	}
+	_ = splitLeft
+
+	cache := rangedir.NewRangeCache(dir)
+	if err := cache.Refresh(ctx); err != nil {
+		t.Fatalf("cache.Refresh: %v", err)
+	}
+
+	// Pre-create R2's PartitionHost outside the timed window so the delayed
+	// registration measures ONLY the router's backoff delay (not DB/host init).
+	boundsR2 := replication.RangeBounds{StartKey: splitRight.StartKey, EndKey: splitRight.EndKey}
+	llR2 := newGWMemLoglet(splitRight.PartitionID(), 1)
+	hostR2, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: splitRight.PartitionID(),
+		OwnerID:     "gw-node-1",
+		SharedDB:    provider.db,
+		RangeBounds: &boundsR2,
+		RangeEpoch:  splitRight.RangeEpoch,
+		Loglet:      llR2,
+		ApplyFunc:   provider.applyFunc(),
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost(R2): %v", err)
+	}
+	defer func() { _ = hostR2.Close() }()
+
+	// Pre-warm hostR2 before the timed window so cold DB/memtable init under
+	// -race does not skew the backoff measurement.
+	if _, err := hostR2.ProposeWithRangeCheck(ctx, splitRight.RangeEpoch, []byte("z-warmup"), "idem-warmup-r2", []byte("noop"), nil); err != nil {
+		t.Fatalf("warmup hostR2: %v", err)
+	}
+
+	delayedProvider := &delayedLocalSplitProvider{
+		rangeGatewayHostProvider: provider,
+		targetPartID:             splitRight.PartitionID(),
+		targetRangeID:            splitRight.RangeID,
+		pendingHost:              hostR2,
+		registerDelay:            500 * time.Microsecond,
+	}
+
+	rr, err := gateway.NewRangeRouter(gateway.RangeRouterConfig{
+		Cache:    cache,
+		Provider: delayedProvider,
+	})
+	if err != nil {
+		t.Fatalf("NewRangeRouter: %v", err)
+	}
+
+	start := time.Now()
+	_, gotDesc, err := rr.SubmitKey(ctx, []byte("z-after-split"), "idem-fast-split-1", []byte("noop"))
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("SubmitKey(R_right): %v", err)
+	}
+	if gotDesc.RangeID != splitRight.RangeID {
+		t.Fatalf("routed to range %d, want %d", gotDesc.RangeID, splitRight.RangeID)
+	}
+	if gotNil := delayedProvider.nilLookups.Load(); gotNil < 1 {
+		t.Fatalf("expected >= 1 LocalHost(R_right)==nil observations before registration, got %d", gotNil)
+	}
+	if gotCands, gotForce := delayedProvider.candidateLookups.Load(), delayedProvider.forceRefreshCalls.Load(); gotCands != 1 || gotForce != 0 {
+		t.Fatalf("expected 0 remote-forwarding / retryBackoff escalations (candidateLookups=1, forceRefresh=0), got candidateLookups=%d forceRefresh=%d", gotCands, gotForce)
+	}
+	t.Logf("wall-clock fast local split recovery elapsed=%v nilLookups=%d candidateLookups=%d", elapsed, delayedProvider.nilLookups.Load(), delayedProvider.candidateLookups.Load())
+	if elapsed >= 25*time.Millisecond {
+		t.Fatalf("SubmitKey stalled %v waiting for LocalHost(R_right) (want < 25ms wall-clock sanity)", elapsed)
+	}
+}
+
+// TestRangeRouter_SubmitKey_FastLocalSplitRecovery_SimulatedClock proves
+// deterministic < 2ms recovery under a simulated dst.World clock when
+// LocalHost(R_right) registers 500µs after RangeCache publishes R_right.
+func TestRangeRouter_SubmitKey_FastLocalSplitRecovery_SimulatedClock(t *testing.T) {
+	provider := newRangeGatewayHostProvider(t)
+	defer provider.CloseAll()
+
+	baseCtx := context.Background()
+	dir, err := rangedir.NewDirectory(controlplane.NewMemoryStore())
+	if err != nil {
+		t.Fatalf("NewDirectory: %v", err)
+	}
+	initDesc, _, err := dir.BootstrapInitialRange(baseCtx, rangedir.RangeDescriptor{
+		RangeID:           1,
+		RangeEpoch:        1,
+		ConsensusEpoch:    1,
+		Voters:            []uint64{1},
+		LeaseholderNodeID: 1,
+		Tier:              virtuallog.TierHotSafekeeper,
+	})
+	if err != nil {
+		t.Fatalf("BootstrapInitialRange: %v", err)
+	}
+	if _, err := provider.mountRange(baseCtx, initDesc); err != nil {
+		t.Fatalf("mountRange(R1): %v", err)
+	}
+	_, splitRight, _, err := dir.CommitSplitDescriptors(baseCtx, initDesc.RangeID, initDesc.RangeEpoch, []byte("m"), 2)
+	if err != nil {
+		t.Fatalf("CommitSplitDescriptors: %v", err)
+	}
+	cache := rangedir.NewRangeCache(dir)
+	if err := cache.Refresh(baseCtx); err != nil {
+		t.Fatalf("cache.Refresh: %v", err)
+	}
+
+	boundsR2 := replication.RangeBounds{StartKey: splitRight.StartKey, EndKey: splitRight.EndKey}
+	llR2 := newGWMemLoglet(splitRight.PartitionID(), 1)
+	hostR2, err := virtuallog.OpenPartitionHost(baseCtx, virtuallog.PartitionHostConfig{
+		PartitionID: splitRight.PartitionID(),
+		OwnerID:     "gw-node-1",
+		SharedDB:    provider.db,
+		RangeBounds: &boundsR2,
+		RangeEpoch:  splitRight.RangeEpoch,
+		Loglet:      llR2,
+		ApplyFunc:   provider.applyFunc(),
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost(R2): %v", err)
+	}
+	defer func() { _ = hostR2.Close() }()
+
+	dsttest.Run(t, dsttest.Options{Seeds: 1}, func(h *dsttest.Harness) {
+		w := h.World()
+		rr, err := gateway.NewRangeRouter(gateway.RangeRouterConfig{
+			Cache:    cache,
+			Provider: provider,
+			World:    w,
+		})
+		if err != nil {
+			t.Fatalf("NewRangeRouter: %v", err)
+		}
+
+		start := w.Now()
+		w.Go(func() {
+			w.Sleep(500 * time.Microsecond)
+			provider.mu.Lock()
+			provider.hosts[splitRight.PartitionID()] = hostR2
+			provider.byID[splitRight.RangeID] = hostR2
+			provider.mu.Unlock()
+		})
+
+		_, gotDesc, err := rr.SubmitKey(baseCtx, []byte("z-sim-split"), "idem-sim-split-1", []byte("noop"))
+		elapsed := w.Now().Sub(start)
+		if err != nil {
+			t.Fatalf("SubmitKey(R_right): %v", err)
+		}
+		if gotDesc.RangeID != splitRight.RangeID {
+			t.Fatalf("routed to range %d, want %d", gotDesc.RangeID, splitRight.RangeID)
+		}
+		if elapsed >= 2*time.Millisecond {
+			t.Fatalf("simulated SubmitKey stalled %v waiting for LocalHost(R_right) (want < 2ms)", elapsed)
+		}
+	})
 }

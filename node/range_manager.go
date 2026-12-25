@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -74,6 +76,113 @@ type managedRange struct {
 	customPeers  bool
 }
 
+type rangeSpanState uint8
+
+const (
+	rangeSpanMounted rangeSpanState = iota + 1
+	rangeSpanMounting
+	rangeSpanRemoving
+)
+
+type rangeSpanEntry struct {
+	startKey []byte
+	endKey   []byte
+	rangeID  rangedir.RangeID
+	state    rangeSpanState
+}
+
+func (e rangeSpanEntry) overlaps(start, end []byte) bool {
+	if (len(e.endKey) > 0 && bytes.Compare(e.startKey, e.endKey) >= 0) ||
+		(len(end) > 0 && bytes.Compare(start, end) >= 0) ||
+		(len(end) > 0 && bytes.Compare(e.startKey, end) >= 0) {
+		return false
+	}
+	return len(e.endKey) == 0 || bytes.Compare(start, e.endKey) < 0
+}
+
+func (s rangeSpanState) label() string {
+	switch s {
+	case rangeSpanMounted:
+		return "mounted"
+	case rangeSpanMounting:
+		return "mounting"
+	case rangeSpanRemoving:
+		return "removing/purging"
+	default:
+		return "active"
+	}
+}
+
+// rangeSpanIndex maintains pairwise-disjoint active range spans (mounted,
+// mounting, and removing) sorted strictly ascending by StartKey so overlap
+// checks run in O(log R) by inspecting only the immediate predecessor and
+// successor intervals around sort.Search(StartKey).
+type rangeSpanIndex struct {
+	spans []rangeSpanEntry
+}
+
+func (idx *rangeSpanIndex) searchStart(start []byte) int {
+	return sort.Search(len(idx.spans), func(i int) bool {
+		return bytes.Compare(idx.spans[i].startKey, start) >= 0
+	})
+}
+
+func (idx *rangeSpanIndex) findOverlap(start, end []byte) (pos int, conflict rangeSpanEntry, overlaps bool) {
+	pos = idx.searchStart(start)
+	if pos > 0 && idx.spans[pos-1].overlaps(start, end) {
+		return pos, idx.spans[pos-1], true
+	}
+	if pos < len(idx.spans) && idx.spans[pos].overlaps(start, end) {
+		return pos, idx.spans[pos], true
+	}
+	return pos, rangeSpanEntry{}, false
+}
+
+func (idx *rangeSpanIndex) insertAt(pos int, entry rangeSpanEntry) {
+	idx.spans = append(idx.spans, rangeSpanEntry{})
+	if pos < len(idx.spans)-1 {
+		copy(idx.spans[pos+1:], idx.spans[pos:])
+	}
+	idx.spans[pos] = entry
+}
+
+func (idx *rangeSpanIndex) setState(start []byte, rangeID rangedir.RangeID, state rangeSpanState) {
+	pos := idx.searchStart(start)
+	if pos < len(idx.spans) && idx.spans[pos].rangeID == rangeID {
+		idx.spans[pos].state = state
+		return
+	}
+	for i := range idx.spans {
+		if idx.spans[i].rangeID == rangeID {
+			idx.spans[i].state = state
+			return
+		}
+	}
+}
+
+func (idx *rangeSpanIndex) remove(start []byte, rangeID rangedir.RangeID) {
+	pos := idx.searchStart(start)
+	if pos < len(idx.spans) && idx.spans[pos].rangeID == rangeID {
+		copy(idx.spans[pos:], idx.spans[pos+1:])
+		idx.spans[len(idx.spans)-1] = rangeSpanEntry{}
+		idx.spans = idx.spans[:len(idx.spans)-1]
+		return
+	}
+	for i := range idx.spans {
+		if idx.spans[i].rangeID == rangeID {
+			copy(idx.spans[i:], idx.spans[i+1:])
+			idx.spans[len(idx.spans)-1] = rangeSpanEntry{}
+			idx.spans = idx.spans[:len(idx.spans)-1]
+			return
+		}
+	}
+}
+
+func (idx *rangeSpanIndex) clear() {
+	clear(idx.spans)
+	idx.spans = idx.spans[:0]
+}
+
 // RangeManager hosts arbitrary numbers of contiguous unified-keyspace ranges on
 // one SharedDB + one multiplexed Safekeeper Engine/GroupWALStore and serves
 // peer-to-peer framed TCP/mTLS range snapshots with zero S3 dependency.
@@ -105,6 +214,7 @@ type RangeManager struct {
 	mountingSpans   map[rangedir.RangeID]rangedir.RangeDescriptor
 	removingSpans   map[rangedir.RangeID]rangedir.RangeDescriptor
 	removingDone    map[rangedir.RangeID]chan struct{}
+	activeSpans     rangeSpanIndex
 }
 
 var _ tcp.RangeSnapshotProvider = (*RangeManager)(nil)
@@ -475,31 +585,21 @@ func (rm *RangeManager) MountRange(ctx context.Context, mcfg MountRangeConfig) (
 		rm.mu.Unlock()
 		return nil, fmt.Errorf("%w: range %d removal/purge still in progress", virtuallog.ErrInvalidConfig, desc.RangeID)
 	}
-	for _, existing := range rm.rangesByID {
-		if existing.desc.OverlapsSpan(desc.StartKey, desc.EndKey) {
-			rm.mu.Unlock()
-			return nil, fmt.Errorf("%w: range %d [%x,%x) overlaps mounted range %d [%x,%x)",
-				virtuallog.ErrInvalidConfig, desc.RangeID, desc.StartKey, desc.EndKey,
-				existing.rangeID, existing.desc.StartKey, existing.desc.EndKey)
-		}
+	insertPos, conflict, overlaps := rm.activeSpans.findOverlap(desc.StartKey, desc.EndKey)
+	if overlaps {
+		rm.mu.Unlock()
+		return nil, fmt.Errorf("%w: range %d [%x,%x) overlaps %s range %d [%x,%x)",
+			virtuallog.ErrInvalidConfig, desc.RangeID, desc.StartKey, desc.EndKey,
+			conflict.state.label(), conflict.rangeID, conflict.startKey, conflict.endKey)
 	}
-	for id, inflight := range rm.mountingSpans {
-		if inflight.OverlapsSpan(desc.StartKey, desc.EndKey) {
-			rm.mu.Unlock()
-			return nil, fmt.Errorf("%w: range %d [%x,%x) overlaps mounting range %d [%x,%x)",
-				virtuallog.ErrInvalidConfig, desc.RangeID, desc.StartKey, desc.EndKey,
-				id, inflight.StartKey, inflight.EndKey)
-		}
-	}
-	for id, removing := range rm.removingSpans {
-		if removing.OverlapsSpan(desc.StartKey, desc.EndKey) {
-			rm.mu.Unlock()
-			return nil, fmt.Errorf("%w: range %d [%x,%x) overlaps removing/purging range %d [%x,%x)",
-				virtuallog.ErrInvalidConfig, desc.RangeID, desc.StartKey, desc.EndKey,
-				id, removing.StartKey, removing.EndKey)
-		}
-	}
-	rm.mountingSpans[desc.RangeID] = desc.Clone()
+	descClone := desc.Clone()
+	rm.mountingSpans[desc.RangeID] = descClone
+	rm.activeSpans.insertAt(insertPos, rangeSpanEntry{
+		startKey: descClone.StartKey,
+		endKey:   descClone.EndKey,
+		rangeID:  desc.RangeID,
+		state:    rangeSpanMounting,
+	})
 	peerAddrs := append([]string(nil), mcfg.PeerStreamAddrs...)
 	customPeers := len(peerAddrs) > 0
 	if !customPeers {
@@ -516,6 +616,7 @@ func (rm *RangeManager) MountRange(ctx context.Context, mcfg MountRangeConfig) (
 		if !committed {
 			rm.mu.Lock()
 			delete(rm.mountingSpans, desc.RangeID)
+			rm.activeSpans.remove(descClone.StartKey, desc.RangeID)
 			rm.mu.Unlock()
 		}
 	}()
@@ -591,12 +692,14 @@ func (rm *RangeManager) MountRange(ctx context.Context, mcfg MountRangeConfig) (
 	rm.mu.Lock()
 	delete(rm.mountingSpans, desc.RangeID)
 	if rm.closed {
+		rm.activeSpans.remove(descClone.StartKey, desc.RangeID)
 		rm.mu.Unlock()
 		_ = host.Close()
 		return nil, virtuallog.ErrClosed
 	}
 	rm.rangesByID[desc.RangeID] = mr
 	rm.rangesByPartID[partID] = mr
+	rm.activeSpans.setState(descClone.StartKey, desc.RangeID, rangeSpanMounted)
 	committed = true
 	rm.mu.Unlock()
 
@@ -615,6 +718,61 @@ func (rm *RangeManager) UpdateRangeEpoch(rangeID rangedir.RangeID, newEpoch uint
 	host := mr.host
 	rm.mu.Unlock()
 	if host != nil {
+		host.SetRangeEpoch(newEpoch)
+	}
+	return nil
+}
+
+// UpdateRangeBounds updates the active [StartKey, EndKey) span and optional
+// RangeEpoch for a mounted range (e.g., after an online split or merge),
+// maintaining the O(log R) sorted span index without allowing overlaps.
+func (rm *RangeManager) UpdateRangeBounds(rangeID rangedir.RangeID, startKey, endKey []byte, newEpoch uint64) error {
+	nextBounds := replication.RangeBounds{
+		StartKey: append([]byte(nil), startKey...),
+		EndKey:   append([]byte(nil), endKey...),
+	}
+	if err := nextBounds.Validate(); err != nil {
+		return fmt.Errorf("%w: %v", virtuallog.ErrInvalidConfig, err)
+	}
+
+	rm.mu.Lock()
+	mr, ok := rm.rangesByID[rangeID]
+	if !ok {
+		rm.mu.Unlock()
+		return tcp.ErrRangeNotFound
+	}
+	oldStart := mr.desc.StartKey
+	oldEnd := mr.desc.EndKey
+	rm.activeSpans.remove(oldStart, rangeID)
+	insertPos, conflict, overlaps := rm.activeSpans.findOverlap(nextBounds.StartKey, nextBounds.EndKey)
+	if overlaps {
+		restorePos := rm.activeSpans.searchStart(oldStart)
+		rm.activeSpans.insertAt(restorePos, rangeSpanEntry{
+			startKey: oldStart,
+			endKey:   oldEnd,
+			rangeID:  rangeID,
+			state:    rangeSpanMounted,
+		})
+		rm.mu.Unlock()
+		return fmt.Errorf("%w: updated range %d [%x,%x) overlaps %s range %d [%x,%x)",
+			virtuallog.ErrInvalidConfig, rangeID, nextBounds.StartKey, nextBounds.EndKey,
+			conflict.state.label(), conflict.rangeID, conflict.startKey, conflict.endKey)
+	}
+	rm.activeSpans.insertAt(insertPos, rangeSpanEntry{
+		startKey: nextBounds.StartKey,
+		endKey:   nextBounds.EndKey,
+		rangeID:  rangeID,
+		state:    rangeSpanMounted,
+	})
+	mr.desc.StartKey = nextBounds.StartKey
+	mr.desc.EndKey = nextBounds.EndKey
+	if newEpoch > 0 {
+		mr.desc.RangeEpoch = newEpoch
+	}
+	mr.bounds = nextBounds.Clone()
+	host := mr.host
+	rm.mu.Unlock()
+	if host != nil && newEpoch > 0 {
 		host.SetRangeEpoch(newEpoch)
 	}
 	return nil
@@ -665,14 +823,17 @@ func (rm *RangeManager) RemoveRange(ctx context.Context, rangeID rangedir.RangeI
 	delete(rm.rangesByID, rangeID)
 	delete(rm.rangesByPartID, mr.partID)
 	doneCh := make(chan struct{})
-	rm.removingSpans[rangeID] = mr.desc.Clone()
+	remDesc := mr.desc.Clone()
+	rm.removingSpans[rangeID] = remDesc
 	rm.removingDone[rangeID] = doneCh
+	rm.activeSpans.setState(remDesc.StartKey, rangeID, rangeSpanRemoving)
 	rm.mu.Unlock()
 
 	defer func() {
 		rm.mu.Lock()
 		delete(rm.removingSpans, rangeID)
 		delete(rm.removingDone, rangeID)
+		rm.activeSpans.remove(remDesc.StartKey, rangeID)
 		rm.mu.Unlock()
 		close(doneCh)
 	}()
@@ -681,10 +842,12 @@ func (rm *RangeManager) RemoveRange(ctx context.Context, rangeID rangedir.RangeI
 		mr.host.StopTailing()
 	}
 
-	// Compact this range's GroupWALStore entries before detaching the Raft group
-	// so old WAL segments can be reclaimed cleanly.
-	if mr.skLoglet != nil {
-		if wm, err := mr.skLoglet.Watermark(ctx); err == nil && wm.Index > 0 {
+	// Compact this range's GroupWALStore entries up to the local persisted
+	// applied watermark before detaching the Raft group so old WAL segments can
+	// be reclaimed cleanly without blocking on a linearizable quorum ReadIndex /
+	// WaitLeader when peers are dead or unreachable.
+	if mr.skLoglet != nil && mr.host != nil {
+		if wm, err := mr.host.Watermark(); err == nil && wm.Index > 0 {
 			_ = mr.skLoglet.CompactBefore(ctx, wm.Index)
 		}
 	}
@@ -783,6 +946,7 @@ func (rm *RangeManager) Close() error {
 		mounted = append(mounted, mr)
 		delete(rm.rangesByID, id)
 		delete(rm.rangesByPartID, mr.partID)
+		rm.activeSpans.remove(mr.desc.StartKey, id)
 	}
 	inFlightRemovals := make([]chan struct{}, 0, len(rm.removingDone))
 	for _, ch := range rm.removingDone {

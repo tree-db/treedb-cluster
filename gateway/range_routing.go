@@ -10,9 +10,11 @@ import (
 	"io"
 	"net"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 
+	"github.com/prince776/go-dst-kit/dst"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	mongogateway "treedb.dev/protocol/mongo_gateway"
@@ -39,6 +41,7 @@ type RangeRouterConfig struct {
 	MaxEpochRetries int
 	KeyExtractor    func(entry []byte, meta nativewire.ClusterRequestMetadata) []byte
 	SQLKeyExtractor func(query string, args []driver.NamedValue) []byte
+	World           *dst.World
 }
 
 // RangeRouter routes single-key and single-range protocol operations through
@@ -49,6 +52,7 @@ type RangeRouter struct {
 	cache           *rangedir.RangeCache
 	provider        HostProvider
 	base            *Router
+	world           *dst.World
 	maxEpochRetries int
 	keyExtractor    func(entry []byte, meta nativewire.ClusterRequestMetadata) []byte
 	sqlKeyExtractor func(query string, args []driver.NamedValue) []byte
@@ -73,11 +77,19 @@ func NewRangeRouter(cfg RangeRouterConfig) (*RangeRouter, error) {
 	}
 	base := cfg.BaseRouter
 	if base == nil {
+		routerCfg := cfg.RouterConfig
+		if routerCfg.World == nil && cfg.World != nil {
+			routerCfg.World = cfg.World
+		}
 		var err error
-		base, err = NewRouter(cfg.Provider, cfg.RouterConfig)
+		base, err = NewRouter(cfg.Provider, routerCfg)
 		if err != nil {
 			return nil, err
 		}
+	}
+	world := cfg.World
+	if world == nil && base != nil {
+		world = base.world
 	}
 	retries := cfg.MaxEpochRetries
 	if retries <= 0 {
@@ -87,6 +99,7 @@ func NewRangeRouter(cfg RangeRouterConfig) (*RangeRouter, error) {
 		cache:           cfg.Cache,
 		provider:        cfg.Provider,
 		base:            base,
+		world:           dst.Or(world),
 		maxEpochRetries: retries,
 		keyExtractor:    cfg.KeyExtractor,
 		sqlKeyExtractor: cfg.SQLKeyExtractor,
@@ -164,6 +177,29 @@ func (rr *RangeRouter) ApplyMismatchError(stale rangedir.RangeDescriptor, err er
 	return true
 }
 
+func (rr *RangeRouter) isLocalPrimaryExpected(desc rangedir.RangeDescriptor) bool {
+	localRaftID := rr.provider.RaftNodeID()
+	if localRaftID == 0 {
+		return false
+	}
+	return desc.LeaseholderNodeID == localRaftID || slices.Contains(desc.Voters, localRaftID)
+}
+
+func (rr *RangeRouter) waitForLocalHost(ctx context.Context, partID string) *virtuallog.PartitionHost {
+	for _, d := range localMountBackoffs {
+		if rr.provider.IsClosed() {
+			return nil
+		}
+		if err := sleepWithWorld(ctx, rr.world, d); err != nil {
+			return nil
+		}
+		if h := rr.provider.LocalHost(partID); h != nil {
+			return h
+		}
+	}
+	return rr.provider.LocalHost(partID)
+}
+
 // SubmitKey routes a single-key replicated mutation through RangeCache with
 // transparent 1-hop retry on RangeEpochMismatchError across live splits/merges,
 // including multi-node forwarding when the target range is not mounted locally.
@@ -176,7 +212,10 @@ func (rr *RangeRouter) SubmitKey(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var lastErr error
+	var (
+		lastErr         error
+		sawSplitRefresh bool
+	)
 	for attempt := 0; attempt <= rr.maxEpochRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, err
@@ -187,6 +226,12 @@ func (rr *RangeRouter) SubmitKey(
 		}
 		partID := desc.PartitionID()
 		host := rr.provider.LocalHost(partID)
+		if host == nil && ((sawSplitRefresh && rr.isLocalPrimaryExpected(desc)) || len(rr.base.collectForwardCandidates(ctx, partID, false)) == 0) {
+			host = rr.waitForLocalHost(ctx, partID)
+			if err := ctx.Err(); err != nil {
+				return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, err
+			}
+		}
 		if host != nil && host.Role() == virtuallog.RolePrimary {
 			res, err := host.ProposeWithRangeCheck(ctx, desc.RangeEpoch, key, idemKey, payload, nil)
 			if err == nil {
@@ -195,6 +240,7 @@ func (rr *RangeRouter) SubmitKey(
 			}
 			lastErr = err
 			if rr.ApplyMismatchError(desc, err) {
+				sawSplitRefresh = true
 				nextDesc, ok := rr.cache.Lookup(key)
 				if !ok || (nextDesc.RangeID == desc.RangeID && nextDesc.RangeEpoch == desc.RangeEpoch) {
 					_ = rr.cache.Refresh(ctx)
@@ -209,6 +255,7 @@ func (rr *RangeRouter) SubmitKey(
 						lastErr = fwdErr
 					}
 				}
+				sawSplitRefresh = true
 				_ = rr.cache.Refresh(ctx)
 				continue
 			}
@@ -223,6 +270,7 @@ func (rr *RangeRouter) SubmitKey(
 		}
 		lastErr = err
 		if rr.ApplyMismatchError(desc, err) {
+			sawSplitRefresh = true
 			nextDesc, ok := rr.cache.Lookup(key)
 			if !ok || (nextDesc.RangeID == desc.RangeID && nextDesc.RangeEpoch == desc.RangeEpoch) {
 				_ = rr.cache.Refresh(ctx)
@@ -230,6 +278,7 @@ func (rr *RangeRouter) SubmitKey(
 			continue
 		}
 		if isRetryableRangeErr(err) || isRetryableForwardError(err) {
+			sawSplitRefresh = true
 			_ = rr.cache.Refresh(ctx)
 			continue
 		}

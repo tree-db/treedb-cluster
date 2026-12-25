@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prince776/go-dst-kit/dst"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
@@ -113,6 +114,10 @@ type RouterConfig struct {
 	// MaxSubmitRetries bounds idempotent retry attempts across mid-proposal
 	// leadership transitions (defaults to 25).
 	MaxSubmitRetries int
+
+	// World optionally supplies a go-dst-kit simulation World for deterministic
+	// retry timers. Nil defaults to standard wall-clock timers.
+	World *dst.World
 }
 
 func (c RouterConfig) withDefaults() RouterConfig {
@@ -141,6 +146,7 @@ func (c RouterConfig) withDefaults() RouterConfig {
 type Router struct {
 	provider           HostProvider
 	cfg                RouterConfig
+	world              *dst.World
 	nonce              string
 	fallbackHTTPClient *http.Client
 	catalogVersion     atomic.Uint64
@@ -171,6 +177,7 @@ func NewRouter(provider HostProvider, cfg RouterConfig) (*Router, error) {
 	r := &Router{
 		provider: provider,
 		cfg:      cfg.withDefaults(),
+		world:    dst.Or(cfg.World),
 		nonce:    hex.EncodeToString(nonceBuf[:]),
 		fallbackHTTPClient: &http.Client{
 			Transport: &http.Transport{
@@ -418,7 +425,7 @@ func (r *Router) executeReadBarrierFn(ctx context.Context, partID string, opts v
 		// During a brief primary handoff / epoch switch, retry until the new
 		// epoch is mounted on this host.
 		if isRetryableTransitionError(err) {
-			if err := sleepWithContext(ctx, retryBackoff(attempt)); err != nil {
+			if err := sleepWithWorld(ctx, r.world, retryBackoff(attempt)); err != nil {
 				return 0, "", err
 			}
 			continue
@@ -541,7 +548,11 @@ func (r *Router) submitReplicated(
 		return nil
 	}
 
-	var lastErr error
+	var (
+		lastErr          error
+		fastLocalAttempt int
+		remoteAttempt    int
+	)
 	for attempt := 0; attempt < r.cfg.MaxSubmitRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -594,7 +605,15 @@ func (r *Router) submitReplicated(
 		if !isRetryableForwardError(fwdErr) {
 			return nil, fwdErr
 		}
-		if err := sleepWithContext(ctx, retryBackoff(attempt)); err != nil {
+		var delay time.Duration
+		if errors.Is(fwdErr, errNoPrimaryCandidates) && fastLocalAttempt < len(localMountBackoffs) {
+			delay = localMountBackoffs[fastLocalAttempt]
+			fastLocalAttempt++
+		} else {
+			delay = retryBackoff(remoteAttempt)
+			remoteAttempt++
+		}
+		if err := sleepWithWorld(ctx, r.world, delay); err != nil {
 			return nil, err
 		}
 	}
@@ -626,7 +645,7 @@ func (r *Router) catchUpLocalFollower(ctx context.Context, partID string, wm rep
 		if !isRetryableTransitionError(err) {
 			return err
 		}
-		if err := sleepWithContext(ctx, retryBackoff(attempt)); err != nil {
+		if err := sleepWithWorld(ctx, r.world, retryBackoff(attempt)); err != nil {
 			return err
 		}
 	}
@@ -682,12 +701,49 @@ func isRetryableForwardError(err error) bool {
 	return isRetryableTransitionError(err) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
+var (
+	errNoPrimaryCandidates = errors.New("no primary candidates")
+
+	// localMountBackoffs bounds fast sub-millisecond re-checks when a freshly
+	// split range's LocalHost is finishing local registration before falling
+	// back to remote forwarding's 10ms retryBackoff.
+	localMountBackoffs = [...]time.Duration{
+		100 * time.Microsecond,
+		250 * time.Microsecond,
+		500 * time.Microsecond,
+		1 * time.Millisecond,
+	}
+)
+
 func retryBackoff(attempt int) time.Duration {
 	d := 10 * time.Millisecond << min(attempt, 4)
 	if d > 100*time.Millisecond {
 		return 100 * time.Millisecond
 	}
 	return d
+}
+
+func sleepWithWorld(ctx context.Context, world *dst.World, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	w := dst.Or(world)
+	if dst.Simulated(w) {
+		timer := w.NewTimer(d)
+		defer timer.Stop()
+		var canceled bool
+		dst.Select(w,
+			dst.OnRecv(timer.C, func(time.Time, bool) {}),
+			dst.OnDone(ctx, func() {
+				canceled = true
+			}),
+		)
+		if canceled {
+			return ctx.Err()
+		}
+		return nil
+	}
+	return sleepWithContext(ctx, d)
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {
@@ -780,7 +836,7 @@ func (r *Router) forwardSubmitToPrimary(
 ) (forwardResult, error) {
 	candidates := r.collectForwardCandidates(ctx, partID, forceRefresh)
 	if len(candidates) == 0 {
-		return forwardResult{}, retryableForwardError{err: fmt.Errorf("%w: no primary candidates for partition %q", virtuallog.ErrNotLeader, partID)}
+		return forwardResult{}, retryableForwardError{err: fmt.Errorf("%w: %w for partition %q", virtuallog.ErrNotLeader, errNoPrimaryCandidates, partID)}
 	}
 
 	reqBytes, err := json.Marshal(forwardSubmitRequest{

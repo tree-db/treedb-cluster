@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"go.etcd.io/raft/v3/raftpb"
@@ -123,6 +124,155 @@ func TestEncodeFramePooledAndReadScratch_NoAliasingAndPoolCap(t *testing.T) {
 	if !bytes.Equal(dec2.GetContext(), bytes.Repeat([]byte("2"), 64)) || !bytes.Equal(dec2.GetEntries()[0].GetData(), bytes.Repeat([]byte("b"), 256)) {
 		t.Fatalf("dec2 mismatch")
 	}
+}
+
+func TestReadFrameWithState_FastUnmarshalParityNoAliasingAndRaceSafety(t *testing.T) {
+	cases := []struct {
+		name string
+		key  string
+		msg  *raftpb.Message
+	}{
+		{
+			name: "heartbeat",
+			key:  "range-1/e1",
+			msg: &raftpb.Message{
+				Type:    raftpb.MsgHeartbeat.Enum(),
+				From:    proto.Uint64(1),
+				To:      proto.Uint64(2),
+				Term:    proto.Uint64(9),
+				Commit:  proto.Uint64(1234),
+				Context: []byte("hb-ctx"),
+			},
+		},
+		{
+			name: "multi-entry-app",
+			key:  "range-2/e1",
+			msg: &raftpb.Message{
+				Type:    raftpb.MsgApp.Enum(),
+				From:    proto.Uint64(1),
+				To:      proto.Uint64(3),
+				Term:    proto.Uint64(12),
+				LogTerm: proto.Uint64(11),
+				Index:   proto.Uint64(500),
+				Commit:  proto.Uint64(499),
+				Entries: []*raftpb.Entry{
+					{Type: raftpb.EntryNormal.Enum(), Term: proto.Uint64(12), Index: proto.Uint64(501), Data: []byte("alpha")},
+					{Type: raftpb.EntryConfChangeV2.Enum(), Term: proto.Uint64(12), Index: proto.Uint64(502), Data: []byte{}},
+					{Type: raftpb.EntryNormal.Enum(), Term: proto.Uint64(12), Index: proto.Uint64(503), Data: bytes.Repeat([]byte("Z"), 4096)},
+				},
+			},
+		},
+		{
+			name: "reject-vote-empty-ctx",
+			key:  "range-3/e1",
+			msg: &raftpb.Message{
+				Type:       raftpb.MsgAppResp.Enum(),
+				From:       proto.Uint64(2),
+				To:         proto.Uint64(1),
+				Term:       proto.Uint64(12),
+				Index:      proto.Uint64(400),
+				Reject:     proto.Bool(true),
+				RejectHint: proto.Uint64(350),
+				Vote:       proto.Uint64(1),
+				Context:    []byte{},
+			},
+		},
+		{
+			name: "snapshot-fallback",
+			key:  "range-4/e1",
+			msg: &raftpb.Message{
+				Type: raftpb.MsgSnap.Enum(),
+				From: proto.Uint64(1),
+				To:   proto.Uint64(2),
+				Term: proto.Uint64(12),
+				Snapshot: &raftpb.Snapshot{
+					Data: []byte("snap-payload"),
+					Metadata: &raftpb.SnapshotMetadata{
+						Index: proto.Uint64(999),
+						Term:  proto.Uint64(12),
+					},
+				},
+			},
+		},
+		{
+			name: "large-pooled-decode-96KiB",
+			key:  "range-5/e1",
+			msg:  benchmarkSampleRaftMessage(96 << 10),
+		},
+	}
+
+	var st frameReadState
+	decoded := make([]*raftpb.Message, 0, len(cases))
+	for _, tc := range cases {
+		raw, err := encodeFrame(tc.key, tc.msg, DefaultMaxFrameBytes)
+		if err != nil {
+			t.Fatalf("%s encodeFrame: %v", tc.name, err)
+		}
+		gotKey, gotMsg, err := readFrameWithState(bytes.NewReader(raw), DefaultMaxFrameBytes, &st)
+		if err != nil {
+			t.Fatalf("%s readFrameWithState: %v", tc.name, err)
+		}
+		if gotKey != tc.key {
+			t.Fatalf("%s key=%q want %q", tc.name, gotKey, tc.key)
+		}
+		if !proto.Equal(gotMsg, tc.msg) {
+			t.Fatalf("%s proto mismatch:\ngot:  %v\nwant: %v", tc.name, gotMsg, tc.msg)
+		}
+		decoded = append(decoded, gotMsg)
+	}
+
+	// Verify earlier decoded messages were NOT aliased/corrupted by later reads
+	// AND verify appending to entry[0].Data does not overwrite entry[2].Data.
+	for i, tc := range cases {
+		if !proto.Equal(decoded[i], tc.msg) {
+			t.Fatalf("case %s mutated after subsequent reads!", tc.name)
+		}
+	}
+	multi := decoded[1]
+	_ = append(multi.Entries[0].Data, []byte("MUTATE-OVERFLOW")...)
+	if !bytes.Equal(multi.Entries[2].Data, bytes.Repeat([]byte("Z"), 4096)) {
+		t.Fatalf("appending to Entries[0].Data corrupted Entries[2].Data!")
+	}
+
+	// Concurrent large-frame decode pool race test.
+	largeRaw1, _ := encodeFrame("r1/e1", benchmarkSampleRaftMessage(96<<10), DefaultMaxFrameBytes)
+	largeRaw2, _ := encodeFrame("r2/e1", &raftpb.Message{
+		Type:  raftpb.MsgApp.Enum(),
+		From:  proto.Uint64(2),
+		To:    proto.Uint64(1),
+		Term:  proto.Uint64(8),
+		Index: proto.Uint64(99),
+		Entries: []*raftpb.Entry{
+			{Term: proto.Uint64(8), Index: proto.Uint64(100), Type: raftpb.EntryNormal.Enum(), Data: bytes.Repeat([]byte("Y"), 96<<10)},
+		},
+	}, DefaultMaxFrameBytes)
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			var localSt frameReadState
+			raw := largeRaw1
+			wantByte := byte('x')
+			if id%2 == 1 {
+				raw = largeRaw2
+				wantByte = byte('Y')
+			}
+			for iter := 0; iter < 50; iter++ {
+				_, m, err := readFrameWithState(bytes.NewReader(raw), DefaultMaxFrameBytes, &localSt)
+				if err != nil {
+					t.Errorf("concurrent readFrameWithState: %v", err)
+					return
+				}
+				d := m.GetEntries()[0].GetData()
+				if len(d) != 96<<10 || d[0] != wantByte || d[len(d)-1] != wantByte {
+					t.Errorf("concurrent large frame corrupted: len=%d first=%x last=%x want=%x", len(d), d[0], d[len(d)-1], wantByte)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }
 
 func TestValidateP2PKeyRejectsTraversalAndControlChars(t *testing.T) {
@@ -252,6 +402,39 @@ func BenchmarkReadFrameScratch(b *testing.B) {
 				_, got, err := readFrameWithScratch(&rd, DefaultMaxFrameBytes, &scratch, &lastKey)
 				if err != nil {
 					b.Fatalf("readFrameWithScratch: %v", err)
+				}
+				if got.GetIndex() != 42 {
+					b.Fatalf("unexpected index %d", got.GetIndex())
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkReadFrameScratch_MultiRangeAndLarge(b *testing.B) {
+	const numRanges = 64
+	for _, payloadBytes := range []int{256, 4096, 96 << 10} {
+		frames := make([][]byte, numRanges)
+		for i := 0; i < numRanges; i++ {
+			msg := benchmarkSampleRaftMessage(payloadBytes)
+			raw, err := encodeFrame(fmt.Sprintf("range-%d/e1", i+1), msg, DefaultMaxFrameBytes)
+			if err != nil {
+				b.Fatalf("encodeFrame(%d): %v", i, err)
+			}
+			frames[i] = raw
+		}
+		b.Run(fmt.Sprintf("ranges=%d/payload=%d", numRanges, payloadBytes), func(b *testing.B) {
+			var (
+				rd bytes.Reader
+				st frameReadState
+			)
+			b.ReportAllocs()
+			b.SetBytes(int64(payloadBytes))
+			for i := 0; i < b.N; i++ {
+				rd.Reset(frames[i%numRanges])
+				_, got, err := readFrameWithState(&rd, DefaultMaxFrameBytes, &st)
+				if err != nil {
+					b.Fatalf("readFrameWithState: %v", err)
 				}
 				if got.GetIndex() != 42 {
 					b.Fatalf("unexpected index %d", got.GetIndex())
