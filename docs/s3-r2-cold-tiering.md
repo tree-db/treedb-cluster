@@ -12,7 +12,9 @@ Object storage in `treedb-distributed` is opt-in. Bare-metal `selfhosted` cluste
 | `r2://` | `r2://<account>.r2.cloudflarestorage.com/<bucket>[/<prefix>]` or `r2://<bucket>[/<prefix>]?account=<account>` or `r2://<bucket>[/<prefix>]?endpoint=https://...` | Region defaults to `auto` for Cloudflare R2 SigV4 signing. |
 | `file:///` | `file:///<abs-dir>[?prefix=<prefix>]` | Local filesystem conditional backend (`objstore.NewFSBackend`) for development or air-gapped testing. |
 
-Start a `cloud-cold` node writing directly to conditional S3 CAS WAL with zero Raft peers:
+*Credential hygiene:* Avoid placing `access_key` or `secret_key` directly in `-objstore` query strings or `-s3-access-key`/`-s3-secret-key` CLI flags in production, as command-line arguments appear in `ps` output and shell history. Prefer a `0600` `-config` JSON file (`s3.access_key_id`, `s3.secret_access_key`, and short-lived `s3.session_token`).
+
+Start a `cloud-cold` node writing directly to conditional S3 CAS WAL with zero Raft peers (`-node-id` accepts a string label like `cold-1` in `cloud-cold` mode):
 
 ```sh
 treedb-node -mode=cloud-cold -node-id=cold-1 -partition=archive-0 \
@@ -43,7 +45,7 @@ Per-range auto-tiering is disabled by default (`virtuallog.DefaultRangeTieringPo
 - **Promotion (`TierColdS3CAS -> TierHotSafekeeper`):** Triggered when sustained `WriteQPS` or `ReadQPS` reaches `HotPromoteQPS` (default `10.0`) outside the `Cooldown` window. The transition seals the cold `s3cas` epoch, replays any tail WAL segments, opens a fresh hot Raft epoch, and fences stale cold writers.
 - **Bounded cold WAL depth:** Cold ranges enforce hard caps of at most `64` uncompacted `s3cas` WAL segments (`MaxColdWALSegmentsCap = 64`) and `32 MiB` of uncompacted WAL bytes (`MaxColdWALBytesCap = 32 MiB`) before triggering a background snapshot cut, keeping cold-mount recovery latency bounded.
 
-Example `virtuallog.RangeTieringPolicy` enabling per-range auto-tiering (duration fields in JSON are integer nanoseconds):
+`virtuallog.RangeTieringPolicy` is a Go library configuration struct used when embedding per-range tiering programmatically in Go (standalone `treedb-controlplane` exposes the cluster-level defaults via `-cold-idle`, `-hot-promote-qps`, and `-move-cooldown`). Below is an enabled policy shown in serialized JSON form (Go `time.Duration` fields are integer nanoseconds):
 
 <!-- schema: virtuallog.RangeTieringPolicy -->
 ```json
@@ -60,7 +62,7 @@ Example `virtuallog.RangeTieringPolicy` enabling per-range auto-tiering (duratio
 
 ### Control Plane tiering flags and manual migration API
 
-At the cluster level, `treedb-controlplane` exposes `-cold-idle` (default `15m`), `-hot-promote-qps` (default `10.0`), and `-move-cooldown` (default `5m`):
+At the cluster level, `treedb-controlplane` exposes `-cold-idle` (default `15m`), `-hot-promote-qps` (default `10.0`), and `-move-cooldown` (default `5m`). The single-controller example below uses `-store=fs` for local or development setups; production HA deployments should use `-store=metaraft` (see [Architecture and deployment modes](architecture.md)):
 
 ```sh
 treedb-controlplane -store=fs -data-dir=/var/lib/treedb/cp-meta \
@@ -96,9 +98,11 @@ Cold-mounted ranges open remote snapshots lazily via `objstore.OpenHybridSnapsho
 Heavy analytical `GROUP BY` aggregations and hybrid BM25/vector scans can run on dedicated stateless workers that impose zero CPU, memory, or I/O pressure on OLTP Raft primaries. Starting `treedb-node` with `-role=query-only` initializes `node.QueryOnlyHostManager`:
 
 - **Requires object storage:** Starting `-role=query-only` without `-objstore` (or `s3` config) fails closed immediately with `node.ErrObjStoreRequired`.
-- **Zero Raft participation:** Query-only nodes join zero Raft quorums, cast zero votes, and write zero local `SharedDB` WAL bytes.
-- **Lazy S3/R2 snapshot mounting:** Workers open published range manifests through `objstore.OpenHybridSnapshot` backed by `NodeColdCache`, refreshing manifests according to `MaxStaleness`.
-- **Write isolation:** All write endpoints (`POST /v1/kv/write`, `POST /v1/kv/delete`, `POST /v1/kv/cas`, `POST /v1/txn/append`, `POST /v1/admin/mount`) are rejected with `node.ErrQueryOnlyReadOnly` (and `WriteRedirectError` when a primary route hint is available).
+- **Zero Raft participation and ephemeral cache directory:** Query-only nodes join zero Raft quorums, cast zero votes, and write zero local `SharedDB` WAL bytes. `-data-dir` is still required to hold the process `NODE.LOCK` file and the ephemeral `<data-dir>/query-only-cache` NVMe block cache managed by `NodeColdCache`.
+- **Lazy S3/R2 snapshot mounting and protocol surface:** Workers open published range manifests through `objstore.OpenHybridSnapshot` backed by `NodeColdCache`, refreshing manifests according to `MaxStaleness`. The standalone daemon exposes HTTP health/read endpoints and `Node.QueryOnlyManager()` for embedded `distexec` scans (wire protocol listeners `-native-addr`, `-pg-addr`, and `-mongo-addr` require a mounted `PartitionHost` and are not enabled on `-role=query-only` daemons).
+- **Write isolation:** All write endpoints (`POST /v1/kv/write`, `POST /v1/kv/delete`, `POST /v1/kv/cas`, `POST /v1/txn/append`, `POST /v1/admin/mount`, and `PUT`/`DELETE /kv/{key}`) are rejected with `node.ErrQueryOnlyReadOnly` (and `WriteRedirectError` when a primary route hint is available).
+
+Start a stateless query-only worker (`-node-id` accepts a string label like `olap-1`):
 
 ```sh
 treedb-node -role=query-only -node-id=olap-1 -partition=analytics \

@@ -15,7 +15,7 @@ treedb-node -mode=selfhosted -node-id=1 -partition=app -role=primary \
   -peer-http-addrs="1=http://10.0.0.11:8080,2=http://10.0.0.12:8080,3=http://10.0.0.13:8080"
 ```
 
-The same multi-protocol setup can be provided in a JSON file passed via `-config` (validated with `DisallowUnknownFields`; duration fields are integer nanoseconds):
+The same multi-protocol setup can be provided in a JSON file passed via `-config` (validated with `DisallowUnknownFields`; duration fields are integer nanoseconds). In `NodeConfig`, `"node_id"` is a numeric Raft ID (`uint64`) required in `selfhosted` mode, while `"controlplane_node_id"` carries the string ID used in Control Plane deployments (passing `-node-id=1` on the CLI populates both):
 
 <!-- schema: node.NodeConfig -->
 ```json
@@ -74,12 +74,14 @@ Drain all primaries off a node before stopping the daemon (with an optional 15-s
 }
 ```
 
+Target the current primary's HTTP admin port (`127.0.0.1:8080` matching the `-http-addr` example above):
+
 ```sh
-curl -sS -X POST http://127.0.0.1:8081/v1/admin/transfer-leader \
+curl -sS -X POST http://127.0.0.1:8080/v1/admin/transfer-leader \
   -H 'Content-Type: application/json' \
   -d '{"partition_id":"app","target_node_id":2}'
 
-curl -sS -X POST http://127.0.0.1:8081/v1/admin/drain \
+curl -sS -X POST http://127.0.0.1:8080/v1/admin/drain \
   -H 'Content-Type: application/json' \
   -d '{"target_node_id":2,"timeout_ms":15000}'
 ```
@@ -90,7 +92,7 @@ Linearizable reads (`ReadLinearizable`) verify leadership through Raft quorum `R
 
 1. The Raft leader periodically advances a `SafeTimeFrontier` (`ClosedTimestampUnixNano`, `RequiredApplyIndex`, `Epoch`).
 2. Each follower updates its local atomic `SafeTime` only after its applied index reaches `RequiredApplyIndex` on the exact active epoch, preventing stale timestamps from leaking across epoch transitions.
-3. Read callers using `ReadBoundedStaleness` (or `nativewire` `ConsistencyLeaseRead`) serve directly from the follower's local TreeDB snapshot whenever local `SafeTime` satisfies `MaxStaleness` or `AsOfUnixNano`, emitting zero `ReadIndex` RPCs to the leader. Setting both `MaxStaleness == 0` and `AsOfUnixNano == 0` falls back immediately to `ReadLinearizable`.
+3. Read callers using `PartitionHost.Read(ReadBoundedStaleness)` or `nativewire` `ConsistencyLeaseRead` serve directly from the follower's local TreeDB snapshot whenever local `SafeTime` satisfies `MaxStaleness` or `AsOfUnixNano`, emitting zero `ReadIndex` RPCs to the leader. Setting both `MaxStaleness == 0` and `AsOfUnixNano == 0` falls back immediately to `ReadLinearizable`. (`pgwire` and `mongo_gateway` execute linearizable reads through the shared router.)
 
 ## Cluster-Wide TLS 1.3, mTLS, and Zero-Downtime Rotation
 
@@ -118,7 +120,7 @@ Unauthorized peers are rejected during the TLS handshake with RFC 8446 `access_d
 
 ### Starting a node with mTLS and rotating certificates live
 
-`tlsconfig.DynamicCertBundle` polls the certificate, key, and CA files on disk every `-tls-reload-interval` (default `5s`) and also listens for `SIGHUP`. To rotate certificates without dropping active connections, atomically replace the PEM files on disk (write to a temp file and `rename` into place) and optionally send `SIGHUP` for immediate reload. New TLS handshakes pick up the rotated bundle via lock-free atomic swap.
+`tlsconfig.DynamicCertBundle` polls the certificate, key, and CA files on disk every `-tls-reload-interval` (default `5s`) and also listens for `SIGHUP`. Ensure `node-1.crt` carries a `node` role SAN (such as `treedb://role/node/1`) signed by `ca.pem`, and issue `client` role certificates (`treedb://role/client/<id>`) to client applications when `-tls-require-client-cert` is enabled. To rotate certificates without dropping active connections, atomically replace the PEM files on disk (write to a temp file and `rename` into place) and optionally send `SIGHUP` for immediate reload. New TLS handshakes pick up the rotated bundle via lock-free atomic swap.
 
 ```sh
 treedb-node -mode=selfhosted -node-id=1 -partition=app -role=primary \
@@ -136,17 +138,19 @@ treedb-node -mode=selfhosted -node-id=1 -partition=app -role=primary \
 
 ## Measured Bare-Metal HA and Protocol Performance
 
-All 3-host measurements below come from a bare-metal Linux cluster running `go1.26.0` (`CGO_ENABLED=0`) with real NVMe WAL durability (`fsync=true`) unless noted otherwise: Node 1 primary (`AMD Ryzen 7 9700X`), Node 2 follower (`Intel Core i5-11400F`, `1.31 ms` average LAN RTT from Node 1), and Node 3 voter (`Intel Core Ultra 5 225F`, `51.4 ms` RTT). Every failover and read run passed Porcupine linearizability verification with zero lost or failed operations.
+All 3-host measurements below come from a bare-metal Linux cluster running `go1.26.0` (`CGO_ENABLED=0`) with real NVMe WAL durability (`fsync=true`) unless noted otherwise: Node 1 primary (`AMD Ryzen 7 9700X`), Node 2 follower (`Intel Core i5-11400F`, `1.31 ms` average LAN RTT from Node 1), and Node 3 voter (`Intel Core Ultra 5 225F`, `51.4 ms` RTT). In the tables below, `c=N` denotes concurrent client workers, `w/s` writes per second, `r/s` reads per second, and `Server B/op` server-side heap bytes allocated per operation. Every failover and read run passed Porcupine linearizability verification with zero lost or failed operations.
 
 ### Failover, follower reads, and mTLS overhead
+
+For `TransferLeader` and `AdminDrain`, latency columns report write latency (`p50 / p99`) measured across the transfer/drain pause window. For mTLS 1.3 vs plaintext, throughput and p99 columns show independent 5-run medians while overhead is the 5-run median of paired per-run throughput delta `(plaintext - mTLS) / plaintext`.
 
 | Operation & test condition | Throughput | Latency (p50 / p99) | Notes & caveats |
 |---|---:|---|---|
 | In-epoch `TransferLeader` (`n1 -> n2`, `c=32`, 5-run median, `fsync=true`) | `2,500.1 w/s` | `16.09 ms / 20.27 ms` pause | `3,503 / 3,503` keys verified, `8.99 ms` max commit gap, `0` errors |
-| Planned-epoch `AdminDrain` (`n1 -> n2`, `c=32`, 3-run median, `fsync=true`) | `2,059.5 w/s` (Run 1) | `13.75 ms / 96.21 ms` pause | Runs 1–2 uncontended: `89.9–96.2 ms` (successor-epoch WAL file create + fsync); Run 3 hit `679.9 ms` under concurrent host load |
+| Planned-epoch `AdminDrain` (`n1 -> n2`, `c=32`, 3-run median run, `fsync=true`) | `2,059.5 w/s` (Run 1) | `13.75 ms / 96.21 ms` pause (Run 1) | Run 1 is the 3-run median by p99 (independent pause p50 median: `11.44 ms`); uncontended Runs 1–2 hit `89.9–96.2 ms` (successor-epoch WAL file create + fsync); Run 3 hit `679.9 ms` under concurrent host load |
 | Planned-epoch `AdminDrain` (loopback, `c=8`, `fsync=false`) | `31,079.0 w/s` | `0.21 ms / 4.19 ms` pause | `4.11 ms` total drain duration without NVMe WAL fsync |
 | `SafeTime` follower reads (`nativewire` `ConsistencyLeaseRead`, `c=32`, 5-run median) | `298,245 r/s` | `0.098 ms / 0.317 ms` | Client co-located on follower host; `0` leader `ReadIndex` RPCs, `0` staleness violations |
-| Cross-host mTLS 1.3 vs plaintext (`1.31 ms` RTT, `1024 B` Raft `MsgApp`, 5-run median) | `3,069.4` vs `3,062.5 msg/s` | `18.33 ms` vs `20.85 ms` p99 | `+2.47%` median overhead (mean `-1.91%`, max run `+5.85%`, `1` handshake); saturated loopback reference: `482,616` vs `748,767 msg/s` |
+| Cross-host mTLS 1.3 vs plaintext (`1.31 ms` RTT, `1024 B` Raft `MsgApp`, 5-run median) | `3,069.4` vs `3,062.5 msg/s` | `18.33 ms` vs `20.85 ms` p99 | Median paired per-run throughput overhead `+2.47%` (Run 3: `3,062.5` plain vs `2,986.9` mTLS; 5-run mean `-1.91%`, max `+5.85%`, `1` handshake); saturated loopback reference: `482,616` vs `748,767 msg/s` |
 
 ### Multi-protocol 3-host write and read performance (`c=32`, `fsync=true`, 5-run median)
 

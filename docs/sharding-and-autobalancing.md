@@ -4,7 +4,7 @@ Static partition layouts break down as datasets grow unevenly: a single hot key 
 
 ## Unified Keyspace and Dense `SharedDB` Architecture
 
-In sharded deployments, `node.RangeManager` packs many contiguous `[StartKey, EndKey)` key ranges onto a single host without multiplying operating system resources:
+Multi-range `SharedDB` sharding (`node.RangeManager`, `rangedir.SplitCoordinator`, and `node.RangeSeeder`) is currently wired as an embedded Go library layer for building sharded storage nodes, while the standalone `treedb-node` and `treedb-controlplane` daemons expose partition-level CLI and HTTP lifecycle management. In sharded deployments, `node.RangeManager` packs many contiguous `[StartKey, EndKey)` key ranges onto a single host without multiplying operating system resources:
 
 - **One `*treedb.DB` (`SharedDB`):** All local ranges share one TreeDB engine, page cache, and compaction pipeline.
 - **One `safekeeper.Engine` and `GroupWALStore`:** Raft groups share a fixed worker pool with group quiescence and consolidated WAL files, keeping file descriptors and goroutines flat as range count grows into the thousands.
@@ -24,36 +24,36 @@ Because adjacent ranges already reside in the same `SharedDB`, splitting or merg
 Adding a new replica or migrating a range to a healthy host requires hydrating the range's existing key-value state before promoting the joining Raft learner to a voter. `node.RangeSeeder` avoids reading snapshot data off the busy OLTP leader whenever an optional S3/R2 backend is configured:
 
 - **Follower-first staging (`PreferFollowerStaging`):** Defaults to `true`. `SelectStagingCandidate` picks a caught-up non-leader follower whose `AppliedIndex` is within `MaxFollowerLag` (default `64` entries) of the leader and uploads content-addressed range chunks in parallel (`UploadConcurrency = 4` default). The leader serves zero snapshot bytes.
-- **Primary fallback control (`AllowPrimaryFallback`):** The `*bool` field defaults to `true`, permitting low-priority copy-on-write staging from the primary only when no caught-up follower exists. Set `AllowPrimaryFallback` explicitly to `false` to require follower-only staging.
+- **Primary fallback control (`AllowPrimaryFallback`):** Defaults to `true`, permitting low-priority copy-on-write staging from the primary only when no caught-up follower exists. Set `AllowPrimaryFallback` explicitly to `false` to require follower-only staging.
 - **Automatic P2P TCP fallback:** When `Backend == nil` (bare-metal clusters with zero S3), when no object-store manifest exists, when a manifest lags behind the Safekeeper's earliest uncompacted index (`SafekeeperFirstIndex`), or when object storage returns transient `5xx` errors, `RangeSeeder.HydrateRange` falls back cleanly to `P2PRangeStreamServer` TCP streaming.
 
 ## Measured Bare-Metal Sharding, Density, and Seeding Results
 
-Measurements below were collected on bare-metal Linux hosts (`go1.26.0`, `CGO_ENABLED=0`, 5-run medians unless noted).
+Measurements below were collected on bare-metal Linux hosts (`go1.26.0`, `CGO_ENABLED=0`) using the same 3-host cluster described in [Multi-protocol gateway, HA, and mTLS](multi-protocol-ha-mtls.md) (Node 1: `AMD Ryzen 7 9700X`; Node 2: `Intel Core i5-11400F` at `1.31 ms` RTT; Node 3: `Intel Core Ultra 5 225F` at `51.4 ms` RTT).
 
-### Online splits, merges, and 2,000-range density (`host171`)
+### Online splits, merges, and 2,000-range density (single-host bare-metal Linux, Intel Core Ultra 5 225F, 5-run medians)
 
 Splits and merges ran against `128 MiB` (`104,857` × `1,280 B` keys) on `SharedDB` under `c=64` concurrent writers across `31` cascading splits (`1 -> 32`) and `4` live merges (`32 -> 28`), with 100% readback and Porcupine linearizability verification. Density tests called `debug.FreeOSMemory()` before both baseline and final RSS samples.
 
 | Workload & durability | Key throughput / speed | Latency / resource footprint | Caveat / mechanism |
 |---|---|---|---|
-| `O(1)` splits + merges (`fsync=false`, `c=64`) | `167,444 w/s` (`0` lost/fail) | Steady p99 `1.615 ms`; Split pause p99 `2.069 ms` (`3.402 ms` max); Max commit gap `0.842 ms` | Zero key copies; Porcupine verified `177,574` ops |
+| `O(1)` splits + merges (`fsync=false`, `c=64`) | `167,444 w/s` (`0` lost/fail) | Steady p99 `1.615 ms`; Split pause p99 `2.069 ms` (`3.402 ms` max); Merge pause p99 `30.888 ms`; Max commit gap `0.842 ms` | Zero key copies; Porcupine verified `177,574` ops |
 | `O(1)` splits + merges (`fsync=true` NVMe, `c=64`) | `44,221 w/s` (`0` lost/fail) | Steady p99 `6.534 ms`; `SplitBarrier` apply p99 `0.091 ms`; Merge pause p99 `4.466 ms`; Split pause p99 `17.633 ms` (`35.58 ms` p999) | `17.63 ms` split pause comes from `BootSplitRight`'s initial `GroupWALStore` NVMe `HardState` fsync queued behind `c=64` writers |
 | `2,000`-range `SharedDB` density (`fsync=true`) | `2,000` ranges mounted in `486.0 ms` (`0.24 ms/range`) | `42.71 MiB` scavenged incremental RSS (`56.16 -> 98.87 MiB`, `21.9 KiB/range`), `7 -> 19` open FDs (`+12`), `22` goroutines, `24.8 ns/op` `RangeCache.Lookup` (`0` allocs) | `256` active probe ranges verified with `0` write errors |
 
-**Asymmetric 3-host `RF=3` sharded throughput caveat:** On our 3-host test cluster (`host111`, `host185` at `1.31 ms` RTT, `host171` at `51.4 ms` RTT), spreading `24` ranges evenly (`8` primaries per host, `c=64`, `fsync=true`, 5-run median) produced `1,270.2 w/s` (`424.2 + 422.5 + 423.5 w/s`, `0` errors) compared to `1,604.6 w/s` on a single unsharded range (`0.79×`) while CPU stayed `~98%` idle. With `RF=3` on `N=3` hosts, every host still replicates 100% of Raft entries, and rotating clients across `host171`'s `8` primaries added `51.4 ms` client + quorum RTT every third request. Horizontal write scaling beyond one node requires symmetric low-RTT links across all hosts or `N > RF` (for example, 6–9 hosts with `RF=3`).
+**Asymmetric 3-host `RF=3` sharded throughput caveat:** On the 3-host cluster (Node 1, Node 2 at `1.31 ms` RTT, Node 3 at `51.4 ms` RTT), spreading `24` ranges evenly (`8` primaries per host, `c=64`, `fsync=true`, 5-run median) produced `1,270.2 w/s` (`424.2 + 422.5 + 423.5 w/s`, `0` errors) compared to `1,604.6 w/s` on a single unsharded range (`0.79×`) while CPU stayed `~98%` idle. With `RF=3` on `N=3` hosts, every host still replicates 100% of Raft entries, and rotating clients across Node 3's `8` primaries added `51.4 ms` client + quorum RTT every third request. Horizontal write scaling beyond one node requires symmetric low-RTT links across all hosts or `N > RF` (for example, 6–9 hosts with `RF=3`).
 
-### Off-leader object-store seeding vs P2P TCP (`256 MiB`, `16,384` keys verified, `fsync=true`, `c=16`)
+### Off-leader object-store seeding vs P2P TCP (`256 MiB`, `16,384` keys verified, `fsync=true`, `c=16`, single fresh runs)
 
-*Environment note:* These runs used a local HTTP `S3Sim` emulator rather than live cloud AWS S3 or Cloudflare R2. Live cloud throughput and latency will track your bucket's regional network bandwidth and `PUT`/`GET` latencies.
+*Environment & sampling note:* Every row below is a single fresh run (not a 5-run median) executed against a local HTTP `S3Sim` emulator rather than live cloud AWS S3 or Cloudflare R2. Live cloud throughput and latency will track your bucket's regional network bandwidth and `PUT`/`GET` latencies. Parenthesized millisecond values in the hydrate columns report total end-to-end hydration duration.
 
-| Topology & run | S3/R2 stage / hydrate | S3/R2 leader OLTP p99 delta | P2P TCP hydrate & leader p99 delta | Leader snapshot bytes (S3/R2) |
+| Topology & run | S3/R2 stage / hydrate | S3/R2 leader OLTP p99 delta & throughput | P2P TCP hydrate, leader throughput & p99 delta | Leader snapshot bytes (S3/R2) |
 |---|---|---|---|---:|
-| Single-host (`host171`) | `304.9 ms` / `642.3 MB/s` (`411.4 ms`) | `-37.18%` (`9.82 -> 6.17 ms`, `14,088 w/s`) | `529.8 MB/s`, p99 `+17.59%` (`11.55 ms`) | `0` |
-| 3-host Run 1 (uncontended, fresh cluster) | `384.3 ms` / `340.3 MB/s` (`760.5 ms`) | `-16.23%` (`23.07 -> 19.33 ms`, `1,806 w/s`) | `5.9 MB/s` (`44.4 s`), p99 `+387.6%` (`112.5 ms`) | `0` |
-| 3-host Run 2 (uncontended, fresh cluster) | `326.5 ms` / `343.7 MB/s` (`752.7 ms`) | `+9.65%` (`21.38 -> 23.44 ms`, p50 `-1.6%`, w/s `+3.9%`) | `5.7 MB/s` (`45.3 s`), p99 `+436.3%` (`114.7 ms`) | `0` |
+| Single-host (`Intel Core Ultra 5 225F`) | `304.9 ms` / `642.3 MB/s` (`411.4 ms`) | `-37.18%` (`9.82 -> 6.17 ms`, `8,944 -> 14,088 w/s`) | `529.8 MB/s`, p99 `+17.59%` (`11.55 ms`) | `0` |
+| 3-host Run 1 (uncontended, fresh cluster) | `384.3 ms` / `340.3 MB/s` (`760.5 ms`) | `-16.23%` (`23.07 -> 19.33 ms`, `1,676.5 -> 1,806.0 w/s`) | `5.9 MB/s` (`44.4 s`), `360.6 w/s`, p99 `+387.6%` (`112.5 ms`) | `0` |
+| 3-host Run 2 (uncontended, fresh cluster) | `326.5 ms` / `343.7 MB/s` (`752.7 ms`) | `+9.65%` (`21.38 -> 23.44 ms`, p50 `-1.6%`, `1,568.5 -> 1,629.9 w/s`) | `5.7 MB/s` (`45.3 s`), `351.5 w/s`, p99 `+436.3%` (`114.7 ms`) | `0` |
 
-In the 3-host setup, `host185` co-hosted the staging quorum follower, `S3Sim`, and the hydrating joiner on one NVMe drive, causing `+2.06 ms` (`+9.65%`) p99 jitter in Run 2 despite higher leader throughput and lower p50; a third run overlapped external host load (`+96.1%`). Even with all three co-hosted, off-leader `S3Sim` seeding hydrated `58–60×` faster than P2P TCP (`343.7` vs `5.7 MB/s`) with `4.6–5.0×` higher leader OLTP throughput.
+In the 3-host setup (Node 1 leader, Node 2 staging quorum follower, Node 3 third voter), Node 2 co-hosted the staging follower, `S3Sim`, and the hydrating joiner on one NVMe drive, causing `+2.06 ms` (`+9.65%`) p99 jitter in Run 2 despite higher leader throughput and lower p50; a third run overlapped external host load (`+96.1%`). Even with all three co-hosted on Node 2, off-leader `S3Sim` seeding hydrated `58–60×` faster than P2P TCP (`343.7` vs `5.7 MB/s`) with `4.6–5.0×` higher leader OLTP throughput (`1,629.9–1,806.0 w/s` vs `351.5–360.6 w/s`).
 
 ## Per-Range EWMA Telemetry
 
@@ -94,7 +94,7 @@ Once safety constraints are satisfied, two independent loops balance cluster loa
 | Fast hotspot loop | `10s` (`FastLoopCadence`) | `transfer_lease` | Zero-byte `O(1)` leaseholder transfer across existing voting replicas whenever a node's QPS exceeds `1.25×` cluster mean (`HotspotQPSMultiplier`). |
 | Slow capacity loop | `60s` (`SlowLoopCadence`) | `move_replica` | Learner-staged replica migration (`AddLearner -> Hydrate -> PromoteLearner -> RemoveOld`) guided by a weighted composite load score (`Disk 0.35`, `WriteQPS 0.30`, `ReadQPS 0.20`, `RangeCount 0.15`). Requires `>= 15%` score reduction (`MinImprovementRatio`), obeys `2m` per-range `MoveCooldown`, and caps concurrent hydrations (`2/node`, `256 MiB` snapshot bytes in flight). |
 
-Example `controlplane.AutoBalancerConfig` using production defaults (note: Go `time.Duration` JSON values are integer nanoseconds):
+`controlplane.AutoBalancerConfig` is a Go library configuration struct attached to `controlplane.PlannerConfig.AutoBalancer` when embedding or customizing the controller in Go (standalone `treedb-controlplane` exposes core planner flags such as `-replication-factor`, `-warm-standbys`, and `-move-cooldown`, and enables default auto-balancer values automatically when range telemetry arrives). Below are the production defaults shown in serialized JSON form (Go `time.Duration` fields are integer nanoseconds):
 
 <!-- schema: controlplane.AutoBalancerConfig -->
 ```json

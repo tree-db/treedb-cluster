@@ -85,7 +85,7 @@ func TestDocs_CLIFlagsAndConfigSnippetsParseCleanly(t *testing.T) {
 			switch blk.lang {
 			case "sh", "bash", "shell":
 				verifiedFlagsTotal += verifyShellBlock(t, rel, blk, validFlags, binaryCounts)
-				verifiedRoutesTotal += verifyRoutesInText(t, rel, blk.startLine, blk.body, registeredRoutes, true)
+				verifiedRoutesTotal += verifyRoutesInText(t, rel, blk.startLine+1, blk.body, registeredRoutes, true)
 			case "json":
 				if blk.schema == "" {
 					t.Errorf("%s:%d: fenced json block is missing a preceding <!-- schema: <pkg.Type> --> annotation", rel, blk.startLine)
@@ -559,20 +559,55 @@ func verifyRoutesInText(
 ) int {
 	t.Helper()
 	verified := 0
+	if fromShell {
+		// Join backslash-continued shell commands so curl -X/-d flags on
+		// earlier/later lines stay attached to their target URL.
+		type joinedCmd struct {
+			lineNum int
+			text    string
+		}
+		var cmds []joinedCmd
+		var buf strings.Builder
+		cmdStart := 0
+		for i, raw := range strings.Split(text, "\n") {
+			lineNum := baseLine + i
+			trimmed := strings.TrimSpace(raw)
+			if buf.Len() == 0 {
+				if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+					continue
+				}
+				cmdStart = lineNum
+			}
+			if strings.HasSuffix(trimmed, `\`) {
+				buf.WriteString(strings.TrimSuffix(trimmed, `\`))
+				buf.WriteByte(' ')
+				continue
+			}
+			buf.WriteString(trimmed)
+			cmds = append(cmds, joinedCmd{lineNum: cmdStart, text: buf.String()})
+			buf.Reset()
+		}
+		if buf.Len() > 0 {
+			cmds = append(cmds, joinedCmd{lineNum: cmdStart, text: buf.String()})
+		}
+		for _, cmd := range cmds {
+			for _, seg := range splitShellSegments(cmd.text) {
+				method := parseCurlHTTPMethod(seg)
+				for _, m := range urlRouteRe.FindAllStringSubmatch(seg, -1) {
+					p := strings.TrimRight(m[1], `.,);'"`)
+					if !routeMatchesRegistered(method, p, registered) {
+						t.Errorf("%s:%d: documented HTTP route %q %q does not match any registered handler", docRel, cmd.lineNum, method, p)
+						continue
+					}
+					verified++
+				}
+			}
+		}
+		return verified
+	}
 	lines := strings.Split(text, "\n")
 	for i, line := range lines {
 		lineNum := baseLine + i
-		if fromShell {
-			for _, m := range urlRouteRe.FindAllStringSubmatch(line, -1) {
-				p := strings.TrimRight(m[1], `.,);'"`)
-				if !routeMatchesRegistered("", p, registered) {
-					t.Errorf("%s:%d: documented HTTP URL path %q does not match any registered handler", docRel, lineNum, p)
-					continue
-				}
-				verified++
-			}
-			continue
-		}
 		for _, m := range methodRouteRe.FindAllStringSubmatch(line, -1) {
 			method := m[1]
 			p := strings.TrimRight(m[2], `.,);'"`+"`")
@@ -584,6 +619,41 @@ func verifyRoutesInText(
 		}
 	}
 	return verified
+}
+
+func parseCurlHTTPMethod(seg string) string {
+	tokens := tokenizeShell(seg)
+	if len(tokens) == 0 {
+		return ""
+	}
+	idx := 0
+	for idx < len(tokens) && strings.Contains(tokens[idx], "=") && !strings.HasPrefix(tokens[idx], "-") {
+		idx++
+	}
+	if idx >= len(tokens) || filepath.Base(tokens[idx]) != "curl" {
+		return ""
+	}
+	hasData := false
+	for j := idx + 1; j < len(tokens); j++ {
+		tok := tokens[j]
+		switch {
+		case tok == "-X" || tok == "--request":
+			if j+1 < len(tokens) {
+				return strings.ToUpper(strings.TrimSpace(tokens[j+1]))
+			}
+		case strings.HasPrefix(tok, "-X") && len(tok) > 2:
+			return strings.ToUpper(strings.TrimSpace(tok[2:]))
+		case strings.HasPrefix(tok, "--request="):
+			return strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(tok, "--request=")))
+		case tok == "-d" || tok == "--data" || tok == "--data-raw" || tok == "--data-binary" || tok == "--data-urlencode" ||
+			strings.HasPrefix(tok, "-d") || strings.HasPrefix(tok, "--data="):
+			hasData = true
+		}
+	}
+	if hasData {
+		return "POST"
+	}
+	return "GET"
 }
 
 func routeMatchesRegistered(method, docPath string, registered []registeredRoute) bool {

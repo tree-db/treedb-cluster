@@ -11,7 +11,7 @@
 | [Architecture and deployment modes](docs/architecture.md) | Two-tier virtual log (`safekeeper` Raft and `s3cas` object-store WAL), deployment topologies (`selfhosted`, `cloud-hot`, `cloud-cold`, Control Plane, `query-only`), storage layouts, and package boundaries. |
 | [Multi-protocol gateway, HA, and mTLS](docs/multi-protocol-ha-mtls.md) | Enabling `nativewire`, `pgwire`, and `mongo_gateway` listeners, planned leader transfer and node drain, `SafeTime` bounded-staleness follower reads, and zero-downtime TLS 1.3 / mTLS certificate rotation. |
 | [Dynamic sharding and auto-balancing](docs/sharding-and-autobalancing.md) | Zero-copy online splits and merges, dense multi-range hosting on `SharedDB`, off-leader S3/R2 range seeding with P2P fallback, per-range EWMA telemetry, and the two-speed auto-balancer. |
-| [Optional S3/R2 fabric and cold tiering](docs/s3-r2-cold-tiering.md) | `--objstore` URI syntax, per-range Hot↔Cold auto-tiering, bounded cold WAL depth, shared RAM + NVMe block caching (`NodeColdCache`), object-store GC safety, and stateless `--role=query-only` workers. |
+| [Optional S3/R2 fabric and cold tiering](docs/s3-r2-cold-tiering.md) | `-objstore` URI syntax, per-range Hot↔Cold auto-tiering, bounded cold WAL depth, shared RAM + NVMe block caching (`NodeColdCache`), object-store GC safety, and stateless `-role=query-only` workers. |
 
 ## Deployment Modes at a Glance
 
@@ -19,7 +19,7 @@ Operators choose between bare-metal local replication (zero object storage requi
 
 | Mode | Consensus / WAL backend | Snapshot / Cold storage | Typical deployment |
 |---|---|---|---|
-| `selfhosted` | Embedded `go.etcd.io/raft/v3` Safekeeper inside `treedb-node` | Local peer-to-peer HTTP snapshots (zero S3) | Bare-metal or VM 3-node clusters |
+| `selfhosted` | Embedded WAL-only Raft quorum (`safekeeper`, backed by `go.etcd.io/raft/v3`) inside `treedb-node` | Local peer-to-peer HTTP snapshots (zero S3) | Bare-metal or VM 3-node clusters |
 | `cloud-hot` | Standalone 3-AZ `treedb-safekeeper` Raft WAL pool | S3/R2 or filesystem object store | Disaggregated stateless compute + durable WAL tier |
 | `cloud-cold` | Conditional object-store CAS WAL (`loglet/s3cas`, zero Raft) | S3/R2 or filesystem object store | Idle or serverless tenants paying object-store rates |
 | `query-only` (`-role=query-only`) | None (joins zero Raft quorums, writes zero WALs) | S3/R2 published range snapshots + `NodeColdCache` | Stateless analytical and vector read offload |
@@ -40,7 +40,7 @@ CGO_ENABLED=0 go build -trimpath -o ./bin/treedb-controlplane ./cmd/treedb-contr
 
 ### Start a local 3-node self-hosted cluster
 
-The commands below start a three-node `selfhosted` Raft cluster on loopback with zero S3 dependency. Node 1 opens as primary and exposes HTTP KV (`:8081`), `nativewire` (`:9101`), `pgwire` (`:5431`), and `mongo_gateway` (`:27011`); nodes 2 and 3 join as followers and forward writes transparently to the active leader.
+The commands below start a three-node `selfhosted` Raft cluster on loopback with zero S3 dependency. Pass a positive numeric `-node-id` matching the keys in `-peers` for `selfhosted` mode (string IDs like `node-1` are supported in Control Plane, `cloud-cold`, and `query-only` modes and hash via FNV-1a to a 63-bit Raft ID). Node 1 opens as primary and exposes HTTP KV (`:8081`), `nativewire` (`:9101`), `pgwire` (`:5431`), and `mongo_gateway` (`:27011`); nodes 2 and 3 join as followers and forward writes transparently to the active leader.
 
 ```sh
 PEERS="1=127.0.0.1:7401,2=127.0.0.1:7402,3=127.0.0.1:7403"
@@ -80,13 +80,13 @@ curl -sS http://127.0.0.1:8081/admin/status
 | `rangedir` | Cluster key-range catalog (`Directory`), lock-free `atomic.Pointer` `RangeCache`, and crash-idempotent `SplitCoordinator`. |
 | `gateway` | Shared multi-protocol router and wire listeners (`nativewire`, `pgwire`, `mongo_gateway`) with transparent leader forwarding and range routing. |
 | `controlplane` | Metadata stores (`memory`, filesystem, and replicated `MetaRaftStore`), constraint-first placement planner, two-speed auto-balancer, and HTTP/JSON API. |
-| `node` | Runnable `Node`, `SafekeeperServer`, `RangeManager`, `RangeSeeder`, `RangeMetricsCollector`, `NodeColdCache`, `QueryOnlyHostManager`, and `--objstore` URI parser. |
+| `node` | Runnable `Node`, `SafekeeperServer`, `RangeManager`, `RangeSeeder`, `RangeMetricsCollector`, `NodeColdCache`, `QueryOnlyHostManager`, and `-objstore` URI parser. |
 | `transport/tcp` & `transport/tlsconfig` | Multiplexed framed Raft TCP transport, P2P snapshot streaming, TLS 1.3 / mTLS `DynamicCertBundle`, and X.509 SAN role authorization. |
 | `internal/repoguards` | Static `go.mod` and AST import firewall enforcing permissive OSS dependencies (MIT / Apache-2.0 / BSD) and public-only `treedb.dev` imports. |
 
 ## Scope of This Documentation Set
 
-The four operator guides linked above cover single-cluster replication, multi-protocol wire serving, TLS 1.3 / mTLS, dynamic range sharding, two-speed auto-balancing, and optional S3/R2 cold tiering and read offload. Higher-level multi-range distributed transactions, point-in-time recovery and zero-copy cloning, multi-region locality pinning and disaster recovery, and asynchronous active-active conflict resolution are documented separately.
+The four operator guides linked above cover single-cluster replication, multi-protocol wire serving, TLS 1.3 / mTLS, dynamic range sharding, two-speed auto-balancing, and optional S3/R2 cold tiering and read offload. Higher-level multi-range distributed transactions, point-in-time recovery and zero-copy cloning, multi-region locality pinning and disaster recovery, and asynchronous active-active conflict resolution are outside the scope of this guide.
 
 ## License
 
