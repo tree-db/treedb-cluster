@@ -1324,6 +1324,8 @@ func TestGateway_PGWireSecurityCopyRollbackAndSQLLexer(t *testing.T) {
 	}{
 		{`SELECT 1`, false},
 		{`SELECT 'DELETE FROM t'`, false},
+		{`SELECT E'safe \' DELETE string'`, false},
+		{`SELECT e'safe \\' || 'ok'`, false},
 		{`/* INSERT INTO t VALUES (1) */ SELECT * FROM t`, false},
 		{`-- UPDATE t SET x=1
 		  SELECT * FROM t`, false},
@@ -1331,12 +1333,20 @@ func TestGateway_PGWireSecurityCopyRollbackAndSQLLexer(t *testing.T) {
 		{`WITH x AS (SELECT 1) SELECT * FROM x`, false},
 		{`EXPLAIN SELECT * FROM t`, false},
 		{`WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d`, true},
+		{`WITH x AS (SELECT E'\'' AS a), y AS (DELETE FROM t RETURNING *) SELECT * FROM y`, true},
 		{"WITH x AS (SELECT 1)\nINSERT INTO t VALUES (1)", true},
 		{`EXPLAIN ANALYZE DELETE FROM t`, true},
 		{`EXPLAIN (ANALYZE true) SELECT * FROM t`, true},
 		{`COPY t FROM STDIN`, true},
 		{`CREATE TABLE t (id INT)`, true},
 		{`UNKNOWN_CUSTOM_MUTATION foo`, true},
+		// Unterminated literals & comments MUST fail closed as mutating.
+		{`SELECT 'unterminated`, true},
+		{`SELECT E'unterminated\'`, true},
+		{`SELECT "unterminated`, true},
+		{`SELECT $tag$unterminated`, true},
+		{`/* unterminated comment`, true},
+		{`/* /* nested unterminated */`, true},
 	}
 	for _, tc := range lexerCases {
 		if got := gateway.IsMutatingSQL(tc.sql); got != tc.mutating {
@@ -1380,7 +1390,34 @@ func TestGateway_PGWireSecurityCopyRollbackAndSQLLexer(t *testing.T) {
 		t.Fatalf("expected 0 committed rows after rejected/rolled-back tx, got: %+v", qres)
 	}
 
-	// 2c. Autocommit INSERT on follower succeeds, and BEGIN READ ONLY succeeds.
+	// 2c. BEGIN READ ONLY MUST reject mutating SQL (both Exec and Query/RETURNING)
+	//     with SQLSTATE 25006 and commit 0 rows!
+	if res := pg2.SimpleQuery(`BEGIN READ ONLY`); res.err != nil {
+		t.Fatalf("BEGIN READ ONLY before rejected INSERT: %v", res.err)
+	}
+	roIns := pg2.SimpleQuery(`INSERT INTO accounts (id, bal) VALUES ('ro-bypass', 777)`)
+	if roIns.err == nil || !strings.Contains(roIns.err.Error(), "25006") {
+		t.Fatalf("expected INSERT in BEGIN READ ONLY to fail with SQLSTATE 25006, got: %+v", roIns)
+	}
+	if res := pg2.SimpleQuery(`ROLLBACK`); res.err != nil {
+		t.Fatalf("ROLLBACK after rejected INSERT in BEGIN READ ONLY: %v", res.err)
+	}
+	if res := pg2.SimpleQuery(`BEGIN READ ONLY`); res.err != nil {
+		t.Fatalf("BEGIN READ ONLY before rejected INSERT RETURNING: %v", res.err)
+	}
+	roInsRet := pg2.SimpleQuery(`INSERT INTO accounts (id, bal) VALUES ('ro-bypass-ret', 888) RETURNING id`)
+	if roInsRet.err == nil || !strings.Contains(roInsRet.err.Error(), "25006") {
+		t.Fatalf("expected INSERT RETURNING in BEGIN READ ONLY to fail with SQLSTATE 25006, got: %+v", roInsRet)
+	}
+	if res := pg2.SimpleQuery(`ROLLBACK`); res.err != nil {
+		t.Fatalf("ROLLBACK after rejected INSERT RETURNING in BEGIN READ ONLY: %v", res.err)
+	}
+	qresAfterRO := checkPG.SimpleQuery(`SELECT id, bal FROM accounts`)
+	if qresAfterRO.err != nil || len(qresAfterRO.rows) != 0 {
+		t.Fatalf("expected 0 committed rows after rejected writes in BEGIN READ ONLY, got: %+v", qresAfterRO)
+	}
+
+	// 2d. Autocommit INSERT on follower succeeds, and BEGIN READ ONLY SELECT succeeds.
 	if res := pg2.SimpleQuery(`INSERT INTO accounts (id, bal) VALUES ('a1', 50)`); res.err != nil {
 		t.Fatalf("autocommit INSERT on follower: %v", res.err)
 	}
@@ -1721,6 +1758,23 @@ func TestGateway_MongoFollowerReadBarrierAndProtocolTLS(t *testing.T) {
 		}
 	}
 
+	// 1b. Partitioned/sealed follower MUST fail closed on MongoDB reads rather
+	//     than silently serving stale local data!
+	//     Seal Epoch 1 on n3's active loglet so ReadLinearizable fails closed
+	//     with ErrEpochSealed immediately without waiting for election timeout.
+	if _, err := n3.Host().VirtualLog().ActiveLoglet().Seal(ctx); err != nil {
+		t.Fatalf("seal n3 active loglet: %v", err)
+	}
+	_ = mg3.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	staleResp, staleErr := mg3.RunCommand(bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "filter", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	if staleErr == nil && mongoRespOK(staleResp) {
+		t.Fatalf("expected sealed follower mongo find to fail closed, but got ok response: %s", staleResp.String())
+	}
+
 	// 2. TLS 1.3 across all 3 protocol listeners (nativewire TLS, mongo_gateway TLS,
 	//    and pgwire PostgreSQL v3 SSLRequest STARTTLS + plaintext rejection).
 	pki := newGatewayTestPKI(t)
@@ -1802,6 +1856,27 @@ func TestGateway_MongoFollowerReadBarrierAndProtocolTLS(t *testing.T) {
 	_ = plainConn.Close()
 	if rerr == nil && nRead > 0 && respBuf[0] == 'R' {
 		t.Fatalf("plaintext PG client unexpectedly received AuthenticationOk on TLS-required listener")
+	}
+
+	// 2e. Closing tlsNode while a raw TCP client is stalled before sending
+	//     SSLRequest MUST unblock immediately (< 500ms), never deadlocking for
+	//     the 10s pgSSLHandshakeTimeout!
+	stalledConn, err := net.DialTimeout("tcp", tlsNode.PGAddr(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial stalled pgwire conn: %v", err)
+	}
+	defer func() { _ = stalledConn.Close() }()
+	// Wait briefly so Server.Serve accepts stalledConn and blocks in ensureTLS().
+	time.Sleep(25 * time.Millisecond)
+
+	closeStart := time.Now()
+	closeCtx, closeCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer closeCancel()
+	if err := tlsNode.Close(closeCtx); err != nil {
+		t.Fatalf("tlsNode.Close with stalled pgSSLConn: %v", err)
+	}
+	if elapsed := time.Since(closeStart); elapsed > 500*time.Millisecond {
+		t.Fatalf("tlsNode.Close blocked for %s with stalled pgSSLConn (want < 500ms)", elapsed)
 	}
 }
 

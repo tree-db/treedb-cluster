@@ -481,6 +481,7 @@ func (n *Node) AdminMount(ctx context.Context, req AdminMountRequest) (AdminPart
 	delete(n.mounting, req.PartitionID)
 	if n.closed {
 		n.partsMu.Unlock()
+		_ = n.closeCollectionStateForDB(host.DB())
 		_ = host.Close()
 		n.reclaimPartitionDir(dbDir)
 		return AdminPartitionStatus{}, virtuallog.ErrClosed
@@ -818,6 +819,7 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 	delete(n.mounting, req.PartitionID)
 	if n.closed {
 		n.partsMu.Unlock()
+		_ = n.closeCollectionStateForDB(host.DB())
 		_ = host.Close()
 		n.reclaimPartitionDir(dbDir)
 		return AdminPartitionStatus{}, virtuallog.ErrClosed

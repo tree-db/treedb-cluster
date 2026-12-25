@@ -377,17 +377,20 @@ func (l *pgSSLListener) Accept() (net.Conn, error) {
 type pgSSLConn struct {
 	raw        net.Conn
 	tlsCfg     *tls.Config
-	mu         sync.Mutex
+	negMu      sync.Mutex
 	negotiated bool
 	negErr     error
-	tlsConn    *tls.Conn
+	tlsConn    atomic.Pointer[tls.Conn]
 }
 
 func (c *pgSSLConn) ensureTLS() (*tls.Conn, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	if tc := c.tlsConn.Load(); tc != nil {
+		return tc, nil
+	}
+	c.negMu.Lock()
+	defer c.negMu.Unlock()
 	if c.negotiated {
-		return c.tlsConn, c.negErr
+		return c.tlsConn.Load(), c.negErr
 	}
 	c.negotiated = true
 
@@ -419,7 +422,7 @@ func (c *pgSSLConn) ensureTLS() (*tls.Conn, error) {
 		return nil, err
 	}
 	_ = tc.SetDeadline(time.Time{})
-	c.tlsConn = tc
+	c.tlsConn.Store(tc)
 	return tc, nil
 }
 
@@ -439,11 +442,10 @@ func (c *pgSSLConn) Write(b []byte) (int, error) {
 	return tc.Write(b)
 }
 
+// Close never acquires negMu so server shutdown immediately closes the raw
+// socket and unblocks any goroutine stalled before SSLRequest or mid-handshake.
 func (c *pgSSLConn) Close() error {
-	c.mu.Lock()
-	tc := c.tlsConn
-	c.mu.Unlock()
-	if tc != nil {
+	if tc := c.tlsConn.Load(); tc != nil {
 		return tc.Close()
 	}
 	return c.raw.Close()
@@ -453,30 +455,21 @@ func (c *pgSSLConn) LocalAddr() net.Addr  { return c.raw.LocalAddr() }
 func (c *pgSSLConn) RemoteAddr() net.Addr { return c.raw.RemoteAddr() }
 
 func (c *pgSSLConn) SetDeadline(t time.Time) error {
-	c.mu.Lock()
-	tc := c.tlsConn
-	c.mu.Unlock()
-	if tc != nil {
+	if tc := c.tlsConn.Load(); tc != nil {
 		return tc.SetDeadline(t)
 	}
 	return c.raw.SetDeadline(t)
 }
 
 func (c *pgSSLConn) SetReadDeadline(t time.Time) error {
-	c.mu.Lock()
-	tc := c.tlsConn
-	c.mu.Unlock()
-	if tc != nil {
+	if tc := c.tlsConn.Load(); tc != nil {
 		return tc.SetReadDeadline(t)
 	}
 	return c.raw.SetReadDeadline(t)
 }
 
 func (c *pgSSLConn) SetWriteDeadline(t time.Time) error {
-	c.mu.Lock()
-	tc := c.tlsConn
-	c.mu.Unlock()
-	if tc != nil {
+	if tc := c.tlsConn.Load(); tc != nil {
 		return tc.SetWriteDeadline(t)
 	}
 	return c.raw.SetWriteDeadline(t)
@@ -536,7 +529,16 @@ func (c *mongoReadBarrierConn) Read(p []byte) (int, error) {
 				}
 			}
 			if mongoMessageNeedsReadBarrier(opCode, c.buf[wire.HeaderLen:]) {
-				_ = c.router.CoordinateSQLRead(c.ctx)
+				timeout := c.router.cfg.ForwardTimeout
+				if timeout <= 0 {
+					timeout = defaultForwardTimeout
+				}
+				bCtx, bCancel := context.WithTimeout(c.ctx, timeout)
+				err := c.router.CoordinateSQLRead(bCtx)
+				bCancel()
+				if err != nil {
+					return 0, err
+				}
 			}
 			c.pending = c.buf
 		}
@@ -571,7 +573,7 @@ func mongoMessageNeedsReadBarrier(opCode wire.OpCode, body []byte) bool {
 func isMongoReadCommand(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "find", "count", "distinct", "aggregate", "listcollections",
-		"getmore", "collstats", "dbstats", "explain":
+		"listdatabases", "listindexes", "getmore", "collstats", "dbstats", "explain":
 		return true
 	default:
 		return false
@@ -615,8 +617,30 @@ func (c *replicatedSQLConnector) Driver() driver.Driver {
 }
 
 type replicatedSQLConn struct {
-	connector *replicatedSQLConnector
-	local     driver.Conn
+	connector    *replicatedSQLConnector
+	local        driver.Conn
+	inReadOnlyTx bool
+}
+
+type readOnlySQLTx struct {
+	conn  *replicatedSQLConn
+	inner driver.Tx
+}
+
+func (t *readOnlySQLTx) Commit() error {
+	t.conn.inReadOnlyTx = false
+	if t.inner != nil {
+		return t.inner.Commit()
+	}
+	return nil
+}
+
+func (t *readOnlySQLTx) Rollback() error {
+	t.conn.inReadOnlyTx = false
+	if t.inner != nil {
+		return t.inner.Rollback()
+	}
+	return nil
 }
 
 var (
@@ -637,6 +661,7 @@ func (c *replicatedSQLConn) PrepareContext(ctx context.Context, query string) (d
 }
 
 func (c *replicatedSQLConn) Close() error {
+	c.inReadOnlyTx = false
 	if c.local != nil {
 		return c.local.Close()
 	}
@@ -653,7 +678,12 @@ func (c *replicatedSQLConn) BeginTx(ctx context.Context, opts driver.TxOptions) 
 			return nil, err
 		}
 		if btx, ok := c.local.(driver.ConnBeginTx); ok {
-			return btx.BeginTx(ctx, opts)
+			tx, err := btx.BeginTx(ctx, opts)
+			if err != nil {
+				return nil, err
+			}
+			c.inReadOnlyTx = true
+			return &readOnlySQLTx{conn: c, inner: tx}, nil
 		}
 		return nil, fmt.Errorf("read-only transaction: %w", tdbsql.ErrTransactionsUnsupported)
 	}
@@ -691,6 +721,9 @@ func (c *replicatedSQLConn) ExecContext(ctx context.Context, query string, args 
 		}
 		return driver.RowsAffected(0), nil
 	}
+	if c.inReadOnlyTx {
+		return nil, tdbsql.ErrReadOnlyTransaction
+	}
 
 	encArgs, err := encodeSQLArgs(args)
 	if err != nil {
@@ -713,6 +746,9 @@ func (c *replicatedSQLConn) ExecContext(ctx context.Context, query string, args 
 
 func (c *replicatedSQLConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	if IsMutatingSQL(query) {
+		if c.inReadOnlyTx {
+			return nil, tdbsql.ErrReadOnlyTransaction
+		}
 		encArgs, err := encodeSQLArgs(args)
 		if err != nil {
 			return nil, err
@@ -844,11 +880,12 @@ func (r *replicatedSQLRows) Next(dest []driver.Value) error {
 }
 
 // tokenizeSQLKeywords lexes unquoted SQL identifier/keyword tokens in uppercase
-// while accurately skipping single-quoted literals ('...'), double-quoted
-// identifiers ("..."), PostgreSQL dollar-quoted strings ($tag$...$tag$),
-// line comments (-- ...), and nested block comments (/* ... */).
-func tokenizeSQLKeywords(query string) []string {
-	var tokens []string
+// while accurately skipping single-quoted literals ('...'), PostgreSQL E'...'
+// backslash-escape strings, double-quoted identifiers ("..."), dollar-quoted
+// strings ($tag$...$tag$), line comments (-- ...), and nested block comments
+// (/* ... */). Returns unterminated=true if EOF is reached inside any string,
+// quoted identifier, dollar-quoted literal, or block comment.
+func tokenizeSQLKeywords(query string) (tokens []string, unterminated bool) {
 	n := len(query)
 	i := 0
 	for i < n {
@@ -881,11 +918,43 @@ func tokenizeSQLKeywords(query string) []string {
 					i++
 				}
 			}
+			if depth > 0 {
+				return tokens, true
+			}
 			continue
 		}
-		// Skip single-quoted string literal (handling '' escapes).
+		// Skip PostgreSQL escape string literal: E'...' / e'...' (handling \' / \\ and '')
+		if (ch == 'E' || ch == 'e') && i+1 < n && query[i+1] == '\'' {
+			i += 2
+			closed := false
+			for i < n {
+				if query[i] == '\\' {
+					if i+1 >= n {
+						return tokens, true
+					}
+					i += 2
+					continue
+				}
+				if query[i] == '\'' {
+					if i+1 < n && query[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return tokens, true
+			}
+			continue
+		}
+		// Skip standard single-quoted string literal (handling '' escapes).
 		if ch == '\'' {
 			i++
+			closed := false
 			for i < n {
 				if query[i] == '\'' {
 					if i+1 < n && query[i+1] == '\'' {
@@ -893,15 +962,20 @@ func tokenizeSQLKeywords(query string) []string {
 						continue
 					}
 					i++
+					closed = true
 					break
 				}
 				i++
+			}
+			if !closed {
+				return tokens, true
 			}
 			continue
 		}
 		// Skip double-quoted identifier (handling "" escapes).
 		if ch == '"' {
 			i++
+			closed := false
 			for i < n {
 				if query[i] == '"' {
 					if i+1 < n && query[i+1] == '"' {
@@ -909,9 +983,13 @@ func tokenizeSQLKeywords(query string) []string {
 						continue
 					}
 					i++
+					closed = true
 					break
 				}
 				i++
+			}
+			if !closed {
+				return tokens, true
 			}
 			continue
 		}
@@ -927,7 +1005,7 @@ func tokenizeSQLKeywords(query string) []string {
 				if closeIdx := strings.Index(query[i:], tag); closeIdx >= 0 {
 					i += closeIdx + len(tag)
 				} else {
-					i = n
+					return tokens, true
 				}
 				continue
 			}
@@ -946,7 +1024,7 @@ func tokenizeSQLKeywords(query string) []string {
 		}
 		i++
 	}
-	return tokens
+	return tokens, false
 }
 
 func isSQLIdentStart(ch byte) bool {
@@ -958,13 +1036,18 @@ func isSQLIdentPart(ch byte) bool {
 }
 
 // IsMutatingSQL classifies query using a proper SQL token lexer. It fails
-// closed (returns true) for any statement containing DML/DDL tokens (including
-// writable CTEs like `WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d`,
+// closed (returns true) for any unterminated literal/comment, any statement
+// containing DML/DDL tokens (including writable CTEs like
+// `WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d`,
+// `WITH x AS (SELECT E'\” AS a), y AS (DELETE FROM t RETURNING *) SELECT * FROM y`,
 // `WITH x AS (SELECT 1)\nINSERT INTO ...`, `EXPLAIN ANALYZE ...`), or any
 // unknown leading keyword not in the explicit read-only / session-control
 // allowlist.
 func IsMutatingSQL(query string) bool {
-	tokens := tokenizeSQLKeywords(query)
+	tokens, unterminated := tokenizeSQLKeywords(query)
+	if unterminated {
+		return true
+	}
 	if len(tokens) == 0 {
 		return false
 	}
@@ -996,8 +1079,8 @@ func IsMutatingSQL(query string) bool {
 }
 
 func isReadQuerySQL(query string) bool {
-	tokens := tokenizeSQLKeywords(query)
-	if len(tokens) == 0 {
+	tokens, unterminated := tokenizeSQLKeywords(query)
+	if unterminated || len(tokens) == 0 {
 		return false
 	}
 	switch tokens[0] {

@@ -1441,6 +1441,7 @@ func (n *Node) openHostWithRecovery(
 		if e == normCfg.Epoch && normCfg.Role == virtuallog.RolePrimary {
 			nextLoglet, err := n.openLoglet(ctx, e, false)
 			if err != nil {
+				_ = n.closeCollectionStateForDB(host.DB())
 				_ = host.Close()
 				return nil, fmt.Errorf("open target epoch %d loglet: %w", e, err)
 			}
@@ -1448,6 +1449,7 @@ func (n *Node) openHostWithRecovery(
 				if cur := host.VirtualLog(); cur == nil || cur.ActiveLoglet() != nextLoglet {
 					_ = nextLoglet.Close()
 				}
+				_ = n.closeCollectionStateForDB(host.DB())
 				_ = host.Close()
 				return nil, fmt.Errorf("promote recovery host to epoch %d: %w", e, err)
 			}
@@ -1465,6 +1467,7 @@ func (n *Node) openHostWithRecovery(
 				nextLoglet, err = n.openLoglet(ctx, e, true)
 			}
 			if err != nil {
+				_ = n.closeCollectionStateForDB(host.DB())
 				_ = host.Close()
 				return nil, fmt.Errorf("open recovery epoch %d loglet: %w", e, err)
 			}
@@ -1472,6 +1475,7 @@ func (n *Node) openHostWithRecovery(
 				if cur := host.VirtualLog(); cur == nil || cur.ActiveLoglet() != nextLoglet {
 					_ = nextLoglet.Close()
 				}
+				_ = n.closeCollectionStateForDB(host.DB())
 				_ = host.Close()
 				return nil, fmt.Errorf("follow recovery epoch %d: %w", e, err)
 			}
@@ -1483,6 +1487,7 @@ func (n *Node) openHostWithRecovery(
 
 	if normCfg.Role == virtuallog.RoleFollower {
 		if err := host.StartTailing(); err != nil {
+			_ = n.closeCollectionStateForDB(host.DB())
 			_ = host.Close()
 			return nil, fmt.Errorf("start tailing after recovery: %w", err)
 		}
@@ -2102,30 +2107,19 @@ func (n *Node) makeNodeApplyFunc(db *treedb.DB) replication.ApplyFunc {
 	// Activate NativeSemanticBackend eagerly on the freshly opened quiescent
 	// *treedb.DB before any raw StateApplier writes occur so both KV/watermark
 	// batches and CollectionManager mutations share the exact same *treedb.DB.
-	var (
-		initState *dbCollectionState
-		initErr   error
-	)
+	var initState *dbCollectionState
 	if db != nil {
-		initState, initErr = n.collectionStateForDB(db)
+		initState, _ = n.collectionStateForDB(db)
 	}
 	kvApply := makeKVApplyFunc(db)
 	return func(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
 		if gateway.IsGatewayPayload(env.Payload) {
 			st := initState
 			if st == nil {
-				if initErr != nil {
-					var err error
-					st, err = n.collectionStateForDB(db)
-					if err != nil {
-						return nil, err
-					}
-				} else {
-					var err error
-					st, err = n.collectionStateForDB(db)
-					if err != nil {
-						return nil, err
-					}
+				var err error
+				st, err = n.collectionStateForDB(db)
+				if err != nil {
+					return nil, err
 				}
 			}
 			return gateway.ApplyPayload(n.baseCtx, st.mgr, st.sqlDB, env)
