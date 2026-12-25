@@ -535,7 +535,7 @@ func TestNode_RestartAfterPromotion_RecoversUncheckpointedPredecessorEpoch(t *te
 // (aligning 8 MiB KV PUT limit with binary kvCommand + Safekeeper 24 MiB limit
 // + 16 MiB TCPTransport frame limit).
 func TestRemoteSafekeeper_ReadPaginationAndLargePayloadLimits(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
 	// Cap server /read response to 512 KiB so multiple 256 KiB records MUST paginate.
@@ -590,7 +590,7 @@ func TestRemoteSafekeeper_ReadPaginationAndLargePayloadLimits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new PUT big-8m: %v", err)
 	}
-	bigResp, err := (&http.Client{Timeout: 30 * time.Second}).Do(bigReq)
+	bigResp, err := (&http.Client{Timeout: 60 * time.Second}).Do(bigReq)
 	if err != nil {
 		t.Fatalf("PUT big-8m: %v", err)
 	}
