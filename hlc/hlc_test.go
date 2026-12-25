@@ -3,6 +3,7 @@ package hlc
 import (
 	"bytes"
 	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -186,6 +187,75 @@ func TestHLC_UncertaintySetAndConcurrentNow(t *testing.T) {
 	uset.ObserveNode("node-2", readTS.AddWall(50*time.Millisecond))
 	if uset.IsUncertain("node-2", readTS.AddWall(60*time.Millisecond)) {
 		t.Fatalf("expected node-2 versions above observed node clock to skip redundant uncertainty restart")
+	}
+	// Restarting to RestartTarget("node-2") eliminates any further uncertainty
+	// for versions on node-2 (enforcing the at-most-one-restart-per-peer bound).
+	target := uset.RestartTarget("node-2")
+	if target != readTS.AddWall(50*time.Millisecond) {
+		t.Fatalf("unexpected RestartTarget(node-2): got %v want %v", target, readTS.AddWall(50*time.Millisecond))
+	}
+	uset.AdvanceReadTS(target)
+	if uset.IsUncertain("node-2", readTS.AddWall(20*time.Millisecond)) {
+		t.Fatalf("expected version below RestartTarget to no longer be uncertain")
+	}
+	if uset.IsUncertain("node-2", readTS.AddWall(50*time.Millisecond)) {
+		t.Fatalf("expected version at RestartTarget to no longer be uncertain")
+	}
+
+	// Regression checks for ToMVCCUint64 precision, logical overflow, fast-path
+	// retention, and int64 underflow on far-past remote timestamps:
+	// 1. Sub-100ns physical advance preserves strict MVCC uint64 ordering.
+	subSrc := newManualClockSource(baseWall, int64(DefaultMaxOffset))
+	subClk, err := NewClock(Config{Source: subSrc, MaxOffset: DefaultMaxOffset})
+	if err != nil {
+		t.Fatalf("NewClock sub-100ns: %v", err)
+	}
+	s1 := subClk.Now()
+	s2 := subClk.Now()
+	subSrc.SetWall(baseWall + 1) // +1ns (< 100ns tick)
+	s3 := subClk.Now()
+	m1, err := s1.ToMVCCUint64()
+	if err != nil {
+		t.Fatalf("s1.ToMVCCUint64: %v", err)
+	}
+	m2, err := s2.ToMVCCUint64()
+	if err != nil {
+		t.Fatalf("s2.ToMVCCUint64: %v", err)
+	}
+	m3, err := s3.ToMVCCUint64()
+	if err != nil {
+		t.Fatalf("s3.ToMVCCUint64: %v", err)
+	}
+	if !(m1 < m2 && m2 < m3) {
+		t.Fatalf("sub-100ns MVCC projection lost monotonicity: m1=%d m2=%d m3=%d", m1, m2, m3)
+	}
+
+	// 2. Logical burst > 255 carries cleanly into next 100ns tick without
+	// leaving the lock-free fast path or colliding in ToMVCCUint64.
+	var prevBurstMVCC uint64
+	for i := 0; i < 600; i++ {
+		ts := subClk.Now()
+		mv, err := ts.ToMVCCUint64()
+		if err != nil {
+			t.Fatalf("burst %d ToMVCCUint64(%v): %v", i, ts, err)
+		}
+		if prevBurstMVCC != 0 && mv <= prevBurstMVCC {
+			t.Fatalf("burst %d non-monotonic MVCC: prev=%d cur=%d (%v)", i, prevBurstMVCC, mv, ts)
+		}
+		prevBurstMVCC = mv
+	}
+	if subClk.packed.Load() == packedSlowMarker {
+		t.Fatalf("clock unexpectedly downgraded to mutex slow path during logical burst")
+	}
+
+	// 3. Constructed Timestamp with Logical > 255 fails closed with ErrInvalidTimestamp.
+	if _, err := (Timestamp{WallTime: baseWall, Logical: 256}).ToMVCCUint64(); !errors.Is(err, ErrInvalidTimestamp) {
+		t.Fatalf("expected ErrInvalidTimestamp for Logical=256, got %v", err)
+	}
+
+	// 4. Far-past remote timestamp near math.MinInt64 must not overflow int64 subtraction.
+	if _, err := subClk.Update(Timestamp{WallTime: math.MinInt64 + 10, Logical: 0}); err != nil {
+		t.Fatalf("far-past remote timestamp wrongly rejected: %v", err)
 	}
 
 	// 64 concurrent goroutines generating strictly unique monotonic timestamps.
