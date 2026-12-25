@@ -460,7 +460,7 @@ func (h *PartitionHost) StageRangeSnapshotObjStore(
 	}
 
 	// Capture starting structural RangeEpoch and check monotonicity against prior manifest.
-	startRangeEpoch := h.rangeEpoch.Load()
+	startRangeEpoch := h.RangeEpoch()
 	curWM, err := h.Watermark()
 	if err != nil {
 		return nil, err
@@ -527,7 +527,7 @@ func (h *PartitionHost) StageRangeSnapshotObjStore(
 	}
 
 	// Re-verify structural RangeEpoch did not advance during background export.
-	if endRangeEpoch := h.rangeEpoch.Load(); startRangeEpoch > 0 && endRangeEpoch != startRangeEpoch {
+	if endRangeEpoch := h.RangeEpoch(); startRangeEpoch > 0 && endRangeEpoch != startRangeEpoch {
 		return nil, fmt.Errorf("%w: range_epoch changed during staging (%d -> %d)", ErrFenced, startRangeEpoch, endRangeEpoch)
 	}
 
@@ -646,7 +646,7 @@ func (h *PartitionHost) HydrateRangeFromObjStore(
 	}
 	expectedEpoch := opts.ExpectedRangeEpoch
 	if expectedEpoch == 0 {
-		expectedEpoch = h.rangeEpoch.Load()
+		expectedEpoch = h.RangeEpoch()
 	}
 
 	assembled, manifest, meta, chunksFetched, bytesDown, err := fetchAndVerifyRangeSnapshot(
@@ -655,7 +655,7 @@ func (h *PartitionHost) HydrateRangeFromObjStore(
 		prefix,
 		rangeID,
 		h.partitionID,
-		h.rangeBounds,
+		h.currentRangeBounds(),
 		expectedEpoch,
 		opts.MinWatermark,
 		opts.MaxEpoch,

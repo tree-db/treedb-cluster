@@ -1133,6 +1133,9 @@ func (n *Node) Promote(ctx context.Context, nextEpoch uint64) (NodeStatus, error
 	}
 
 	if err := n.host.PromoteToPrimaryWithFactory(ctx, func(fctx context.Context) (virtuallog.Loglet, error) {
+		if n.cfg.Mode == ModeSelfHosted {
+			return n.openLogletWithCampaign(fctx, nextEpoch, false, n.cfg.NodeID, false)
+		}
 		return n.openLoglet(fctx, nextEpoch, false)
 	}); err != nil {
 		return NodeStatus{}, err
@@ -1574,6 +1577,10 @@ func prepareCloudDBDir(ctx context.Context, backend objstore.Backend, prefix, db
 }
 
 func (n *Node) openLoglet(ctx context.Context, epoch uint64, readOnly bool) (virtuallog.Loglet, error) {
+	return n.openLogletWithCampaign(ctx, epoch, readOnly, 0, false)
+}
+
+func (n *Node) openLogletWithCampaign(ctx context.Context, epoch uint64, readOnly bool, initialCampaignNodeID uint64, disableInitialCampaign bool) (virtuallog.Loglet, error) {
 	switch n.cfg.Mode {
 	case ModeSelfHosted:
 		walRoot := filepath.Join(n.cfg.DataDir, "wal")
@@ -1586,14 +1593,16 @@ func (n *Node) openLoglet(ctx context.Context, epoch uint64, readOnly bool) (vir
 		}
 		groupKey := fmt.Sprintf("%s/e%d", n.cfg.PartitionID, epoch)
 		sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
-			PartitionID:   n.cfg.PartitionID,
-			Epoch:         epoch,
-			NodeIDs:       n.cfg.NodeIDs,
-			LocalNodeID:   n.cfg.NodeID,
-			TickInterval:  n.cfg.TickInterval,
-			ElectionTick:  n.cfg.ElectionTick,
-			HeartbeatTick: n.cfg.HeartbeatTick,
-			Transport:     n.raftTransport.ScopedTransport(groupKey),
+			PartitionID:            n.cfg.PartitionID,
+			Epoch:                  epoch,
+			NodeIDs:                n.cfg.NodeIDs,
+			LocalNodeID:            n.cfg.NodeID,
+			TickInterval:           n.cfg.TickInterval,
+			ElectionTick:           n.cfg.ElectionTick,
+			HeartbeatTick:          n.cfg.HeartbeatTick,
+			InitialCampaignNodeID:  initialCampaignNodeID,
+			DisableInitialCampaign: disableInitialCampaign,
+			Transport:              n.raftTransport.ScopedTransport(groupKey),
 			WALFactory: func(uint64) safekeeper.WALStore {
 				return diskWAL
 			},

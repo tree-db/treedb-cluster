@@ -116,7 +116,7 @@ type handlerKey struct {
 type peerSender struct {
 	key    handlerKey
 	addr   string
-	ch     dst.Chan[[]byte]
+	ch     dst.Chan[outboundFrame]
 	ctx    context.Context
 	cancel context.CancelFunc
 	done   dst.Chan[struct{}]
@@ -383,7 +383,7 @@ func (t *TCPTransport) AddScopedPeer(groupKey string, nodeID uint64, addr string
 	ps := &peerSender{
 		key:    key,
 		addr:   addr,
-		ch:     dst.MakeChan[[]byte](t.world, t.sendQueueSize),
+		ch:     dst.MakeChan[outboundFrame](t.world, t.sendQueueSize),
 		ctx:    psCtx,
 		cancel: psCancel,
 		done:   dst.MakeChan[struct{}](t.world, 0),
@@ -522,7 +522,7 @@ func (t *TCPTransport) sendScoped(ctx context.Context, groupKey string, msg *raf
 		return nil
 	}
 
-	frame, err := encodeFrame(groupKey, msg, t.maxFrameBytes)
+	frame, err := encodeFramePooled(groupKey, msg, t.maxFrameBytes)
 	if err != nil {
 		t.dropped.Add(1)
 		return err
@@ -531,10 +531,12 @@ func (t *TCPTransport) sendScoped(ctx context.Context, groupKey string, msg *raf
 	// Strictly non-blocking enqueue; peer.ch is never closed so concurrent Sends
 	// never panic even racing with Close() or RemovePeer().
 	if ps.ctx.Err() != nil || t.isClosed() {
+		frame.release()
 		t.dropped.Add(1)
 		return nil
 	}
 	if !ps.ch.TrySend(frame) {
+		frame.release()
 		t.dropped.Add(1)
 	}
 	return nil
@@ -687,11 +689,23 @@ func (t *TCPTransport) handleInboundConn(conn net.Conn) {
 	}
 
 	br := bufio.NewReaderSize(conn, 64*1024)
+	var (
+		readScratch    []byte
+		lastGroupKey   string
+		lastDeadlineAt time.Time
+	)
 	for {
 		if t.readTimeout > 0 {
-			_ = conn.SetReadDeadline(t.world.Now().Add(t.readTimeout))
+			if br.Buffered() == 0 {
+				now := t.world.Now()
+				_ = conn.SetReadDeadline(now.Add(t.readTimeout))
+				lastDeadlineAt = now
+			} else if now := t.world.Now(); lastDeadlineAt.IsZero() || now.Sub(lastDeadlineAt) >= t.readTimeout/4 {
+				_ = conn.SetReadDeadline(now.Add(t.readTimeout))
+				lastDeadlineAt = now
+			}
 		}
-		groupKey, msg, err := readFrame(br, t.maxFrameBytes)
+		groupKey, msg, err := readFrameWithScratch(br, t.maxFrameBytes, &readScratch, &lastGroupKey)
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) || t.isClosed() {
 				return
@@ -783,9 +797,19 @@ func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 	var (
 		conn         net.Conn
 		backoff      = minReconnectBackoff
-		pendingFrame []byte
+		pendingFrame outboundFrame
 		coalesceBuf  []byte
 	)
+	defer func() {
+		pendingFrame.release()
+		for {
+			f, ok, received := ps.ch.TryRecv()
+			if !received || !ok {
+				break
+			}
+			f.release()
+		}
+	}()
 	closeConn := func() {
 		if conn != nil {
 			ps.closeConn()
@@ -815,17 +839,17 @@ func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 		}
 
 		var (
-			frame []byte
+			frame outboundFrame
 			stop  bool
 		)
-		if pendingFrame != nil {
+		if pendingFrame.data != nil {
 			frame = pendingFrame
-			pendingFrame = nil
+			pendingFrame = outboundFrame{}
 		} else {
 			dst.Select3(t.world,
 				dst.OnRecv(t.doneCh, func(struct{}, bool) { stop = true }),
 				dst.OnDone(ps.ctx, func() { stop = true }),
-				dst.OnRecv(ps.ch, func(f []byte, ok bool) {
+				dst.OnRecv(ps.ch, func(f outboundFrame, ok bool) {
 					if !ok {
 						stop = true
 						return
@@ -834,9 +858,11 @@ func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 				}),
 			)
 			if stop {
+				frame.release()
 				return
 			}
 			if ps.ctx.Err() != nil {
+				frame.release()
 				return
 			}
 		}
@@ -846,6 +872,7 @@ func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 		if conn == nil {
 			c, err := t.dialPeer(ps.ctx, ps.addr)
 			if err != nil {
+				frame.release()
 				if ps.ctx.Err() != nil {
 					return
 				}
@@ -873,6 +900,7 @@ func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 				continue
 			}
 			if !ps.setConn(c) {
+				frame.release()
 				return
 			}
 			conn = c
@@ -880,11 +908,12 @@ func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 		}
 
 		// Non-blockingly coalesce already-queued frames into one contiguous
-		// write. Oversized single frames (> maxCoalesceBytes, up to
+		// write so both plaintext TCP and mTLS 1.3 emit a single write/record
+		// per burst. Oversized single frames (> maxCoalesceBytes, up to
 		// maxFrameBytes) bypass coalescing and write directly with zero copy.
 		frameCount := 1
-		totalBytes := len(frame)
-		payload := frame
+		totalBytes := len(frame.data)
+		payload := frame.data
 		chClosed := false
 		if totalBytes <= maxCoalesceBytes {
 			if cap(coalesceBuf) > maxCoalesceBytes {
@@ -897,18 +926,20 @@ func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 					break
 				}
 				if !ok {
+					next.release()
 					if ps.ctx.Err() != nil || t.isClosed() {
+						frame.release()
 						return
 					}
 					chClosed = true
 					break
 				}
-				if totalBytes+len(next) > maxCoalesceBytes {
+				if totalBytes+len(next.data) > maxCoalesceBytes {
 					pendingFrame = next
 					break
 				}
 				if frameCount == 1 {
-					need := totalBytes + len(next)
+					need := totalBytes + len(next.data)
 					if cap(coalesceBuf) < need {
 						newCap := cap(coalesceBuf) * 2
 						if newCap < need {
@@ -919,8 +950,9 @@ func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 						}
 						coalesceBuf = make([]byte, 0, newCap)
 					}
-					coalesceBuf = append(coalesceBuf, frame...)
-				} else if need := totalBytes + len(next); cap(coalesceBuf) < need {
+					coalesceBuf = append(coalesceBuf, frame.data...)
+					frame.release()
+				} else if need := totalBytes + len(next.data); cap(coalesceBuf) < need {
 					newCap := cap(coalesceBuf) * 2
 					if newCap < need {
 						newCap = need
@@ -932,8 +964,9 @@ func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 					copy(grown, coalesceBuf)
 					coalesceBuf = grown
 				}
-				coalesceBuf = append(coalesceBuf, next...)
-				totalBytes += len(next)
+				coalesceBuf = append(coalesceBuf, next.data...)
+				totalBytes += len(next.data)
+				next.release()
 				frameCount++
 			}
 			if frameCount > 1 {
@@ -944,23 +977,27 @@ func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 		if err := writeAll(conn, payload); err != nil {
 			closeConn()
 			if ps.ctx.Err() != nil {
+				frame.release()
 				return
 			}
 			t.reconnects.Add(1)
 			// One immediate reconnect attempt for the current batch before dropping.
 			c, dialErr := t.dialPeer(ps.ctx, ps.addr)
 			if dialErr != nil {
+				frame.release()
 				if ps.ctx.Err() != nil {
 					return
 				}
 				t.dropped.Add(uint64(frameCount))
 			} else {
 				if !ps.setConn(c) {
+					frame.release()
 					return
 				}
 				conn = c
 				if retryErr := writeAll(conn, payload); retryErr != nil {
 					closeConn()
+					frame.release()
 					if ps.ctx.Err() != nil {
 						return
 					}
@@ -968,13 +1005,14 @@ func (t *TCPTransport) peerWriteLoop(ps *peerSender) {
 				}
 			}
 		}
+		frame.release()
 
 		if cap(coalesceBuf) > maxCoalesceBytes {
 			coalesceBuf = nil
 		} else {
 			coalesceBuf = coalesceBuf[:0]
 		}
-		if chClosed && pendingFrame == nil {
+		if chClosed && pendingFrame.data == nil {
 			return
 		}
 	}
