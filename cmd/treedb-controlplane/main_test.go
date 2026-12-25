@@ -27,7 +27,10 @@ import (
 	"time"
 
 	"github.com/tree-db/treedb-distributed/controlplane"
+	"github.com/tree-db/treedb-distributed/dr"
+	"github.com/tree-db/treedb-distributed/hlc"
 	"github.com/tree-db/treedb-distributed/transport/tlsconfig"
+	"treedb.dev/objstore"
 )
 
 func TestControlPlaneMux_CreateAndMigrateTierAlias(t *testing.T) {
@@ -758,5 +761,123 @@ func TestControlPlane_ThreeProcessMetaRaftMTLSLeaderForwarding(t *testing.T) {
 	}
 	if _, err := leaderClient.GetPartition(ctx, "p-client-denied"); err == nil {
 		t.Fatal("denied client partition unexpectedly reached leader!")
+	}
+}
+
+func TestCLI_DRRecoverDryRunAndExecute(t *testing.T) {
+	ctx := t.Context()
+	workDir := t.TempDir()
+	drDir := filepath.Join(workDir, "dr-bucket")
+	if err := os.MkdirAll(drDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	drBackend, err := objstore.NewFSBackend(drDir)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+
+	// Missing --objstore-dr-mirror MUST fail closed with ErrObjStoreRequired.
+	var emptyOut bytes.Buffer
+	if err := runDRRecover([]string{"--dry-run"}, &emptyOut); err == nil {
+		t.Fatalf("expected error when --objstore-dr-mirror is omitted")
+	}
+
+	// Trailing positional args (e.g., typo before --dry-run) MUST fail closed
+	// with ErrInvalidConfig rather than silently executing a live cutover!
+	if err := runDRRecover([]string{"--objstore-dr-mirror", "file://" + drDir, "oops", "--dry-run"}, &emptyOut); err == nil {
+		t.Fatalf("expected error on unexpected trailing positional argument")
+	}
+	// Conflicting --prefix and --objstore-prefix MUST fail closed.
+	if err := runDRRecover([]string{
+		"--objstore-dr-mirror", "file://" + drDir,
+		"--prefix", "p1",
+		"--objstore-prefix", "p2",
+		"--dry-run",
+	}, &emptyOut); err == nil {
+		t.Fatalf("expected error on conflicting --prefix and --objstore-prefix")
+	}
+
+	// Seed a 2-range DR mirror state with asymmetric closed timestamps.
+	prefix := "cli-dr-test"
+	shipper, err := dr.NewAsyncWALShipper(dr.ShipperConfig{
+		DRBackend:      drBackend,
+		Prefix:         prefix,
+		ClusterID:      "cli-bank",
+		Region:         "us-east",
+		DRGeneration:   1,
+		ConsensusEpoch: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewAsyncWALShipper: %v", err)
+	}
+	defer func() { _ = shipper.Close() }()
+
+	t1 := hlc.Timestamp{WallTime: 1_700_000_000_100_000_000, Logical: 1}
+	t2 := hlc.Timestamp{WallTime: 1_700_000_000_600_000_000, Logical: 1}
+	if err := shipper.RegisterRange(ctx, dr.RangeBounds{RangeID: "range-01", EndKey: []byte("m")}, t1); err != nil {
+		t.Fatalf("RegisterRange(range-01): %v", err)
+	}
+	if err := shipper.RegisterRange(ctx, dr.RangeBounds{RangeID: "range-02", StartKey: []byte("m")}, t1); err != nil {
+		t.Fatalf("RegisterRange(range-02): %v", err)
+	}
+	if err := shipper.Enqueue("range-01", dr.WALEntry{
+		Kind: controlplane.WALEntryMVCCCommit, Index: 1, RecordTS: t1, CommitTS: t1,
+		Key: []byte("a-acct"), Value: []byte("500"),
+	}); err != nil {
+		t.Fatalf("Enqueue range-01: %v", err)
+	}
+	if err := shipper.Enqueue("range-02", dr.WALEntry{
+		Kind: controlplane.WALEntryMVCCCommit, Index: 1, RecordTS: t1, CommitTS: t1,
+		Key: []byte("z-acct"), Value: []byte("500"),
+	}); err != nil {
+		t.Fatalf("Enqueue range-02: %v", err)
+	}
+	_ = shipper.AdvanceClosedTimestamp("range-01", t2)
+	_ = shipper.AdvanceClosedTimestamp("range-02", t1)
+	if _, err := shipper.FlushOnce(ctx); err != nil {
+		t.Fatalf("FlushOnce: %v", err)
+	}
+
+	// 1. --dry-run emits structured JSON receipt WITHOUT fencing/mutating DR bucket.
+	var dryOut bytes.Buffer
+	if err := runDRRecover([]string{
+		"--objstore-dr-mirror", "file://" + drDir,
+		"--prefix", prefix,
+		"--region", "eu-central",
+		"--dry-run",
+	}, &dryOut); err != nil {
+		t.Fatalf("runDRRecover(--dry-run): %v", err)
+	}
+	var dryReceipt drRecoverReceipt
+	if err := json.Unmarshal(dryOut.Bytes(), &dryReceipt); err != nil {
+		t.Fatalf("unmarshal dry-run JSON %q: %v", dryOut.String(), err)
+	}
+	if !dryReceipt.DryRun || dryReceipt.TSafe != t1 || dryReceipt.DRGeneration != 1 || dryReceipt.FencedGeneration != 0 || dryReceipt.RecoveredRanges != 2 {
+		t.Fatalf("unexpected dry-run receipt: %+v", dryReceipt)
+	}
+
+	// 2. Execute mode fences generation 1 -> 2 and recovers both ranges to restoreDir.
+	restoreDir := filepath.Join(workDir, "restored")
+	var execOut bytes.Buffer
+	if err := runDRRecover([]string{
+		"--objstore-dr-mirror", "file://" + drDir,
+		"--prefix", prefix,
+		"--region", "eu-central",
+		"--restore-dir", restoreDir,
+	}, &execOut); err != nil {
+		t.Fatalf("runDRRecover(execute): %v", err)
+	}
+	var execReceipt drRecoverReceipt
+	if err := json.Unmarshal(execOut.Bytes(), &execReceipt); err != nil {
+		t.Fatalf("unmarshal execute JSON %q: %v", execOut.String(), err)
+	}
+	if execReceipt.DryRun || execReceipt.TSafe != t1 || execReceipt.FencedGeneration != 1 || execReceipt.DRGeneration != 2 || execReceipt.ConsensusEpoch != 2 || execReceipt.RecoveredRanges != 2 {
+		t.Fatalf("unexpected execute receipt: %+v", execReceipt)
+	}
+	if _, err := os.Stat(filepath.Join(restoreDir, "range-01")); err != nil {
+		t.Fatalf("missing restored range-01: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(restoreDir, "range-02")); err != nil {
+		t.Fatalf("missing restored range-02: %v", err)
 	}
 }
