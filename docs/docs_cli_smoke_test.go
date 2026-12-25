@@ -73,19 +73,22 @@ func TestDocs_CLIFlagsAndConfigSnippetsParseCleanly(t *testing.T) {
 	schemaCounts := make(map[string]int)
 	verifiedFlagsTotal := 0
 	verifiedRoutesTotal := 0
+	verifiedCurlJSONTotal := 0
 
 	for _, rel := range requiredDocFiles {
 		content := docContents[rel]
 		baseDir := filepath.Dir(filepath.Join(docsDir, rel))
 
-		checkMarkdownHeadingsAndLinks(t, rel, baseDir, content)
+		blocks, stripped := parseMarkdownFences(t, rel, content)
+		checkMarkdownHeadingsAndLinks(t, rel, baseDir, stripped)
 
-		blocks := extractFencedCodeBlocks(t, rel, content)
 		for _, blk := range blocks {
 			switch blk.lang {
 			case "sh", "bash", "shell":
 				verifiedFlagsTotal += verifyShellBlock(t, rel, blk, validFlags, binaryCounts)
-				verifiedRoutesTotal += verifyRoutesInText(t, rel, blk.startLine+1, blk.body, registeredRoutes, true)
+				routes, curlJSON := verifyRoutesInText(t, rel, blk.startLine+1, blk.body, registeredRoutes, true)
+				verifiedRoutesTotal += routes
+				verifiedCurlJSONTotal += curlJSON
 			case "json":
 				if blk.schema == "" {
 					t.Errorf("%s:%d: fenced json block is missing a preceding <!-- schema: <pkg.Type> --> annotation", rel, blk.startLine)
@@ -97,7 +100,8 @@ func TestDocs_CLIFlagsAndConfigSnippetsParseCleanly(t *testing.T) {
 		}
 
 		// Also verify explicit HTTP method + path references in prose/tables.
-		verifiedRoutesTotal += verifyRoutesInText(t, rel, 1, stripFencedBlocks(content), registeredRoutes, false)
+		routes, _ := verifyRoutesInText(t, rel, 1, stripped, registeredRoutes, false)
+		verifiedRoutesTotal += routes
 	}
 
 	for _, bin := range cliBinaries {
@@ -111,12 +115,15 @@ func TestDocs_CLIFlagsAndConfigSnippetsParseCleanly(t *testing.T) {
 	if verifiedRoutesTotal == 0 {
 		t.Errorf("expected documented HTTP routes to be verified across docs, got 0")
 	}
+	if verifiedCurlJSONTotal == 0 {
+		t.Errorf("expected documented inline curl JSON payloads to be verified across docs, got 0")
+	}
 	if len(schemaCounts) < 3 {
 		t.Errorf("expected at least 3 distinct strict JSON config/request schemas verified across docs, got %d (%v)", len(schemaCounts), schemaCounts)
 	}
 
-	t.Logf("verified docs: files=%d cli_invocations=%v flags=%d http_routes=%d json_schemas=%v",
-		len(requiredDocFiles), binaryCounts, verifiedFlagsTotal, verifiedRoutesTotal, schemaCounts)
+	t.Logf("verified docs: files=%d cli_invocations=%v flags=%d http_routes=%d curl_json=%d json_schemas=%v",
+		len(requiredDocFiles), binaryCounts, verifiedFlagsTotal, verifiedRoutesTotal, verifiedCurlJSONTotal, schemaCounts)
 }
 
 func buildAndInspectCLIFlags(t *testing.T, repoRoot string) map[string]map[string]bool {
@@ -155,17 +162,68 @@ type fencedBlock struct {
 	body      string
 }
 
-var (
-	fenceOpenRe  = regexp.MustCompile("^```([a-zA-Z0-9_-]*)\\s*$")
-	schemaHintRe = regexp.MustCompile(`^<!--\s*schema:\s*([a-zA-Z0-9_.-]+)\s*-->$`)
-)
+var schemaHintRe = regexp.MustCompile(`^<!--\s*schema:\s*([a-zA-Z0-9_.-]+)\s*-->$`)
 
-func extractFencedCodeBlocks(t *testing.T, docRel, content string) []fencedBlock {
+// parseCommonMarkFenceOpen parses a CommonMark opening code fence:
+// up to 3 leading spaces, >=3 backticks or tildes, optional info string
+// (backtick info strings may not contain backticks).
+func parseCommonMarkFenceOpen(line string) (char byte, count int, lang string, ok bool) {
+	line = strings.TrimSuffix(line, "\r")
+	i := 0
+	for i < len(line) && i < 3 && line[i] == ' ' {
+		i++
+	}
+	if i >= len(line) || (line[i] != '`' && line[i] != '~') {
+		return 0, 0, "", false
+	}
+	ch := line[i]
+	j := i
+	for j < len(line) && line[j] == ch {
+		j++
+	}
+	n := j - i
+	if n < 3 {
+		return 0, 0, "", false
+	}
+	info := strings.TrimSpace(line[j:])
+	if ch == '`' && strings.ContainsRune(info, '`') {
+		return 0, 0, "", false
+	}
+	if fields := strings.Fields(info); len(fields) > 0 {
+		lang = strings.ToLower(fields[0])
+	}
+	return ch, n, lang, true
+}
+
+// isCommonMarkFenceClose checks a CommonMark closing code fence:
+// up to 3 leading spaces, >= openCount of openChar, followed only by spaces/tabs.
+func isCommonMarkFenceClose(line string, openChar byte, openCount int) bool {
+	line = strings.TrimSuffix(line, "\r")
+	i := 0
+	for i < len(line) && i < 3 && line[i] == ' ' {
+		i++
+	}
+	j := i
+	for j < len(line) && line[j] == openChar {
+		j++
+	}
+	if j-i < openCount {
+		return false
+	}
+	return strings.Trim(line[j:], " \t") == ""
+}
+
+// parseMarkdownFences extracts CommonMark fenced code blocks and produces a
+// line-preserving stripped copy of content using the exact same fence parser.
+func parseMarkdownFences(t *testing.T, docRel, content string) ([]fencedBlock, string) {
 	t.Helper()
 	lines := strings.Split(content, "\n")
 	var (
 		blocks        []fencedBlock
+		stripped      = make([]string, len(lines))
 		inBlock       bool
+		openChar      byte
+		openCount     int
 		cur           fencedBlock
 		bodyLines     []string
 		pendingSchema string
@@ -176,25 +234,31 @@ func extractFencedCodeBlocks(t *testing.T, docRel, content string) []fencedBlock
 		if !inBlock {
 			if m := schemaHintRe.FindStringSubmatch(trimmed); m != nil {
 				pendingSchema = m[1]
+				stripped[i] = rawLine
 				continue
 			}
-			if m := fenceOpenRe.FindStringSubmatch(trimmed); m != nil {
+			if ch, cnt, lang, ok := parseCommonMarkFenceOpen(rawLine); ok {
 				inBlock = true
+				openChar = ch
+				openCount = cnt
 				cur = fencedBlock{
-					lang:      strings.ToLower(m[1]),
+					lang:      lang,
 					schema:    pendingSchema,
 					startLine: lineNum,
 				}
 				bodyLines = nil
 				pendingSchema = ""
+				stripped[i] = ""
 				continue
 			}
 			if trimmed != "" {
 				pendingSchema = ""
 			}
+			stripped[i] = rawLine
 			continue
 		}
-		if trimmed == "```" {
+		stripped[i] = ""
+		if isCommonMarkFenceClose(rawLine, openChar, openCount) {
 			cur.body = strings.Join(bodyLines, "\n")
 			blocks = append(blocks, cur)
 			inBlock = false
@@ -205,30 +269,7 @@ func extractFencedCodeBlocks(t *testing.T, docRel, content string) []fencedBlock
 	if inBlock {
 		t.Errorf("%s:%d: unterminated fenced code block", docRel, cur.startLine)
 	}
-	return blocks
-}
-
-func stripFencedBlocks(content string) string {
-	lines := strings.Split(content, "\n")
-	var out []string
-	inBlock := false
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if !inBlock && fenceOpenRe.MatchString(trimmed) {
-			inBlock = true
-			out = append(out, "")
-			continue
-		}
-		if inBlock {
-			if trimmed == "```" {
-				inBlock = false
-			}
-			out = append(out, "")
-			continue
-		}
-		out = append(out, line)
-	}
-	return strings.Join(out, "\n")
+	return blocks, strings.Join(stripped, "\n")
 }
 
 func verifyShellBlock(
@@ -429,56 +470,78 @@ func tokenizeShell(seg string) []string {
 	return tokens
 }
 
-func verifyJSONSnippet(t *testing.T, docRel string, blk fencedBlock) {
-	t.Helper()
-	var dst any
-	switch blk.schema {
+func newSchemaTarget(schema string) (any, bool) {
+	switch schema {
 	case "node.NodeConfig":
-		dst = new(node.NodeConfig)
+		return new(node.NodeConfig), true
 	case "node.SafekeeperServerConfig":
-		dst = new(node.SafekeeperServerConfig)
+		return new(node.SafekeeperServerConfig), true
 	case "node.AdminMountRequest":
-		dst = new(node.AdminMountRequest)
+		return new(node.AdminMountRequest), true
 	case "node.AdminTransferLeaderRequest":
-		dst = new(node.AdminTransferLeaderRequest)
+		return new(node.AdminTransferLeaderRequest), true
 	case "node.AdminDrainRequest":
-		dst = new(node.AdminDrainRequest)
+		return new(node.AdminDrainRequest), true
 	case "node.AdminDemoteToColdRequest":
-		dst = new(node.AdminDemoteToColdRequest)
+		return new(node.AdminDemoteToColdRequest), true
 	case "node.AdminPromoteToHotRequest":
-		dst = new(node.AdminPromoteToHotRequest)
+		return new(node.AdminPromoteToHotRequest), true
+	case "node.JepsenReadRequest":
+		return new(node.JepsenReadRequest), true
+	case "node.JepsenWriteRequest":
+		return new(node.JepsenWriteRequest), true
+	case "node.JepsenDeleteRequest":
+		return new(node.JepsenDeleteRequest), true
+	case "node.JepsenCASRequest":
+		return new(node.JepsenCASRequest), true
 	case "controlplane.CreatePartitionRequest":
-		dst = new(controlplane.CreatePartitionRequest)
+		return new(controlplane.CreatePartitionRequest), true
 	case "controlplane.MigrateTierRequest":
-		dst = new(controlplane.MigrateTierRequest)
+		return new(controlplane.MigrateTierRequest), true
 	case "controlplane.AutoBalancerConfig":
-		dst = new(controlplane.AutoBalancerConfig)
+		return new(controlplane.AutoBalancerConfig), true
 	case "controlplane.RangeLoadStats":
-		dst = new(controlplane.RangeLoadStats)
+		return new(controlplane.RangeLoadStats), true
 	case "virtuallog.RangeTieringPolicy":
-		dst = new(virtuallog.RangeTieringPolicy)
+		return new(virtuallog.RangeTieringPolicy), true
 	case "virtuallog.RangeTierRecord":
-		dst = new(virtuallog.RangeTierRecord)
+		return new(virtuallog.RangeTierRecord), true
 	default:
-		t.Errorf("%s:%d: unknown JSON schema annotation %q", docRel, blk.startLine, blk.schema)
-		return
+		return nil, false
 	}
+}
 
-	dec := json.NewDecoder(bytes.NewBufferString(blk.body))
+func decodeStrictJSON(schema, body string) error {
+	dst, ok := newSchemaTarget(schema)
+	if !ok {
+		return errors.New("unknown JSON schema " + schema)
+	}
+	dec := json.NewDecoder(bytes.NewBufferString(body))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
-		t.Errorf("%s:%d: strict JSON decode into %s failed: %v", docRel, blk.startLine, blk.schema, err)
-		return
+		return err
 	}
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		t.Errorf("%s:%d: trailing JSON data after %s object (err=%v)", docRel, blk.startLine, blk.schema, err)
+		return errors.New("trailing JSON data after root object")
+	}
+	return nil
+}
+
+func verifyJSONSnippet(t *testing.T, docRel string, blk fencedBlock) {
+	t.Helper()
+	if _, ok := newSchemaTarget(blk.schema); !ok {
+		t.Errorf("%s:%d: unknown JSON schema annotation %q", docRel, blk.startLine, blk.schema)
+		return
+	}
+	if err := decodeStrictJSON(blk.schema, blk.body); err != nil {
+		t.Errorf("%s:%d: strict JSON decode into %s failed: %v", docRel, blk.startLine, blk.schema, err)
 	}
 }
 
 type registeredRoute struct {
-	method string // "" means any method
-	path   string
+	methods map[string]bool // nil/empty means any method
+	path    string
 }
 
 func extractRegisteredHTTPRoutes(t *testing.T, repoRoot string) []registeredRoute {
@@ -491,20 +554,12 @@ func extractRegisteredHTTPRoutes(t *testing.T, repoRoot string) []registeredRout
 	fset := token.NewFileSet()
 	var routes []registeredRoute
 
+	// Also parse gateway/ so HandleGatewayForwardHTTP's r.Method guard is resolved.
+	gatewayFuncs := parseDirFuncs(t, fset, filepath.Join(repoRoot, "gateway"))
+
 	for _, dir := range dirs {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			t.Fatalf("read dir %q: %v", dir, err)
-		}
-		for _, ent := range entries {
-			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
-				continue
-			}
-			full := filepath.Join(dir, ent.Name())
-			fileAST, err := parser.ParseFile(fset, full, nil, 0)
-			if err != nil {
-				t.Fatalf("parse %s: %v", full, err)
-			}
+		files, dirFuncs := parseDirASTsAndFuncs(t, fset, dir)
+		for _, fileAST := range files {
 			ast.Inspect(fileAST, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
 				if !ok || len(call.Args) < 2 {
@@ -530,18 +585,188 @@ func extractRegisteredHTTPRoutes(t *testing.T, repoRoot string) []registeredRout
 				if pattern == "" || pattern == "/" {
 					return true
 				}
-				method := ""
+				var methods map[string]bool
 				p := pattern
 				if sp := strings.IndexByte(pattern, ' '); sp > 0 {
-					method = strings.ToUpper(strings.TrimSpace(pattern[:sp]))
+					m := strings.ToUpper(strings.TrimSpace(pattern[:sp]))
 					p = strings.TrimSpace(pattern[sp+1:])
+					methods = map[string]bool{m: true}
+				} else {
+					methods = inferHandlerMethods(call.Args[1], dirFuncs, gatewayFuncs)
 				}
-				routes = append(routes, registeredRoute{method: method, path: p})
+				routes = append(routes, registeredRoute{methods: methods, path: p})
 				return true
 			})
 		}
 	}
 	return routes
+}
+
+func parseDirFuncs(t *testing.T, fset *token.FileSet, dir string) map[string]*ast.FuncDecl {
+	t.Helper()
+	_, funcs := parseDirASTsAndFuncs(t, fset, dir)
+	return funcs
+}
+
+func parseDirASTsAndFuncs(t *testing.T, fset *token.FileSet, dir string) ([]*ast.File, map[string]*ast.FuncDecl) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir %q: %v", dir, err)
+	}
+	var files []*ast.File
+	funcs := make(map[string]*ast.FuncDecl)
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
+			continue
+		}
+		full := filepath.Join(dir, ent.Name())
+		fileAST, err := parser.ParseFile(fset, full, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", full, err)
+		}
+		files = append(files, fileAST)
+		for _, decl := range fileAST.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name != nil && fn.Body != nil {
+				funcs[fn.Name.Name] = fn
+			}
+		}
+	}
+	return files, funcs
+}
+
+func inferHandlerMethods(expr ast.Expr, dirFuncs, gatewayFuncs map[string]*ast.FuncDecl) map[string]bool {
+	// Unwrap middleware calls such as n.rejectQueryOnlyWrite(n.handleJepsenWrite)
+	// or s.withAdminAuth(s.handleOpenGroup).
+	for {
+		call, ok := expr.(*ast.CallExpr)
+		if !ok || len(call.Args) != 1 {
+			break
+		}
+		expr = call.Args[0]
+	}
+	var fnName string
+	switch e := expr.(type) {
+	case *ast.SelectorExpr:
+		fnName = e.Sel.Name
+	case *ast.Ident:
+		fnName = e.Name
+	case *ast.FuncLit:
+		return extractMethodsFromBlock(e.Body, dirFuncs, 2)
+	}
+	if fnName == "" {
+		return nil
+	}
+	if fn, ok := dirFuncs[fnName]; ok {
+		return extractMethodsFromBlock(fn.Body, dirFuncs, 2)
+	}
+	if fn, ok := gatewayFuncs[fnName]; ok {
+		return extractMethodsFromBlock(fn.Body, gatewayFuncs, 2)
+	}
+	return nil
+}
+
+func extractMethodsFromBlock(body *ast.BlockStmt, funcs map[string]*ast.FuncDecl, depth int) map[string]bool {
+	if body == nil {
+		return nil
+	}
+	methods := make(map[string]bool)
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.BinaryExpr:
+			if node.Op == token.NEQ || node.Op == token.EQL {
+				if isReqMethodSelector(node.X) {
+					if m, ok := httpMethodConst(node.Y); ok {
+						methods[m] = true
+					}
+				} else if isReqMethodSelector(node.Y) {
+					if m, ok := httpMethodConst(node.X); ok {
+						methods[m] = true
+					}
+				}
+			}
+		case *ast.SwitchStmt:
+			if isReqMethodSelector(node.Tag) {
+				for _, stmt := range node.Body.List {
+					cc, ok := stmt.(*ast.CaseClause)
+					if !ok {
+						continue
+					}
+					for _, ce := range cc.List {
+						if m, ok := httpMethodConst(ce); ok {
+							methods[m] = true
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
+	if len(methods) > 0 || depth <= 0 {
+		if len(methods) == 0 {
+			return nil
+		}
+		return methods
+	}
+	// Follow 1-2 hops into delegate helper methods (e.g. handleTransferLeader -> handleTransferLeaderCommon).
+	ast.Inspect(body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		var target string
+		switch fun := call.Fun.(type) {
+		case *ast.SelectorExpr:
+			target = fun.Sel.Name
+		case *ast.Ident:
+			target = fun.Name
+		}
+		if fn, ok := funcs[target]; ok {
+			for m := range extractMethodsFromBlock(fn.Body, funcs, depth-1) {
+				methods[m] = true
+			}
+		}
+		return true
+	})
+	if len(methods) == 0 {
+		return nil
+	}
+	return methods
+}
+
+func isReqMethodSelector(expr ast.Expr) bool {
+	sel, ok := expr.(*ast.SelectorExpr)
+	return ok && sel.Sel != nil && sel.Sel.Name == "Method"
+}
+
+func httpMethodConst(expr ast.Expr) (string, bool) {
+	if sel, ok := expr.(*ast.SelectorExpr); ok {
+		if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "http" {
+			switch sel.Sel.Name {
+			case "MethodGet":
+				return "GET", true
+			case "MethodPost":
+				return "POST", true
+			case "MethodPut":
+				return "PUT", true
+			case "MethodDelete":
+				return "DELETE", true
+			case "MethodPatch":
+				return "PATCH", true
+			case "MethodHead":
+				return "HEAD", true
+			}
+		}
+	}
+	if lit, ok := expr.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+		if unq, err := strconv.Unquote(lit.Value); err == nil {
+			switch strings.ToUpper(unq) {
+			case "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD":
+				return strings.ToUpper(unq), true
+			}
+		}
+	}
+	return "", false
 }
 
 var (
@@ -556,9 +781,10 @@ func verifyRoutesInText(
 	text string,
 	registered []registeredRoute,
 	fromShell bool,
-) int {
+) (int, int) {
 	t.Helper()
 	verified := 0
+	verifiedCurlJSON := 0
 	if fromShell {
 		// Join backslash-continued shell commands so curl -X/-d flags on
 		// earlier/later lines stay attached to their target URL.
@@ -592,7 +818,7 @@ func verifyRoutesInText(
 		}
 		for _, cmd := range cmds {
 			for _, seg := range splitShellSegments(cmd.text) {
-				method := parseCurlHTTPMethod(seg)
+				method, dataBody := parseCurlHTTPMethodAndData(seg)
 				for _, m := range urlRouteRe.FindAllStringSubmatch(seg, -1) {
 					p := strings.TrimRight(m[1], `.,);'"`)
 					if !routeMatchesRegistered(method, p, registered) {
@@ -600,10 +826,15 @@ func verifyRoutesInText(
 						continue
 					}
 					verified++
+					if ok, err := validateCurlJSONPayload(method, p, dataBody); err != nil {
+						t.Errorf("%s:%d: inline curl JSON payload for %s %s invalid: %v", docRel, cmd.lineNum, method, p, err)
+					} else if ok {
+						verifiedCurlJSON++
+					}
 				}
 			}
 		}
-		return verified
+		return verified, verifiedCurlJSON
 	}
 	lines := strings.Split(text, "\n")
 	for i, line := range lines {
@@ -618,42 +849,102 @@ func verifyRoutesInText(
 			verified++
 		}
 	}
-	return verified
+	return verified, 0
 }
 
-func parseCurlHTTPMethod(seg string) string {
+func parseCurlHTTPMethodAndData(seg string) (method string, dataBody string) {
 	tokens := tokenizeShell(seg)
 	if len(tokens) == 0 {
-		return ""
+		return "", ""
 	}
 	idx := 0
 	for idx < len(tokens) && strings.Contains(tokens[idx], "=") && !strings.HasPrefix(tokens[idx], "-") {
 		idx++
 	}
 	if idx >= len(tokens) || filepath.Base(tokens[idx]) != "curl" {
-		return ""
+		return "", ""
 	}
+	explicitMethod := ""
 	hasData := false
 	for j := idx + 1; j < len(tokens); j++ {
 		tok := tokens[j]
 		switch {
 		case tok == "-X" || tok == "--request":
 			if j+1 < len(tokens) {
-				return strings.ToUpper(strings.TrimSpace(tokens[j+1]))
+				explicitMethod = strings.ToUpper(strings.TrimSpace(tokens[j+1]))
+				j++
 			}
 		case strings.HasPrefix(tok, "-X") && len(tok) > 2:
-			return strings.ToUpper(strings.TrimSpace(tok[2:]))
+			explicitMethod = strings.ToUpper(strings.TrimSpace(tok[2:]))
 		case strings.HasPrefix(tok, "--request="):
-			return strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(tok, "--request=")))
-		case tok == "-d" || tok == "--data" || tok == "--data-raw" || tok == "--data-binary" || tok == "--data-urlencode" ||
-			strings.HasPrefix(tok, "-d") || strings.HasPrefix(tok, "--data="):
+			explicitMethod = strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(tok, "--request=")))
+		case tok == "-d" || tok == "--data" || tok == "--data-raw" || tok == "--data-binary" || tok == "--data-urlencode":
 			hasData = true
+			if j+1 < len(tokens) {
+				dataBody = tokens[j+1]
+				j++
+			}
+		case strings.HasPrefix(tok, "-d") && len(tok) > 2:
+			hasData = true
+			dataBody = tok[2:]
+		case strings.HasPrefix(tok, "--data="):
+			hasData = true
+			dataBody = strings.TrimPrefix(tok, "--data=")
+		case strings.HasPrefix(tok, "--data-raw="):
+			hasData = true
+			dataBody = strings.TrimPrefix(tok, "--data-raw=")
+		case strings.HasPrefix(tok, "--data-binary="):
+			hasData = true
+			dataBody = strings.TrimPrefix(tok, "--data-binary=")
 		}
 	}
-	if hasData {
-		return "POST"
+	if explicitMethod != "" {
+		return explicitMethod, dataBody
 	}
-	return "GET"
+	if hasData {
+		return "POST", dataBody
+	}
+	return "GET", dataBody
+}
+
+var routeRequestSchemas = []struct {
+	method  string
+	pattern string
+	schema  string
+}{
+	{"POST", "/v1/partitions", "controlplane.CreatePartitionRequest"},
+	{"POST", "/v1/partitions/{id}/migrate", "controlplane.MigrateTierRequest"},
+	{"POST", "/v1/partitions/{id}/migrate-tier", "controlplane.MigrateTierRequest"},
+	{"POST", "/admin/transfer-leader", "node.AdminTransferLeaderRequest"},
+	{"POST", "/v1/admin/transfer-leader", "node.AdminTransferLeaderRequest"},
+	{"POST", "/admin/drain", "node.AdminDrainRequest"},
+	{"POST", "/v1/admin/drain", "node.AdminDrainRequest"},
+	{"POST", "/v1/admin/mount", "node.AdminMountRequest"},
+	{"POST", "/v1/admin/demote-to-cold", "node.AdminDemoteToColdRequest"},
+	{"POST", "/v1/admin/promote-to-hot", "node.AdminPromoteToHotRequest"},
+	{"POST", "/v1/kv/read", "node.JepsenReadRequest"},
+	{"POST", "/v1/kv/write", "node.JepsenWriteRequest"},
+	{"POST", "/v1/kv/delete", "node.JepsenDeleteRequest"},
+	{"POST", "/v1/kv/cas", "node.JepsenCASRequest"},
+}
+
+func validateCurlJSONPayload(method, docPath, dataBody string) (bool, error) {
+	trimmed := strings.TrimSpace(dataBody)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return false, nil
+	}
+	if idx := strings.IndexByte(docPath, '?'); idx >= 0 {
+		docPath = docPath[:idx]
+	}
+	for _, spec := range routeRequestSchemas {
+		if spec.method == method && pathPatternMatches(spec.pattern, docPath) {
+			if err := decodeStrictJSON(spec.schema, trimmed); err != nil {
+				return true, err
+			}
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func routeMatchesRegistered(method, docPath string, registered []registeredRoute) bool {
@@ -661,7 +952,7 @@ func routeMatchesRegistered(method, docPath string, registered []registeredRoute
 		docPath = docPath[:idx]
 	}
 	for _, reg := range registered {
-		if reg.method != "" && method != "" && reg.method != method {
+		if len(reg.methods) > 0 && method != "" && !reg.methods[method] {
 			continue
 		}
 		if pathPatternMatches(reg.path, docPath) {
@@ -701,9 +992,8 @@ func pathPatternMatches(regPattern, docPath string) bool {
 
 var mdLinkRe = regexp.MustCompile(`\[[^\]]+\]\(([^)#\s]+)(?:#[^)]*)?\)`)
 
-func checkMarkdownHeadingsAndLinks(t *testing.T, docRel, baseDir, content string) {
+func checkMarkdownHeadingsAndLinks(t *testing.T, docRel, baseDir, stripped string) {
 	t.Helper()
-	stripped := stripFencedBlocks(content)
 	for i, line := range strings.Split(stripped, "\n") {
 		lineNum := i + 1
 		trimmed := strings.TrimSpace(line)
@@ -720,5 +1010,53 @@ func checkMarkdownHeadingsAndLinks(t *testing.T, docRel, baseDir, content string
 				t.Errorf("%s:%d: relative Markdown link %q does not resolve (%v)", docRel, lineNum, target, err)
 			}
 		}
+	}
+}
+
+func TestSmokeTestHelpers_StrictValidation(t *testing.T) {
+	docsDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	routes := extractRegisteredHTTPRoutes(t, filepath.Dir(docsDir))
+
+	// Path-only registrations must still enforce r.Method checks from handler ASTs.
+	if !routeMatchesRegistered("POST", "/v1/admin/mount", routes) {
+		t.Fatalf("expected POST /v1/admin/mount to match")
+	}
+	if routeMatchesRegistered("GET", "/v1/admin/mount", routes) {
+		t.Fatalf("expected GET /v1/admin/mount to be rejected by inferred r.Method check")
+	}
+	if !routeMatchesRegistered("POST", "/v1/admin/drain", routes) {
+		t.Fatalf("expected POST /v1/admin/drain to match")
+	}
+	if routeMatchesRegistered("GET", "/v1/admin/drain", routes) {
+		t.Fatalf("expected GET /v1/admin/drain to be rejected by inferred r.Method check")
+	}
+
+	// Inline curl JSON payload validation catches typos with DisallowUnknownFields.
+	method, body := parseCurlHTTPMethodAndData(`curl -sS -X POST http://127.0.0.1:7300/v1/partitions/orders-0/migrate -d '{"target_teir":"cold"}'`)
+	if ok, err := validateCurlJSONPayload(method, "/v1/partitions/orders-0/migrate", body); !ok || err == nil {
+		t.Fatalf("expected typo target_teir to fail strict curl JSON decode, got ok=%v err=%v", ok, err)
+	}
+	method, body = parseCurlHTTPMethodAndData(`curl -sS -X POST http://127.0.0.1:7300/v1/partitions/orders-0/migrate -d '{"target_tier":"cold"}'`)
+	if ok, err := validateCurlJSONPayload(method, "/v1/partitions/orders-0/migrate", body); !ok || err != nil {
+		t.Fatalf("expected valid MigrateTierRequest curl JSON payload to pass, got ok=%v err=%v", ok, err)
+	}
+
+	// CommonMark tilde and 4-backtick fences (with nested triple backticks) parse cleanly.
+	sample := "# Title\n\n<!-- schema: controlplane.MigrateTierRequest -->\n~~~json\n{\"target_tier\":\"cold\"}\n~~~\n\n````sh\necho ```not-a-close```\n````\n"
+	blocks, stripped := parseMarkdownFences(t, "sample.md", sample)
+	if len(blocks) != 2 {
+		t.Fatalf("expected 2 blocks from CommonMark fences, got %d", len(blocks))
+	}
+	if blocks[0].lang != "json" || blocks[0].schema != "controlplane.MigrateTierRequest" {
+		t.Fatalf("unexpected first block: %+v", blocks[0])
+	}
+	if blocks[1].lang != "sh" || !strings.Contains(blocks[1].body, "```not-a-close```") {
+		t.Fatalf("unexpected second block: %+v", blocks[1])
+	}
+	if strings.Contains(stripped, "target_tier") || strings.Contains(stripped, "not-a-close") {
+		t.Fatalf("stripped markdown leaked fenced body: %q", stripped)
 	}
 }

@@ -50,7 +50,7 @@ treedb-controlplane -store=metaraft -data-dir=/var/lib/treedb/cp-1 \
   -reconcile-interval=1s -suspect-after=15s -dead-after=45s
 ```
 
-Start a standalone Safekeeper daemon and register it with the Control Plane (start Safekeepers 2 and 3 with `-node-id=sk-2`/`sk-3`, `-raft-id=2`/`3`, distinct AZs, data dirs, and ports). `-admin-token` requires a matching `Authorization: Bearer <token>` header on Safekeeper admin routes (`/v1/safekeeper/*`, `/v1/admin/*`, `/admin/*`), which `treedb-controlplane` supplies via `-safekeeper-admin-token`.
+Start a standalone Safekeeper daemon and register it with the Control Plane (start Safekeepers 2 and 3 with `-node-id=sk-2`/`sk-3`, `-raft-id=2`/`3`, distinct AZs, data dirs, and ports). `-admin-token` requires a matching `Authorization: Bearer <token>` header on the Safekeeper admin routes (`/v1/safekeeper/open-group`, `/v1/safekeeper/add-voter`, `/v1/safekeeper/add-learner`, `/v1/safekeeper/promote-learner`, `/v1/safekeeper/remove-node`, `/v1/safekeeper/members`, `/v1/admin/*`, and `/admin/*`), which `treedb-controlplane` supplies via `-safekeeper-admin-token`. Note that the `transfer-leader` action under `/v1/safekeeper/{partition}/{epoch}/` does not check `-admin-token`; keep cluster mTLS enabled in production to authorize all Safekeeper WAL and leadership endpoints.
 
 ```sh
 treedb-safekeeper -node-id=sk-1 -raft-id=1 -az=az-a \
@@ -62,10 +62,11 @@ treedb-safekeeper -node-id=sk-1 -raft-id=1 -az=az-a \
   -peers="1=127.0.0.1:7401,2=127.0.0.1:7402,3=127.0.0.1:7403"
 ```
 
-Start a dynamic compute node attached to the Control Plane (omitting `-partition` enables dynamic multi-partition mounting via `/v1/admin/mount`). On `treedb-node`, `-node-id` accepts a positive integer (used directly as the Raft node ID in `selfhosted` mode) or a string identifier such as `node-1` (registered as `controlplane_node_id` and hashed via FNV-1a to a 63-bit Raft ID when numeric IDs are not needed).
+Start a dynamic compute node attached to the Control Plane (omitting `-partition` enables dynamic multi-partition mounting via `/v1/admin/mount`). On `treedb-node`, `-node-id` accepts a positive integer (used directly as the Raft node ID in `selfhosted` mode) or a string identifier such as `node-1` (registered as `controlplane_node_id` and hashed via FNV-1a to a 63-bit Raft ID when numeric IDs are not needed). Because `treedb-node` does not auto-discover environment or AWS default credentials, pass a mode `0600` `-config` JSON file containing `s3.access_key_id` and `s3.secret_access_key` for private buckets (see [Optional S3/R2 fabric and cold tiering](s3-r2-cold-tiering.md)).
 
 ```sh
-treedb-node -mode=cloud-hot -node-id=node-1 -az=az-a \
+treedb-node -config=/etc/treedb/node-s3.json \
+  -mode=cloud-hot -node-id=node-1 -az=az-a \
   -controlplane-url=http://127.0.0.1:7301 \
   -data-dir=/var/lib/treedb/node-1 \
   -http-addr=127.0.0.1:8081 -advertise-http-addr=http://127.0.0.1:8081 \

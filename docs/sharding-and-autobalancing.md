@@ -23,9 +23,9 @@ Because adjacent ranges already reside in the same `SharedDB`, splitting or merg
 
 Adding a new replica or migrating a range to a healthy host requires hydrating the range's existing key-value state before promoting the joining Raft learner to a voter. `node.RangeSeeder` avoids reading snapshot data off the busy OLTP leader whenever an optional S3/R2 backend is configured:
 
-- **Follower-first staging (`PreferFollowerStaging`):** Defaults to `true`. `SelectStagingCandidate` picks a caught-up non-leader follower whose `AppliedIndex` is within `MaxFollowerLag` (default `64` entries) of the leader and uploads content-addressed range chunks in parallel (`UploadConcurrency = 4` default). The leader serves zero snapshot bytes.
+- **Follower-first staging (`PreferFollowerStaging`):** Defaults to `true`. `SelectStagingCandidate` picks a caught-up non-leader follower whose `AppliedIndex` is within `MaxFollowerLag` (default `64` entries) of the leader and uploads content-addressed range chunks in parallel (`UploadConcurrency = 4` default), so the leader serves zero snapshot bytes. With default config and no `HasCaughtUpFollower` callback, `StageRangeOnce` falls back to primary staging even if a caught-up follower exists; embedding applications should provide `HasCaughtUpFollower`, arrange follower staging, and set a positive `StageInterval` for background staging.
 - **Primary fallback control (`AllowPrimaryFallback`):** Defaults to `true`, permitting low-priority copy-on-write staging from the primary only when no caught-up follower exists. Set `AllowPrimaryFallback` explicitly to `false` to require follower-only staging.
-- **Automatic P2P TCP fallback:** When `Backend == nil` (bare-metal clusters with zero S3), when no object-store manifest exists, when a manifest lags behind the Safekeeper's earliest uncompacted index (`SafekeeperFirstIndex`), or when object storage returns transient `5xx` errors, `RangeSeeder.HydrateRange` falls back cleanly to `P2PRangeStreamServer` TCP streaming.
+- **Automatic P2P TCP fallback:** When `Backend == nil` (bare-metal clusters with zero S3), when no object-store manifest exists, when object storage returns transient `5xx` errors, or when the optional `SafekeeperFirstIndex` callback is configured and the staged manifest index is `< firstIndex - 1` (without `SafekeeperFirstIndex`, hydration passes `0`; manifests at `firstIndex - 1` are accepted), `RangeSeeder.HydrateRange` falls back cleanly to `P2PRangeStreamServer` TCP streaming.
 
 ## Measured Bare-Metal Sharding, Density, and Seeding Results
 
@@ -59,7 +59,7 @@ In the 3-host setup (Node 1 leader, Node 2 staging quorum follower, Node 3 third
 
 `node.RangeMetricsCollector` records per-range reads, writes, written bytes, CPU nanoseconds, and client origin regions on the hot path using 16 cache-line-padded atomic stripes (zero locks on `RecordRead`/`RecordWrite`). Background rollups maintain dual exponential moving averages (`10s` fast window for hotspot detection and `5m` slow window for steady capacity balancing) and cap origin-region locality tracking to `8` named regions with an `_other` overflow bucket.
 
-When a node hosts more than `500` ranges (`controlplane.DeltaHeartbeatThreshold`), heartbeats automatically switch to delta encoding, transmitting only ranges whose QPS or byte size changed past threshold while capping each heartbeat payload at `512 KiB` (`controlplane.MaxHeartbeatPayloadBytes`).
+When a node hosts more than `500` ranges (`controlplane.DeltaHeartbeatThreshold`), `RangeMetricsCollector.BuildHeartbeatPayload` switches to delta encoding, transmitting only ranges whose QPS or byte size changed past threshold while capping each heartbeat payload at `512 KiB` (`controlplane.MaxHeartbeatPayloadBytes`). Standalone `treedb-node` heartbeats currently report partition-level metrics only; delta-encoded per-range heartbeats and telemetry-driven auto-balancing require an embedding application supplying `RangeLoadStats`.
 
 Example per-range telemetry record carried inside Control Plane heartbeats (`POST /v1/nodes/heartbeat`):
 
@@ -85,14 +85,14 @@ Example per-range telemetry record carried inside Control Plane heartbeats (`POS
 
 ## Two-Speed Constraint-First Auto-Balancer
 
-When `RangeLoadStats` telemetry is present in `ClusterState`, `controlplane.PlanReconcile` automatically enables the two-speed auto-balancer (falling back to partition-count balancing when range telemetry is absent). Safety constraints always execute before efficiency moves: dead-node recovery, draining-node evacuation, quorum repair, and hard disk ceiling eviction (`MaxDiskUtilization = 0.85`) bypass efficiency cooldowns.
+When `RangeLoadStats` telemetry is present in `ClusterState`, `controlplane.PlanReconcile` enables both auto-balancer planners on each controller reconciliation pass (default `1s` reconcile interval in standalone `treedb-controlplane`, falling back to partition-count balancing when range telemetry is absent). `FastLoopCadence` and `SlowLoopCadence` serve as configuration thresholds and cadence hints for embedded callers running separate loops rather than separate background timers inside `PlanReconcile`. Safety constraints always execute before efficiency moves: dead-node recovery, draining-node evacuation, quorum repair, and hard disk ceiling eviction (`MaxDiskUtilization = 0.85`) bypass efficiency cooldowns.
 
-Once safety constraints are satisfied, two independent loops balance cluster load without thrashing:
+Once safety constraints are satisfied, two planners balance cluster load without thrashing:
 
-| Loop | Default cadence | Action emitted | Mechanism & guardrails |
+| Planner | Config cadence hint | Action emitted | Mechanism & executor requirement |
 |---|---|---|---|
-| Fast hotspot loop | `10s` (`FastLoopCadence`) | `transfer_lease` | Zero-byte `O(1)` leaseholder transfer across existing voting replicas whenever a node's QPS exceeds `1.25×` cluster mean (`HotspotQPSMultiplier`). |
-| Slow capacity loop | `60s` (`SlowLoopCadence`) | `move_replica` | Learner-staged replica migration (`AddLearner -> Hydrate -> PromoteLearner -> RemoveOld`) guided by a weighted composite load score (`Disk 0.35`, `WriteQPS 0.30`, `ReadQPS 0.20`, `RangeCount 0.15`). Requires `>= 15%` score reduction (`MinImprovementRatio`), obeys `2m` per-range `MoveCooldown`, and caps concurrent hydrations (`2/node`, `256 MiB` snapshot bytes in flight). |
+| Fast hotspot planner | `10s` (`FastLoopCadence`) | `transfer_lease` | Zero-byte `O(1)` leaseholder transfer across existing voting replicas whenever a node's QPS exceeds `1.25×` cluster mean (`HotspotQPSMultiplier`). Requires an executor implementing `LeaseTransferExecutor` (standalone `treedb-controlplane`'s remote executor falls back to `PromoteReplicaWithReport`, opening a new epoch and removing the old primary). |
+| Slow capacity planner | `60s` (`SlowLoopCadence`) | `move_replica` | Learner-staged replica migration (`AddLearner -> Hydrate -> PromoteLearner -> RemoveOld`) guided by a weighted composite load score (`Disk 0.35`, `WriteQPS 0.30`, `ReadQPS 0.20`, `RangeCount 0.15`), requiring `>= 15%` score reduction (`MinImprovementRatio`), `2m` `MoveCooldown`, and bounded concurrent hydrations (`2/node`, `256 MiB`). Requires an executor implementing `ReplicaLearnerMover` (standalone remote executor falls back to `AddReplica` plus removal). |
 
 `controlplane.AutoBalancerConfig` is a Go library configuration struct attached to `controlplane.PlannerConfig.AutoBalancer` when embedding or customizing the controller in Go (standalone `treedb-controlplane` exposes core planner flags such as `-replication-factor`, `-warm-standbys`, and `-move-cooldown`, and enables default auto-balancer values automatically when range telemetry arrives). Below are the production defaults shown in serialized JSON form (Go `time.Duration` fields are integer nanoseconds):
 

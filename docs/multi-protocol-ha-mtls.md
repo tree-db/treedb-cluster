@@ -1,6 +1,6 @@
 # Multi-Protocol Gateway, High Availability, and mTLS
 
-Running separate database clusters for key-value, SQL, and document workloads duplicates operational overhead and fractures consistency. `treedb-node` serves HTTP KV, TreeDB native wire (`nativewire`), PostgreSQL v3 (`pgwire`), and MongoDB wire (`mongo_gateway`) from one unified `gateway.Router` backed by the same Raft durability log, with transparent follower-to-leader forwarding, bounded-staleness follower reads, planned leadership handoff, and cluster-wide TLS 1.3 / mTLS.
+Running separate database clusters for key-value, SQL, and document workloads duplicates operational overhead and fractures consistency. `treedb-node` serves TreeDB native wire (`nativewire`), PostgreSQL v3 (`pgwire`), MongoDB wire (`mongo_gateway`), and `POST /v1/kv/write` (alongside `/v1/kv/read`, `/v1/kv/delete`, and `/v1/kv/cas`) with transparent follower-to-leader forwarding over one Raft durability log (legacy `PUT`/`DELETE /kv/{key}` routes execute against the local `PartitionHost` directly and should target or retry against the active primary), alongside bounded-staleness follower reads, planned leadership handoff, and cluster-wide TLS 1.3 / mTLS.
 
 ## Enabling Multi-Protocol Listeners
 
@@ -64,12 +64,13 @@ Transfer leadership of partition `app` to Raft node `2`:
 }
 ```
 
-Drain all primaries off a node before stopping the daemon (with an optional 15-second timeout and default target):
+Drain all primaries off a node before stopping the daemon (with an optional 15-second timeout). In static `selfhosted` deployments without a Control Plane, `target_node_id` alone cannot resolve a standby's HTTP address; include `target_node_addr` (or `target_addr_by_partition`, using `https://` when TLS is enabled) so the drain promotes the target standby rather than stepping down the local primary without promoting a replacement:
 
 <!-- schema: node.AdminDrainRequest -->
 ```json
 {
   "target_node_id": 2,
+  "target_node_addr": "http://10.0.0.12:8080",
   "timeout_ms": 15000
 }
 ```
@@ -83,7 +84,7 @@ curl -sS -X POST http://127.0.0.1:8080/v1/admin/transfer-leader \
 
 curl -sS -X POST http://127.0.0.1:8080/v1/admin/drain \
   -H 'Content-Type: application/json' \
-  -d '{"target_node_id":2,"timeout_ms":15000}'
+  -d '{"target_node_id":2,"target_node_addr":"http://10.0.0.12:8080","timeout_ms":15000}'
 ```
 
 ## SafeTime Bounded-Staleness Follower Reads
@@ -96,7 +97,7 @@ Linearizable reads (`ReadLinearizable`) verify leadership through Raft quorum `R
 
 ## Cluster-Wide TLS 1.3, mTLS, and Zero-Downtime Rotation
 
-Passing `-tls-cert`, `-tls-key`, and `-tls-ca` to `treedb-node`, `treedb-safekeeper`, and `treedb-controlplane` enables TLS 1.3 across Raft `TCPTransport`, peer-to-peer snapshot HTTP, Control Plane RPCs, node forwarding, and client protocol listeners. Add `-tls-require-client-cert` to mandate client certificates on HTTP data and health endpoints as well.
+Passing `-tls-cert`, `-tls-key`, and `-tls-ca` to `treedb-node`, `treedb-safekeeper`, and `treedb-controlplane` enables TLS 1.3 across Raft `TCPTransport`, peer-to-peer snapshot HTTP, Control Plane RPCs, and client protocol listeners. HTTP node forwarding uses TLS only when peer and Control Plane URLs specify `https://` — explicit `http://` URLs remain plaintext — so configure `https://` in `-peer-http-addrs`, `peer_http_addrs`, and `ControlPlaneURL` whenever TLS is enabled. Add `-tls-require-client-cert` to mandate client certificates on HTTP data and health endpoints as well.
 
 ### X.509 SAN role identities
 
@@ -120,7 +121,7 @@ Unauthorized peers are rejected during the TLS handshake with RFC 8446 `access_d
 
 ### Starting a node with mTLS and rotating certificates live
 
-`tlsconfig.DynamicCertBundle` polls the certificate, key, and CA files on disk every `-tls-reload-interval` (default `5s`) and also listens for `SIGHUP`. Ensure `node-1.crt` carries a `node` role SAN (such as `treedb://role/node/1`) signed by `ca.pem`, and issue `client` role certificates (`treedb://role/client/<id>`) to client applications when `-tls-require-client-cert` is enabled. To rotate certificates without dropping active connections, atomically replace the PEM files on disk (write to a temp file and `rename` into place) and optionally send `SIGHUP` for immediate reload. New TLS handshakes pick up the rotated bundle via lock-free atomic swap.
+`tlsconfig.DynamicCertBundle` polls the certificate, key, and CA files on disk every `-tls-reload-interval` (default `5s`) and also listens for `SIGHUP`. Ensure `node-1.crt` carries a `node` role SAN (such as `treedb://role/node/1`) signed by `ca.pem`, and issue `client` role certificates (`treedb://role/client/<id>`) to client applications when `-tls-require-client-cert` is enabled. To rotate leaf certificates without dropping active connections, atomically replace the PEM files on disk (write to a temp file and `rename` into place) and optionally send `SIGHUP` for immediate reload; new TLS handshakes pick up the rotated bundle via lock-free atomic swap. When rotating the root CA itself, stage the rollout in three steps: (1) distribute a combined `ca.pem` trusting both the old and new CAs to every node and client, (2) rotate all leaf certificates to the new CA, and (3) remove the old CA from `ca.pem` only after every peer has switched.
 
 ```sh
 treedb-node -mode=selfhosted -node-id=1 -partition=app -role=primary \

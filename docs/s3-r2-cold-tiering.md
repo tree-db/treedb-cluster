@@ -12,12 +12,24 @@ Object storage in `treedb-distributed` is opt-in. Bare-metal `selfhosted` cluste
 | `r2://` | `r2://<account>.r2.cloudflarestorage.com/<bucket>[/<prefix>]` or `r2://<bucket>[/<prefix>]?account=<account>` or `r2://<bucket>[/<prefix>]?endpoint=https://...` | Region defaults to `auto` for Cloudflare R2 SigV4 signing. |
 | `file:///` | `file:///<abs-dir>[?prefix=<prefix>]` | Local filesystem conditional backend (`objstore.NewFSBackend`) for development or air-gapped testing. |
 
-*Credential hygiene:* Avoid placing `access_key` or `secret_key` directly in `-objstore` query strings or `-s3-access-key`/`-s3-secret-key` CLI flags in production, as command-line arguments appear in `ps` output and shell history. Prefer a `0600` `-config` JSON file (`s3.access_key_id`, `s3.secret_access_key`, and short-lived `s3.session_token`).
+*Credentials & signing:* `treedb-node` does not auto-discover environment variables or AWS default credential chains — when no keys are provided, it uses an unsigned HTTP backend. For private S3 or R2 buckets, avoid placing `access_key` or `secret_key` in `-objstore` query strings or CLI flags (visible in `ps` output and shell history); instead store credentials in a mode `0600` `-config` JSON file (`node.NodeConfig`) and pass `-config=/etc/treedb/node-s3.json` alongside CLI flags:
+
+<!-- schema: node.NodeConfig -->
+```json
+{
+  "s3": {
+    "access_key_id": "replace-with-access-key-id",
+    "secret_access_key": "replace-with-secret-access-key",
+    "session_token": "optional-short-lived-session-token"
+  }
+}
+```
 
 Start a `cloud-cold` node writing directly to conditional S3 CAS WAL with zero Raft peers (`-node-id` accepts a string label like `cold-1` in `cloud-cold` mode):
 
 ```sh
-treedb-node -mode=cloud-cold -node-id=cold-1 -partition=archive-0 \
+treedb-node -config=/etc/treedb/node-s3.json \
+  -mode=cloud-cold -node-id=cold-1 -partition=archive-0 \
   -data-dir=/var/lib/treedb/cold-1 -http-addr=127.0.0.1:8090 \
   -objstore="r2://my-bucket/prod-cold?account=0123456789abcdef0123456789abcdef"
 ```
@@ -43,7 +55,7 @@ Per-range auto-tiering is disabled by default (`virtuallog.DefaultRangeTieringPo
 
 - **Demotion (`TierHotSafekeeper -> TierColdS3CAS`):** Triggered when both `WriteQPS` and `ReadQPS` remain at or below `DemoteMaxQPS` (default `0.01`) for at least `ColdIdleThreshold` (default `15m`) and the range is outside its `Cooldown` window (default `5m`). The transition seals the hot epoch, exports a CAS-fenced snapshot cut, opens a cold `s3cas` epoch, and persists the updated `RangeTierRecord` via CAS.
 - **Promotion (`TierColdS3CAS -> TierHotSafekeeper`):** Triggered when sustained `WriteQPS` or `ReadQPS` reaches `HotPromoteQPS` (default `10.0`) outside the `Cooldown` window. The transition seals the cold `s3cas` epoch, replays any tail WAL segments, opens a fresh hot Raft epoch, and fences stale cold writers.
-- **Bounded cold WAL depth:** Cold ranges enforce hard caps of at most `64` uncompacted `s3cas` WAL segments (`MaxColdWALSegmentsCap = 64`) and `32 MiB` of uncompacted WAL bytes (`MaxColdWALBytesCap = 32 MiB`) before triggering a background snapshot cut, keeping cold-mount recovery latency bounded.
+- **Bounded cold WAL depth:** `RangeTieringPolicy` enforces threshold limits of at most `64` uncompacted `s3cas` WAL segments (`MaxColdWALSegmentsCap = 64`) and `32 MiB` of uncompacted WAL bytes (`MaxColdWALBytesCap = 32 MiB`) to trigger a background snapshot cut and keep cold-mount recovery latency bounded. Note that standalone `treedb-node -mode=cloud-cold` opens `s3cas` without wiring a snapshot-cut trigger or callback, so WAL depth can grow past those thresholds unless an embedding application runs `BoundedColdWALCompactor` or triggers snapshot compaction on threshold notifications.
 
 `virtuallog.RangeTieringPolicy` is a Go library configuration struct used when embedding per-range tiering programmatically in Go (standalone `treedb-controlplane` exposes the cluster-level defaults via `-cold-idle`, `-hot-promote-qps`, and `-move-cooldown`). Below is an enabled policy shown in serialized JSON form (Go `time.Duration` fields are integer nanoseconds):
 
@@ -98,14 +110,15 @@ Cold-mounted ranges open remote snapshots lazily via `objstore.OpenHybridSnapsho
 Heavy analytical `GROUP BY` aggregations and hybrid BM25/vector scans can run on dedicated stateless workers that impose zero CPU, memory, or I/O pressure on OLTP Raft primaries. Starting `treedb-node` with `-role=query-only` initializes `node.QueryOnlyHostManager`:
 
 - **Requires object storage:** Starting `-role=query-only` without `-objstore` (or `s3` config) fails closed immediately with `node.ErrObjStoreRequired`.
-- **Zero Raft participation and ephemeral cache directory:** Query-only nodes join zero Raft quorums, cast zero votes, and write zero local `SharedDB` WAL bytes. `-data-dir` is still required to hold the process `NODE.LOCK` file and the ephemeral `<data-dir>/query-only-cache` NVMe block cache managed by `NodeColdCache`.
-- **Lazy S3/R2 snapshot mounting and protocol surface:** Workers open published range manifests through `objstore.OpenHybridSnapshot` backed by `NodeColdCache`, refreshing manifests according to `MaxStaleness`. The standalone daemon exposes HTTP health/read endpoints and `Node.QueryOnlyManager()` for embedded `distexec` scans (wire protocol listeners `-native-addr`, `-pg-addr`, and `-mongo-addr` require a mounted `PartitionHost` and are not enabled on `-role=query-only` daemons).
+- **Zero Raft participation and ephemeral mount directory:** Query-only nodes join zero Raft quorums, cast zero votes, and write zero local `SharedDB` WAL bytes. `-data-dir` is still required to hold the process `NODE.LOCK` file and `LocalCacheDir` (`<data-dir>/query-only-cache`) for ephemeral hybrid snapshot mount files; standalone `-role=query-only` leaves `ColdCacheConfig.DiskDir` unset (RAM-only block cache) unless an embedded caller configures `ColdCacheConfig.DiskDir`.
+- **Lazy S3/R2 snapshot mounting and standalone vs embedded surface:** Workers open published range manifests through `objstore.OpenHybridSnapshot` backed by `NodeColdCache`, refreshing manifests according to `MaxStaleness`. Standalone `treedb-node -role=query-only` initializes `QueryOnlyHostManager` without a `RangeCache` (embedded callers must supply `RangeCache` to run `ExecutePlan`) and mounts no `PartitionHost`, so HTTP `POST /v1/kv/read` forwards to a primary via the Control Plane (or returns HTTP `503` without a Control Plane) rather than reading directly from `Node.QueryOnlyManager()`. Wire protocol listeners (`-native-addr`, `-pg-addr`, and `-mongo-addr`) require a mounted `PartitionHost` and are not enabled on `-role=query-only` daemons.
 - **Write isolation:** All write endpoints (`POST /v1/kv/write`, `POST /v1/kv/delete`, `POST /v1/kv/cas`, `POST /v1/txn/append`, `POST /v1/admin/mount`, and `PUT`/`DELETE /kv/{key}`) are rejected with `node.ErrQueryOnlyReadOnly` (and `WriteRedirectError` when a primary route hint is available).
 
 Start a stateless query-only worker (`-node-id` accepts a string label like `olap-1`):
 
 ```sh
-treedb-node -role=query-only -node-id=olap-1 -partition=analytics \
+treedb-node -config=/etc/treedb/node-s3.json \
+  -role=query-only -node-id=olap-1 -partition=analytics \
   -data-dir=/var/lib/treedb/olap-1 -http-addr=0.0.0.0:8095 \
   -objstore="s3://my-bucket/prod-cluster?region=us-east-1"
 ```

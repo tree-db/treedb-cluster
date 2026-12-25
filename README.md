@@ -40,7 +40,7 @@ CGO_ENABLED=0 go build -trimpath -o ./bin/treedb-controlplane ./cmd/treedb-contr
 
 ### Start a local 3-node self-hosted cluster
 
-The commands below start a three-node `selfhosted` Raft cluster on loopback with zero S3 dependency. Pass a positive numeric `-node-id` matching the keys in `-peers` for `selfhosted` mode (string IDs like `node-1` are supported in Control Plane, `cloud-cold`, and `query-only` modes and hash via FNV-1a to a 63-bit Raft ID). Node 1 opens as primary and exposes HTTP KV (`:8081`), `nativewire` (`:9101`), `pgwire` (`:5431`), and `mongo_gateway` (`:27011`); nodes 2 and 3 join as followers and forward writes transparently to the active leader.
+The commands below start a three-node `selfhosted` Raft cluster on loopback with zero S3 dependency. Pass a positive numeric `-node-id` matching the keys in `-peers` for `selfhosted` mode (string IDs like `node-1` are supported in Control Plane, `cloud-cold`, and `query-only` modes and hash via FNV-1a to a 63-bit Raft ID). Node 1 opens as primary and exposes HTTP KV (`:8081`), `nativewire` (`:9101`), `pgwire` (`:5431`), and `mongo_gateway` (`:27011`); nodes 2 and 3 join as followers. Gateway wire protocols (`nativewire`, `pgwire`, `mongo_gateway`) and `POST /v1/kv/write` forward follower writes transparently to the active leader, whereas legacy `PUT /kv/{key}` writes target the local `PartitionHost` directly and should be sent to (or retried against) the current primary.
 
 ```sh
 PEERS="1=127.0.0.1:7401,2=127.0.0.1:7402,3=127.0.0.1:7403"
@@ -62,9 +62,14 @@ PEER_HTTP="1=http://127.0.0.1:8081,2=http://127.0.0.1:8082,3=http://127.0.0.1:80
   -peers="$PEERS" -peer-http-addrs="$PEER_HTTP" &
 ```
 
-Write and read a key over HTTP, then inspect node status:
+Wait for node 1 to report healthy, then write and read a key over HTTP and inspect node status:
 
 ```sh
+for i in $(seq 1 20); do
+  curl -sf http://127.0.0.1:8081/healthz >/dev/null && break
+  sleep 0.5
+done
+
 curl -sS -X PUT http://127.0.0.1:8081/kv/hello -d 'world'
 curl -sS http://127.0.0.1:8081/kv/hello
 curl -sS http://127.0.0.1:8081/admin/status
