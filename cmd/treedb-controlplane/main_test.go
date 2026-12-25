@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -116,15 +117,122 @@ func TestMetaRaftHelperProcess(t *testing.T) {
 	os.Exit(0)
 }
 
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type controlPlaneHealthResp struct {
+	Status    string `json:"status"`
+	IsLeader  *bool  `json:"is_leader"`
+	LeaderURL string `json:"leader_url"`
+}
+
+func reserveFreeAddrs(t *testing.T, n int) []string {
+	t.Helper()
+	listeners := make([]net.Listener, 0, n)
+	addrs := make([]string, 0, n)
+	defer func() {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+	}()
+	for i := 0; i < n; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("reserveFreeAddrs(%d/%d): %v", i+1, n, err)
+		}
+		listeners = append(listeners, ln)
+		addrs = append(addrs, ln.Addr().String())
+	}
+	return addrs
+}
+
 func reserveFreeAddr(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserveFreeAddr: %v", err)
+	return reserveFreeAddrs(t, 1)[0]
+}
+
+// waitThreeProcessClusterReady waits until all 3 control-plane subprocesses have
+// bound their HTTP(S) listeners and report status="ok", exactly one process is
+// the active Meta-Raft leader, and at least one follower has discovered that
+// exact leader URL. Waiting for all 3 listeners eliminates startup races where
+// 2/3 quorum elects a leader before the 3rd process binds HTTP or where a
+// startup leadership shift redirects/proxies toward an unready peer.
+func waitThreeProcessClusterReady(
+	t *testing.T,
+	httpClient *http.Client,
+	scheme string,
+	httpAddrs []string,
+	requireTLS13 bool,
+	timeout time.Duration,
+	outputs []*syncBuffer,
+) (leaderIdx, followerIdx int) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		allReady := true
+		leader := -1
+		leaderCount := 0
+		healths := make([]controlPlaneHealthResp, len(httpAddrs))
+		for i, addr := range httpAddrs {
+			resp, err := httpClient.Get(scheme + "://" + addr + "/v1/health")
+			if err != nil {
+				allReady = false
+				break
+			}
+			var hr controlPlaneHealthResp
+			_ = json.NewDecoder(resp.Body).Decode(&hr)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			ver := uint16(0)
+			if resp.TLS != nil {
+				ver = resp.TLS.Version
+			}
+			statusCode := resp.StatusCode
+			_ = resp.Body.Close()
+
+			if statusCode != http.StatusOK || hr.Status != "ok" || (requireTLS13 && ver != tls.VersionTLS13) {
+				allReady = false
+				break
+			}
+			healths[i] = hr
+			if hr.IsLeader != nil && *hr.IsLeader {
+				leader = i
+				leaderCount++
+			}
+		}
+		if allReady && leaderCount == 1 && leader >= 0 {
+			wantLeaderURL := scheme + "://" + httpAddrs[leader]
+			for offset := 1; offset < len(httpAddrs); offset++ {
+				cand := (leader + offset) % len(httpAddrs)
+				hr := healths[cand]
+				if (hr.IsLeader == nil || !*hr.IsLeader) && hr.LeaderURL == wantLeaderURL {
+					return leader, cand
+				}
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
+	var diag strings.Builder
+	for i, out := range outputs {
+		if out != nil {
+			fmt.Fprintf(&diag, "\n[%d] %s", i+1, out.String())
+		}
+	}
+	t.Fatalf("timed out waiting for 3-process MetaRaft cluster readiness (%s); outputs:%s", scheme, diag.String())
+	return -1, -1
 }
 
 func TestControlPlane_ThreeProcessMetaRaftSIGKILLFailover(t *testing.T) {
@@ -136,13 +244,14 @@ func TestControlPlane_ThreeProcessMetaRaftSIGKILLFailover(t *testing.T) {
 		t.Fatalf("os.Executable: %v", err)
 	}
 
+	ports := reserveFreeAddrs(t, 6)
 	httpAddrs := make([]string, 3)
 	raftAddrs := make([]string, 3)
 	raftPeerEntries := make([]string, 3)
 	httpPeerEntries := make([]string, 3)
 	for i := 0; i < 3; i++ {
-		httpAddrs[i] = reserveFreeAddr(t)
-		raftAddrs[i] = reserveFreeAddr(t)
+		httpAddrs[i] = ports[2*i]
+		raftAddrs[i] = ports[2*i+1]
 		raftPeerEntries[i] = fmt.Sprintf("%d=%s", i+1, raftAddrs[i])
 		httpPeerEntries[i] = fmt.Sprintf("%d=http://%s", i+1, httpAddrs[i])
 	}
@@ -150,6 +259,7 @@ func TestControlPlane_ThreeProcessMetaRaftSIGKILLFailover(t *testing.T) {
 	httpPeersFlag := strings.Join(httpPeerEntries, ",")
 
 	procs := make([]*exec.Cmd, 3)
+	outputs := make([]*syncBuffer, 3)
 	for i := 0; i < 3; i++ {
 		dataDir := filepath.Join(t.TempDir(), fmt.Sprintf("cp-proc-%d", i+1))
 		cmd := exec.Command(exe,
@@ -167,9 +277,10 @@ func TestControlPlane_ThreeProcessMetaRaftSIGKILLFailover(t *testing.T) {
 			"-raft-disable-sync=true",
 		)
 		cmd.Env = append(os.Environ(), "TREEDB_CP_METARAFT_HELPER=1")
-		var out bytes.Buffer
-		cmd.Stdout = &out
-		cmd.Stderr = &out
+		buf := &syncBuffer{}
+		outputs[i] = buf
+		cmd.Stdout = buf
+		cmd.Stderr = buf
 		if err := cmd.Start(); err != nil {
 			t.Fatalf("start process %d: %v", i+1, err)
 		}
@@ -183,11 +294,6 @@ func TestControlPlane_ThreeProcessMetaRaftSIGKILLFailover(t *testing.T) {
 		})
 	}
 
-	type healthResp struct {
-		Status    string `json:"status"`
-		IsLeader  *bool  `json:"is_leader"`
-		LeaderURL string `json:"leader_url"`
-	}
 	httpClient := &http.Client{Timeout: 2 * time.Second}
 
 	findLeaderProc := func(excludeIdx int, timeout time.Duration) int {
@@ -201,43 +307,23 @@ func TestControlPlane_ThreeProcessMetaRaftSIGKILLFailover(t *testing.T) {
 				if err != nil {
 					continue
 				}
-				var hr healthResp
+				var hr controlPlaneHealthResp
 				_ = json.NewDecoder(resp.Body).Decode(&hr)
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				statusCode := resp.StatusCode
 				_ = resp.Body.Close()
-				if hr.Status == "ok" && hr.IsLeader != nil && *hr.IsLeader {
+				if statusCode == http.StatusOK && hr.Status == "ok" && hr.IsLeader != nil && *hr.IsLeader {
 					return i
 				}
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
-		t.Fatalf("timed out waiting for 3-process MetaRaft leader (exclude=%d)", excludeIdx)
+		t.Fatalf("timed out waiting for 3-process MetaRaft leader (exclude=%d); outputs:\n[1] %s\n[2] %s\n[3] %s",
+			excludeIdx, outputs[0].String(), outputs[1].String(), outputs[2].String())
 		return -1
 	}
 
-	leaderIdx := findLeaderProc(-1, 15*time.Second)
-	followerIdx := (leaderIdx + 1) % 3
-	// Ensure the chosen follower process has bound its HTTP listener AND learned
-	// the active Meta-Raft leader URL before forwarding writes through it (2/3
-	// quorum can elect a leader while the 3rd OS process is still initializing).
-	followerReady := false
-	followerReadyDeadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(followerReadyDeadline) {
-		resp, err := httpClient.Get("http://" + httpAddrs[followerIdx] + "/v1/health")
-		if err == nil {
-			var hr healthResp
-			_ = json.NewDecoder(resp.Body).Decode(&hr)
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK && hr.Status == "ok" && hr.LeaderURL != "" && (hr.IsLeader == nil || !*hr.IsLeader) {
-				followerReady = true
-				break
-			}
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !followerReady {
-		t.Fatalf("timed out waiting for follower process %d (%s) readiness and leader discovery", followerIdx+1, httpAddrs[followerIdx])
-	}
+	leaderIdx, followerIdx := waitThreeProcessClusterReady(t, httpClient, "http", httpAddrs, false, 15*time.Second, outputs)
 
 	// Send writes through a FOLLOWER HTTP endpoint to verify transparent leader
 	// forwarding across real OS processes.
@@ -384,7 +470,7 @@ func TestControlPlane_mTLSFlagsAndRoleAuth(t *testing.T) {
 		"-tls-reload-interval=50ms",
 	)
 	cmd.Env = append(os.Environ(), "TREEDB_CP_METARAFT_HELPER=1")
-	var out bytes.Buffer
+	var out syncBuffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	if err := cmd.Start(); err != nil {
@@ -537,13 +623,14 @@ func TestControlPlane_ThreeProcessMetaRaftMTLSLeaderForwarding(t *testing.T) {
 		t.Fatalf("os.Executable: %v", err)
 	}
 
+	ports := reserveFreeAddrs(t, 6)
 	httpAddrs := make([]string, 3)
 	raftAddrs := make([]string, 3)
 	raftPeerEntries := make([]string, 3)
 	httpPeerEntries := make([]string, 3)
 	for i := 0; i < 3; i++ {
-		httpAddrs[i] = reserveFreeAddr(t)
-		raftAddrs[i] = reserveFreeAddr(t)
+		httpAddrs[i] = ports[2*i]
+		raftAddrs[i] = ports[2*i+1]
 		raftPeerEntries[i] = fmt.Sprintf("%d=%s", i+1, raftAddrs[i])
 		httpPeerEntries[i] = fmt.Sprintf("%d=https://%s", i+1, httpAddrs[i])
 	}
@@ -551,7 +638,7 @@ func TestControlPlane_ThreeProcessMetaRaftMTLSLeaderForwarding(t *testing.T) {
 	httpPeersFlag := strings.Join(httpPeerEntries, ",")
 
 	procs := make([]*exec.Cmd, 3)
-	outputs := make([]*bytes.Buffer, 3)
+	outputs := make([]*syncBuffer, 3)
 	for i := 0; i < 3; i++ {
 		dataDir := filepath.Join(dir, fmt.Sprintf("cp-mtls-proc-%d", i+1))
 		cmd := exec.Command(exe,
@@ -575,7 +662,7 @@ func TestControlPlane_ThreeProcessMetaRaftMTLSLeaderForwarding(t *testing.T) {
 			"-tls-reload-interval=100ms",
 		)
 		cmd.Env = append(os.Environ(), "TREEDB_CP_METARAFT_HELPER=1")
-		buf := &bytes.Buffer{}
+		buf := &syncBuffer{}
 		outputs[i] = buf
 		cmd.Stdout = buf
 		cmd.Stderr = buf
@@ -615,64 +702,9 @@ func TestControlPlane_ThreeProcessMetaRaftMTLSLeaderForwarding(t *testing.T) {
 		AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleControlPlane},
 	}, 2*time.Second, 5*time.Second, 5*time.Second)
 
-	type healthResp struct {
-		Status    string `json:"status"`
-		IsLeader  *bool  `json:"is_leader"`
-		LeaderURL string `json:"leader_url"`
-	}
-	leaderIdx := -1
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) && leaderIdx < 0 {
-		for i := 0; i < 3; i++ {
-			resp, err := cpHTTP.Get("https://" + httpAddrs[i] + "/v1/health")
-			if err != nil {
-				continue
-			}
-			var hr healthResp
-			_ = json.NewDecoder(resp.Body).Decode(&hr)
-			ver := uint16(0)
-			if resp.TLS != nil {
-				ver = resp.TLS.Version
-			}
-			_ = resp.Body.Close()
-			if ver == tls.VersionTLS13 && hr.Status == "ok" && hr.IsLeader != nil && *hr.IsLeader {
-				leaderIdx = i
-				break
-			}
-		}
-		if leaderIdx < 0 {
-			time.Sleep(50 * time.Millisecond)
-		}
-	}
-	if leaderIdx < 0 {
-		t.Fatalf("timed out waiting for 3-process mTLS MetaRaft leader; outputs:\n[1] %s\n[2] %s\n[3] %s",
-			outputs[0].String(), outputs[1].String(), outputs[2].String())
-	}
-	followerIdx := (leaderIdx + 1) % 3
+	leaderIdx, followerIdx := waitThreeProcessClusterReady(t, cpHTTP, "https", httpAddrs, true, 15*time.Second, outputs)
 	followerURL := "https://" + httpAddrs[followerIdx]
 	leaderURL := "https://" + httpAddrs[leaderIdx]
-	// Wait until the chosen follower process has bound its HTTPS listener AND
-	// observed the active leader URL as a non-leader follower.
-	followerReady := false
-	followerReadyDeadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(followerReadyDeadline) {
-		resp, err := cliHTTP.Get(followerURL + "/v1/health")
-		if err == nil {
-			var hr healthResp
-			_ = json.NewDecoder(resp.Body).Decode(&hr)
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK && hr.Status == "ok" && hr.LeaderURL != "" && hr.IsLeader != nil && !*hr.IsLeader {
-				followerReady = true
-				break
-			}
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !followerReady {
-		t.Fatalf("timed out waiting for mTLS follower process %d (%s) readiness and leader discovery; output:\n%s",
-			followerIdx+1, followerURL, outputs[followerIdx].String())
-	}
 
 	// 1. RoleClient sending an admin mutation (POST /v1/partitions) to a FOLLOWER
 	// MUST be rejected with HTTP 403 BEFORE the follower proxies to the leader!
