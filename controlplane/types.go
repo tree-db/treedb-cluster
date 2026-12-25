@@ -146,11 +146,16 @@ const (
 
 	// NodeRoleCombined serves both compute PartitionHosts and Safekeeper groups.
 	NodeRoleCombined NodeRole = "combined"
+
+	// NodeRoleQueryOnly serves stateless S3/R2 analytical and vector read-offload
+	// workers. Query-only nodes join zero Raft quorums and are excluded from
+	// OLTP primary/replica and Safekeeper voter placement.
+	NodeRoleQueryOnly NodeRole = "query-only"
 )
 
 // Valid reports whether r is a recognized node role.
 func (r NodeRole) Valid() bool {
-	return r == NodeRoleCompute || r == NodeRoleSafekeeper || r == NodeRoleCombined
+	return r == NodeRoleCompute || r == NodeRoleSafekeeper || r == NodeRoleCombined || r == NodeRoleQueryOnly
 }
 
 // SupportsCompute reports whether a node with role r can host PartitionHosts.
@@ -162,6 +167,12 @@ func (r NodeRole) SupportsCompute() bool {
 // Raft quorum members.
 func (r NodeRole) SupportsSafekeeper() bool {
 	return r == NodeRoleSafekeeper || r == NodeRoleCombined
+}
+
+// SupportsQueryOnly reports whether a node with role r is a stateless S3/R2
+// analytical/vector read-offload worker.
+func (r NodeRole) SupportsQueryOnly() bool {
+	return r == NodeRoleQueryOnly
 }
 
 // NodeHealth tracks a node's liveness state as evaluated from heartbeats.

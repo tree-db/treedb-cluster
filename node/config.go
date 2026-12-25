@@ -43,7 +43,17 @@ const (
 	// ModeCloudCold runs serverless directly over conditional object-store CAS
 	// (loglet/s3cas) with zero Raft nodes.
 	ModeCloudCold Mode = "cloud-cold"
+
+	// RoleQueryOnly configures a stateless S3/R2 OLAP & vector read-offload
+	// worker that joins zero Raft quorums, writes zero SharedDB WALs, and
+	// requires --objstore / S3Config (strictly opt-in).
+	RoleQueryOnly virtuallog.Role = "query-only"
 )
+
+// ErrObjStoreRequired is returned fail-closed when an opt-in cloud fabric
+// feature (such as --role=query-only or S3 zero-copy branching/PITR) is
+// invoked without --objstore / S3Config configured.
+var ErrObjStoreRequired = fmt.Errorf("%w: object store (--objstore or s3 config) is required", virtuallog.ErrInvalidConfig)
 
 const (
 	defaultReadHeaderTimeout      = 10 * time.Second
@@ -119,15 +129,17 @@ func ParseMode(raw string) (Mode, error) {
 	}
 }
 
-// ParseRole parses a case-insensitive PartitionHost role string.
+// ParseRole parses a case-insensitive PartitionHost / node role string.
 func ParseRole(raw string) (virtuallog.Role, error) {
 	switch virtuallog.Role(strings.ToLower(strings.TrimSpace(raw))) {
 	case "", virtuallog.RolePrimary:
 		return virtuallog.RolePrimary, nil
 	case virtuallog.RoleFollower:
 		return virtuallog.RoleFollower, nil
+	case RoleQueryOnly:
+		return RoleQueryOnly, nil
 	default:
-		return "", fmt.Errorf("%w: unsupported role %q (want primary or follower)", virtuallog.ErrInvalidConfig, raw)
+		return "", fmt.Errorf("%w: unsupported role %q (want primary, follower, or query-only)", virtuallog.ErrInvalidConfig, raw)
 	}
 }
 
@@ -536,6 +548,15 @@ func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 		out.S3.Prefix = strings.Trim(strings.ReplaceAll(strings.TrimSpace(out.S3.Prefix), "\\", "/"), "/")
 	}
 
+	if out.Role == RoleQueryOnly {
+		// Stateless --role=query-only workers strictly require --objstore /
+		// S3Config and never join Raft quorums or require Safekeeper/Peer flags.
+		if err := validateObjectStoreConfig(&out); err != nil {
+			return NodeConfig{}, err
+		}
+		return out, nil
+	}
+
 	if dynamicCP {
 		// Dynamic control-plane-managed compute node: validate optional object
 		// store config if provided, and allow mounting both Hot and Cold
@@ -626,6 +647,9 @@ func validateObjectStoreConfig(cfg *NodeConfig) error {
 	if cfg.S3.FSDir != "" {
 		cfg.S3.FSDir = filepath.Clean(cfg.S3.FSDir)
 		return nil
+	}
+	if cfg.Role == RoleQueryOnly {
+		return fmt.Errorf("%w: --role=query-only requires --objstore, s3.endpoint, or s3.fs_dir", ErrObjStoreRequired)
 	}
 	return fmt.Errorf("%w: %s mode requires s3.endpoint or s3.fs_dir", virtuallog.ErrInvalidConfig, cfg.Mode)
 }
