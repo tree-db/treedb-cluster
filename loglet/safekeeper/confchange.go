@@ -13,6 +13,7 @@ import (
 
 	"github.com/prince776/go-dst-kit/dst"
 	"go.etcd.io/raft/v3/raftpb"
+	"go.etcd.io/raft/v3/tracker"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/tree-db/treedb-distributed/virtuallog"
@@ -32,6 +33,16 @@ var (
 	// uncompacted records larger than Config.MaxTransferSnapshotBytes; callers
 	// should checkpoint and call CompactBefore before retrying AddVoter.
 	ErrTransferSnapshotTooLarge = errors.New("safekeeper: transfer snapshot exceeds maximum size")
+
+	// ErrLearnerLagging indicates that PromoteLearner was rejected because the
+	// target non-voting learner's replicated Match index lags behind the
+	// leader's CommitIndex by more than Config.MaxPromoteLagEntries (or has not
+	// yet completed initial snapshot/log catch-up).
+	ErrLearnerLagging = errors.New("safekeeper: learner lagging behind commit index")
+
+	// ErrNotFound indicates that the requested member node ID is not present in
+	// the Safekeeper Raft group's configuration.
+	ErrNotFound = errors.New("safekeeper: member not found")
 )
 
 // DefaultMaxTransferSnapshotBytes is the default maximum serialized metadata
@@ -40,10 +51,16 @@ var (
 // stays safely within TCPTransport's 16 MiB frame limit.
 const DefaultMaxTransferSnapshotBytes = 8 << 20
 
-// Member describes a Raft voting member of a Safekeeper quorum.
+// DefaultMaxPromoteLagEntries is the default maximum lag (commitIndex - match)
+// permitted when PromoteLearner upgrades a non-voting learner to a full voter.
+const DefaultMaxPromoteLagEntries uint64 = 64
+
+// Member describes a Raft member (voter or non-voting learner) of a Safekeeper
+// group.
 type Member struct {
-	ID   uint64 `json:"id"`
-	Addr string `json:"addr,omitempty"`
+	ID        uint64 `json:"id"`
+	Addr      string `json:"addr,omitempty"`
+	IsLearner bool   `json:"is_learner,omitempty"`
 }
 
 // PeerUpdater is an optional hook invoked when Safekeeper Raft membership
@@ -106,6 +123,8 @@ const (
 
 	confRejectContextMagic                 = "SKCCREJ1"
 	confRejectCodeTransferSnapshotTooLarge = byte(1)
+	confRejectCodeLearnerLagging           = byte(2)
+	confRejectCodeMemberNotFound           = byte(3)
 )
 
 func encodeConfRejectContext(opID uint64, code byte) []byte {
@@ -134,6 +153,7 @@ type confChangeContext struct {
 	PartitionID   string `json:"partition_id"`
 	Epoch         uint64 `json:"epoch"`
 	TransferFloor uint64 `json:"tf,omitempty"`
+	Promote       bool   `json:"promote,omitempty"`
 }
 
 func stampConfChangeTransferFloor(cc *raftpb.ConfChangeV2, floor uint64) *raftpb.ConfChangeV2 {
@@ -467,31 +487,54 @@ func wouldRemoveAllVoters(cs *raftpb.ConfState, cc *raftpb.ConfChangeV2) bool {
 	return hadRemoval && len(voters) == 0
 }
 
+func isLearner(cs *raftpb.ConfState, nodeID uint64) bool {
+	if cs == nil || nodeID == 0 || isVoter(cs, nodeID) {
+		return false
+	}
+	for _, id := range cs.GetLearners() {
+		if id == nodeID {
+			return true
+		}
+	}
+	for _, id := range cs.GetLearnersNext() {
+		if id == nodeID {
+			return true
+		}
+	}
+	return false
+}
+
 func membersFromConfState(cs *raftpb.ConfState, addrs map[uint64]string, seedAddrs map[uint64]string) []Member {
 	if cs == nil {
 		return nil
 	}
-	seen := make(map[uint64]struct{}, len(cs.GetVoters())+len(cs.GetVotersOutgoing()))
-	ids := make([]uint64, 0, len(cs.GetVoters())+len(cs.GetVotersOutgoing()))
-	for _, id := range cs.GetVoters() {
+	capHint := len(cs.GetVoters()) + len(cs.GetVotersOutgoing()) + len(cs.GetLearners()) + len(cs.GetLearnersNext())
+	roleByID := make(map[uint64]bool, capHint) // true = learner, false = voter
+	ids := make([]uint64, 0, capHint)
+	addMember := func(id uint64, learner bool) {
 		if id == 0 {
-			continue
+			return
 		}
-		if _, ok := seen[id]; ok {
-			continue
+		if prevLearner, ok := roleByID[id]; ok {
+			if prevLearner && !learner {
+				roleByID[id] = false
+			}
+			return
 		}
-		seen[id] = struct{}{}
+		roleByID[id] = learner
 		ids = append(ids, id)
 	}
+	for _, id := range cs.GetVoters() {
+		addMember(id, false)
+	}
 	for _, id := range cs.GetVotersOutgoing() {
-		if id == 0 {
-			continue
-		}
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		seen[id] = struct{}{}
-		ids = append(ids, id)
+		addMember(id, false)
+	}
+	for _, id := range cs.GetLearners() {
+		addMember(id, true)
+	}
+	for _, id := range cs.GetLearnersNext() {
+		addMember(id, true)
 	}
 	slices.Sort(ids)
 	out := make([]Member, len(ids))
@@ -501,8 +544,9 @@ func membersFromConfState(cs *raftpb.ConfState, addrs map[uint64]string, seedAdd
 			addr = seedAddrs[id]
 		}
 		out[i] = Member{
-			ID:   id,
-			Addr: addr,
+			ID:        id,
+			Addr:      addr,
+			IsLearner: roleByID[id],
 		}
 	}
 	return out
@@ -1057,9 +1101,9 @@ func (l *Loglet) onNodeEvicted(nodeID uint64) {
 	l.WakeAll()
 }
 
-// Members performs a linearizable Raft ReadIndex check and returns the current
-// committed voting members (sorted by ID) together with their recorded network
-// addresses.
+// Members performs a linearizable Raft ReadIndex check and returns all current
+// committed members (both voters and non-voting learners, sorted by ID)
+// together with their recorded network addresses.
 func (l *Loglet) Members(ctx context.Context) ([]Member, error) {
 	rep, err := l.linearizableMembersReply(ctx)
 	if err != nil {
@@ -1171,10 +1215,16 @@ func (l *Loglet) AddVoter(ctx context.Context, nodeID uint64, addr string) error
 	if err != nil {
 		return err
 	}
-	var isExistingVoter bool
+	var (
+		isExistingMember bool
+		isExistingVoter  bool
+	)
 	for _, m := range rep.members {
 		if m.ID == nodeID {
-			isExistingVoter = true
+			isExistingMember = true
+			if !m.IsLearner {
+				isExistingVoter = true
+			}
 			break
 		}
 	}
@@ -1189,13 +1239,13 @@ func (l *Loglet) AddVoter(ctx context.Context, nodeID uint64, addr string) error
 	opID := l.allocPropID()
 
 	// Register a provisional peer route before proposing ONLY for genuinely new
-	// voters so Raft can replicate to them immediately. Existing voters updating
-	// their address keep their committed route active until the ConfChangeV2
-	// commits and applies. Rollback is strictly serialized with committed route
-	// updates under peerRouteMu so a timed-out AddVoter can never remove a
-	// concurrently committed route.
+	// members so Raft can replicate to them immediately. Existing members
+	// (voters or learners) updating their role/address keep their committed
+	// route active until the ConfChangeV2 commits and applies. Rollback is
+	// strictly serialized with committed route updates under peerRouteMu so a
+	// timed-out AddVoter can never remove a concurrently committed route.
 	provisionalAdded := false
-	if !isExistingVoter {
+	if !isExistingMember {
 		added, err := l.beginProvisionalPeerRoute(opID, nodeID, addr)
 		if err != nil {
 			return err
@@ -1217,6 +1267,7 @@ func (l *Loglet) AddVoter(ctx context.Context, nodeID uint64, addr string) error
 		Addr:        addr,
 		PartitionID: l.partitionID,
 		Epoch:       l.epoch,
+		Promote:     isExistingMember && !isExistingVoter,
 	})
 	if err != nil {
 		return err
@@ -1239,12 +1290,305 @@ func (l *Loglet) AddVoter(ctx context.Context, nodeID uint64, addr string) error
 	return nil
 }
 
-// RemoveNode durably removes nodeID from the Safekeeper Raft quorum via
-// ConfChangeV2 and waits until the configuration change commits and applies.
+// AddLearner durably adds nodeID (at optional network address addr) as a
+// non-voting Raft Learner via ConfChangeAddLearnerNode and waits until the
+// configuration change commits and applies. Adding a learner never inflates
+// the voting quorum size.
 //
-// RemoveNode rejects removing the last remaining voting member with an error
-// matching both virtuallog.ErrInvalidConfig and ErrLastVoter. Removing a nodeID
-// that is not currently in Voters is idempotent and returns nil.
+// AddLearner is idempotent: if nodeID is already a learner or voter at the
+// same consensus-replicated addr (or addr is empty), AddLearner returns nil
+// without proposing a duplicate change. If nodeID is already a voter and addr
+// differs, AddLearner updates the recorded address via ConfChangeUpdateNode
+// without demoting the voter.
+func (l *Loglet) AddLearner(ctx context.Context, nodeID uint64, addr string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if nodeID == 0 {
+		return fmt.Errorf("%w: nodeID must be >= 1", virtuallog.ErrInvalidConfig)
+	}
+	l.stateMu.RLock()
+	if l.sealed || l.sealing {
+		l.stateMu.RUnlock()
+		return virtuallog.ErrEpochSealed
+	}
+	if l.closed {
+		l.stateMu.RUnlock()
+		return virtuallog.ErrClosed
+	}
+	l.stateMu.RUnlock()
+	if l.allNodesEvicted() {
+		return ErrNodeEvicted
+	}
+
+	var semErr error
+	acquired := false
+	dst.Select(dst.Or(l.world),
+		dst.OnSend(l.confChangeSem, struct{}{}, func() { acquired = true }),
+		dst.OnRecv(l.closedCh, func(_ struct{}, _ bool) { semErr = virtuallog.ErrClosed }),
+		dst.OnRecv(l.evictedCh, func(_ struct{}, _ bool) { semErr = ErrNodeEvicted }),
+		dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { semErr = ctx.Err() }),
+	)
+	if !acquired {
+		return semErr
+	}
+	defer func() { l.confChangeSem.Recv() }()
+
+	rep, err := l.linearizableMembersReply(ctx)
+	if err != nil {
+		return err
+	}
+	var (
+		isExistingMember bool
+		isExistingVoter  bool
+	)
+	for _, m := range rep.members {
+		if m.ID == nodeID {
+			isExistingMember = true
+			if !m.IsLearner {
+				isExistingVoter = true
+			}
+			break
+		}
+	}
+	consensusAddr := rep.consensusAddrs[nodeID]
+	if isExistingMember && (addr == "" || consensusAddr == addr) {
+		if l.peerRouteRetryPending.Load() {
+			l.reconcileCommittedRouteForNode(nodeID)
+		}
+		return nil
+	}
+
+	opID := l.allocPropID()
+	provisionalAdded := false
+	if !isExistingMember {
+		added, err := l.beginProvisionalPeerRoute(opID, nodeID, addr)
+		if err != nil {
+			return err
+		}
+		provisionalAdded = added
+	}
+	rollbackPeer := true
+	defer func() {
+		if !provisionalAdded || !rollbackPeer {
+			return
+		}
+		l.rollbackProvisionalPeerRoute(opID, nodeID)
+	}()
+
+	ccType := raftpb.ConfChangeAddLearnerNode
+	if isExistingVoter {
+		// Never demote an existing voter when only refreshing its address.
+		ccType = raftpb.ConfChangeUpdateNode
+	}
+
+	ccCtx, err := encodeConfChangeContext(confChangeContext{
+		Version:     confChangeContextVersion,
+		OpID:        opID,
+		NodeID:      nodeID,
+		Addr:        addr,
+		PartitionID: l.partitionID,
+		Epoch:       l.epoch,
+	})
+	if err != nil {
+		return err
+	}
+	cc := &raftpb.ConfChangeV2{
+		Transition: raftpb.ConfChangeTransitionAuto.Enum(),
+		Changes: []*raftpb.ConfChangeSingle{
+			{
+				Type:   ccType.Enum(),
+				NodeId: proto.Uint64(nodeID),
+			},
+		},
+		Context: ccCtx,
+	}
+
+	if err := l.proposeAndWaitConfChange(ctx, opID, cc); err != nil {
+		return err
+	}
+	rollbackPeer = false
+	return nil
+}
+
+// PromoteLearner upgrades an existing non-voting Raft Learner to a full voting
+// member via ConfChangeAddNode after verifying on the Raft leader that the
+// learner's replicated Match index is caught up within
+// Config.MaxPromoteLagEntries of the leader's CommitIndex.
+//
+// PromoteLearner fails closed with ErrNotFound if nodeID is not in the group,
+// and with ErrLearnerLagging if the learner has not caught up (or is still
+// receiving a snapshot). Promoting a node that is already a voter is idempotent
+// and returns nil (updating its recorded address if an optional non-empty addr
+// differs).
+func (l *Loglet) PromoteLearner(ctx context.Context, nodeID uint64, addr ...string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if nodeID == 0 {
+		return fmt.Errorf("%w: nodeID must be >= 1", virtuallog.ErrInvalidConfig)
+	}
+	if len(addr) > 1 {
+		return fmt.Errorf("%w: PromoteLearner accepts at most one optional addr", virtuallog.ErrInvalidConfig)
+	}
+	targetAddr := ""
+	if len(addr) == 1 {
+		targetAddr = addr[0]
+	}
+
+	l.stateMu.RLock()
+	if l.sealed || l.sealing {
+		l.stateMu.RUnlock()
+		return virtuallog.ErrEpochSealed
+	}
+	if l.closed {
+		l.stateMu.RUnlock()
+		return virtuallog.ErrClosed
+	}
+	l.stateMu.RUnlock()
+	if l.allNodesEvicted() {
+		return ErrNodeEvicted
+	}
+
+	var semErr error
+	acquired := false
+	dst.Select(dst.Or(l.world),
+		dst.OnSend(l.confChangeSem, struct{}{}, func() { acquired = true }),
+		dst.OnRecv(l.closedCh, func(_ struct{}, _ bool) { semErr = virtuallog.ErrClosed }),
+		dst.OnRecv(l.evictedCh, func(_ struct{}, _ bool) { semErr = ErrNodeEvicted }),
+		dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { semErr = ctx.Err() }),
+	)
+	if !acquired {
+		return semErr
+	}
+	defer func() { l.confChangeSem.Recv() }()
+
+	rep, err := l.linearizableMembersReply(ctx)
+	if err != nil {
+		return err
+	}
+	var (
+		foundMember bool
+		isTargetLnr bool
+	)
+	for _, m := range rep.members {
+		if m.ID == nodeID {
+			foundMember = true
+			isTargetLnr = m.IsLearner
+			break
+		}
+	}
+	if !foundMember {
+		return fmt.Errorf("%w: node %d is not a member of group (%s, epoch %d)", ErrNotFound, nodeID, l.partitionID, l.epoch)
+	}
+	consensusAddr := rep.consensusAddrs[nodeID]
+	if !isTargetLnr && (targetAddr == "" || consensusAddr == targetAddr) {
+		if l.peerRouteRetryPending.Load() {
+			l.reconcileCommittedRouteForNode(nodeID)
+		}
+		return nil
+	}
+
+	opID := l.allocPropID()
+	ccCtx, err := encodeConfChangeContext(confChangeContext{
+		Version:     confChangeContextVersion,
+		OpID:        opID,
+		NodeID:      nodeID,
+		Addr:        targetAddr,
+		PartitionID: l.partitionID,
+		Epoch:       l.epoch,
+		Promote:     true,
+	})
+	if err != nil {
+		return err
+	}
+	cc := &raftpb.ConfChangeV2{
+		Transition: raftpb.ConfChangeTransitionAuto.Enum(),
+		Changes: []*raftpb.ConfChangeSingle{
+			{
+				Type:   raftpb.ConfChangeAddNode.Enum(),
+				NodeId: proto.Uint64(nodeID),
+			},
+		},
+		Context: ccCtx,
+	}
+
+	return l.proposeAndWaitConfChange(ctx, opID, cc)
+}
+
+func (l *Loglet) effectiveMaxPromoteLagEntries() uint64 {
+	if l.maxPromoteLagEntries < 0 {
+		return 0
+	}
+	if l.maxPromoteLagEntries == 0 {
+		return DefaultMaxPromoteLagEntries
+	}
+	return uint64(l.maxPromoteLagEntries)
+}
+
+func (l *Loglet) checkPromoteLearnerReady(g *skGroup, cc *raftpb.ConfChangeV2) error {
+	if cc == nil {
+		return nil
+	}
+	meta, ok := decodeConfChangeContext(cc.GetContext())
+	if !ok || !meta.Promote {
+		return nil
+	}
+	nodeID := meta.NodeID
+	if nodeID == 0 {
+		for _, ch := range cc.GetChanges() {
+			if ch.GetNodeId() != 0 {
+				nodeID = ch.GetNodeId()
+				break
+			}
+		}
+	}
+	if nodeID == 0 {
+		return nil
+	}
+	if !isMemberInConfState(g.confState, nodeID) {
+		return fmt.Errorf("%w: node %d is not a member of group (%s, epoch %d)", ErrNotFound, nodeID, l.partitionID, l.epoch)
+	}
+	if isVoter(g.confState, nodeID) {
+		return nil
+	}
+
+	st := g.rn.Status()
+	commitIdx := g.commitIndex
+	if sc := st.GetCommit(); sc > commitIdx {
+		commitIdx = sc
+	}
+	pr, hasPr := st.Progress[nodeID]
+	if !hasPr {
+		return fmt.Errorf("%w: learner %d has no replication progress yet (commit=%d)", ErrLearnerLagging, nodeID, commitIdx)
+	}
+	if pr.State == tracker.StateSnapshot {
+		return fmt.Errorf("%w: learner %d is installing snapshot (match=%d, commit=%d)", ErrLearnerLagging, nodeID, pr.Match, commitIdx)
+	}
+	if commitIdx > 0 && pr.Match == 0 {
+		return fmt.Errorf("%w: learner %d match=0 behind commit=%d", ErrLearnerLagging, nodeID, commitIdx)
+	}
+	maxLag := l.effectiveMaxPromoteLagEntries()
+	if commitIdx > maxLag && pr.Match < commitIdx-maxLag {
+		return fmt.Errorf("%w: learner %d match=%d lags commit=%d by %d > max %d", ErrLearnerLagging, nodeID, pr.Match, commitIdx, commitIdx-pr.Match, maxLag)
+	}
+	return nil
+}
+
+// RemoveNode durably removes nodeID (voter or non-voting learner) from the
+// Safekeeper Raft group via ConfChangeV2 and waits until the configuration
+// change commits and applies.
+//
+// RemoveNode rejects removing the last remaining voting member (!IsLearner)
+// with an error matching both virtuallog.ErrInvalidConfig and ErrLastVoter.
+// Removing a nodeID that is not currently in the group is idempotent and
+// returns nil.
 func (l *Loglet) RemoveNode(ctx context.Context, nodeID uint64) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1288,16 +1632,21 @@ func (l *Loglet) RemoveNode(ctx context.Context, nodeID uint64) error {
 		return err
 	}
 	found := false
+	voterCount := 0
+	isTargetVoter := false
 	for _, m := range members {
+		if !m.IsLearner {
+			voterCount++
+		}
 		if m.ID == nodeID {
 			found = true
-			break
+			isTargetVoter = !m.IsLearner
 		}
 	}
 	if !found {
 		return nil
 	}
-	if len(members) <= 1 {
+	if isTargetVoter && voterCount <= 1 {
 		return fmt.Errorf("%w: %w", virtuallog.ErrInvalidConfig, ErrLastVoter)
 	}
 
@@ -1385,7 +1734,7 @@ func (l *Loglet) proposeAndWaitConfChange(ctx context.Context, opID uint64, cc *
 					}
 					return err
 				}
-				if errors.Is(err, ErrLastVoter) || errors.Is(err, ErrTransferSnapshotTooLarge) || errors.Is(err, virtuallog.ErrInvalidConfig) || errors.Is(err, virtuallog.ErrEpochSealed) {
+				if errors.Is(err, ErrLastVoter) || errors.Is(err, ErrTransferSnapshotTooLarge) || errors.Is(err, ErrLearnerLagging) || errors.Is(err, ErrNotFound) || errors.Is(err, virtuallog.ErrInvalidConfig) || errors.Is(err, virtuallog.ErrEpochSealed) {
 					return err
 				}
 				if errors.Is(err, ErrNodeEvicted) && l.allNodesEvicted() {
@@ -1497,6 +1846,29 @@ func (l *Loglet) submitConfChangeToNode(ctx context.Context, node *skNodeBinding
 	return gotErr
 }
 
+func isPromoteConfChange(cc *raftpb.ConfChangeV2) bool {
+	if cc == nil {
+		return false
+	}
+	meta, ok := decodeConfChangeContext(cc.GetContext())
+	return ok && meta.Promote
+}
+
+func targetNodeIDForConfChange(cc *raftpb.ConfChangeV2, meta confChangeContext, hasMeta bool) uint64 {
+	if hasMeta && meta.NodeID != 0 {
+		return meta.NodeID
+	}
+	if cc == nil {
+		return 0
+	}
+	for _, ch := range cc.GetChanges() {
+		if ch.GetNodeId() != 0 {
+			return ch.GetNodeId()
+		}
+	}
+	return 0
+}
+
 func (l *Loglet) applyConfChangeEntry(g *skGroup, idx uint64, cc *raftpb.ConfChangeV2, notify bool, summary *applySummary) {
 	if cc == nil {
 		return
@@ -1540,6 +1912,71 @@ func (l *Loglet) applyConfChangeEntry(g *skGroup, idx uint64, cc *raftpb.ConfCha
 				}
 				return
 			}
+		}
+	}
+
+	// Guard 1: Prevent a delayed/retried AddLearner from demoting an existing
+	// voter back into a non-voting learner. Rewrite to noopConfChangeV2(),
+	// apply only any non-empty meta.Addr update, and record seenConfOps.
+	learnerTargetsExistingVoter := false
+	for _, ch := range cc.GetChanges() {
+		if ch.GetType() == raftpb.ConfChangeAddLearnerNode && ch.GetNodeId() != 0 && isVoter(g.confState, ch.GetNodeId()) {
+			learnerTargetsExistingVoter = true
+			break
+		}
+	}
+	if learnerTargetsExistingVoter {
+		if cs := g.rn.ApplyConfChange(noopConfChangeV2()); cs != nil {
+			g.confState = cs
+		}
+		if hasMeta && meta.OpID != 0 {
+			recordSeenConfOpDeterministic(g.seenConfOps, meta.OpID, idx)
+		}
+		for _, ch := range cc.GetChanges() {
+			nid := ch.GetNodeId()
+			if nid == 0 {
+				continue
+			}
+			addr := ""
+			if hasMeta && (meta.NodeID == 0 || meta.NodeID == nid) {
+				addr = meta.Addr
+			}
+			if addr != "" {
+				g.memberAddrs[nid] = addr
+				summary.confChanged = true
+				if nid != g.nodeID && notify {
+					summary.peerUpdates = append(summary.peerUpdates, peerUpdate{
+						nodeID: nid,
+						addr:   addr,
+						remove: false,
+					})
+				}
+			}
+		}
+		if notify && hasMeta && meta.OpID != 0 {
+			summary.confNotifications = append(summary.confNotifications, confNotification{
+				opID: meta.OpID,
+				err:  nil,
+			})
+		}
+		return
+	}
+
+	// Guard 2: Prevent a delayed/raced PromoteLearner from resurrecting a
+	// member that was already removed before apply time.
+	if hasMeta && meta.Promote {
+		targetID := targetNodeIDForConfChange(cc, meta, hasMeta)
+		if targetID != 0 && !isMemberInConfState(g.confState, targetID) {
+			if cs := g.rn.ApplyConfChange(noopConfChangeV2()); cs != nil {
+				g.confState = cs
+			}
+			if notify && meta.OpID != 0 {
+				summary.confNotifications = append(summary.confNotifications, confNotification{
+					opID: meta.OpID,
+					err:  fmt.Errorf("%w: node %d is not a member of group (%s, epoch %d)", ErrNotFound, targetID, l.partitionID, l.epoch),
+				})
+			}
+			return
 		}
 	}
 
@@ -1654,6 +2091,46 @@ func applyConfChangeToSnapshotState(
 		}
 		if meta.OpID != 0 {
 			if _, dup := seenConfOps[meta.OpID]; dup {
+				return false, 0
+			}
+		}
+	}
+
+	// Mirror applyConfChangeEntry Guard 1: a delayed AddLearner targeting an
+	// existing voter never demotes it; record seenConfOps and apply addr only.
+	learnerTargetsExistingVoter := false
+	for _, ch := range cc.GetChanges() {
+		if ch.GetType() == raftpb.ConfChangeAddLearnerNode && ch.GetNodeId() != 0 {
+			if _, inVoters := voters[ch.GetNodeId()]; inVoters {
+				learnerTargetsExistingVoter = true
+				break
+			}
+		}
+	}
+	if learnerTargetsExistingVoter {
+		if hasMeta && meta.OpID != 0 {
+			recordSeenConfOpDeterministic(seenConfOps, meta.OpID, idx)
+		}
+		for _, ch := range cc.GetChanges() {
+			nid := ch.GetNodeId()
+			if nid == 0 {
+				continue
+			}
+			if hasMeta && (meta.NodeID == 0 || meta.NodeID == nid) && meta.Addr != "" {
+				memberAddrs[nid] = meta.Addr
+			}
+		}
+		return false, 0
+	}
+
+	// Mirror applyConfChangeEntry Guard 2: a delayed PromoteLearner never
+	// resurrects a node absent from both voters and learners.
+	if hasMeta && meta.Promote {
+		targetID := targetNodeIDForConfChange(cc, meta, hasMeta)
+		if targetID != 0 {
+			_, inVoters := voters[targetID]
+			_, inLearners := learners[targetID]
+			if !inVoters && !inLearners {
 				return false, 0
 			}
 		}

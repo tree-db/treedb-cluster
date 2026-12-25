@@ -284,6 +284,9 @@ func (h *PartitionHost) Read(ctx context.Context, opts ReadOptions, fn func(db *
 		}
 		return h.execReadWithStaleHybridRecovery(ctx, opts.MinEpoch, opts.MinIndex, fn)
 
+	case ReadBoundedStaleness:
+		return h.readBoundedStaleness(ctx, opts, fn)
+
 	case ReadLinearizable:
 		h.opMu.Lock()
 		if h.closed {
@@ -1583,6 +1586,7 @@ func (h *PartitionHost) drainLogletUnlocked(
 			}
 			appliedWM = h.appliedWM
 			h.opMu.Unlock()
+			h.refreshSafeTimeFromLoglet(loglet)
 			return appliedWM, nil
 		}
 
@@ -1722,6 +1726,7 @@ func (h *PartitionHost) drainLogletUnlocked(
 		appliedWM = h.appliedWM
 		h.opMu.Unlock()
 		h.applyMu.Unlock()
+		h.refreshSafeTimeFromLoglet(loglet)
 
 		if reachedMax || (maxIndex > 0 && fromIndex > maxIndex) {
 			return appliedWM, nil

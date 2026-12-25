@@ -96,6 +96,13 @@ type Config struct {
 	// stay safely within TCPTransport's 16 MiB frame limit.
 	MaxTransferSnapshotBytes int
 
+	// MaxPromoteLagEntries bounds how many Raft log entries a non-voting
+	// learner may lag behind the leader's CommitIndex before PromoteLearner
+	// permits promotion to a full voter. Defaults to
+	// DefaultMaxPromoteLagEntries (64) when 0; set < 0 to require exact
+	// zero-lag catch-up (Match >= CommitIndex).
+	MaxPromoteLagEntries int
+
 	// PeerAddrs optionally maps initial NodeIDs (or seed peers when Join is
 	// true) to local fallback network addresses for PeerUpdater routing and
 	// Members() reporting before consensus-replicated addresses are established
@@ -115,6 +122,12 @@ type Config struct {
 	// admits LocalNodeID via AddVoter, the joiner catches up via leader
 	// snapshot and/or WAL tail and becomes a full voting member.
 	Join bool
+
+	// SafeTimeCloseWindow configures the closed-timestamp lag behind the
+	// leader's wall clock emitted piggybacked onto Raft heartbeats for local
+	// ReadBoundedStaleness follower reads. Defaults to DefaultSafeTimeCloseWindow
+	// (200ms) when <= 0.
+	SafeTimeCloseWindow time.Duration
 
 	// World optionally selects the dst.World (goroutines, timers, channels,
 	// mutexes) used by this Loglet. When nil, dst.Or(nil) resolves to the real
@@ -606,6 +619,7 @@ type skGroup struct {
 	evictionHandled            bool
 	snapMeta                   safekeeperSnapshotMeta
 	appliedIndex               uint64
+	appliedTerm                uint64
 	commitIndex                uint64
 	lastSavedTerm              uint64
 	lastSavedVote              uint64
@@ -620,6 +634,12 @@ type skGroup struct {
 	walErr                     error
 	pendingWALCompactIdx       uint64
 	pendingReads               map[readCtxKey]*pendingRead
+
+	safeTimePeerAckTerm uint64
+	safeTimePeerAckNs   map[uint64]int64
+	safeTimeClosedTS    int64
+	safeTimeReqIndex    uint64
+	safeTimeTerm        uint64
 }
 
 type skWorker struct {
@@ -767,8 +787,11 @@ type Loglet struct {
 	electionTick             int
 	heartbeatTick            int
 	quiesceIdleTicks         int
+	safeTimeCloseWindow      time.Duration
+	safeTimeFrontier         atomic.Pointer[virtuallog.SafeTimeFrontier]
 	maxRetainedEntries       uint64
 	maxTransferSnapshotBytes int
+	maxPromoteLagEntries     int
 	transport                Transport
 	cfgTransport             Transport
 	world                    *dst.World
@@ -1019,6 +1042,11 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 		maxTransferSnapBytes = DefaultMaxTransferSnapshotBytes
 	}
 
+	safeTimeCloseWindow := cfg.SafeTimeCloseWindow
+	if safeTimeCloseWindow <= 0 {
+		safeTimeCloseWindow = DefaultSafeTimeCloseWindow
+	}
+
 	l := &Loglet{
 		partitionID:              cfg.PartitionID,
 		epoch:                    cfg.Epoch,
@@ -1034,8 +1062,10 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 		electionTick:             electionTick,
 		heartbeatTick:            heartbeatTick,
 		quiesceIdleTicks:         quiesceIdleTicks,
+		safeTimeCloseWindow:      safeTimeCloseWindow,
 		maxRetainedEntries:       cfg.MaxRetainedEntries,
 		maxTransferSnapshotBytes: maxTransferSnapBytes,
+		maxPromoteLagEntries:     cfg.MaxPromoteLagEntries,
 		transport:                logletTransport,
 		cfgTransport:             cfg.Transport,
 		world:                    w,
@@ -2732,6 +2762,7 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 		peerUpdaterScoped:          nodePeerUpdaterScoped,
 		snapMeta:                   snapMeta,
 		appliedIndex:               snapIndex,
+		appliedTerm:                st.Snapshot.GetMetadata().GetTerm(),
 		commitIndex:                snapIndex,
 		sealed:                     snapMeta.Sealed,
 		sealBarrierIndex:           snapMeta.SealBarrierIndex,
@@ -3344,6 +3375,12 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 					case confRejectCodeTransferSnapshotTooLarge:
 						g.loglet.notifyConfWaiter(opID, fmt.Errorf("%w: leader node %d rejected AddVoter because projected transfer snapshot exceeds MaxTransferSnapshotBytes; call CompactBefore before AddVoter",
 							ErrTransferSnapshotTooLarge, cmd.msg.GetFrom()))
+					case confRejectCodeLearnerLagging:
+						g.loglet.notifyConfWaiter(opID, fmt.Errorf("%w: leader node %d rejected PromoteLearner because learner is lagging",
+							ErrLearnerLagging, cmd.msg.GetFrom()))
+					case confRejectCodeMemberNotFound:
+						g.loglet.notifyConfWaiter(opID, fmt.Errorf("%w: leader node %d rejected PromoteLearner because member is not in group",
+							ErrNotFound, cmd.msg.GetFrom()))
 					}
 					return
 				}
@@ -3372,6 +3409,16 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 				}
 			}
 			mt := stepMsg.GetType()
+			var (
+				hbProbeTerm   uint64
+				hbProbeSentNs int64
+				hasHBProbe    bool
+			)
+			if mt == raftpb.MsgHeartbeat {
+				w.observeInboundHeartbeatSafeTime(g, stepMsg)
+			} else if mt == raftpb.MsgHeartbeatResp {
+				stepMsg, hbProbeTerm, hbProbeSentNs, hasHBProbe = w.extractSafeTimeHeartbeatResp(stepMsg)
+			}
 			isHeartbeat := mt == raftpb.MsgHeartbeat || mt == raftpb.MsgHeartbeatResp
 			if !isHeartbeat {
 				w.wakeGroup(g)
@@ -3381,6 +3428,9 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 				g.binding.quiescent.Store(false)
 			}
 			_ = g.rn.Step(stepMsg)
+			if hasHBProbe {
+				w.recordSafeTimeHeartbeatAck(g, stepMsg, hbProbeTerm, hbProbeSentNs)
+			}
 			dirty[g.key] = g
 		}
 	case skCmdWake:
@@ -3438,10 +3488,12 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 			cmd.propErrCh.Send(fmt.Errorf("%w: %w", virtuallog.ErrInvalidConfig, ErrLastVoter))
 			return
 		}
-		if addsNewMember(g.confState, cmd.confChange) && g.rn.BasicStatus().RaftState == raft.StateLeader {
-			// Flush pending Ready state first so queued command proposals in
-			// g.rn's unstable log are persisted into g.storage and accounted for
-			// in checkTransferSnapshotBudget. Enforce on the leader even when
+		if g.rn.BasicStatus().RaftState == raft.StateLeader &&
+			(isPromoteConfChange(cmd.confChange) || addsNewMember(g.confState, cmd.confChange)) {
+			// Flush pending Ready state first so queued command proposals and
+			// freshly processed follower/learner MsgAppResp progress updates in
+			// g.rn's Ready state are reflected before checkPromoteLearnerReady
+			// and checkTransferSnapshotBudget. Enforce on the leader even when
 			// g.compactedIndex == 0 so every compacted follower's tail
 			// (max(K, M) .. A] <= (M .. A] <= MaxTransferSnapshotBytes.
 			if g.rn.HasReady() {
@@ -3466,13 +3518,19 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 				cmd.propErrCh.Send(fmt.Errorf("%w: %w", virtuallog.ErrInvalidConfig, ErrLastVoter))
 				return
 			}
-			if addsNewMember(g.confState, cmd.confChange) && g.rn.BasicStatus().RaftState == raft.StateLeader {
-				if g.compactedIndex > 0 {
-					cmd.confChange = stampConfChangeTransferFloor(cmd.confChange, g.compactedIndex)
-				}
-				if err := g.loglet.checkTransferSnapshotBudget(g, cmd.confChange, nil); err != nil {
+			if g.rn.BasicStatus().RaftState == raft.StateLeader {
+				if err := g.loglet.checkPromoteLearnerReady(g, cmd.confChange); err != nil {
 					cmd.propErrCh.Send(err)
 					return
+				}
+				if addsNewMember(g.confState, cmd.confChange) {
+					if g.compactedIndex > 0 {
+						cmd.confChange = stampConfChangeTransferFloor(cmd.confChange, g.compactedIndex)
+					}
+					if err := g.loglet.checkTransferSnapshotBudget(g, cmd.confChange, nil); err != nil {
+						cmd.propErrCh.Send(err)
+						return
+					}
 				}
 			}
 		}
@@ -4353,6 +4411,25 @@ func (l *Loglet) prepareOrRejectForwardedConfChange(g *skGroup, msg *raftpb.Mess
 		default:
 			continue
 		}
+		if err := l.checkPromoteLearnerReady(g, ccV2); err != nil {
+			if meta, ok := decodeConfChangeContext(ccV2.GetContext()); ok && meta.OpID != 0 {
+				l.notifyConfWaiter(meta.OpID, err)
+				code := confRejectCodeLearnerLagging
+				if errors.Is(err, ErrNotFound) {
+					code = confRejectCodeMemberNotFound
+				}
+				if from := msg.GetFrom(); from != 0 && from != g.nodeID && g.binding != nil && g.binding.transport != nil {
+					rejMsg := &raftpb.Message{
+						Type:    raftpb.MsgReadIndexResp.Enum(),
+						From:    proto.Uint64(g.nodeID),
+						To:      proto.Uint64(from),
+						Context: encodeConfRejectContext(meta.OpID, code),
+					}
+					_ = g.binding.transport.Send(context.Background(), rejMsg)
+				}
+			}
+			return nil, true
+		}
 		if !addsNewMember(g.confState, ccV2) {
 			continue
 		}
@@ -4706,11 +4783,35 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 				if !g.rn.HasReady() {
 					if iter == 0 {
 						w.updateStatus(g)
+						w.maybeAdvanceLeaderSafeTime(g, dst.Or(g.loglet.world).Now().UnixNano())
 					}
 					break
 				}
 				rd := g.rn.Ready()
 				l := g.loglet
+				if len(rd.Messages) > 1 && dst.Simulated(l.world) {
+					slices.SortStableFunc(rd.Messages, func(a, b *raftpb.Message) int {
+						if a.GetTo() != b.GetTo() {
+							if a.GetTo() < b.GetTo() {
+								return -1
+							}
+							return 1
+						}
+						if a.GetType() != b.GetType() {
+							if a.GetType() < b.GetType() {
+								return -1
+							}
+							return 1
+						}
+						if a.GetIndex() < b.GetIndex() {
+							return -1
+						}
+						if a.GetIndex() > b.GetIndex() {
+							return 1
+						}
+						return 0
+					})
+				}
 
 				var snapMeta safekeeperSnapshotMeta
 				var hasSnapMeta bool
@@ -4747,6 +4848,9 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 							continue
 						}
 						if isLeaderPreSendMsg(m) {
+							if m.GetType() == raftpb.MsgHeartbeat {
+								w.attachSafeTimeToOutboundHeartbeat(g, m)
+							}
 							_ = g.binding.transport.Send(context.Background(), m)
 							if preSent != nil {
 								preSent[i] = true
@@ -4847,6 +4951,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 					}
 					if snapIdx > g.appliedIndex {
 						g.appliedIndex = snapIdx
+						g.appliedTerm = rd.Snapshot.GetMetadata().GetTerm()
 					}
 					if snapIdx > g.commitIndex {
 						g.commitIndex = snapIdx
@@ -4874,6 +4979,9 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 						}
 						if m.GetTo() == 0 || m.GetTo() == g.nodeID {
 							continue
+						}
+						if m.GetType() == raftpb.MsgHeartbeat {
+							w.attachSafeTimeToOutboundHeartbeat(g, m)
 						}
 						sendErr := g.binding.transport.Send(context.Background(), m)
 						if m.GetType() == raftpb.MsgSnap {
@@ -4916,6 +5024,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 					g.rn.ReportSnapshot(sr.to, sr.status)
 				}
 				w.updateStatus(g)
+				w.maybeAdvanceLeaderSafeTime(g, dst.Or(g.loglet.world).Now().UnixNano())
 
 				// If the log prefix was previously compacted (g.compactedIndex > 0) and
 				// membership just changed, refresh ONLY the in-memory Raft transfer
@@ -5161,6 +5270,7 @@ func (l *Loglet) applyCommittedEntries(g *skGroup, entries []*raftpb.Entry, noti
 			}
 		}
 		g.appliedIndex = idx
+		g.appliedTerm = e.GetTerm()
 		if idx > g.commitIndex {
 			g.commitIndex = idx
 		}

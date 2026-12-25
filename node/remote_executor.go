@@ -40,8 +40,12 @@ type RemoteClusterExecutorConfig struct {
 	SafekeeperAdminToken string
 	HTTPClient           *http.Client
 	RequestTimeout       time.Duration
-	FollowRetries        int
-	FollowBackoff        time.Duration
+	// PromoteTimeout bounds how long ReplaceSafekeeper waits for a newly added
+	// non-voting learner to catch up and promote to voter when the caller's ctx
+	// has no tighter deadline. Defaults to RequestTimeout (30s).
+	PromoteTimeout time.Duration
+	FollowRetries  int
+	FollowBackoff  time.Duration
 }
 
 // RemoteClusterExecutor implements controlplane.ClusterExecutor and
@@ -53,6 +57,7 @@ type RemoteClusterExecutor struct {
 	safekeeperAdminToken string
 	client               *http.Client
 	requestTimeout       time.Duration
+	promoteTimeout       time.Duration
 	followRetries        int
 	followBackoff        time.Duration
 
@@ -74,6 +79,10 @@ func NewRemoteClusterExecutor(cfg RemoteClusterExecutorConfig) (*RemoteClusterEx
 	if reqTimeout <= 0 {
 		reqTimeout = defaultExecutorTimeout
 	}
+	promoteTimeout := cfg.PromoteTimeout
+	if promoteTimeout <= 0 {
+		promoteTimeout = reqTimeout
+	}
 	client := cfg.HTTPClient
 	if client == nil {
 		client = newBoundedHTTPClient(defaultExecutorDialTimeout, reqTimeout)
@@ -92,6 +101,7 @@ func NewRemoteClusterExecutor(cfg RemoteClusterExecutorConfig) (*RemoteClusterEx
 		safekeeperAdminToken: strings.TrimSpace(cfg.SafekeeperAdminToken),
 		client:               client,
 		requestTimeout:       reqTimeout,
+		promoteTimeout:       promoteTimeout,
 		followRetries:        retries,
 		followBackoff:        backoff,
 		raftIDs:              make(map[string]uint64),
@@ -177,6 +187,8 @@ func isSafekeeperAdminURL(fullURL string) bool {
 	switch u.Path {
 	case "/v1/safekeeper/open-group",
 		"/v1/safekeeper/add-voter",
+		"/v1/safekeeper/add-learner",
+		"/v1/safekeeper/promote-learner",
 		"/v1/safekeeper/remove-node",
 		"/v1/safekeeper/members":
 		return true
@@ -724,19 +736,26 @@ func (e *RemoteClusterExecutor) PromoteToHot(ctx context.Context, part *controlp
 	return nil
 }
 
-// ReplaceSafekeeper executes online ConfChangeV2 replacement of oldNodeID with
-// newNodeID for (part.PartitionID, part.Epoch):
+// ReplaceSafekeeper executes online two-phase ConfChangeV2 replacement of
+// oldNodeID with newNodeID for (part.PartitionID, part.Epoch):
 //  1. Opens the group in Join mode on newNodeID seeded with surviving peers.
-//  2. Executes AddVoter(newNodeID) via surviving Safekeepers.
-//  3. Executes RemoveNode(oldNodeID) via surviving Safekeepers (wrapping any
-//     post-AddVoter failure with WrapIrreversible).
-//  4. Best-effort refreshes Safekeeper URLs on the mounted compute nodes.
+//  2. Executes AddLearner(newNodeID) via surviving Safekeepers (falling back
+//     to legacy AddVoter ONLY if all surviving endpoints return plain HTTP 404
+//     route-not-found).
+//  3. Waits for catch-up and executes PromoteLearner(newNodeID) once caught up
+//     (polling on HTTP 409 learner_lagging outside any MetadataStore locks).
+//  4. Executes RemoveNode(oldNodeID) via surviving Safekeepers (wrapping any
+//     post-membership-change failure with WrapIrreversible).
+//  5. Refreshes Safekeeper URLs on the mounted compute nodes.
 func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *controlplane.PartitionDescriptor, oldNodeID, newNodeID string) error {
 	if part == nil {
 		return fmt.Errorf("%w: partition descriptor is nil", controlplane.ErrInvalidArgument)
 	}
-	if oldNodeID == "" || newNodeID == "" || oldNodeID == newNodeID {
+	if newNodeID == "" || oldNodeID == newNodeID {
 		return fmt.Errorf("%w: invalid safekeeper replacement %q -> %q", controlplane.ErrInvalidArgument, oldNodeID, newNodeID)
+	}
+	if oldNodeID == "" && part.Tier != controlplane.TierHot && part.Tier != controlplane.TierSelfHosted {
+		return fmt.Errorf("%w: add-only safekeeper repair requires hot or self-hosted partition", controlplane.ErrInvalidArgument)
 	}
 	st, err := e.loadState(ctx)
 	if err != nil {
@@ -757,8 +776,10 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 	}
 
 	var oldRaftAddr string
-	if oldND := st.Nodes[oldNodeID]; oldND != nil {
-		oldRaftAddr = strings.TrimSpace(oldND.SafekeeperAddr)
+	if oldNodeID != "" {
+		if oldND := st.Nodes[oldNodeID]; oldND != nil {
+			oldRaftAddr = strings.TrimSpace(oldND.SafekeeperAddr)
+		}
 	}
 
 	type survivingSK struct {
@@ -828,12 +849,21 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 		}
 	}
 
-	oldRaftID, oldAlreadyRemoved, rerr := e.resolveOldSafekeeperRaftID(oldNodeID, oldRaftAddr, newRaftID, knownOtherIDs, membersResp.Members)
-	if rerr != nil {
-		return rerr
-	}
-	if !oldAlreadyRemoved && newRaftID == oldRaftID {
-		return fmt.Errorf("%w: new safekeeper %q collides with old safekeeper %q on raft_id %d", controlplane.ErrInvalidArgument, newNodeID, oldNodeID, newRaftID)
+	var (
+		oldRaftID         uint64
+		oldAlreadyRemoved bool
+	)
+	if oldNodeID == "" {
+		oldAlreadyRemoved = true
+	} else {
+		var rerr error
+		oldRaftID, oldAlreadyRemoved, rerr = e.resolveOldSafekeeperRaftID(oldNodeID, oldRaftAddr, newRaftID, knownOtherIDs, membersResp.Members)
+		if rerr != nil {
+			return rerr
+		}
+		if !oldAlreadyRemoved && newRaftID == oldRaftID {
+			return fmt.Errorf("%w: new safekeeper %q collides with old safekeeper %q on raft_id %d", controlplane.ErrInvalidArgument, newNodeID, oldNodeID, newRaftID)
+		}
 	}
 
 	// Step 2: Open the group on the replacement Safekeeper in join mode (pre-ConfChange).
@@ -848,30 +878,53 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 	}
 
 	hasNew := false
+	newIsLearner := false
 	hasOld := false
 	for _, m := range membersResp.Members {
 		if m.ID == newRaftID {
 			hasNew = true
+			newIsLearner = m.IsLearner
 		}
 		if !oldAlreadyRemoved && m.ID == oldRaftID {
 			hasOld = true
 		}
 	}
 
-	// Step 3: AddVoter(newRaftID, newRaftAddr) on surviving Safekeepers.
-	// Track whether any AddVoter attempt reached a remote Safekeeper with an
-	// indeterminate outcome (timeout/EOF/5xx/irreversible): if AddVoter cannot
-	// be confirmed to have succeeded, fail closed with WrapIrreversible so the
-	// controller never rolls back metadata while Raft membership may have changed.
+	isRouteNotFound := func(err error) bool {
+		var httpErr *remoteHTTPError
+		if !errors.As(err, &httpErr) {
+			return false
+		}
+		switch httpErr.StatusCode {
+		case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+			return !httpErr.DecodedAppError
+		case http.StatusBadRequest:
+			return httpErr.DecodedAppError &&
+				httpErr.Code == errCodeInvalidRequest &&
+				strings.Contains(httpErr.Message, "expected /v1/safekeeper/{partition}/{epoch}/{action}")
+		default:
+			return false
+		}
+	}
+
+	// Step 3a: AddLearner(newRaftID, newRaftAddr) on surviving Safekeepers
+	// (falling back to legacy AddVoter ONLY when every survivor returns plain
+	// HTTP 404 route-not-found, preserving backward compatibility with older
+	// daemons and mock servers). Track whether any attempt reached a remote
+	// Safekeeper with an indeterminate outcome (timeout/EOF/5xx/irreversible):
+	// if membership admission cannot be confirmed, fail closed with
+	// WrapIrreversible so the controller never rolls back metadata while Raft
+	// membership may have changed.
 	if !hasNew {
 		var (
 			addErr                error
 			added                 bool
 			anyIrreversibleOrSent bool
+			allRouteNotFound      = true
 		)
 		for _, s := range survivors {
 			var sent bool
-			sent, addErr = e.postJSON(ctx, s.httpURL, "/v1/safekeeper/add-voter", SafekeeperAddVoterRequest{
+			sent, addErr = e.postJSON(ctx, s.httpURL, "/v1/safekeeper/add-learner", SafekeeperAddLearnerRequest{
 				PartitionID: part.PartitionID,
 				Epoch:       part.Epoch,
 				NodeID:      newRaftID,
@@ -879,14 +932,45 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 			}, nil)
 			if addErr == nil {
 				added = true
+				hasNew = true
+				newIsLearner = true
+				allRouteNotFound = false
 				break
 			}
-			var httpErr *remoteHTTPError
-			if isAmbiguousTransitionError(sent, addErr) ||
-				(sent && errors.As(addErr, &httpErr) && httpErr.StatusCode >= 500) {
-				anyIrreversibleOrSent = true
+			if !isRouteNotFound(addErr) {
+				allRouteNotFound = false
+				var httpErr *remoteHTTPError
+				if isAmbiguousTransitionError(sent, addErr) ||
+					(sent && errors.As(addErr, &httpErr) && httpErr.StatusCode >= 500) {
+					anyIrreversibleOrSent = true
+				}
 			}
 		}
+
+		if !added && allRouteNotFound {
+			// Legacy fallback: remote servers do not expose /v1/safekeeper/add-learner.
+			for _, s := range survivors {
+				var sent bool
+				sent, addErr = e.postJSON(ctx, s.httpURL, "/v1/safekeeper/add-voter", SafekeeperAddVoterRequest{
+					PartitionID: part.PartitionID,
+					Epoch:       part.Epoch,
+					NodeID:      newRaftID,
+					Addr:        newRaftAddr,
+				}, nil)
+				if addErr == nil {
+					added = true
+					hasNew = true
+					newIsLearner = false
+					break
+				}
+				var httpErr *remoteHTTPError
+				if isAmbiguousTransitionError(sent, addErr) ||
+					(sent && errors.As(addErr, &httpErr) && httpErr.StatusCode >= 500) {
+					anyIrreversibleOrSent = true
+				}
+			}
+		}
+
 		if !added {
 			// Best-effort check if newRaftID actually committed on a survivor
 			// despite an earlier ambiguous response. Note that absence in
@@ -903,6 +987,8 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 					for _, m := range checkResp.Members {
 						if m.ID == newRaftID {
 							confirmedPresent = true
+							hasNew = true
+							newIsLearner = m.IsLearner
 							break
 						}
 					}
@@ -911,15 +997,145 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 					}
 				}
 			}
-			if confirmedPresent {
-				added = true
-			} else {
-				wrapped := fmt.Errorf("safekeeper add-voter %q (raft_id=%d): %w", newNodeID, newRaftID, addErr)
+			if !confirmedPresent {
+				opName := "add-learner"
+				if allRouteNotFound {
+					opName = "add-voter"
+				}
+				wrapped := fmt.Errorf("safekeeper %s %q (raft_id=%d): %w", opName, newNodeID, newRaftID, addErr)
 				if anyIrreversibleOrSent {
 					return controlplane.WrapIrreversible(wrapped)
 				}
 				return wrapped
 			}
+		}
+	}
+
+	// Step 3b: WaitCaughtUp + PromoteLearner(newRaftID) once the learner is
+	// admitted. Enforce a bounded catch-up deadline (e.promoteTimeout, or
+	// tighter caller ctx deadline) and fail fast on terminal non-retryable HTTP
+	// responses so a wedged learner or auth/seal error never stalls
+	// ReconcileOnce indefinitely. Because newRaftID is now committed in
+	// ConfState.Learners, any failure or timeout here is wrapped with
+	// WrapIrreversible so recovery resumes idempotently at PromoteLearner
+	// without rolling back metadata.
+	if hasNew && newIsLearner {
+		isTerminalPromoteError := func(err error) bool {
+			var httpErr *remoteHTTPError
+			if !errors.As(err, &httpErr) {
+				return false
+			}
+			switch httpErr.StatusCode {
+			case http.StatusBadRequest,
+				http.StatusUnauthorized,
+				http.StatusForbidden,
+				http.StatusNotFound:
+				return true
+			case http.StatusConflict:
+				return httpErr.Code == errCodeEpochSealed || httpErr.Code == errCodeNodeEvicted
+			default:
+				return false
+			}
+		}
+
+		baseCtx := ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		promoteCtx, cancelPromote := context.WithTimeout(baseCtx, e.promoteTimeout)
+		defer cancelPromote()
+
+		pollBackoff := 20 * time.Millisecond
+		const maxPollBackoff = 100 * time.Millisecond
+		var lastPromoteErr error
+		promoted := false
+
+		for !promoted {
+			if err := promoteCtx.Err(); err != nil {
+				if lastPromoteErr == nil {
+					lastPromoteErr = err
+				}
+				break
+			}
+			sawLagging := false
+			allTerminal := len(survivors) > 0
+			for _, s := range survivors {
+				_, perr := e.postJSON(promoteCtx, s.httpURL, "/v1/safekeeper/promote-learner", SafekeeperPromoteLearnerRequest{
+					PartitionID: part.PartitionID,
+					Epoch:       part.Epoch,
+					NodeID:      newRaftID,
+					Addr:        newRaftAddr,
+				}, nil)
+				if perr == nil {
+					promoted = true
+					newIsLearner = false
+					allTerminal = false
+					break
+				}
+				lastPromoteErr = perr
+				var httpErr *remoteHTTPError
+				if errors.As(perr, &httpErr) && httpErr.Code == errCodeLearnerLagging {
+					sawLagging = true
+					allTerminal = false
+					break
+				}
+				if !isTerminalPromoteError(perr) {
+					allTerminal = false
+				}
+			}
+			if promoted {
+				break
+			}
+			if allTerminal {
+				break
+			}
+			if !sawLagging {
+				// Best-effort check if another survivor already applied promotion.
+				for _, s := range survivors {
+					var checkResp SafekeeperMembersResponse
+					checkCtx, cancel := context.WithTimeout(context.WithoutCancel(promoteCtx), defaultExecutorBestEffortTimeout)
+					_, cerr := e.getJSON(checkCtx, s.httpURL+"/v1/safekeeper/members?"+q.Encode(), &checkResp)
+					cancel()
+					if cerr == nil {
+						for _, m := range checkResp.Members {
+							if m.ID == newRaftID && !m.IsLearner {
+								promoted = true
+								newIsLearner = false
+								break
+							}
+						}
+						if promoted {
+							break
+						}
+					}
+				}
+				if promoted {
+					break
+				}
+				if promoteCtx.Err() != nil {
+					break
+				}
+			}
+			timer := time.NewTimer(pollBackoff)
+			select {
+			case <-promoteCtx.Done():
+				timer.Stop()
+				if lastPromoteErr == nil {
+					lastPromoteErr = promoteCtx.Err()
+				}
+				goto promoteDone
+			case <-timer.C:
+			}
+			if pollBackoff < maxPollBackoff {
+				pollBackoff *= 2
+				if pollBackoff > maxPollBackoff {
+					pollBackoff = maxPollBackoff
+				}
+			}
+		}
+	promoteDone:
+		if !promoted {
+			return controlplane.WrapIrreversible(fmt.Errorf("safekeeper promote-learner %q (raft_id=%d): %w", newNodeID, newRaftID, lastPromoteErr))
 		}
 	}
 
@@ -956,10 +1172,10 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 	// committed, fail closed as irreversible so ReconcileOnce retries
 	// idempotently until the primary refreshes. Warm standby updates remain
 	// best-effort.
-	nextSKIDs := make([]string, 0, len(part.SafekeeperNodeIDs))
+	nextSKIDs := make([]string, 0, len(part.SafekeeperNodeIDs)+1)
 	replaced := false
 	for _, id := range part.SafekeeperNodeIDs {
-		if id == oldNodeID {
+		if oldNodeID != "" && id == oldNodeID {
 			nextSKIDs = append(nextSKIDs, newNodeID)
 			replaced = true
 		} else {
@@ -967,7 +1183,9 @@ func (e *RemoteClusterExecutor) ReplaceSafekeeper(ctx context.Context, part *con
 		}
 	}
 	if !replaced {
-		nextSKIDs = append(nextSKIDs, newNodeID)
+		if !slices.Contains(nextSKIDs, newNodeID) {
+			nextSKIDs = append(nextSKIDs, newNodeID)
+		}
 	}
 	nextURLs, uerr := e.resolveSafekeeperURLs(st, nextSKIDs)
 	if uerr != nil || len(nextURLs) == 0 {
