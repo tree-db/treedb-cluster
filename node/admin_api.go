@@ -441,8 +441,9 @@ func (n *Node) AdminMount(ctx context.Context, req AdminMountRequest) (AdminPart
 		Backend:                n.objBackend,
 		Prefix:                 prefix,
 		Loglet:                 loglet,
-		ApplyFuncFactory:       makeKVApplyFunc,
+		ApplyFuncFactory:       n.makeNodeApplyFunc,
 		CanBatchApply:          canBatchKVCommand,
+		DBOptions:              n.hostDBOptions(),
 		DefaultDBProfile:       n.dbProfile(),
 		AllowNoSnapshotBackend: n.objBackend == nil,
 	}
@@ -480,6 +481,7 @@ func (n *Node) AdminMount(ctx context.Context, req AdminMountRequest) (AdminPart
 	delete(n.mounting, req.PartitionID)
 	if n.closed {
 		n.partsMu.Unlock()
+		_ = n.closeCollectionStateForDB(host.DB())
 		_ = host.Close()
 		n.reclaimPartitionDir(dbDir)
 		return AdminPartitionStatus{}, virtuallog.ErrClosed
@@ -787,8 +789,9 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 		Backend:                n.objBackend,
 		Prefix:                 prefix,
 		Loglet:                 nextLoglet,
-		ApplyFuncFactory:       makeKVApplyFunc,
+		ApplyFuncFactory:       n.makeNodeApplyFunc,
 		CanBatchApply:          canBatchKVCommand,
+		DBOptions:              n.hostDBOptions(),
 		DefaultDBProfile:       n.dbProfile(),
 		AllowNoSnapshotBackend: n.objBackend == nil,
 	})
@@ -816,6 +819,7 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 	delete(n.mounting, req.PartitionID)
 	if n.closed {
 		n.partsMu.Unlock()
+		_ = n.closeCollectionStateForDB(host.DB())
 		_ = host.Close()
 		n.reclaimPartitionDir(dbDir)
 		return AdminPartitionStatus{}, virtuallog.ErrClosed
@@ -868,8 +872,9 @@ func (n *Node) exportSealedRecoverySnapshot(
 		Backend:          n.objBackend,
 		Prefix:           prefix,
 		Loglet:           sealedLoglet,
-		ApplyFuncFactory: makeKVApplyFunc,
+		ApplyFuncFactory: n.makeNodeApplyFunc,
 		CanBatchApply:    canBatchKVCommand,
+		DBOptions:        n.hostDBOptions(),
 		DefaultDBProfile: n.dbProfile(),
 	})
 	if err != nil {
@@ -883,6 +888,7 @@ func (n *Node) exportSealedRecoverySnapshot(
 	if werr == nil {
 		_, _, werr = recHost.CheckpointCut(ctx)
 	}
+	_ = n.closeCollectionStateForDB(recHost.DB())
 	_ = recHost.CloseLocalOnly()
 	n.reclaimPartitionDir(recDir)
 	return werr
@@ -1409,6 +1415,7 @@ func (n *Node) AdminRemoveReplica(_ context.Context, partID string) error {
 	var closeErr error
 	if mp.host != nil {
 		mp.host.StopTailing()
+		_ = n.closeCollectionStateForDB(mp.host.DB())
 		if err := mp.host.Close(); err != nil && !errors.Is(err, virtuallog.ErrClosed) {
 			closeErr = err
 		}

@@ -16,7 +16,7 @@ This repository implements TreeDB's two-tier **`VirtualLog` / `Loglet`** consens
      - `go.etcd.io/bbolt` and `github.com/boltdb/*`
      - `github.com/lni/dragonboat*`
      - `github.com/armon/go-metrics`
-     - Any `treedb.dev/internal/*` import (consume ONLY public `treedb.dev`, `treedb.dev/replication`, and `treedb.dev/objstore` seams!)
+     - Any `treedb.dev/internal/*` import (consume ONLY public `treedb.dev`, `treedb.dev/replication`, `treedb.dev/objstore`, and — in `gateway/` & `node/` — public `treedb.dev/{collections,engine/*,sql,protocol/*}` seams!)
    - `virtuallog/` MUST NOT import `go.etcd.io/raft/v3` so the core virtual-log and host layer remains consensus-library-agnostic.
 
 3. **Object-Store GC Safety:**

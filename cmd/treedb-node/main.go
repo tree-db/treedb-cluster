@@ -43,6 +43,10 @@ func run(args []string) error {
 		dataDir            = fs.String("data-dir", "", "local data directory")
 		httpAddr           = fs.String("http-addr", "127.0.0.1:8080", "HTTP/JSON KV & admin listen address")
 		httpListen         = fs.String("http-listen", "", "HTTP/JSON listen address (alias for -http-addr)")
+		nativeAddr         = fs.String("native-addr", "", "optional TreeDB nativewire TCP listen address (disabled when empty)")
+		pgAddr             = fs.String("pg-addr", "", "optional PostgreSQL v3 (pgwire) TCP listen address (disabled when empty)")
+		mongoAddr          = fs.String("mongo-addr", "", "optional MongoDB wire (mongo_gateway) TCP listen address (disabled when empty)")
+		peerHTTPAddrsFlag  = fs.String("peer-http-addrs", "", "optional comma-separated peer HTTP URLs (id=http://host:port,...) for static gateway forwarding")
 		advertiseHTTPAddr  = fs.String("advertise-http-addr", "", "advertised HTTP base URL registered with Control Plane")
 		heartbeatInterval  = fs.Duration("heartbeat-interval", 2*time.Second, "Control Plane heartbeat interval")
 		capacityPartitions = fs.Int("capacity-partitions", 0, "optional compute partition capacity bound (0 = unbounded)")
@@ -143,6 +147,22 @@ func run(args []string) error {
 		cfg.HTTPAddr = *httpListen
 	} else if setFlags["http-addr"] || cfg.HTTPAddr == "" {
 		cfg.HTTPAddr = *httpAddr
+	}
+	if setFlags["native-addr"] {
+		cfg.NativeAddr = *nativeAddr
+	}
+	if setFlags["pg-addr"] {
+		cfg.PGAddr = *pgAddr
+	}
+	if setFlags["mongo-addr"] {
+		cfg.MongoAddr = *mongoAddr
+	}
+	if setFlags["peer-http-addrs"] {
+		peerHTTP, err := node.ParsePeersFlag(*peerHTTPAddrsFlag)
+		if err != nil {
+			return err
+		}
+		cfg.PeerHTTPAddrs = peerHTTP
 	}
 	if setFlags["advertise-http-addr"] {
 		cfg.AdvertiseHTTPAddr = *advertiseHTTPAddr
@@ -247,8 +267,8 @@ func run(args []string) error {
 		return err
 	}
 
-	log.Printf("treedb-node listening mode=%s role=%s node_id=%s az=%s partition=%s epoch=%d http=%s raft=%s p2p=%s",
-		cfg.Mode, cfg.Role, n.ControlPlaneNodeID(), cfg.AZ, cfg.PartitionID, cfg.Epoch, n.HTTPAddr(), n.RaftAddr(), n.P2PSnapshotURL())
+	log.Printf("treedb-node listening mode=%s role=%s node_id=%s az=%s partition=%s epoch=%d http=%s native=%s pg=%s mongo=%s raft=%s p2p=%s",
+		cfg.Mode, cfg.Role, n.ControlPlaneNodeID(), cfg.AZ, cfg.PartitionID, cfg.Epoch, n.HTTPAddr(), n.NativeAddr(), n.PGAddr(), n.MongoAddr(), n.RaftAddr(), n.P2PSnapshotURL())
 
 	<-sigCtx.Done()
 	log.Printf("treedb-node shutting down mode=%s node_id=%s partition=%s", cfg.Mode, n.ControlPlaneNodeID(), cfg.PartitionID)
