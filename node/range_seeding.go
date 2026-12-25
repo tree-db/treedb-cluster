@@ -88,9 +88,15 @@ type HydrateRangeOutcome struct {
 }
 
 type stagedRangeState struct {
+	host *virtuallog.PartitionHost
 	etag string
 	meta *virtuallog.RangeSnapshotMetadata
 	wm   replication.Watermark
+}
+
+type attachedRangeSource struct {
+	host *virtuallog.PartitionHost
+	src  *virtuallog.ObjStoreRangeSnapshotSource
 }
 
 // RangeSeeder coordinates opt-in off-leader S3/R2 range snapshot staging,
@@ -121,7 +127,7 @@ type RangeSeeder struct {
 
 	mu       sync.Mutex
 	staged   map[rangedir.RangeID]*stagedRangeState
-	sources  map[rangedir.RangeID]*virtuallog.ObjStoreRangeSnapshotSource
+	sources  map[rangedir.RangeID]attachedRangeSource
 	running  bool
 	closed   bool
 	cancelFn context.CancelFunc
@@ -187,7 +193,7 @@ func NewRangeSeeder(cfg RangeSeederConfig) (*RangeSeeder, error) {
 		onStageError:         cfg.OnStageError,
 		world:                dst.Or(world),
 		staged:               make(map[rangedir.RangeID]*stagedRangeState),
-		sources:              make(map[rangedir.RangeID]*virtuallog.ObjStoreRangeSnapshotSource),
+		sources:              make(map[rangedir.RangeID]attachedRangeSource),
 	}, nil
 }
 
@@ -228,7 +234,7 @@ func SelectStagingCandidate(candidates []StagingCandidate, maxFollowerLag uint64
 			continue
 		}
 		if !c.IsLeader {
-			if leaderIdx > 0 && c.AppliedIndex+maxFollowerLag < leaderIdx {
+			if leaderIdx > c.AppliedIndex && leaderIdx-c.AppliedIndex > maxFollowerLag {
 				continue
 			}
 			if !hasBestFollower ||
@@ -289,7 +295,12 @@ func (s *RangeSeeder) AttachRange(rangeID rangedir.RangeID) (*virtuallog.ObjStor
 	mr.host.SetRangeSnapshotSource(src)
 
 	s.mu.Lock()
-	s.sources[rangeID] = src
+	if prevSrc, ok := s.sources[rangeID]; ok && prevSrc.host != mr.host {
+		if prevStaged := s.staged[rangeID]; prevStaged != nil && prevStaged.host != mr.host {
+			delete(s.staged, rangeID)
+		}
+	}
+	s.sources[rangeID] = attachedRangeSource{host: mr.host, src: src}
 	s.mu.Unlock()
 	return src, nil
 }
@@ -311,13 +322,23 @@ func (s *RangeSeeder) AttachAllMounted() int {
 	return attached
 }
 
-// SnapshotSource returns the attached ObjStoreRangeSnapshotSource for rangeID,
-// or nil if not attached / Backend == nil.
+// SnapshotSource returns the attached ObjStoreRangeSnapshotSource for the
+// currently mounted PartitionHost of rangeID, or nil if not attached,
+// remounted on a new PartitionHost, or Backend == nil.
 func (s *RangeSeeder) SnapshotSource(rangeID rangedir.RangeID) *virtuallog.ObjStoreRangeSnapshotSource {
+	s.manager.mu.RLock()
+	mr := s.manager.rangesByID[rangeID]
+	s.manager.mu.RUnlock()
+	if mr == nil || mr.host == nil {
+		return nil
+	}
 	s.mu.Lock()
-	src := s.sources[rangeID]
+	entry, ok := s.sources[rangeID]
 	s.mu.Unlock()
-	return src
+	if !ok || entry.host != mr.host {
+		return nil
+	}
+	return entry.src
 }
 
 func (s *RangeSeeder) mountedRangeIDs() []rangedir.RangeID {
@@ -385,12 +406,16 @@ func (s *RangeSeeder) StageRangeOnce(ctx context.Context, rangeID rangedir.Range
 
 	s.mu.Lock()
 	prev := s.staged[rangeID]
+	if prev != nil && prev.host != mr.host {
+		delete(s.staged, rangeID)
+		prev = nil
+	}
 	var (
 		prevETag *string
 		prevMeta *virtuallog.RangeSnapshotMetadata
 	)
 	if prev != nil {
-		if wm.Epoch == prev.wm.Epoch && wm.Index < prev.wm.Index+s.minIndexDelta {
+		if wm.Epoch == prev.wm.Epoch && (wm.Index <= prev.wm.Index || wm.Index-prev.wm.Index < s.minIndexDelta) {
 			s.mu.Unlock()
 			s.stagesSkipped.Add(1)
 			return nil, false, nil
@@ -414,10 +439,13 @@ func (s *RangeSeeder) StageRangeOnce(ctx context.Context, rangeID rangedir.Range
 	})
 	if err != nil {
 		// On HTTP 412 / ErrFenced (e.g., another follower or GC bumped the
-		// manifest ETag), drop our cached ETag so the next cycle auto-syncs.
+		// manifest ETag), drop only our stale cached entry so a concurrent
+		// winner's freshly cached ETag is never evicted.
 		if errors.Is(err, virtuallog.ErrFenced) {
 			s.mu.Lock()
-			delete(s.staged, rangeID)
+			if prev != nil && s.staged[rangeID] == prev {
+				delete(s.staged, rangeID)
+			}
 			s.mu.Unlock()
 		}
 		return nil, false, err
@@ -425,6 +453,7 @@ func (s *RangeSeeder) StageRangeOnce(ctx context.Context, rangeID rangedir.Range
 
 	s.mu.Lock()
 	s.staged[rangeID] = &stagedRangeState{
+		host: mr.host,
 		etag: res.ETag,
 		meta: res.Metadata,
 		wm:   res.Metadata.Watermark,
@@ -485,8 +514,13 @@ func (s *RangeSeeder) HydrateRange(ctx context.Context, rangeID rangedir.RangeID
 		}, nil
 	}
 
-	src := s.SnapshotSource(rangeID)
-	if src == nil {
+	s.mu.Lock()
+	entry, ok := s.sources[rangeID]
+	s.mu.Unlock()
+	var src *virtuallog.ObjStoreRangeSnapshotSource
+	if ok && entry.host == mr.host && entry.src != nil {
+		src = entry.src
+	} else {
 		var aerr error
 		src, aerr = s.AttachRange(rangeID)
 		if aerr != nil {

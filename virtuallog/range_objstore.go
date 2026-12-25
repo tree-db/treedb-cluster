@@ -12,6 +12,7 @@ import (
 	"hash/crc32"
 	"hash/fnv"
 	"io"
+	"math"
 	"os"
 	"path"
 	"strings"
@@ -39,6 +40,11 @@ const (
 	rangeSnapTagTrailerByte     = uint8(2)
 	rangeSnapTrailerTotalBytes  = 17
 	maxRangeObjIDBytes          = 256
+	maxRangeManifestJSONBytes   = 4 << 20  // 4 MiB pointer manifest cap
+	maxRangeMetaJSONBytes       = 64 << 20 // 64 MiB range_meta.json cap
+	maxRangeSnapHeaderBytes     = rangeSnapFixedHeaderBytes + replication.MaxPartitionIDBytes + 2*maxRangeSnapKeyBytes + 4
+	maxHydrateChunks            = 1 << 20  // 1,048,576 chunks cap
+	maxHydrateChunkBytes        = 64 << 20 // 64 MiB single-chunk cap
 )
 
 // RangeChunkRef describes one immutable content-addressed range snapshot chunk
@@ -288,6 +294,10 @@ func FetchRangeSnapshotManifest(
 	if err != nil {
 		return nil, nil, "", err
 	}
+	if len(raw) == 0 || len(raw) > maxRangeManifestJSONBytes {
+		return nil, nil, "", fmt.Errorf("%w: range manifest %q size %d exceeds limit %d",
+			replication.ErrCorruptEnvelope, manifestKey, len(raw), maxRangeManifestJSONBytes)
+	}
 	var manifest objstore.SnapshotManifest
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		return nil, nil, "", fmt.Errorf("%w: decode range manifest %q: %v", replication.ErrCorruptEnvelope, manifestKey, err)
@@ -295,8 +305,8 @@ func FetchRangeSnapshotManifest(
 	if manifest.SchemaVersion != objstore.SnapshotManifestSchemaVersion || manifest.SnapshotID == "" || manifest.MetaFile == "" {
 		return nil, nil, "", fmt.Errorf("%w: invalid range manifest %q", replication.ErrCorruptEnvelope, manifestKey)
 	}
-	if manifest.MetaBytes <= 0 || !isValidSHA256HexLower(strings.ToLower(manifest.MetaSHA256)) {
-		return nil, nil, "", fmt.Errorf("%w: invalid range manifest metadata digest %q", replication.ErrCorruptEnvelope, manifestKey)
+	if manifest.MetaBytes <= 0 || manifest.MetaBytes > maxRangeMetaJSONBytes || !isValidSHA256HexLower(strings.ToLower(manifest.MetaSHA256)) {
+		return nil, nil, "", fmt.Errorf("%w: invalid range manifest metadata digest or size (%d) in %q", replication.ErrCorruptEnvelope, manifest.MetaBytes, manifestKey)
 	}
 	metaRel := strings.TrimSpace(strings.ReplaceAll(manifest.MetaFile, "\\", "/"))
 	if metaRel == "" || strings.HasPrefix(metaRel, "/") || strings.Contains(metaRel, "..") {
@@ -1034,8 +1044,8 @@ func fetchAndVerifyRangeSnapshot(
 	}
 	// A snapshot at index W followed by WAL tail replay starting at W+1 bridges
 	// a Safekeeper WAL whose earliest uncompacted entry is safekeeperFirstIdx
-	// whenever W+1 >= safekeeperFirstIdx (i.e., zero gap between snapshot and WAL).
-	if safekeeperFirstIdx > 1 && meta.Watermark.Index+1 < safekeeperFirstIdx {
+	// whenever W >= safekeeperFirstIdx-1 (subtraction avoids uint64 overflow).
+	if safekeeperFirstIdx > 1 && meta.Watermark.Index < safekeeperFirstIdx-1 {
 		return nil, nil, nil, 0, 0, fmt.Errorf("%w: range snapshot index %d cannot bridge safekeeper first index %d",
 			ErrWALPruned, meta.Watermark.Index, safekeeperFirstIdx)
 	}
@@ -1049,8 +1059,13 @@ func fetchAndVerifyRangeSnapshot(
 				ErrStaleEpoch, meta.Watermark, minWM)
 		}
 	}
-	if len(meta.HeaderBytes) < rangeSnapFixedHeaderBytes || len(meta.TrailerBytes) != rangeSnapTrailerTotalBytes {
-		return nil, nil, nil, 0, 0, fmt.Errorf("%w: invalid range snapshot header/trailer lengths", replication.ErrCorruptEnvelope)
+	if len(meta.HeaderBytes) < rangeSnapFixedHeaderBytes || len(meta.HeaderBytes) > maxRangeSnapHeaderBytes || len(meta.TrailerBytes) != rangeSnapTrailerTotalBytes {
+		return nil, nil, nil, 0, 0, fmt.Errorf("%w: invalid range snapshot header/trailer lengths (%d/%d)",
+			replication.ErrCorruptEnvelope, len(meta.HeaderBytes), len(meta.TrailerBytes))
+	}
+	if len(meta.Chunks) > maxHydrateChunks {
+		return nil, nil, nil, 0, 0, fmt.Errorf("%w: range snapshot chunk count %d exceeds limit %d",
+			replication.ErrCorruptEnvelope, len(meta.Chunks), maxHydrateChunks)
 	}
 
 	var expectedChunkOffset int64
@@ -1063,13 +1078,21 @@ func fetchAndVerifyRangeSnapshot(
 		if ch.ObjectKey != wantRelKey {
 			return nil, nil, nil, 0, 0, fmt.Errorf("%w: chunk %d object_key %q != %q", replication.ErrCorruptEnvelope, i, ch.ObjectKey, wantRelKey)
 		}
-		if ch.Bytes < 0 || ch.Offset != expectedChunkOffset {
+		if ch.Bytes <= 0 || ch.Bytes > maxHydrateChunkBytes || ch.Offset != expectedChunkOffset {
 			return nil, nil, nil, 0, 0, fmt.Errorf("%w: chunk %d invalid size/offset (%d/%d, want offset %d)",
 				replication.ErrCorruptEnvelope, i, ch.Bytes, ch.Offset, expectedChunkOffset)
 		}
+		if ch.Bytes > math.MaxInt64-expectedChunkOffset {
+			return nil, nil, nil, 0, 0, fmt.Errorf("%w: chunk %d offset/size overflow", replication.ErrCorruptEnvelope, i)
+		}
 		expectedChunkOffset += ch.Bytes
 	}
-	totalStream := uint64(len(meta.HeaderBytes)) + uint64(expectedChunkOffset) + uint64(len(meta.TrailerBytes))
+	headerLen := int64(len(meta.HeaderBytes))
+	trailerLen := int64(len(meta.TrailerBytes))
+	if expectedChunkOffset > math.MaxInt64-headerLen-trailerLen {
+		return nil, nil, nil, 0, 0, fmt.Errorf("%w: range snapshot total stream size overflows int64", replication.ErrCorruptEnvelope)
+	}
+	totalStream := uint64(headerLen + expectedChunkOffset + trailerLen)
 	if totalStream != meta.TotalStreamBytes {
 		return nil, nil, nil, 0, 0, fmt.Errorf("%w: range snapshot stream size %d != metadata total %d",
 			replication.ErrCorruptEnvelope, totalStream, meta.TotalStreamBytes)
@@ -1083,7 +1106,6 @@ func fetchAndVerifyRangeSnapshot(
 		}
 	}()
 
-	headerLen := int64(len(meta.HeaderBytes))
 	if totalStream <= maxRangeStageInMemBytes {
 		assembled.mem = make([]byte, totalStream)
 		copy(assembled.mem[0:headerLen], meta.HeaderBytes)
@@ -1103,7 +1125,10 @@ func fetchAndVerifyRangeSnapshot(
 		}
 	}
 
-	var totalBytesDown atomic.Int64
+	var (
+		totalBytesDown atomic.Int64
+		chunksVerified atomic.Int64
+	)
 	if len(meta.Chunks) > 0 {
 		workers := concurrency
 		if workers > len(meta.Chunks) {
@@ -1144,7 +1169,8 @@ func fetchAndVerifyRangeSnapshot(
 					if !ok {
 						return
 					}
-					if dlCtx.Err() != nil {
+					if dlErr := dlCtx.Err(); dlErr != nil {
+						setErr(dlErr)
 						return
 					}
 					ch := meta.Chunks[idx]
@@ -1187,12 +1213,20 @@ func fetchAndVerifyRangeSnapshot(
 						copy(assembled.mem[dstOff:dstOff+ch.Bytes], data)
 					}
 					totalBytesDown.Add(ch.Bytes)
+					chunksVerified.Add(1)
 				}
 			})
 		}
 		wg.Wait()
 		if firstErr != nil {
 			return nil, nil, nil, 0, 0, firstErr
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, 0, 0, err
+		}
+		if chunksVerified.Load() != int64(len(meta.Chunks)) {
+			return nil, nil, nil, 0, 0, fmt.Errorf("%w: verified %d of %d chunks",
+				replication.ErrCorruptEnvelope, chunksVerified.Load(), len(meta.Chunks))
 		}
 	}
 
@@ -1431,8 +1465,9 @@ type rangeChunkUploadPool struct {
 	paceMu     dst.Mutex
 	nextSendAt time.Time
 
-	errMu    dst.Mutex
-	firstErr error
+	errMu           dst.Mutex
+	firstErr        error
+	expectedUploads int64
 
 	chunksUploaded atomic.Int64
 	chunksReused   atomic.Int64
@@ -1513,7 +1548,8 @@ func (p *rangeChunkUploadPool) worker() {
 		if !ok {
 			return
 		}
-		if p.ctx.Err() != nil {
+		if ctxErr := p.ctx.Err(); ctxErr != nil {
+			p.recordErr(ctxErr)
 			continue
 		}
 		if err := p.pace(len(task.data)); err != nil {
@@ -1561,6 +1597,7 @@ func (p *rangeChunkUploadPool) Submit(chunk []byte, offset int64) error {
 	}
 	p.knownSHAs[shaHex] = struct{}{}
 	fullKey := joinRangeObjKey(p.prefix, relKey)
+	p.expectedUploads++
 	p.jobs.Send(uploadTask{fullKey: fullKey, data: chunk})
 	return nil
 }
@@ -1571,7 +1608,16 @@ func (p *rangeChunkUploadPool) CloseAndWait() error {
 	p.errMu.Lock()
 	err := p.firstErr
 	p.errMu.Unlock()
-	return err
+	if err != nil {
+		return err
+	}
+	if ctxErr := p.ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if completed := p.chunksUploaded.Load() + p.chunksDedupRem.Load(); completed != p.expectedUploads {
+		return fmt.Errorf("virtuallog: incomplete chunk uploads (%d of %d completed)", completed, p.expectedUploads)
+	}
+	return nil
 }
 
 func (p *rangeChunkUploadPool) Chunks() []RangeChunkRef {

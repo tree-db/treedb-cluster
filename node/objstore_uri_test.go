@@ -111,6 +111,36 @@ func TestParseObjStoreURI_S3AndR2AndFS(t *testing.T) {
 			uri:     "s3://my-bucket/prefix#frag",
 			wantErr: true,
 		},
+		{
+			name:    "reject file path traversal",
+			uri:     "file:///var/lib/../../etc",
+			wantErr: true,
+		},
+		{
+			name:    "reject file backslash",
+			uri:     "file:///var/lib\\escape",
+			wantErr: true,
+		},
+		{
+			name:    "reject s3 bucket with colon port injection",
+			uri:     "s3://bkt:9000/p",
+			wantErr: true,
+		},
+		{
+			name:    "reject s3 bucket with dotdot",
+			uri:     "s3://bad..bucket/p",
+			wantErr: true,
+		},
+		{
+			name:    "reject r2 account with colon",
+			uri:     "r2://bkt/p?account=acct:123",
+			wantErr: true,
+		},
+		{
+			name:    "reject r2 host account with colon",
+			uri:     "r2://acct:123.r2.cloudflarestorage.com/bkt/p",
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -171,6 +201,24 @@ func TestApplyObjStoreURI_ConflictsAndLegacyCompat(t *testing.T) {
 		"s3-prefix": true,
 	}); !errors.Is(err, virtuallog.ErrInvalidConfig) {
 		t.Fatalf("expected conflict error for differing -s3-prefix, got %v", err)
+	}
+
+	// Conflicting -objstore ?region=... + different -s3-region must fail closed.
+	cfg = S3Config{Region: "eu-west-1"}
+	if err := ApplyObjStoreURI(&cfg, "s3://bucket/uri-prefix?endpoint=http://127.0.0.1:9000&region=us-west-2", map[string]bool{
+		"objstore":  true,
+		"s3-region": true,
+	}); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("expected conflict error for differing -s3-region, got %v", err)
+	}
+
+	// Conflicting -objstore ?access_key=... + different -s3-access-key must fail closed.
+	cfg = S3Config{AccessKeyID: "AKIA_FLAG"}
+	if err := ApplyObjStoreURI(&cfg, "s3://bucket/uri-prefix?endpoint=http://127.0.0.1:9000&access_key=AKIA_URI", map[string]bool{
+		"objstore":      true,
+		"s3-access-key": true,
+	}); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("expected conflict error for differing -s3-access-key, got %v", err)
 	}
 
 	// Compatible: -objstore supplies endpoint/prefix while -s3-access-key / -s3-secret-key supply creds.

@@ -106,6 +106,9 @@ func parseS3ObjStoreURI(u *url.URL, raw string) (S3Config, error) {
 			endpoint = fmt.Sprintf("https://%s.s3.%s.amazonaws.com", bucket, region)
 		}
 	}
+	if err := validateHTTPBaseURL(endpoint); err != nil {
+		return S3Config{}, fmt.Errorf("%w: synthesized s3 endpoint %q is invalid: %v", virtuallog.ErrInvalidConfig, endpoint, err)
+	}
 
 	return S3Config{
 		Endpoint:        endpoint,
@@ -191,6 +194,10 @@ func parseR2ObjStoreURI(u *url.URL, raw string) (S3Config, error) {
 		}
 	}
 
+	if err := validateHTTPBaseURL(endpoint); err != nil {
+		return S3Config{}, fmt.Errorf("%w: synthesized r2 endpoint %q is invalid: %v", virtuallog.ErrInvalidConfig, endpoint, err)
+	}
+
 	return S3Config{
 		Endpoint:        endpoint,
 		Prefix:          prefix,
@@ -209,6 +216,14 @@ func parseFileObjStoreURI(u *url.URL, raw string) (S3Config, error) {
 	if strings.TrimSpace(u.Path) == "" || !strings.HasPrefix(u.Path, "/") {
 		return S3Config{}, fmt.Errorf("%w: file objstore URI %q requires an absolute directory path", virtuallog.ErrInvalidConfig, raw)
 	}
+	if err := validateFileURIPath(u.Path); err != nil {
+		return S3Config{}, fmt.Errorf("%w: invalid file objstore path in %q: %v", virtuallog.ErrInvalidConfig, raw, err)
+	}
+	if u.RawPath != "" {
+		if err := validateFileURIPath(u.RawPath); err != nil {
+			return S3Config{}, fmt.Errorf("%w: invalid file objstore raw path in %q: %v", virtuallog.ErrInvalidConfig, raw, err)
+		}
+	}
 	q := u.Query()
 	if err := rejectUnknownQueryParams(q, "prefix"); err != nil {
 		return S3Config{}, fmt.Errorf("%w: %v", virtuallog.ErrInvalidConfig, err)
@@ -223,18 +238,48 @@ func parseFileObjStoreURI(u *url.URL, raw string) (S3Config, error) {
 	}, nil
 }
 
+func validateFileURIPath(p string) error {
+	if !utf8.ValidString(p) {
+		return fmt.Errorf("path is not valid UTF-8")
+	}
+	if strings.Contains(p, "\\") {
+		return fmt.Errorf("path %q must not contain backslashes", p)
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x20 || p[i] == 0x7f {
+			return fmt.Errorf("path contains control characters")
+		}
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return fmt.Errorf("path %q must not contain '..' traversal segments", p)
+		}
+	}
+	return nil
+}
+
 func validateBucketName(raw string) (string, error) {
 	b := strings.TrimSpace(raw)
-	if b == "" || b == "." || b == ".." || strings.ContainsAny(b, "/\\ \t\r\n") || !utf8.ValidString(b) {
+	if b == "" || b == "." || b == ".." || strings.Contains(b, "..") || !utf8.ValidString(b) || strings.ContainsAny(b, "/\\:@?# \t\r\n") {
 		return "", fmt.Errorf("invalid bucket name %q", raw)
+	}
+	for i := 0; i < len(b); i++ {
+		if b[i] < 0x20 || b[i] == 0x7f {
+			return "", fmt.Errorf("bucket name contains control characters")
+		}
 	}
 	return b, nil
 }
 
 func validateR2AccountID(raw string) error {
 	s := strings.TrimSpace(raw)
-	if s == "" || strings.ContainsAny(s, "./\\ \t\r\n") || !utf8.ValidString(s) {
+	if s == "" || !utf8.ValidString(s) || strings.ContainsAny(s, "./\\:@?# \t\r\n") {
 		return fmt.Errorf("invalid R2 account ID %q", raw)
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return fmt.Errorf("R2 account ID contains control characters")
+		}
 	}
 	return nil
 }
@@ -301,8 +346,22 @@ func ApplyObjStoreURI(dst *S3Config, rawURI string, setFlags map[string]bool) er
 	if err != nil {
 		return err
 	}
+	parsedURL, _ := url.Parse(trimmed)
+	q := parsedURL.Query()
 	if setFlags["s3-prefix"] && parsed.Prefix != "" && strings.Trim(strings.TrimSpace(dst.Prefix), "/") != parsed.Prefix {
 		return fmt.Errorf("%w: conflicting -objstore prefix %q and -s3-prefix %q", virtuallog.ErrInvalidConfig, parsed.Prefix, dst.Prefix)
+	}
+	if setFlags["s3-region"] && strings.TrimSpace(q.Get("region")) != "" && strings.TrimSpace(dst.Region) != parsed.Region {
+		return fmt.Errorf("%w: conflicting -objstore region %q and -s3-region %q", virtuallog.ErrInvalidConfig, parsed.Region, dst.Region)
+	}
+	if setFlags["s3-access-key"] && parsed.AccessKeyID != "" && strings.TrimSpace(dst.AccessKeyID) != parsed.AccessKeyID {
+		return fmt.Errorf("%w: conflicting -objstore access_key and -s3-access-key", virtuallog.ErrInvalidConfig)
+	}
+	if setFlags["s3-secret-key"] && parsed.SecretAccessKey != "" && strings.TrimSpace(dst.SecretAccessKey) != parsed.SecretAccessKey {
+		return fmt.Errorf("%w: conflicting -objstore secret_key and -s3-secret-key", virtuallog.ErrInvalidConfig)
+	}
+	if setFlags["s3-session-token"] && parsed.SessionToken != "" && strings.TrimSpace(dst.SessionToken) != parsed.SessionToken {
+		return fmt.Errorf("%w: conflicting -objstore session_token and -s3-session-token", virtuallog.ErrInvalidConfig)
 	}
 
 	dst.Endpoint = parsed.Endpoint

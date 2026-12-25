@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -51,6 +52,142 @@ func TestSelectStagingCandidate_PrefersCaughtUpFollower(t *testing.T) {
 	// When allowPrimaryFallback is false and followers lag, pick nothing.
 	if _, ok := SelectStagingCandidate(lagging, 64, false); ok {
 		t.Fatalf("expected no candidate when followers lag and primary fallback is disabled")
+	}
+
+	// Overflow check: maxFollowerLag == math.MaxUint64 must not wrap around.
+	picked, ok = SelectStagingCandidate(lagging, math.MaxUint64, false)
+	if !ok || picked.NodeID != 2 || picked.IsLeader {
+		t.Fatalf("expected follower node 2 when maxFollowerLag=MaxUint64, got ok=%v picked=%+v", ok, picked)
+	}
+}
+
+func TestRangeSeeder_RemoveAndRemountRefreshesSourceAndStagedState(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	desc := rangedir.RangeDescriptor{
+		RangeID:        1,
+		StartKey:       []byte("a"),
+		EndKey:         []byte("z"),
+		RangeEpoch:     1,
+		ConsensusEpoch: 1,
+		Voters:         []uint64{1},
+	}
+
+	rmLeader, err := NewRangeManager(ctx, RangeManagerConfig{
+		NodeID:           1,
+		OwnerID:          "leader-1",
+		DataDir:          filepath.Join(t.TempDir(), "l1"),
+		RaftAddr:         "127.0.0.1:0",
+		P2PStreamAddr:    "127.0.0.1:0",
+		EngineWorkers:    2,
+		ApplyFuncFactory: makeRangeTestApplyFunc,
+		CanBatchApply:    canBatchKVCommand,
+	})
+	if err != nil {
+		t.Fatalf("NewRangeManager leader: %v", err)
+	}
+	defer func() { _ = rmLeader.Close() }()
+	if _, err := rmLeader.MountRange(ctx, MountRangeConfig{Descriptor: desc, Role: virtuallog.RolePrimary}); err != nil {
+		t.Fatalf("mount leader range: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		payload, _ := encodeKVCommand(kvOpPut, fmt.Sprintf("a/k-%02d", i), []byte(fmt.Sprintf("v-%02d", i)))
+		if _, err := rmLeader.Host(1).Propose(ctx, fmt.Sprintf("p-%d", i), payload, nil); err != nil {
+			t.Fatalf("propose %d: %v", i, err)
+		}
+	}
+
+	backend := &failing503Backend{MemoryBackend: objstore.NewMemoryBackend()}
+	leaderSeeder, err := NewRangeSeeder(RangeSeederConfig{
+		Manager: rmLeader,
+		Backend: backend,
+		Prefix:  "remount-test",
+	})
+	if err != nil {
+		t.Fatalf("NewRangeSeeder leader: %v", err)
+	}
+	defer func() { _ = leaderSeeder.Close() }()
+	if _, staged, err := leaderSeeder.StageRangeOnce(ctx, 1); err != nil || !staged {
+		t.Fatalf("stage leader range: staged=%v err=%v", staged, err)
+	}
+
+	rmJoiner, err := NewRangeManager(ctx, RangeManagerConfig{
+		NodeID:           2,
+		OwnerID:          "joiner-2",
+		DataDir:          filepath.Join(t.TempDir(), "j2"),
+		RaftAddr:         "127.0.0.1:0",
+		P2PStreamAddr:    "127.0.0.1:0",
+		EngineWorkers:    2,
+		ApplyFuncFactory: makeRangeTestApplyFunc,
+		CanBatchApply:    canBatchKVCommand,
+	})
+	if err != nil {
+		t.Fatalf("NewRangeManager joiner: %v", err)
+	}
+	defer func() { _ = rmJoiner.Close() }()
+	rmJoiner.SetPeerAddr(1, rmLeader.RaftAddr(), rmLeader.StreamAddr())
+
+	joinerDesc := desc.Clone()
+	joinerDesc.Voters = []uint64{2}
+	if _, err := rmJoiner.MountRange(ctx, MountRangeConfig{
+		Descriptor:       joinerDesc,
+		Role:             virtuallog.RoleFollower,
+		AutoStartTailing: false,
+	}); err != nil {
+		t.Fatalf("initial mount joiner: %v", err)
+	}
+
+	joinerSeeder, err := NewRangeSeeder(RangeSeederConfig{
+		Manager:        rmJoiner,
+		Backend:        backend,
+		Prefix:         "remount-test",
+		MaxRetries:     1,
+		RetryBaseDelay: 5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewRangeSeeder joiner: %v", err)
+	}
+	defer func() { _ = joinerSeeder.Close() }()
+
+	oldSrc, err := joinerSeeder.AttachRange(1)
+	if err != nil || oldSrc == nil {
+		t.Fatalf("initial AttachRange: src=%v err=%v", oldSrc, err)
+	}
+
+	// RemoveRange + re-MountRange creates a brand-new PartitionHost & P2PRangeStreamClient.
+	if err := rmJoiner.RemoveRange(ctx, 1); err != nil {
+		t.Fatalf("RemoveRange: %v", err)
+	}
+	if _, err := rmJoiner.MountRange(ctx, MountRangeConfig{
+		Descriptor:       joinerDesc,
+		Role:             virtuallog.RoleFollower,
+		AutoStartTailing: false,
+	}); err != nil {
+		t.Fatalf("re-MountRange: %v", err)
+	}
+
+	// SnapshotSource MUST NOT return the stale source from the removed PartitionHost!
+	if stale := joinerSeeder.SnapshotSource(1); stale != nil {
+		t.Fatalf("expected SnapshotSource(1) == nil after RemoveRange + re-MountRange, got %p", stale)
+	}
+
+	// Force S3 503 so HydrateRange MUST re-attach a fresh ObjStoreRangeSnapshotSource
+	// bound to the NEW PartitionHost/streamClient and fall back to P2P cleanly!
+	backend.fail503.Store(true)
+	out, err := joinerSeeder.HydrateRange(ctx, 1)
+	if err != nil {
+		t.Fatalf("HydrateRange after remount: %v", err)
+	}
+	if out.Source != HydrateSourceP2P {
+		t.Fatalf("expected HydrateSourceP2P after remount under 503, got %s", out.Source)
+	}
+	newSrc := joinerSeeder.SnapshotSource(1)
+	if newSrc == nil || newSrc == oldSrc {
+		t.Fatalf("expected fresh ObjStoreRangeSnapshotSource after remount (old=%p new=%p)", oldSrc, newSrc)
+	}
+	if got, gerr := rmJoiner.DB().Get([]byte("a/k-09")); gerr != nil || string(got) != "v-09" {
+		t.Fatalf("remounted joiner missing a/k-09: got=%q err=%v", string(got), gerr)
 	}
 }
 

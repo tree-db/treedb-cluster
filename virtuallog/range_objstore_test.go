@@ -3,10 +3,14 @@ package virtuallog_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path"
 	"path/filepath"
 	"strings"
@@ -728,5 +732,272 @@ func TestRangeObjStore_NilBackendUsesP2PFallbackAndNonBlockingStaging(t *testing
 	}
 	if got, err := joinerDB.Get([]byte("a/k-049")); err != nil || string(got) != "concurrent-v-049" {
 		t.Fatalf("joiner missing a/k-049: got=%q err=%v", string(got), err)
+	}
+}
+
+type cancelOnChunkGetBackend struct {
+	*objstore.MemoryBackend
+	cancel     context.CancelFunc
+	chunkCalls atomic.Int64
+}
+
+func (b *cancelOnChunkGetBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	if strings.Contains(key, "/objects/") {
+		if b.chunkCalls.Add(1) == 1 && b.cancel != nil {
+			b.cancel()
+			return nil, context.Canceled
+		}
+	}
+	return b.MemoryBackend.Get(ctx, key)
+}
+
+func TestRangeObjStore_MaliciousOverflowAndOversizedManifestRejected(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	const (
+		prefix = "mal-cluster"
+		partID = "range-11"
+	)
+	bounds := replication.RangeBounds{StartKey: []byte("a"), EndKey: []byte("m")}
+	emptyLoglet := newPrunableMemLoglet(partID, 1)
+	followerDB := openTestSharedDB(t, "mal-follower")
+	if err := followerDB.Set([]byte("a/sentinel"), []byte("intact")); err != nil {
+		t.Fatalf("seed sentinel: %v", err)
+	}
+	follower, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            partID,
+		OwnerID:                "mal-follower",
+		SharedDB:               followerDB,
+		RangeBounds:            &bounds,
+		RangeEpoch:             1,
+		Loglet:                 emptyLoglet,
+		ApplyFunc:              rangeKVApplyFunc,
+		AllowNoSnapshotBackend: true,
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	if err != nil {
+		t.Fatalf("open follower: %v", err)
+	}
+	defer func() { _ = follower.Close() }()
+
+	rangePrefix, err := virtuallog.RangeObjStorePrefix(prefix, partID)
+	if err != nil {
+		t.Fatalf("RangeObjStorePrefix: %v", err)
+	}
+	validSHA := strings.Repeat("a", 64)
+	validObjKey := path.Join("objects", validSHA)
+
+	publishMalicious := func(t *testing.T, meta *virtuallog.RangeSnapshotMetadata, overrideMetaBytes int64) *objstore.MemoryBackend {
+		t.Helper()
+		bk := objstore.NewMemoryBackend()
+		metaJSON, err := json.Marshal(meta)
+		if err != nil {
+			t.Fatalf("marshal meta: %v", err)
+		}
+		sum := sha256.Sum256(metaJSON)
+		metaRel := "snapshots/mal-1/range_meta.json"
+		if err := bk.Put(ctx, path.Join(rangePrefix, metaRel), metaJSON, "application/json"); err != nil {
+			t.Fatalf("put meta: %v", err)
+		}
+		metaBytes := int64(len(metaJSON))
+		if overrideMetaBytes > 0 {
+			metaBytes = overrideMetaBytes
+		}
+		m := &objstore.SnapshotManifest{
+			SchemaVersion:  objstore.SnapshotManifestSchemaVersion,
+			SnapshotID:     "mal-1",
+			CreatedAtUTC:   time.Now().UTC().Format(time.RFC3339Nano),
+			MetaFile:       metaRel,
+			MetaSHA256:     hex.EncodeToString(sum[:]),
+			MetaBytes:      metaBytes,
+			PartitionID:    partID,
+			ConsensusEpoch: 1,
+			ConsensusTerm:  1,
+			ConsensusIndex: 5,
+		}
+		mRaw, _ := json.Marshal(m)
+		if err := bk.Put(ctx, path.Join(rangePrefix, objstore.DefaultManifestFileName), mRaw, "application/json"); err != nil {
+			t.Fatalf("put manifest: %v", err)
+		}
+		return bk
+	}
+
+	// Case 1: Malicious int64-overflowing chunk sizes (must NOT panic; must fail closed).
+	bkOverflow := publishMalicious(t, &virtuallog.RangeSnapshotMetadata{
+		SchemaVersion:    1,
+		RangeID:          partID,
+		PartitionID:      partID,
+		RangeEpoch:       1,
+		Watermark:        replication.Watermark{PartitionID: partID, Epoch: 1, Term: 1, Index: 5},
+		StartKey:         bounds.StartKey,
+		EndKey:           bounds.EndKey,
+		HeaderBytes:      make([]byte, 42),
+		TrailerBytes:     make([]byte, 17),
+		TotalStreamBytes: 59,
+		Chunks: []virtuallog.RangeChunkRef{
+			{ObjectKey: validObjKey, SHA256: validSHA, Bytes: math.MaxInt64, Offset: 0},
+			{ObjectKey: validObjKey, SHA256: validSHA, Bytes: 1024, Offset: math.MaxInt64},
+		},
+	}, 0)
+	if _, err := follower.HydrateRangeFromObjStore(ctx, bkOverflow, prefix, virtuallog.HydrateRangeOptions{}); !errors.Is(err, replication.ErrCorruptEnvelope) {
+		t.Fatalf("expected ErrCorruptEnvelope for overflowing chunk bytes, got %v", err)
+	}
+
+	// Case 2: Zero-byte chunk rejected.
+	bkZero := publishMalicious(t, &virtuallog.RangeSnapshotMetadata{
+		SchemaVersion:    1,
+		RangeID:          partID,
+		PartitionID:      partID,
+		RangeEpoch:       1,
+		Watermark:        replication.Watermark{PartitionID: partID, Epoch: 1, Term: 1, Index: 5},
+		StartKey:         bounds.StartKey,
+		EndKey:           bounds.EndKey,
+		HeaderBytes:      make([]byte, 42),
+		TrailerBytes:     make([]byte, 17),
+		TotalStreamBytes: 59,
+		Chunks: []virtuallog.RangeChunkRef{
+			{ObjectKey: validObjKey, SHA256: validSHA, Bytes: 0, Offset: 0},
+		},
+	}, 0)
+	if _, err := follower.HydrateRangeFromObjStore(ctx, bkZero, prefix, virtuallog.HydrateRangeOptions{}); !errors.Is(err, replication.ErrCorruptEnvelope) {
+		t.Fatalf("expected ErrCorruptEnvelope for zero-byte chunk, got %v", err)
+	}
+
+	// Case 3: Oversized MetaBytes in pointer manifest rejected before reading meta.
+	bkBigMeta := publishMalicious(t, &virtuallog.RangeSnapshotMetadata{
+		SchemaVersion: 1,
+		RangeID:       partID,
+		PartitionID:   partID,
+		RangeEpoch:    1,
+		Watermark:     replication.Watermark{PartitionID: partID, Epoch: 1, Term: 1, Index: 5},
+		StartKey:      bounds.StartKey,
+		EndKey:        bounds.EndKey,
+		HeaderBytes:   make([]byte, 42),
+		TrailerBytes:  make([]byte, 17),
+	}, 128<<20)
+	if _, err := follower.HydrateRangeFromObjStore(ctx, bkBigMeta, prefix, virtuallog.HydrateRangeOptions{}); !errors.Is(err, replication.ErrCorruptEnvelope) {
+		t.Fatalf("expected ErrCorruptEnvelope for oversized MetaBytes, got %v", err)
+	}
+
+	// Case 4: Oversized HeaderBytes rejected.
+	bkBigHdr := publishMalicious(t, &virtuallog.RangeSnapshotMetadata{
+		SchemaVersion:    1,
+		RangeID:          partID,
+		PartitionID:      partID,
+		RangeEpoch:       1,
+		Watermark:        replication.Watermark{PartitionID: partID, Epoch: 1, Term: 1, Index: 5},
+		StartKey:         bounds.StartKey,
+		EndKey:           bounds.EndKey,
+		HeaderBytes:      make([]byte, 200<<10),
+		TrailerBytes:     make([]byte, 17),
+		TotalStreamBytes: 200<<10 + 17,
+	}, 0)
+	if _, err := follower.HydrateRangeFromObjStore(ctx, bkBigHdr, prefix, virtuallog.HydrateRangeOptions{}); !errors.Is(err, replication.ErrCorruptEnvelope) {
+		t.Fatalf("expected ErrCorruptEnvelope for oversized HeaderBytes, got %v", err)
+	}
+
+	// Case 5: SafekeeperFirstIndex == math.MaxUint64 does not wrap around.
+	bkMaxFirst := publishMalicious(t, &virtuallog.RangeSnapshotMetadata{
+		SchemaVersion:    1,
+		RangeID:          partID,
+		PartitionID:      partID,
+		RangeEpoch:       1,
+		Watermark:        replication.Watermark{PartitionID: partID, Epoch: 1, Term: 1, Index: 5},
+		StartKey:         bounds.StartKey,
+		EndKey:           bounds.EndKey,
+		HeaderBytes:      make([]byte, 42),
+		TrailerBytes:     make([]byte, 17),
+		TotalStreamBytes: 59,
+	}, 0)
+	if _, err := follower.HydrateRangeFromObjStore(ctx, bkMaxFirst, prefix, virtuallog.HydrateRangeOptions{
+		SafekeeperFirstIndex: math.MaxUint64,
+	}); !errors.Is(err, virtuallog.ErrWALPruned) {
+		t.Fatalf("expected ErrWALPruned for SafekeeperFirstIndex=MaxUint64, got %v", err)
+	}
+
+	if got, gerr := followerDB.Get([]byte("a/sentinel")); gerr != nil || string(got) != "intact" {
+		t.Fatalf("SharedDB mutated after malicious manifests: got=%q err=%v", string(got), gerr)
+	}
+}
+
+func TestRangeObjStore_CanceledContextNeverReturnsZeroStream(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	const (
+		prefix = "cancel-cluster"
+		partID = "range-12"
+	)
+	bounds := replication.RangeBounds{StartKey: []byte("a"), EndKey: []byte("m")}
+	loglet := newPrunableMemLoglet(partID, 1)
+
+	leaderDB := openTestSharedDB(t, "cancel-leader")
+	followerDB := openTestSharedDB(t, "cancel-follower")
+
+	leader, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            partID,
+		OwnerID:                "leader",
+		SharedDB:               leaderDB,
+		RangeBounds:            &bounds,
+		RangeEpoch:             1,
+		Loglet:                 loglet,
+		ApplyFunc:              rangeKVApplyFunc,
+		AllowNoSnapshotBackend: true,
+	})
+	if err != nil {
+		t.Fatalf("open leader: %v", err)
+	}
+	defer func() { _ = leader.Close() }()
+
+	for i := 0; i < 60; i++ {
+		k := fmt.Sprintf("a/k-%03d", i)
+		v := strings.Repeat("c", 512)
+		if _, err := leader.Propose(ctx, fmt.Sprintf("c-%d", i), encodeRangeKV([]byte(k), []byte(v)), nil); err != nil {
+			t.Fatalf("propose %d: %v", i, err)
+		}
+	}
+
+	mem := objstore.NewMemoryBackend()
+	if _, err := leader.StageRangeSnapshotObjStore(ctx, mem, prefix, virtuallog.StageRangeSnapshotOptions{
+		TargetChunkBytes: 4 << 10,
+		MinChunkBytes:    1 << 10,
+		MaxChunkBytes:    8 << 10,
+	}); err != nil {
+		t.Fatalf("StageRangeSnapshotObjStore: %v", err)
+	}
+
+	emptyLoglet := newPrunableMemLoglet(partID, 1)
+	follower, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            partID,
+		OwnerID:                "follower",
+		SharedDB:               followerDB,
+		RangeBounds:            &bounds,
+		RangeEpoch:             1,
+		Loglet:                 emptyLoglet,
+		ApplyFunc:              rangeKVApplyFunc,
+		AllowNoSnapshotBackend: true,
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	if err != nil {
+		t.Fatalf("open follower: %v", err)
+	}
+	defer func() { _ = follower.Close() }()
+
+	// Pre-canceled context must fail immediately with context.Canceled.
+	preCanceled, preCancel := context.WithCancel(ctx)
+	preCancel()
+	if _, err := follower.HydrateRangeFromObjStore(preCanceled, mem, prefix, virtuallog.HydrateRangeOptions{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled for pre-canceled ctx, got %v", err)
+	}
+
+	// Mid-download cancellation must return context.Canceled, never an all-zero unverified stream.
+	midCtx, midCancel := context.WithCancel(ctx)
+	cancelBk := &cancelOnChunkGetBackend{MemoryBackend: mem, cancel: midCancel}
+	if _, err := follower.HydrateRangeFromObjStore(midCtx, cancelBk, prefix, virtuallog.HydrateRangeOptions{
+		HydrateConcurrency: 4,
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled for mid-download cancel, got %v", err)
+	}
+	if got, _ := followerDB.Get([]byte("a/k-000")); len(got) != 0 {
+		t.Fatalf("expected no partial data installed on canceled hydration, got %q", string(got))
 	}
 }
