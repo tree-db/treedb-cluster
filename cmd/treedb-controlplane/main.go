@@ -7,6 +7,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -30,6 +31,7 @@ import (
 	"github.com/tree-db/treedb-distributed/controlplane"
 	"github.com/tree-db/treedb-distributed/node"
 	"github.com/tree-db/treedb-distributed/transport/tcp"
+	"github.com/tree-db/treedb-distributed/transport/tlsconfig"
 )
 
 const maxAdminBodyBytes = 1 << 20 // 1 MiB
@@ -65,6 +67,11 @@ func run(args []string) error {
 		httpPeers            = fs.String("http-peers", "", "comma-separated control-plane HTTP peer map id=http://host:port for leader forwarding")
 		leaderForwardMode    = fs.String("leader-forward", "proxy", "non-leader HTTP forwarding mode for -store=metaraft: proxy or redirect")
 		raftDisableSync      = fs.Bool("raft-disable-sync", false, "disable fsync on Meta-Raft local WAL (testing/benchmarks only)")
+		tlsCertFile          = fs.String("tls-cert", "", "path to PEM-encoded TLS certificate for cluster mTLS 1.3")
+		tlsKeyFile           = fs.String("tls-key", "", "path to PEM-encoded TLS private key for cluster mTLS 1.3")
+		tlsCAFile            = fs.String("tls-ca", "", "path to PEM-encoded root CA bundle for verifying cluster peers/clients")
+		tlsRequireClient     = fs.Bool("tls-require-client-cert", false, "require and verify client X.509 certificates on HTTP endpoints")
+		tlsReloadInterval    = fs.Duration("tls-reload-interval", tlsconfig.DefaultReloadCheckInterval, "background check interval for hot-reloading rotated TLS certificates on disk")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -72,6 +79,7 @@ func run(args []string) error {
 
 	var (
 		store      controlplane.MetadataStore
+		tlsBundle  *tlsconfig.DynamicCertBundle
 		cleanupFns []func()
 		err        error
 	)
@@ -80,6 +88,29 @@ func run(args []string) error {
 			cleanupFns[i]()
 		}
 	}()
+
+	tlsCfg := tlsconfig.Config{
+		CertFile:            *tlsCertFile,
+		KeyFile:             *tlsKeyFile,
+		CAFile:              *tlsCAFile,
+		RequireClientCert:   *tlsRequireClient,
+		ReloadCheckInterval: *tlsReloadInterval,
+		EnableSIGHUP:        true,
+		Logger:              log.Printf,
+	}
+	if tlsCfg.Enabled() {
+		if err := tlsCfg.Validate(); err != nil {
+			return err
+		}
+		if strings.TrimSpace(tlsCfg.CertFile) == "" || strings.TrimSpace(tlsCfg.KeyFile) == "" {
+			return fmt.Errorf("%w: controlplane TLS requires both -tls-cert and -tls-key", tlsconfig.ErrInvalidConfig)
+		}
+		tlsBundle, err = tlsconfig.NewDynamicCertBundle(tlsCfg)
+		if err != nil {
+			return fmt.Errorf("init controlplane TLS bundle: %w", err)
+		}
+		cleanupFns = append(cleanupFns, func() { _ = tlsBundle.Close() })
+	}
 
 	switch strings.ToLower(strings.TrimSpace(*storeType)) {
 	case "memory":
@@ -125,10 +156,31 @@ func run(args []string) error {
 				remotePeers[id] = addr
 			}
 		}
-		tr, err := tcp.NewTCPTransport(tcp.TCPConfig{
+		tcpCfg := tcp.TCPConfig{
 			ListenAddr: strings.TrimSpace(*raftAddr),
 			Peers:      remotePeers,
-		})
+		}
+		if tlsBundle != nil {
+			reqClient := tlsCfg.RequireClientCert || tlsBundle.CACertPool() != nil
+			var raftRoles []tlsconfig.Role
+			if reqClient {
+				raftRoles = []tlsconfig.Role{tlsconfig.RoleControlPlane}
+			}
+			tcpCfg.TLSConfig = tlsBundle.ServerTLSConfig(tlsconfig.ServerOptions{
+				RequireClientCert:  &reqClient,
+				AllowedClientRoles: raftRoles,
+			})
+			clientOpts := tlsconfig.ClientOptions{
+				AllowedServerRoles: raftRoles,
+			}
+			tcpCfg.GetClientTLSConfig = func(addr string) (*tls.Config, error) {
+				return tlsBundle.ClientTLSConfigForAddr(addr, clientOpts)
+			}
+			if reqClient {
+				tcpCfg.PeerAuthorizer = tcp.RolePeerAuthorizer(tlsconfig.RoleControlPlane)
+			}
+		}
+		tr, err := tcp.NewTCPTransport(tcpCfg)
 		if err != nil {
 			return fmt.Errorf("start metaraft tcp transport on %q: %w", *raftAddr, err)
 		}
@@ -159,10 +211,25 @@ func run(args []string) error {
 	)
 	switch strings.ToLower(strings.TrimSpace(*executorMode)) {
 	case "remote":
+		var execHTTPClient *http.Client
+		if tlsBundle != nil {
+			var peerRoles []tlsconfig.Role
+			if tlsCfg.RequireClientCert || tlsBundle.CACertPool() != nil {
+				peerRoles = []tlsconfig.Role{tlsconfig.RoleNode, tlsconfig.RoleSafekeeper}
+			}
+			execHTTPClient = tlsconfig.NewBundleHTTPClient(
+				tlsBundle,
+				tlsconfig.ClientOptions{AllowedServerRoles: peerRoles},
+				3*time.Second,
+				30*time.Second,
+				0,
+			)
+		}
 		remoteExec, err = node.NewRemoteClusterExecutor(node.RemoteClusterExecutorConfig{
 			Store:                store,
 			Prefix:               *objPrefix,
 			SafekeeperAdminToken: *safekeeperAdminToken,
+			HTTPClient:           execHTTPClient,
 		})
 		if err != nil {
 			return fmt.Errorf("init remote cluster executor: %w", err)
@@ -193,20 +260,58 @@ func run(args []string) error {
 		return fmt.Errorf("init controller: %w", err)
 	}
 
+	var proxyHTTPClient *http.Client
+	if tlsBundle != nil {
+		var cpRoles []tlsconfig.Role
+		if tlsCfg.RequireClientCert || tlsBundle.CACertPool() != nil {
+			cpRoles = []tlsconfig.Role{tlsconfig.RoleControlPlane}
+		}
+		proxyHTTPClient = tlsconfig.NewBundleHTTPClient(
+			tlsBundle,
+			tlsconfig.ClientOptions{AllowedServerRoles: cpRoles},
+			5*time.Second,
+			15*time.Second,
+			30*time.Second,
+		)
+	}
+
 	cpSrv, err := controlplane.NewServer(ctrl, controlplane.ServerConfig{
 		Addr:              *listenAddr,
 		MaxBodyBytes:      maxAdminBodyBytes,
 		LeaderForwardMode: controlplane.LeaderForwardMode(strings.ToLower(strings.TrimSpace(*leaderForwardMode))),
+		ProxyHTTPClient:   proxyHTTPClient,
 	})
 	if err != nil {
 		return fmt.Errorf("init controlplane server: %w", err)
 	}
 
 	handler := buildControlPlaneMux(ctrl, cpSrv, remoteExec)
+	if tlsBundle != nil {
+		// Enforce peer X.509 SAN role authorization OUTSIDE WrapLeaderForward
+		// so a follower rejects unauthorized callers before proxying with its
+		// own controlplane-role client certificate.
+		handler = node.WrapControlPlaneHTTP(tlsBundle, tlsCfg.RequireClientCert, handler)
+	}
 
 	ln, err := net.Listen("tcp", *listenAddr)
 	if err != nil {
 		return fmt.Errorf("listen %q: %w", *listenAddr, err)
+	}
+	if tlsBundle != nil {
+		reqClient := tlsCfg.RequireClientCert
+		var allowed []tlsconfig.Role
+		if reqClient || tlsBundle.CACertPool() != nil {
+			allowed = []tlsconfig.Role{
+				tlsconfig.RoleControlPlane,
+				tlsconfig.RoleNode,
+				tlsconfig.RoleSafekeeper,
+				tlsconfig.RoleClient,
+			}
+		}
+		ln = tls.NewListener(ln, tlsBundle.ServerTLSConfig(tlsconfig.ServerOptions{
+			RequireClientCert:  &reqClient,
+			AllowedClientRoles: allowed,
+		}))
 	}
 
 	httpSrv := &http.Server{

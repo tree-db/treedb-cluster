@@ -176,6 +176,7 @@ type logletEntry struct {
 // DiskWALStore and a groupKey-multiplexed TCPTransport.
 type SafekeeperServer struct {
 	cfg        SafekeeperServerConfig
+	tls        *nodeTLSState
 	transport  *tcp.TCPTransport
 	httpLn     net.Listener
 	httpSrv    *http.Server
@@ -208,19 +209,30 @@ func NewSafekeeperServer(cfg SafekeeperServerConfig) (*SafekeeperServer, error) 
 		return nil, fmt.Errorf("safekeeper server: create wal root %q: %w", walRoot, err)
 	}
 
+	tlsState, err := initSafekeeperTLS(normCfg)
+	if err != nil {
+		return nil, err
+	}
+
 	transport, err := tcp.NewTCPTransport(tcp.TCPConfig{
-		ListenAddr: normCfg.RaftAddr,
-		Peers:      filterRemotePeers(normCfg.NodeID, normCfg.Peers),
+		ListenAddr:         normCfg.RaftAddr,
+		Peers:              filterRemotePeers(normCfg.NodeID, normCfg.Peers),
+		TLSConfig:          tlsState.raftServerTLS(),
+		GetClientTLSConfig: tlsState.raftClientTLSFactory(),
+		PeerAuthorizer:     tlsState.raftAuthorizer(),
 	})
 	if err != nil {
+		_ = tlsState.Close()
 		return nil, fmt.Errorf("safekeeper server: start tcp transport: %w", err)
 	}
 
 	httpLn, err := net.Listen("tcp", normCfg.HTTPAddr)
 	if err != nil {
 		_ = transport.Close()
+		_ = tlsState.Close()
 		return nil, fmt.Errorf("safekeeper server: listen http %q: %w", normCfg.HTTPAddr, err)
 	}
+	httpLn = tlsState.wrapListener(httpLn)
 
 	var adminLn net.Listener
 	if normCfg.AdminAddr != "" && normCfg.AdminAddr != normCfg.HTTPAddr {
@@ -228,14 +240,17 @@ func NewSafekeeperServer(cfg SafekeeperServerConfig) (*SafekeeperServer, error) 
 		if err != nil {
 			_ = httpLn.Close()
 			_ = transport.Close()
+			_ = tlsState.Close()
 			return nil, fmt.Errorf("safekeeper server: listen admin %q: %w", normCfg.AdminAddr, err)
 		}
+		adminLn = tlsState.wrapListener(adminLn)
 	}
 
 	var cpClient *controlplane.Client
 	if normCfg.ControlPlaneURL != "" {
 		cpClient, err = controlplane.NewClient(normCfg.ControlPlaneURL, controlplane.ClientConfig{
-			Timeout: 5 * time.Second,
+			HTTPClient: tlsState.controlPlaneHTTPClient(5 * time.Second),
+			Timeout:    5 * time.Second,
 		})
 		if err != nil {
 			if adminLn != nil {
@@ -243,6 +258,7 @@ func NewSafekeeperServer(cfg SafekeeperServerConfig) (*SafekeeperServer, error) 
 			}
 			_ = httpLn.Close()
 			_ = transport.Close()
+			_ = tlsState.Close()
 			return nil, fmt.Errorf("safekeeper server: init controlplane client: %w", err)
 		}
 	}
@@ -250,6 +266,7 @@ func NewSafekeeperServer(cfg SafekeeperServerConfig) (*SafekeeperServer, error) 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	s := &SafekeeperServer{
 		cfg:        normCfg,
+		tls:        tlsState,
 		transport:  transport,
 		httpLn:     httpLn,
 		adminLn:    adminLn,
@@ -267,6 +284,7 @@ func NewSafekeeperServer(cfg SafekeeperServerConfig) (*SafekeeperServer, error) 
 		_ = httpLn.Close()
 		s.closeAllLoglets()
 		_ = transport.Close()
+		_ = tlsState.Close()
 		return nil, err
 	}
 
@@ -283,13 +301,13 @@ func NewSafekeeperServer(cfg SafekeeperServerConfig) (*SafekeeperServer, error) 
 	mux.HandleFunc("/v1/safekeeper/members", s.withAdminAuth(s.handleMembers))
 	mux.HandleFunc("/v1/safekeeper/", s.handleSafekeeper)
 
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := tlsState.wrapSafekeeperHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if hasEncodedPathTraversal(r.URL.RawPath) {
 			writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid encoded path characters")
 			return
 		}
 		mux.ServeHTTP(w, r)
-	})
+	}))
 
 	s.httpSrv = &http.Server{
 		Handler:           handler,
@@ -324,16 +342,16 @@ func (s *SafekeeperServer) HTTPAddr() string {
 	return s.httpLn.Addr().String()
 }
 
-// HTTPURL returns the base HTTP URL of the server.
+// HTTPURL returns the base HTTP(S) URL of the server.
 func (s *SafekeeperServer) HTTPURL() string {
-	return "http://" + s.HTTPAddr()
+	return s.tls.scheme() + "://" + s.HTTPAddr()
 }
 
-// AdminURL returns the bound admin HTTP base URL (or HTTPURL if no separate
+// AdminURL returns the bound admin HTTP(S) base URL (or HTTPURL if no separate
 // admin listener is configured).
 func (s *SafekeeperServer) AdminURL() string {
 	if s.adminLn != nil {
-		return "http://" + s.adminLn.Addr().String()
+		return s.tls.scheme() + "://" + s.adminLn.Addr().String()
 	}
 	return s.HTTPURL()
 }
@@ -446,6 +464,11 @@ func (s *SafekeeperServer) Close(ctx context.Context) error {
 		s.closeAllLoglets()
 		if s.transport != nil {
 			if err := s.transport.Close(); err != nil && s.closeErr == nil {
+				s.closeErr = err
+			}
+		}
+		if s.tls != nil {
+			if err := s.tls.Close(); err != nil && s.closeErr == nil {
 				s.closeErr = err
 			}
 		}
