@@ -369,9 +369,13 @@ type NodeConfig struct {
 	Role               virtuallog.Role   `json:"role,omitempty"`
 	DataDir            string            `json:"data_dir"`
 	HTTPAddr           string            `json:"http_addr,omitempty"`
+	NativeAddr         string            `json:"native_addr,omitempty"`
+	PGAddr             string            `json:"pg_addr,omitempty"`
+	MongoAddr          string            `json:"mongo_addr,omitempty"`
 	RaftAddr           string            `json:"raft_addr,omitempty"`
 	P2PAddr            string            `json:"p2p_addr,omitempty"`
 	Peers              map[uint64]string `json:"peers,omitempty"`
+	PeerHTTPAddrs      map[uint64]string `json:"peer_http_addrs,omitempty"`
 	NodeIDs            []uint64          `json:"node_ids,omitempty"`
 	SafekeeperAddrs    []string          `json:"safekeeper_addrs,omitempty"`
 	SnapshotDir        string            `json:"snapshot_dir,omitempty"`
@@ -468,6 +472,23 @@ func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 
 	if strings.TrimSpace(out.HTTPAddr) == "" {
 		out.HTTPAddr = "127.0.0.1:0"
+	}
+	out.NativeAddr = strings.TrimSpace(out.NativeAddr)
+	out.PGAddr = strings.TrimSpace(out.PGAddr)
+	out.MongoAddr = strings.TrimSpace(out.MongoAddr)
+	if len(out.PeerHTTPAddrs) > 0 {
+		peerHTTP := make(map[uint64]string, len(out.PeerHTTPAddrs))
+		for id, addr := range out.PeerHTTPAddrs {
+			if id == 0 {
+				return NodeConfig{}, fmt.Errorf("%w: peer_http_addrs node ID must be >= 1", virtuallog.ErrInvalidConfig)
+			}
+			u, err := normalizeHTTPURLWithDefaultScheme(addr, defaultScheme)
+			if err != nil || u == "" {
+				return NodeConfig{}, fmt.Errorf("%w: invalid peer_http_addrs[%d] %q: %v", virtuallog.ErrInvalidConfig, id, addr, err)
+			}
+			peerHTTP[id] = u
+		}
+		out.PeerHTTPAddrs = peerHTTP
 	}
 	if out.PollInterval <= 0 {
 		out.PollInterval = defaultPollInterval
