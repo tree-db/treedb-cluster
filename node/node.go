@@ -114,6 +114,7 @@ var ErrDataDirLocked = errors.New("node: data directory is already locked")
 // ModeCloudHot (disaggregated Safekeeper pool + S3), and ModeCloudCold (S3 CAS).
 type Node struct {
 	cfg           NodeConfig
+	tls           *nodeTLSState
 	dbDir         string
 	dataLock      *os.File
 	bootNonce     string
@@ -166,17 +167,24 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		return nil, fmt.Errorf("node: create data dir %q: %w", normCfg.DataDir, err)
 	}
 
+	tlsState, err := initNodeTLS(normCfg)
+	if err != nil {
+		return nil, err
+	}
+
 	// Acquire an exclusive non-blocking lock on <data-dir>/NODE.LOCK BEFORE
 	// inspecting or resetting <data-dir>/db so a second daemon started against
 	// the same data directory fails immediately without touching live state.
 	dataLock, err := lockDataDir(normCfg.DataDir)
 	if err != nil {
+		_ = tlsState.Close()
 		return nil, err
 	}
 
 	var nonceBuf [8]byte
 	if _, err := rand.Read(nonceBuf[:]); err != nil {
 		_ = unlockDataDir(dataLock)
+		_ = tlsState.Close()
 		return nil, fmt.Errorf("node: generate boot nonce: %w", err)
 	}
 
@@ -184,21 +192,24 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	var cpClient *controlplane.Client
 	if normCfg.ControlPlaneURL != "" {
 		cpClient, err = controlplane.NewClient(normCfg.ControlPlaneURL, controlplane.ClientConfig{
-			Timeout: 5 * time.Second,
+			HTTPClient: tlsState.controlPlaneHTTPClient(5 * time.Second),
+			Timeout:    5 * time.Second,
 		})
 		if err != nil {
 			baseCancel()
 			_ = unlockDataDir(dataLock)
+			_ = tlsState.Close()
 			return nil, fmt.Errorf("node: init controlplane client: %w", err)
 		}
 	}
 
 	n := &Node{
 		cfg:           normCfg,
+		tls:           tlsState,
 		dataLock:      dataLock,
 		bootNonce:     hex.EncodeToString(nonceBuf[:]),
 		cpClient:      cpClient,
-		forwardClient: newBoundedHTTPClient(2*time.Second, 30*time.Second),
+		forwardClient: tlsState.forwardHTTPClient(),
 		routeCache:    make(map[string]cachedRoute),
 		partitions:    make(map[string]*managedPartition),
 		mounting:      make(map[string]bool),
@@ -222,6 +233,9 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 			if n.raftTransport != nil {
 				_ = n.raftTransport.Close()
 			}
+			if n.tls != nil {
+				_ = n.tls.Close()
+			}
 			if n.dataLock != nil {
 				_ = unlockDataDir(n.dataLock)
 				n.dataLock = nil
@@ -244,8 +258,11 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		switch normCfg.Mode {
 		case ModeSelfHosted:
 			transport, err := tcp.NewTCPTransport(tcp.TCPConfig{
-				ListenAddr: normCfg.RaftAddr,
-				Peers:      filterRemotePeers(normCfg.NodeID, normCfg.Peers),
+				ListenAddr:      normCfg.RaftAddr,
+				Peers:           filterRemotePeers(normCfg.NodeID, normCfg.Peers),
+				TLSConfig:       n.tls.raftServerTLS(),
+				ClientTLSConfig: n.tls.raftClientTLS(),
+				PeerAuthorizer:  n.tls.raftAuthorizer(),
 			})
 			if err != nil {
 				return nil, fmt.Errorf("node: start tcp raft transport: %w", err)
@@ -260,9 +277,11 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 				n.objBackend = fsBackend
 
 				p2pSrv, err := tcp.NewP2PSnapshotServer(tcp.P2PSnapshotServerConfig{
-					ListenAddr:  normCfg.P2PAddr,
-					Backend:     fsBackend,
-					AllowWrites: false,
+					ListenAddr:         normCfg.P2PAddr,
+					Backend:            fsBackend,
+					AllowWrites:        false,
+					TLSConfig:          n.tls.p2pServerTLS(),
+					AllowedClientRoles: n.tls.p2pAllowedRoles(),
 				})
 				if err != nil {
 					return nil, fmt.Errorf("node: start p2p snapshot server: %w", err)
@@ -276,7 +295,7 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 					return nil, fmt.Errorf("node: inspect db dir %q: %w", dbDir, err)
 				}
 				if empty {
-					wm, restored, err := bootstrapFromP2PSnapshot(ctx, normCfg.P2PSnapshotURL, normCfg.S3.Prefix, dbDir, n.objBackend)
+					wm, restored, err := bootstrapFromP2PSnapshot(ctx, normCfg.P2PSnapshotURL, normCfg.S3.Prefix, dbDir, n.objBackend, n.tls.p2pHTTPClient())
 					if err != nil {
 						return nil, err
 					}
@@ -388,6 +407,7 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		n.closeManagedPartitions()
 		return nil, fmt.Errorf("node: listen http %q: %w", normCfg.HTTPAddr, err)
 	}
+	httpLn = n.tls.wrapListener(httpLn)
 	n.httpLn = httpLn
 
 	mux := http.NewServeMux()
@@ -422,7 +442,7 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	mux.HandleFunc("/v1/admin/drain", n.handleV1AdminDrain)
 
 	n.httpSrv = &http.Server{
-		Handler:           mux,
+		Handler:           n.tls.wrapNodeHTTP(mux),
 		ReadHeaderTimeout: normCfg.ReadHeaderTimeout,
 		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
@@ -892,9 +912,9 @@ func (n *Node) HTTPAddr() string {
 	return n.httpLn.Addr().String()
 }
 
-// HTTPURL returns the base HTTP URL of the node.
+// HTTPURL returns the base HTTP(S) URL of the node.
 func (n *Node) HTTPURL() string {
-	return "http://" + n.HTTPAddr()
+	return n.tls.scheme() + "://" + n.HTTPAddr()
 }
 
 // RaftAddr returns the bound TCP Raft listener address in ModeSelfHosted, or "".
@@ -1189,6 +1209,11 @@ func (n *Node) Close(ctx context.Context) error {
 				n.closeErr = err
 			}
 		}
+		if n.tls != nil {
+			if err := n.tls.Close(); err != nil && n.closeErr == nil {
+				n.closeErr = err
+			}
+		}
 		if n.dataLock != nil {
 			if err := unlockDataDir(n.dataLock); err != nil && n.closeErr == nil {
 				n.closeErr = err
@@ -1462,6 +1487,7 @@ func (n *Node) openLoglet(ctx context.Context, epoch uint64, readOnly bool) (vir
 			PartitionID: n.cfg.PartitionID,
 			Epoch:       epoch,
 			Addrs:       n.cfg.SafekeeperAddrs,
+			Client:      n.tls.safekeeperHTTPClient(),
 		})
 
 	case ModeCloudCold:
@@ -1516,8 +1542,9 @@ func bootstrapFromP2PSnapshot(
 	prefix string,
 	dbDir string,
 	localBackend objstore.Backend,
+	httpClient *http.Client,
 ) (replication.Watermark, bool, error) {
-	client, err := tcp.NewP2PSnapshotClient(p2pURL, nil)
+	client, err := tcp.NewP2PSnapshotClient(p2pURL, httpClient)
 	if err != nil {
 		return replication.Watermark{}, false, fmt.Errorf("node: init p2p snapshot client: %w", err)
 	}

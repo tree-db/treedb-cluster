@@ -16,6 +16,7 @@ import (
 	"go.etcd.io/raft/v3/raftpb"
 
 	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
+	"github.com/tree-db/treedb-distributed/transport/tlsconfig"
 )
 
 const (
@@ -36,6 +37,17 @@ const (
 // negotiated TLS ConnectionState (or nil for plaintext trusted-network links).
 // Returning a non-nil error drops the message and closes the connection.
 type PeerAuthorizer func(state *tls.ConnectionState, groupKey string, msg *raftpb.Message) error
+
+// RolePeerAuthorizer returns a PeerAuthorizer that requires inbound Raft
+// messages to arrive over a mutually-authenticated TLS connection whose
+// verified peer leaf certificate carries one of allowedRoles.
+func RolePeerAuthorizer(allowedRoles ...tlsconfig.Role) PeerAuthorizer {
+	roles := append([]tlsconfig.Role(nil), allowedRoles...)
+	return func(state *tls.ConnectionState, _ string, _ *raftpb.Message) error {
+		_, err := tlsconfig.AuthorizeConnectionState(state, roles...)
+		return err
+	}
+}
 
 // TCPConfig configures a multi-host framed TCP/TLS Raft transport.
 //
@@ -271,12 +283,17 @@ func NewTCPTransport(cfg TCPConfig) (*TCPTransport, error) {
 		return nil, fmt.Errorf("tcp transport: listen %q: %w", listenAddr, err)
 	}
 
+	var clientTLSConfig *tls.Config
+	if cfg.ClientTLSConfig != nil {
+		clientTLSConfig = cfg.ClientTLSConfig.Clone()
+	}
+
 	ctx, cancel := dst.WithCancel(world, context.Background())
 	t := &TCPTransport{
 		world:            world,
 		ln:               ln,
 		addr:             ln.Addr().String(),
-		clientTLSConfig:  cfg.ClientTLSConfig,
+		clientTLSConfig:  clientTLSConfig,
 		sendQueueSize:    sendQueueSize,
 		dialTimeout:      dialTimeout,
 		writeTimeout:     writeTimeout,
@@ -710,15 +727,28 @@ func (t *TCPTransport) dialPeer(ctx context.Context, addr string) (net.Conn, err
 		if dst.Simulated(t.world) && cfg.Time == nil {
 			cfg.Time = t.world.Now
 		}
-		if cfg.ServerName == "" {
+		dialHost := cfg.ServerName
+		if dialHost == "" {
 			if host, _, herr := net.SplitHostPort(addr); herr == nil {
 				cfg.ServerName = host
+				dialHost = host
 			}
 		}
 		tc := tls.Client(raw, cfg)
 		if err := handshakeWithWorld(t.world, dialCtx, tc); err != nil {
 			_ = raw.Close()
 			return nil, err
+		}
+		if dialHost != "" && cfg.InsecureSkipVerify {
+			st := tc.ConnectionState()
+			if len(st.PeerCertificates) == 0 {
+				_ = tc.Close()
+				return nil, errors.New("tcp transport: peer presented no TLS certificates")
+			}
+			if verr := st.PeerCertificates[0].VerifyHostname(dialHost); verr != nil {
+				_ = tc.Close()
+				return nil, fmt.Errorf("tcp transport: verify peer host %q: %w", dialHost, verr)
+			}
 		}
 		return tc, nil
 	}

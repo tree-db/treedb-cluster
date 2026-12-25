@@ -3,14 +3,22 @@ package tcp_test
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -27,6 +35,7 @@ import (
 
 	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
 	"github.com/tree-db/treedb-distributed/transport/tcp"
+	"github.com/tree-db/treedb-distributed/transport/tlsconfig"
 )
 
 // multiListenerRouter adapts per-node TCPTransport listeners to a single
@@ -1650,5 +1659,412 @@ func BenchmarkTCPTransport_SendBurst(b *testing.B) {
 				b.Fatalf("unexpected dropped frames during benchmark: %d", dropped)
 			}
 		})
+	}
+}
+
+type rotatingTestCA struct {
+	cert   *x509.Certificate
+	key    ed25519.PrivateKey
+	caPEM  []byte
+	serial atomic.Int64
+}
+
+func newRotatingTestCA(t testing.TB) *rotatingTestCA {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate CA key: %v", err)
+	}
+	now := time.Now().Add(-time.Minute)
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "tcp-test-ca"},
+		NotBefore:             now,
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parse CA cert: %v", err)
+	}
+	ca := &rotatingTestCA{
+		cert:  caCert,
+		key:   priv,
+		caPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+	}
+	ca.serial.Store(1000)
+	return ca
+}
+
+func (c *rotatingTestCA) issue(t testing.TB, role tlsconfig.Role, id string) (certPEM, keyPEM []byte, serial *big.Int) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	serial = big.NewInt(c.serial.Add(1))
+	u, err := url.Parse(tlsconfig.FormatRoleURI(role, id))
+	if err != nil {
+		t.Fatalf("parse role URI: %v", err)
+	}
+	now := time.Now().Add(-time.Minute)
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: id},
+		NotBefore:    now,
+		NotAfter:     now.Add(2 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost"},
+		URIs:         []*url.URL{u},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, c.cert, pub, c.key)
+	if err != nil {
+		t.Fatalf("create leaf cert: %v", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),
+		serial
+}
+
+func writePEMAtomic(t testing.TB, path string, data []byte) {
+	t.Helper()
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		t.Fatalf("write %s: %v", tmp, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatalf("rename %s -> %s: %v", tmp, path, err)
+	}
+}
+
+func TestTCPTransport_mTLSReconnectAfterCertRotation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	dir := t.TempDir()
+	ca := newRotatingTestCA(t)
+	caPath := filepath.Join(dir, "ca.pem")
+	writePEMAtomic(t, caPath, ca.caPEM)
+
+	nodeIDs := []uint64{1, 2, 3}
+	certPaths := make(map[uint64]string)
+	keyPaths := make(map[uint64]string)
+	bundles := make(map[uint64]*tlsconfig.DynamicCertBundle)
+	transports := make(map[uint64]*tcp.TCPTransport)
+
+	for _, id := range nodeIDs {
+		cPEM, kPEM, _ := ca.issue(t, tlsconfig.RoleNode, fmt.Sprintf("node-%d", id))
+		cp := filepath.Join(dir, fmt.Sprintf("node-%d.crt", id))
+		kp := filepath.Join(dir, fmt.Sprintf("node-%d.key", id))
+		writePEMAtomic(t, cp, cPEM)
+		writePEMAtomic(t, kp, kPEM)
+		certPaths[id] = cp
+		keyPaths[id] = kp
+
+		b, err := tlsconfig.NewDynamicCertBundle(tlsconfig.Config{
+			CertFile:            cp,
+			KeyFile:             kp,
+			CAFile:              caPath,
+			RequireClientCert:   true,
+			ReloadCheckInterval: 20 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewDynamicCertBundle(%d): %v", id, err)
+		}
+		bundles[id] = b
+		defer func(b *tlsconfig.DynamicCertBundle) { _ = b.Close() }(b)
+
+		tr, err := tcp.NewTCPTransport(tcp.TCPConfig{
+			ListenAddr:    "127.0.0.1:0",
+			SendQueueSize: 256,
+			DialTimeout:   time.Second,
+			WriteTimeout:  2 * time.Second,
+			TLSConfig: b.ServerTLSConfig(tlsconfig.ServerOptions{
+				AllowedClientRoles: []tlsconfig.Role{tlsconfig.RoleNode},
+			}),
+			ClientTLSConfig: b.ClientTLSConfig(tlsconfig.ClientOptions{
+				AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleNode},
+			}),
+			PeerAuthorizer: tcp.RolePeerAuthorizer(tlsconfig.RoleNode),
+		})
+		if err != nil {
+			t.Fatalf("NewTCPTransport(%d): %v", id, err)
+		}
+		transports[id] = tr
+		defer func(tr *tcp.TCPTransport) { _ = tr.Close() }(tr)
+	}
+	for _, fromID := range nodeIDs {
+		for _, toID := range nodeIDs {
+			if fromID != toID {
+				transports[fromID].AddPeer(toID, transports[toID].Addr())
+			}
+		}
+	}
+
+	router := newMultiListenerRouter(transports, "p-rot/e1")
+	sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+		PartitionID:  "p-rot",
+		Epoch:        1,
+		NodeIDs:      nodeIDs,
+		Transport:    router,
+		TickInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet: %v", err)
+	}
+	defer func() { _ = sk.Close() }()
+
+	if _, err := sk.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+
+	// Phase 1: Propose 15 entries under initial certificates.
+	const totalProposals = 45
+	propose := func(i int) {
+		t.Helper()
+		if _, err := sk.Append(ctx, replication.CommandEnvelope{
+			Version:        replication.EnvelopeVersionV1,
+			Watermark:      replication.Watermark{PartitionID: "p-rot", Epoch: 1, Index: 1},
+			IdempotencyKey: fmt.Sprintf("rot-k-%d", i),
+			Payload:        []byte(fmt.Sprintf("rot-v-%d", i)),
+		}); err != nil {
+			t.Fatalf("Append(%d): %v", i, err)
+		}
+	}
+	for i := 1; i <= 15; i++ {
+		propose(i)
+	}
+
+	// Phase 2: Rotate all 3 nodes' certificates atomically on disk while Raft is live.
+	wantSerials := make(map[uint64]*big.Int)
+	for _, id := range nodeIDs {
+		cPEM, kPEM, ser := ca.issue(t, tlsconfig.RoleNode, fmt.Sprintf("node-%d", id))
+		wantSerials[id] = ser
+		writePEMAtomic(t, certPaths[id], cPEM)
+		writePEMAtomic(t, keyPaths[id], kPEM)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for _, id := range nodeIDs {
+		for bundles[id].CurrentLeaf().SerialNumber.Cmp(wantSerials[id]) != 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("node %d did not hot-reload cert in time", id)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+
+	// Propose 15 entries while existing TCP/TLS connections are still alive (zero dropped connections!).
+	for i := 16; i <= 30; i++ {
+		propose(i)
+	}
+
+	// Phase 3: Force link drops and reconnects across all peers so new mTLS 1.3
+	// handshakes run using the rotated certificates!
+	for _, fromID := range nodeIDs {
+		for _, toID := range nodeIDs {
+			if fromID != toID {
+				transports[fromID].RemovePeer(toID)
+			}
+		}
+	}
+	for _, fromID := range nodeIDs {
+		for _, toID := range nodeIDs {
+			if fromID != toID {
+				transports[fromID].AddPeer(toID, transports[toID].Addr())
+			}
+		}
+	}
+
+	// Verify fresh dials to each node present the rotated certificate serial number.
+	for _, id := range nodeIDs {
+		probeCfg := bundles[1].ClientTLSConfig(tlsconfig.ClientOptions{
+			AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleNode},
+		})
+		probeCfg.ServerName = "127.0.0.1"
+		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", transports[id].Addr(), probeCfg)
+		if err != nil {
+			t.Fatalf("post-rotation dial to node %d: %v", id, err)
+		}
+		gotSer := conn.ConnectionState().PeerCertificates[0].SerialNumber
+		ver := conn.ConnectionState().Version
+		_ = conn.Close()
+		if ver != tls.VersionTLS13 {
+			t.Fatalf("node %d negotiated TLS version 0x%x, want TLS 1.3", id, ver)
+		}
+		if gotSer.Cmp(wantSerials[id]) != 0 {
+			t.Fatalf("node %d cert serial = %s, want rotated %s", id, gotSer, wantSerials[id])
+		}
+	}
+
+	// Phase 4: Propose final 15 entries over the reconnected rotated-cert mTLS 1.3 links.
+	for i := 31; i <= totalProposals; i++ {
+		propose(i)
+	}
+
+	recs, err := sk.ReadRange(ctx, 1, 0)
+	if err != nil {
+		t.Fatalf("ReadRange: %v", err)
+	}
+	if len(recs) != totalProposals {
+		t.Fatalf("committed record count = %d, want %d (0 lost proposals)", len(recs), totalProposals)
+	}
+	for i, rec := range recs {
+		want := fmt.Sprintf("rot-v-%d", i+1)
+		if string(rec.Payload) != want {
+			t.Fatalf("rec[%d] payload = %q, want %q", i, rec.Payload, want)
+		}
+	}
+}
+
+func BenchmarkTCPTransport_PlaintextVsMTLS13(b *testing.B) {
+	const payloadBytes = 1024
+	payload := bytes.Repeat([]byte("m"), payloadBytes)
+	msg := &raftpb.Message{
+		Type:    raftpb.MsgApp.Enum(),
+		From:    proto.Uint64(1),
+		To:      proto.Uint64(2),
+		Term:    proto.Uint64(1),
+		Index:   proto.Uint64(1),
+		Context: payload,
+	}
+
+	dir := b.TempDir()
+	ca := newRotatingTestCA(b)
+	caPath := filepath.Join(dir, "ca.pem")
+	writePEMAtomic(b, caPath, ca.caPEM)
+	makeBundle := func(id string) *tlsconfig.DynamicCertBundle {
+		cPEM, kPEM, _ := ca.issue(b, tlsconfig.RoleNode, id)
+		cp := filepath.Join(dir, id+".crt")
+		kp := filepath.Join(dir, id+".key")
+		writePEMAtomic(b, cp, cPEM)
+		writePEMAtomic(b, kp, kPEM)
+		bundle, err := tlsconfig.NewDynamicCertBundle(tlsconfig.Config{
+			CertFile:            cp,
+			KeyFile:             kp,
+			CAFile:              caPath,
+			RequireClientCert:   true,
+			ReloadCheckInterval: -1,
+		})
+		if err != nil {
+			b.Fatalf("NewDynamicCertBundle(%s): %v", id, err)
+		}
+		return bundle
+	}
+	srvBundle := makeBundle("bench-srv")
+	defer func() { _ = srvBundle.Close() }()
+	cliBundle := makeBundle("bench-cli")
+	defer func() { _ = cliBundle.Close() }()
+
+	modes := []struct {
+		name string
+		mtls bool
+	}{
+		{name: "plaintext", mtls: false},
+		{name: "mtls13", mtls: true},
+	}
+
+	for _, mode := range modes {
+		for _, burstSize := range []int{1, 16, 64} {
+			b.Run(fmt.Sprintf("%s/burst=%d", mode.name, burstSize), func(b *testing.B) {
+				var (
+					delivered  atomic.Int64
+					wantTarget atomic.Int64
+					handshakes atomic.Int64
+					burstDone  = make(chan struct{}, 1)
+				)
+
+				dstCfg := tcp.TCPConfig{ListenAddr: "127.0.0.1:0"}
+				srcCfg := tcp.TCPConfig{ListenAddr: "127.0.0.1:0"}
+				if mode.mtls {
+					srvTLS := srvBundle.ServerTLSConfig(tlsconfig.ServerOptions{
+						AllowedClientRoles: []tlsconfig.Role{tlsconfig.RoleNode},
+					})
+					origGetCfg := srvTLS.GetConfigForClient
+					srvTLS.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+						handshakes.Add(1)
+						return origGetCfg(hello)
+					}
+					dstCfg.TLSConfig = srvTLS
+					dstCfg.PeerAuthorizer = tcp.RolePeerAuthorizer(tlsconfig.RoleNode)
+					srcCfg.ClientTLSConfig = cliBundle.ClientTLSConfig(tlsconfig.ClientOptions{
+						AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleNode},
+					})
+				}
+
+				dst, err := tcp.NewTCPTransport(dstCfg)
+				if err != nil {
+					b.Fatalf("NewTCPTransport(dst): %v", err)
+				}
+				defer func() { _ = dst.Close() }()
+				dst.ScopedTransport("bench").Register(2, func(_ context.Context, _ *raftpb.Message) error {
+					if delivered.Add(1) == wantTarget.Load() {
+						burstDone <- struct{}{}
+					}
+					return nil
+				})
+
+				src, err := tcp.NewTCPTransport(srcCfg)
+				if err != nil {
+					b.Fatalf("NewTCPTransport(src): %v", err)
+				}
+				defer func() { _ = src.Close() }()
+				src.AddPeer(2, dst.Addr())
+				scoped := src.ScopedTransport("bench")
+				ctx := context.Background()
+
+				// Warm up persistent TCP/TLS connection before timing.
+				wantTarget.Store(1)
+				if err := scoped.Send(ctx, msg); err != nil {
+					b.Fatalf("warmup Send: %v", err)
+				}
+				select {
+				case <-burstDone:
+				case <-time.After(5 * time.Second):
+					b.Fatalf("warmup timed out (src=%+v dst=%+v)", src.Stats(), dst.Stats())
+				}
+				warmHandshakes := handshakes.Load()
+
+				b.ReportAllocs()
+				b.SetBytes(int64(burstSize * payloadBytes))
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					target := delivered.Load() + int64(burstSize)
+					wantTarget.Store(target)
+					for j := 0; j < burstSize; j++ {
+						if err := scoped.Send(ctx, msg); err != nil {
+							b.Fatalf("Send: %v", err)
+						}
+					}
+					<-burstDone
+				}
+				b.StopTimer()
+
+				if elapsed := b.Elapsed().Seconds(); elapsed > 0 {
+					b.ReportMetric(float64(int64(burstSize)*int64(b.N))/elapsed, "frames/s")
+				}
+				if mode.mtls {
+					extraHandshakes := handshakes.Load() - warmHandshakes
+					b.ReportMetric(float64(extraHandshakes), "handshakes")
+					if extraHandshakes != 0 {
+						b.Fatalf("expected 0 per-frame TLS handshakes on persistent connection, got %d", extraHandshakes)
+					}
+				}
+				if dropped := src.Stats().Dropped; dropped != 0 {
+					b.Fatalf("unexpected dropped frames during benchmark: %d", dropped)
+				}
+			})
+		}
 	}
 }

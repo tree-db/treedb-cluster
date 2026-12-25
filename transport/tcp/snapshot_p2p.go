@@ -17,6 +17,8 @@ import (
 
 	"github.com/prince776/go-dst-kit/dst"
 	"treedb.dev/objstore"
+
+	"github.com/tree-db/treedb-distributed/transport/tlsconfig"
 )
 
 const (
@@ -40,6 +42,9 @@ type P2PSnapshotServerConfig struct {
 	// AllowWrites is enabled (defaults to 60s).
 	PutReadTimeout time.Duration
 	TLSConfig      *tls.Config
+	// AllowedClientRoles, when non-empty, requires every HTTP request to present
+	// a verified mTLS peer certificate carrying one of these TreeDB SAN roles.
+	AllowedClientRoles []tlsconfig.Role
 	// World optionally supplies a go-dst-kit simulation World for networking
 	// and deadlines. Nil defaults to dst.Or(nil).
 	World *dst.World
@@ -90,6 +95,9 @@ func NewP2PSnapshotServer(cfg P2PSnapshotServerConfig) (*P2PSnapshotServer, erro
 	if err := validateServerTLSConfig(cfg.TLSConfig); err != nil {
 		return nil, fmt.Errorf("p2p snapshot server: %w", err)
 	}
+	if len(cfg.AllowedClientRoles) > 0 && cfg.TLSConfig == nil {
+		return nil, errors.New("p2p snapshot server: AllowedClientRoles requires TLSConfig")
+	}
 
 	world := dst.Or(cfg.World)
 	if dst.Simulated(world) {
@@ -121,8 +129,12 @@ func NewP2PSnapshotServer(cfg P2PSnapshotServerConfig) (*P2PSnapshotServer, erro
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/obj", s.handleObj)
+	var handler http.Handler = mux
+	if len(cfg.AllowedClientRoles) > 0 {
+		handler = tlsconfig.RequireRoleMiddleware(true, cfg.AllowedClientRoles...)(mux)
+	}
 	s.srv = &http.Server{
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: readHeaderTimeout,
 	}
 
@@ -396,6 +408,42 @@ var (
 	_ objstore.GetWithETagBackend = (*P2PSnapshotClient)(nil)
 )
 
+// NewP2PSnapshotHTTPClient builds a bounded *http.Client suitable for
+// P2PSnapshotClient (with no whole-transfer timeout so large snapshots rely on
+// request contexts). When tlsCfg is non-nil, HTTPS connections use tlsCfg.
+func NewP2PSnapshotHTTPClient(tlsCfg *tls.Config) *http.Client {
+	// Use phase-specific transport timeouts without a fixed whole-transfer
+	// http.Client.Timeout so large snapshot downloads rely on the caller's
+	// context deadline rather than failing after 30s mid-body.
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.DialContext = (&net.Dialer{
+		Timeout:   defaultDialTimeoutP2P,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	tr.TLSHandshakeTimeout = defaultDialTimeoutP2P
+	tr.ResponseHeaderTimeout = defaultRespHeaderTimeout
+	if tlsCfg != nil {
+		tr.TLSClientConfig = tlsCfg.Clone()
+	}
+	return &http.Client{
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// NewP2PSnapshotClientWithTLS constructs a P2PSnapshotClient configured with
+// tlsCfg (or plaintext defaults when tlsCfg is nil).
+func NewP2PSnapshotClientWithTLS(baseURL string, tlsCfg *tls.Config) (*P2PSnapshotClient, error) {
+	return NewP2PSnapshotClient(baseURL, NewP2PSnapshotHTTPClient(tlsCfg))
+}
+
 // NewP2PSnapshotClient constructs a P2PSnapshotClient targeting baseURL.
 func NewP2PSnapshotClient(baseURL string, client *http.Client) (*P2PSnapshotClient, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
@@ -408,27 +456,7 @@ func NewP2PSnapshotClient(baseURL string, client *http.Client) (*P2PSnapshotClie
 		return nil, fmt.Errorf("p2p snapshot client: invalid baseURL %q", baseURL)
 	}
 	if client == nil {
-		// Use phase-specific transport timeouts without a fixed whole-transfer
-		// http.Client.Timeout so large snapshot downloads rely on the caller's
-		// context deadline rather than failing after 30s mid-body.
-		var tr *http.Transport
-		if base, ok := http.DefaultTransport.(*http.Transport); ok {
-			tr = base.Clone()
-		} else {
-			tr = &http.Transport{}
-		}
-		tr.DialContext = (&net.Dialer{
-			Timeout:   defaultDialTimeoutP2P,
-			KeepAlive: 30 * time.Second,
-		}).DialContext
-		tr.TLSHandshakeTimeout = defaultDialTimeoutP2P
-		tr.ResponseHeaderTimeout = defaultRespHeaderTimeout
-		client = &http.Client{
-			Transport: tr,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+		client = NewP2PSnapshotHTTPClient(nil)
 	}
 	return &P2PSnapshotClient{
 		baseURL: trimmed,

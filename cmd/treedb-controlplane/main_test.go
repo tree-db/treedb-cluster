@@ -3,11 +3,19 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +25,7 @@ import (
 	"time"
 
 	"github.com/tree-db/treedb-distributed/controlplane"
+	"github.com/tree-db/treedb-distributed/transport/tlsconfig"
 )
 
 func TestControlPlaneMux_CreateAndMigrateTierAlias(t *testing.T) {
@@ -263,5 +272,174 @@ func TestControlPlane_ThreeProcessMetaRaftSIGKILLFailover(t *testing.T) {
 	}
 	if created2.PartitionID != "p-sigkill-2" || created2.Tier != controlplane.TierCold {
 		t.Fatalf("unexpected post-failover partition: %+v", created2)
+	}
+}
+
+func TestControlPlane_mTLSFlagsAndRoleAuth(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	dir := t.TempDir()
+	caPub, caPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("gen CA key: %v", err)
+	}
+	now := time.Now().Add(-time.Minute)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "cp-cli-ca"},
+		NotBefore:             now,
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caPub, caPriv)
+	if err != nil {
+		t.Fatalf("create CA: %v", err)
+	}
+	caCert, _ := x509.ParseCertificate(caDER)
+	caPath := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600); err != nil {
+		t.Fatalf("write ca: %v", err)
+	}
+
+	writeRoleCert := func(name string, role tlsconfig.Role, ser int64) (string, string) {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("gen key: %v", err)
+		}
+		u, _ := url.Parse(tlsconfig.FormatRoleURI(role, name))
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(ser),
+			Subject:      pkix.Name{CommonName: name},
+			NotBefore:    now,
+			NotAfter:     now.Add(2 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+			DNSNames:     []string{"localhost"},
+			URIs:         []*url.URL{u},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, pub, caPriv)
+		if err != nil {
+			t.Fatalf("create leaf: %v", err)
+		}
+		kDER, _ := x509.MarshalPKCS8PrivateKey(priv)
+		cp := filepath.Join(dir, name+".crt")
+		kp := filepath.Join(dir, name+".key")
+		_ = os.WriteFile(cp, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
+		_ = os.WriteFile(kp, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kDER}), 0o600)
+		return cp, kp
+	}
+
+	cpCert, cpKey := writeRoleCert("cp-1", tlsconfig.RoleControlPlane, 10)
+	cliCert, cliKey := writeRoleCert("client-1", tlsconfig.RoleClient, 11)
+
+	// Invalid partial TLS flags must fail fast.
+	if err := run([]string{"-tls-cert=" + cpCert}); err == nil {
+		t.Fatal("expected partial -tls-cert without -tls-key to fail")
+	}
+
+	// Launch real treedb-controlplane subprocess with -tls-* flags.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	listenAddr := reserveFreeAddr(t)
+	cmd := exec.Command(exe,
+		"-test.run=^TestMetaRaftHelperProcess$",
+		"--",
+		"-store=memory",
+		"-executor=noop",
+		"-listen="+listenAddr,
+		"-reconcile-interval=0",
+		"-tls-cert="+cpCert,
+		"-tls-key="+cpKey,
+		"-tls-ca="+caPath,
+		"-tls-require-client-cert=true",
+		"-tls-reload-interval=50ms",
+	)
+	cmd.Env = append(os.Environ(), "TREEDB_CP_METARAFT_HELPER=1")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start controlplane: %v", err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	})
+
+	cpBundle, err := tlsconfig.NewDynamicCertBundle(tlsconfig.Config{
+		CertFile: cpCert, KeyFile: cpKey, CAFile: caPath, RequireClientCert: true, ReloadCheckInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("cpBundle: %v", err)
+	}
+	defer func() { _ = cpBundle.Close() }()
+
+	cliBundle, err := tlsconfig.NewDynamicCertBundle(tlsconfig.Config{
+		CertFile: cliCert, KeyFile: cliKey, CAFile: caPath, RequireClientCert: true, ReloadCheckInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("cliBundle: %v", err)
+	}
+	defer func() { _ = cliBundle.Close() }()
+
+	cpHTTP := tlsconfig.NewHTTPClient(cpBundle.ClientTLSConfig(tlsconfig.ClientOptions{
+		AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleControlPlane},
+	}), 2*time.Second, 5*time.Second, 5*time.Second)
+	cliHTTP := tlsconfig.NewHTTPClient(cliBundle.ClientTLSConfig(tlsconfig.ClientOptions{
+		AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleControlPlane},
+	}), 2*time.Second, 5*time.Second, 5*time.Second)
+
+	baseURL := "https://" + listenAddr
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		resp, err := cpHTTP.Get(baseURL + "/v1/health")
+		if err == nil {
+			ver := resp.TLS.Version
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && ver == tls.VersionTLS13 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for mTLS controlplane: err=%v output=%s", err, out.String())
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	// Client-role cert can read /v1/health but gets HTTP 403 on POST /v1/partitions.
+	resp, err := cliHTTP.Get(baseURL + "/v1/health")
+	if err != nil {
+		t.Fatalf("client GET /v1/health: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("client GET /v1/health status = %d, want 200", resp.StatusCode)
+	}
+	resp, err = cliHTTP.Post(baseURL+"/v1/partitions", "application/json", strings.NewReader(`{"partition_id":"p-x","tier":"cold"}`))
+	if err != nil {
+		t.Fatalf("client POST /v1/partitions: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("client POST /v1/partitions status = %d, want 403", resp.StatusCode)
+	}
+
+	// ControlPlane-role cert succeeds creating metadata via controlplane.Client.
+	client, err := controlplane.NewClient(baseURL, controlplane.ClientConfig{HTTPClient: cpHTTP})
+	if err != nil {
+		t.Fatalf("controlplane.NewClient: %v", err)
+	}
+	if _, err := client.RegisterNode(ctx, controlplane.NodeInfo{
+		NodeID: "n1", AZ: "az-1", Addr: "https://127.0.0.1:8080", Role: controlplane.NodeRoleCompute,
+	}); err != nil {
+		t.Fatalf("RegisterNode over mTLS 1.3: %v", err)
 	}
 }
