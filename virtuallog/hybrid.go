@@ -651,6 +651,9 @@ func (h *PartitionHost) catchUpFromSnapshot(
 		return replication.Watermark{}, ErrReadOnlyReplica
 	}
 	if !h.ownsDB {
+		if !allowStaleRemount && h.canCatchUpRangeFromSnapshot() {
+			return h.catchUpRangeFromSnapshot(ctx, maxEpoch, minCurrentWM)
+		}
 		return replication.Watermark{}, fmt.Errorf("%w: %w: cannot perform whole-DB snapshot catch-up on SharedDB host", ErrInvalidConfig, errors.ErrUnsupported)
 	}
 	if h.backend == nil || strings.TrimSpace(h.prefix) == "" {

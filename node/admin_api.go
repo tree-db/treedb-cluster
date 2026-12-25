@@ -21,6 +21,7 @@ import (
 	"github.com/tree-db/treedb-distributed/controlplane"
 	"github.com/tree-db/treedb-distributed/loglet/s3cas"
 	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
+	"github.com/tree-db/treedb-distributed/transport/tcp"
 	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
@@ -33,6 +34,11 @@ type AdminMountRequest struct {
 	SafekeeperAddrs   []string          `json:"safekeeper_addrs,omitempty"`
 	SafekeeperNodeIDs []string          `json:"safekeeper_node_ids,omitempty"`
 	Prefix            string            `json:"prefix,omitempty"`
+	StartKey          []byte            `json:"start_key,omitempty"`
+	EndKey            []byte            `json:"end_key,omitempty"`
+	RangeBoundsSet    bool              `json:"range_bounds_set,omitempty"`
+	RangeEpoch        uint64            `json:"range_epoch,omitempty"`
+	PeerStreamAddrs   []string          `json:"peer_stream_addrs,omitempty"`
 }
 
 // AdminPromoteReplicaRequest is the JSON body for POST /v1/admin/promote-replica.
@@ -45,6 +51,11 @@ type AdminPromoteReplicaRequest struct {
 	PrevEpoch           uint64            `json:"prev_epoch,omitempty"`
 	PrevSafekeeperAddrs []string          `json:"prev_safekeeper_addrs,omitempty"`
 	Prefix              string            `json:"prefix,omitempty"`
+	StartKey            []byte            `json:"start_key,omitempty"`
+	EndKey              []byte            `json:"end_key,omitempty"`
+	RangeBoundsSet      bool              `json:"range_bounds_set,omitempty"`
+	RangeEpoch          uint64            `json:"range_epoch,omitempty"`
+	PeerStreamAddrs     []string          `json:"peer_stream_addrs,omitempty"`
 }
 
 // AdminFollowEpochRequest is the JSON body for POST /v1/admin/follow-epoch.
@@ -375,6 +386,17 @@ func (n *Node) AdminMount(ctx context.Context, req AdminMountRequest) (AdminPart
 		return AdminPartitionStatus{}, err
 	}
 
+	hasRangeBounds := req.RangeBoundsSet || len(req.StartKey) > 0 || len(req.EndKey) > 0
+	var rangeBoundsPtr *replication.RangeBounds
+	if hasRangeBounds {
+		b := replication.RangeBounds{StartKey: req.StartKey, EndKey: req.EndKey}
+		if err := b.Validate(); err != nil {
+			return AdminPartitionStatus{}, fmt.Errorf("%w: invalid range bounds: %v", virtuallog.ErrInvalidConfig, err)
+		}
+		rangeBoundsPtr = &b
+	}
+	useZeroS3P2PRange := n.objBackend == nil && req.Tier != controlplane.TierCold && hasRangeBounds && len(req.PeerStreamAddrs) > 0
+
 	// Idempotent check & mount reservation.
 	n.partsMu.Lock()
 	if n.closed {
@@ -398,12 +420,13 @@ func (n *Node) AdminMount(ctx context.Context, req AdminMountRequest) (AdminPart
 		n.partsMu.Unlock()
 		return AdminPartitionStatus{}, fmt.Errorf("%w: partition %q mount already in progress", controlplane.ErrConflict, req.PartitionID)
 	}
-	// Fresh mounts at successor epochs (Epoch > 1) require an object-store
-	// snapshot backend so prior-epoch state is restored before serving/tailing.
-	if req.Epoch > 1 && n.objBackend == nil {
+	// Fresh mounts at successor epochs (Epoch > 1) require either an object-store
+	// snapshot backend OR zero-S3 P2P range snapshot peers + RangeBounds so
+	// prior-epoch state is restored before serving/tailing.
+	if req.Epoch > 1 && n.objBackend == nil && !useZeroS3P2PRange {
 		n.partsMu.Unlock()
 		return AdminPartitionStatus{}, fmt.Errorf(
-			"%w: fresh mount of partition %q at epoch %d > 1 requires an object-store backend",
+			"%w: fresh mount of partition %q at epoch %d > 1 requires an object-store backend or peer_stream_addrs with range bounds",
 			virtuallog.ErrInvalidConfig, req.PartitionID, req.Epoch,
 		)
 	}
@@ -428,6 +451,27 @@ func (n *Node) AdminMount(ctx context.Context, req AdminMountRequest) (AdminPart
 		return AdminPartitionStatus{}, err
 	}
 
+	var p2pStreamClient *tcp.P2PRangeStreamClient
+	if useZeroS3P2PRange {
+		p2pStreamClient = n.newNodeP2PRangeStreamClient(req.PeerStreamAddrs)
+		if req.Epoch > 1 {
+			if _, herr := hydrateZeroS3RangeDir(
+				ctx,
+				dbDir,
+				n.hostDBOptions(),
+				n.dbProfile(),
+				req.PartitionID,
+				*rangeBoundsPtr,
+				req.RangeEpoch,
+				req.Epoch,
+				p2pStreamClient,
+			); herr != nil {
+				n.reclaimPartitionDir(dbDir)
+				return AdminPartitionStatus{}, fmt.Errorf("p2p range snapshot hydrate epoch %d: %w", req.Epoch, herr)
+			}
+		}
+	}
+
 	loglet, err := n.openTierLoglet(ctx, req.PartitionID, req.Tier, req.Epoch, role == virtuallog.RoleFollower, req.SafekeeperAddrs, prefix)
 	if err != nil {
 		n.reclaimPartitionDir(dbDir)
@@ -440,12 +484,17 @@ func (n *Node) AdminMount(ctx context.Context, req AdminMountRequest) (AdminPart
 		DBDir:                  dbDir,
 		Backend:                n.objBackend,
 		Prefix:                 prefix,
+		RangeBounds:            rangeBoundsPtr,
+		RangeEpoch:             req.RangeEpoch,
 		Loglet:                 loglet,
 		ApplyFuncFactory:       n.makeNodeApplyFunc,
 		CanBatchApply:          canBatchKVCommand,
 		DBOptions:              n.hostDBOptions(),
 		DefaultDBProfile:       n.dbProfile(),
 		AllowNoSnapshotBackend: n.objBackend == nil,
+	}
+	if p2pStreamClient != nil {
+		hostCfg.RangeSnapshotSource = p2pStreamClient
 	}
 
 	var host *virtuallog.PartitionHost
@@ -626,11 +675,21 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 
 	// Cold-mount failover (partition was NOT mounted as a warm standby on this node).
 	// Fail closed BEFORE sealing any predecessor epoch when no object-store
-	// backend is configured, because an unmounted cold-mount cannot export or
-	// restore predecessor state without a shared snapshot backend.
-	if (req.NextEpoch > 1 || (req.PrevEpoch > 0 && req.PrevEpoch < req.NextEpoch)) && n.objBackend == nil {
+	// backend is configured AND no zero-S3 P2P range snapshot peers are supplied,
+	// because an unmounted cold-mount cannot restore predecessor state otherwise.
+	promoteHasRangeBounds := req.RangeBoundsSet || len(req.StartKey) > 0 || len(req.EndKey) > 0
+	var promoteRangeBoundsPtr *replication.RangeBounds
+	if promoteHasRangeBounds {
+		b := replication.RangeBounds{StartKey: req.StartKey, EndKey: req.EndKey}
+		if err := b.Validate(); err != nil {
+			return AdminPartitionStatus{}, fmt.Errorf("%w: invalid range bounds: %v", virtuallog.ErrInvalidConfig, err)
+		}
+		promoteRangeBoundsPtr = &b
+	}
+	useZeroS3P2PPromote := n.objBackend == nil && req.Tier != controlplane.TierCold && promoteHasRangeBounds && len(req.PeerStreamAddrs) > 0
+	if (req.NextEpoch > 1 || (req.PrevEpoch > 0 && req.PrevEpoch < req.NextEpoch)) && n.objBackend == nil && !useZeroS3P2PPromote {
 		return AdminPartitionStatus{}, fmt.Errorf(
-			"%w: unmounted failover for partition %q (epoch %d -> %d) requires an object-store backend",
+			"%w: unmounted failover for partition %q (epoch %d -> %d) requires an object-store backend or peer_stream_addrs with range bounds",
 			virtuallog.ErrInvalidConfig, req.PartitionID, req.PrevEpoch, req.NextEpoch,
 		)
 	}
@@ -665,9 +724,99 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 		return AdminPartitionStatus{}, fmt.Errorf("read latest snapshot manifest before promote: %w", snapErr)
 	}
 	successorSnapExists := hasLatestSnap && latestSnap.ConsensusEpoch >= req.NextEpoch
-	var nextLoglet virtuallog.Loglet
+	var (
+		nextLoglet       virtuallog.Loglet
+		preHydratedDBDir string
+		promoteStreamCli *tcp.P2PRangeStreamClient
+	)
 
-	if req.Tier == controlplane.TierCold {
+	if useZeroS3P2PPromote {
+		promoteStreamCli = n.newNodeP2PRangeStreamClient(req.PeerStreamAddrs)
+		dbDir, dirErr := n.nextPartitionDir(req.PartitionID)
+		if dirErr != nil {
+			return AdminPartitionStatus{}, dirErr
+		}
+		if _, herr := hydrateZeroS3RangeDir(
+			ctx,
+			dbDir,
+			n.hostDBOptions(),
+			n.dbProfile(),
+			req.PartitionID,
+			*promoteRangeBoundsPtr,
+			req.RangeEpoch,
+			req.NextEpoch,
+			promoteStreamCli,
+		); herr != nil {
+			n.reclaimPartitionDir(dbDir)
+			return AdminPartitionStatus{}, fmt.Errorf("p2p range snapshot hydrate before promote: %w", herr)
+		}
+		preHydratedDBDir = dbDir
+
+		// Seal and drain any remaining predecessor-epoch Safekeeper WAL records
+		// directly into the P2P-hydrated local DB before opening NextEpoch.
+		if req.PrevEpoch > 0 && req.PrevEpoch < req.NextEpoch {
+			prevAddrs := req.PrevSafekeeperAddrs
+			if len(prevAddrs) == 0 {
+				prevAddrs = req.SafekeeperAddrs
+			}
+			oldLoglet, oerr := n.openTierLoglet(ctx, req.PartitionID, req.Tier, req.PrevEpoch, false, prevAddrs, prefix)
+			if oerr != nil {
+				n.reclaimPartitionDir(preHydratedDBDir)
+				return AdminPartitionStatus{}, fmt.Errorf("open predecessor epoch %d loglet: %w", req.PrevEpoch, oerr)
+			}
+			sealedIdx, sealErr := oldLoglet.Seal(ctx)
+			if sealErr != nil && !errors.Is(sealErr, virtuallog.ErrEpochSealed) {
+				fenced := isLogletSealedOrFencedCheck(ctx, oldLoglet)
+				_ = oldLoglet.Close()
+				n.reclaimPartitionDir(preHydratedDBDir)
+				wrapped := fmt.Errorf("seal predecessor epoch %d before zero-S3 promote: %w", req.PrevEpoch, sealErr)
+				if fenced {
+					return AdminPartitionStatus{}, controlplane.WrapIrreversible(wrapped)
+				}
+				return AdminPartitionStatus{}, wrapped
+			}
+			sealedWM, wmErr := oldLoglet.Watermark(ctx)
+			if wmErr != nil {
+				_ = oldLoglet.Close()
+				n.reclaimPartitionDir(preHydratedDBDir)
+				return AdminPartitionStatus{}, controlplane.WrapIrreversible(fmt.Errorf("read sealed watermark epoch %d: %w", req.PrevEpoch, wmErr))
+			}
+			if sealedIdx > sealedWM.Index {
+				sealedWM.Index = sealedIdx
+			}
+			if sealedWM.Index > 0 {
+				drainHost, derr := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+					PartitionID:            req.PartitionID,
+					OwnerID:                n.cfg.OwnerID,
+					DBDir:                  preHydratedDBDir,
+					RangeBounds:            promoteRangeBoundsPtr,
+					RangeEpoch:             req.RangeEpoch,
+					RangeSnapshotSource:    promoteStreamCli,
+					Loglet:                 oldLoglet,
+					ApplyFuncFactory:       n.makeNodeApplyFunc,
+					CanBatchApply:          canBatchKVCommand,
+					DBOptions:              n.hostDBOptions(),
+					DefaultDBProfile:       n.dbProfile(),
+					AllowNoSnapshotBackend: true,
+				})
+				if derr != nil {
+					_ = oldLoglet.Close()
+					n.reclaimPartitionDir(preHydratedDBDir)
+					return AdminPartitionStatus{}, controlplane.WrapIrreversible(fmt.Errorf("drain sealed predecessor epoch %d into P2P-hydrated range: %w", req.PrevEpoch, derr))
+				}
+				_ = n.closeCollectionStateForDB(drainHost.DB())
+				_ = drainHost.CloseLocalOnly()
+			}
+			_ = oldLoglet.Close()
+		}
+
+		var err error
+		nextLoglet, err = n.openTierLoglet(ctx, req.PartitionID, req.Tier, req.NextEpoch, false, req.SafekeeperAddrs, prefix)
+		if err != nil {
+			n.reclaimPartitionDir(preHydratedDBDir)
+			return AdminPartitionStatus{}, controlplane.WrapIrreversible(err)
+		}
+	} else if req.Tier == controlplane.TierCold {
 		if n.objBackend == nil {
 			return AdminPartitionStatus{}, fmt.Errorf("%w: cold tier requires object-store backend on node %q", virtuallog.ErrInvalidConfig, n.cfg.ControlPlaneNodeID)
 		}
@@ -777,24 +926,34 @@ func (n *Node) AdminPromoteReplica(ctx context.Context, req AdminPromoteReplicaR
 		}
 	}
 
-	dbDir, err := n.nextPartitionDir(req.PartitionID)
-	if err != nil {
-		_ = nextLoglet.Close()
-		return AdminPartitionStatus{}, controlplane.WrapIrreversible(err)
+	dbDir := preHydratedDBDir
+	if dbDir == "" {
+		var err error
+		dbDir, err = n.nextPartitionDir(req.PartitionID)
+		if err != nil {
+			_ = nextLoglet.Close()
+			return AdminPartitionStatus{}, controlplane.WrapIrreversible(err)
+		}
 	}
-	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+	promoteHostCfg := virtuallog.PartitionHostConfig{
 		PartitionID:            req.PartitionID,
 		OwnerID:                n.cfg.OwnerID,
 		DBDir:                  dbDir,
 		Backend:                n.objBackend,
 		Prefix:                 prefix,
+		RangeBounds:            promoteRangeBoundsPtr,
+		RangeEpoch:             req.RangeEpoch,
 		Loglet:                 nextLoglet,
 		ApplyFuncFactory:       n.makeNodeApplyFunc,
 		CanBatchApply:          canBatchKVCommand,
 		DBOptions:              n.hostDBOptions(),
 		DefaultDBProfile:       n.dbProfile(),
 		AllowNoSnapshotBackend: n.objBackend == nil,
-	})
+	}
+	if promoteStreamCli != nil {
+		promoteHostCfg.RangeSnapshotSource = promoteStreamCli
+	}
+	host, err := virtuallog.OpenPartitionHost(ctx, promoteHostCfg)
 	if err != nil {
 		_ = nextLoglet.Close()
 		n.reclaimPartitionDir(dbDir)
