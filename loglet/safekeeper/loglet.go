@@ -612,6 +612,7 @@ type skGroup struct {
 	evictionHandled            bool
 	snapMeta                   safekeeperSnapshotMeta
 	appliedIndex               uint64
+	appliedTerm                uint64
 	commitIndex                uint64
 	lastSavedTerm              uint64
 	lastSavedVote              uint64
@@ -2752,6 +2753,7 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 		peerUpdaterScoped:          nodePeerUpdaterScoped,
 		snapMeta:                   snapMeta,
 		appliedIndex:               snapIndex,
+		appliedTerm:                st.Snapshot.GetMetadata().GetTerm(),
 		commitIndex:                snapIndex,
 		sealed:                     snapMeta.Sealed,
 		sealBarrierIndex:           snapMeta.SealBarrierIndex,
@@ -3229,7 +3231,6 @@ func (w *skWorker) run() {
 						continue
 					}
 					g.rn.Tick()
-					w.maybeAdvanceLeaderSafeTime(g, g.rn.BasicStatus(), dst.Or(g.loglet.world).Now().UnixNano())
 					dirty[k] = g
 				}
 				w.flushDirty(dirty)
@@ -3393,10 +3394,15 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 				}
 			}
 			mt := stepMsg.GetType()
+			var (
+				hbProbeTerm   uint64
+				hbProbeSentNs int64
+				hasHBProbe    bool
+			)
 			if mt == raftpb.MsgHeartbeat {
-				stepMsg = w.observeInboundHeartbeatSafeTime(g, stepMsg)
-			} else if mt == raftpb.MsgHeartbeatResp || mt == raftpb.MsgAppResp {
-				w.recordSafeTimeHeartbeatAck(g, stepMsg)
+				w.observeInboundHeartbeatSafeTime(g, stepMsg)
+			} else if mt == raftpb.MsgHeartbeatResp {
+				stepMsg, hbProbeTerm, hbProbeSentNs, hasHBProbe = w.extractSafeTimeHeartbeatResp(stepMsg)
 			}
 			isHeartbeat := mt == raftpb.MsgHeartbeat || mt == raftpb.MsgHeartbeatResp
 			if !isHeartbeat {
@@ -3407,6 +3413,9 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 				g.binding.quiescent.Store(false)
 			}
 			_ = g.rn.Step(stepMsg)
+			if hasHBProbe {
+				w.recordSafeTimeHeartbeatAck(g, stepMsg, hbProbeTerm, hbProbeSentNs)
+			}
 			dirty[g.key] = g
 		}
 	case skCmdWake:
@@ -4732,11 +4741,35 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 				if !g.rn.HasReady() {
 					if iter == 0 {
 						w.updateStatus(g)
+						w.maybeAdvanceLeaderSafeTime(g, dst.Or(g.loglet.world).Now().UnixNano())
 					}
 					break
 				}
 				rd := g.rn.Ready()
 				l := g.loglet
+				if len(rd.Messages) > 1 && dst.Simulated(l.world) {
+					slices.SortStableFunc(rd.Messages, func(a, b *raftpb.Message) int {
+						if a.GetTo() != b.GetTo() {
+							if a.GetTo() < b.GetTo() {
+								return -1
+							}
+							return 1
+						}
+						if a.GetType() != b.GetType() {
+							if a.GetType() < b.GetType() {
+								return -1
+							}
+							return 1
+						}
+						if a.GetIndex() < b.GetIndex() {
+							return -1
+						}
+						if a.GetIndex() > b.GetIndex() {
+							return 1
+						}
+						return 0
+					})
+				}
 
 				var snapMeta safekeeperSnapshotMeta
 				var hasSnapMeta bool
@@ -4876,6 +4909,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 					}
 					if snapIdx > g.appliedIndex {
 						g.appliedIndex = snapIdx
+						g.appliedTerm = rd.Snapshot.GetMetadata().GetTerm()
 					}
 					if snapIdx > g.commitIndex {
 						g.commitIndex = snapIdx
@@ -4948,6 +4982,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 					g.rn.ReportSnapshot(sr.to, sr.status)
 				}
 				w.updateStatus(g)
+				w.maybeAdvanceLeaderSafeTime(g, dst.Or(g.loglet.world).Now().UnixNano())
 
 				// If the log prefix was previously compacted (g.compactedIndex > 0) and
 				// membership just changed, refresh ONLY the in-memory Raft transfer
@@ -5193,6 +5228,7 @@ func (l *Loglet) applyCommittedEntries(g *skGroup, entries []*raftpb.Entry, noti
 			}
 		}
 		g.appliedIndex = idx
+		g.appliedTerm = e.GetTerm()
 		if idx > g.commitIndex {
 			g.commitIndex = idx
 		}

@@ -14,6 +14,16 @@ type appliedWMCompact struct {
 	index uint64
 }
 
+type safeTimeSnapshot struct {
+	epoch    uint64
+	closedTS int64
+	reqIndex uint64
+}
+
+type logletWaker interface {
+	WakeAll()
+}
+
 func (h *PartitionHost) loadAppliedWMFast() (epoch, index uint64) {
 	if h == nil {
 		return 0, 0
@@ -25,14 +35,26 @@ func (h *PartitionHost) loadAppliedWMFast() (epoch, index uint64) {
 }
 
 // SafeTimeUnixNano returns the host's latest locally safe closed timestamp in
-// Unix nanoseconds using a lock-free atomic load (0 allocs, zero lock
-// contention). A return value T > 0 guarantees that this host's local TreeDB
-// state has applied every committed mutation with timestamp <= T.
+// Unix nanoseconds for the currently active epoch using a lock-free atomic
+// load (0 allocs, zero lock contention). A return value T > 0 guarantees that
+// this host's local TreeDB state has applied every committed mutation in the
+// active epoch with timestamp <= T. Returns 0 when the host is closed, has no
+// active epoch, or has not yet observed a safe closed timestamp for the active
+// epoch (never leaking SafeTime across epoch transitions).
 func (h *PartitionHost) SafeTimeUnixNano() int64 {
-	if h == nil {
+	if h == nil || h.closedFlag.Load() {
 		return 0
 	}
-	return h.safeTimeUnixNano.Load()
+	vl := h.vlogPtr.Load()
+	if vl == nil {
+		return 0
+	}
+	activeEpoch := vl.Epoch()
+	st := h.safeTimeState.Load()
+	if st == nil || st.epoch != activeEpoch {
+		return 0
+	}
+	return st.closedTS
 }
 
 // AppliedIndex returns the host's latest locally applied Raft log index via a
@@ -50,9 +72,10 @@ func (h *PartitionHost) AppliedEpoch() uint64 {
 }
 
 // refreshSafeTimeFromLoglet inspects activeLoglet's SafeTimeFrontier (when it
-// implements SafeTimeProvider) and atomically advances h.safeTimeUnixNano if
-// the host has already applied >= frontier.RequiredApplyIndex on the matching
-// epoch. Lock-free and allocation-free on the hot path.
+// implements SafeTimeProvider) and atomically advances h.safeTimeState for
+// activeLoglet.Epoch() ONLY when the host's locally applied watermark covers
+// frontier.RequiredApplyIndex on that exact active epoch (never accepting
+// stale-epoch frontiers after FollowEpoch / PromoteToPrimary / SwitchLoglet).
 func (h *PartitionHost) refreshSafeTimeFromLoglet(activeLoglet Loglet) (closedTS int64, reqEpoch uint64, reqIndex uint64, ok bool) {
 	if h == nil || activeLoglet == nil {
 		return 0, 0, 0, false
@@ -62,29 +85,56 @@ func (h *PartitionHost) refreshSafeTimeFromLoglet(activeLoglet Loglet) (closedTS
 		return 0, 0, 0, false
 	}
 	f := sp.SafeTimeFrontier()
-	if f.ClosedTimestampUnixNano <= 0 || f.Epoch == 0 {
+	activeEpoch := activeLoglet.Epoch()
+	if f.ClosedTimestampUnixNano <= 0 || f.Epoch == 0 || f.Epoch != activeEpoch {
+		return 0, f.Epoch, f.RequiredApplyIndex, false
+	}
+	// Verify the host's active VirtualLog is still on activeEpoch so an old
+	// epoch's loglet can never publish SafeTime after an epoch transition.
+	if vl := h.vlogPtr.Load(); vl == nil || vl.Epoch() != activeEpoch {
 		return 0, f.Epoch, f.RequiredApplyIndex, false
 	}
 	curEpoch, curIndex := h.loadAppliedWMFast()
-	if (curEpoch == f.Epoch && curIndex >= f.RequiredApplyIndex) ||
-		(curEpoch > f.Epoch) ||
-		(f.RequiredApplyIndex == 0 && (curEpoch == 0 || curEpoch == f.Epoch)) {
-		h.advanceSafeTimeAtomic(f.ClosedTimestampUnixNano)
-		return f.ClosedTimestampUnixNano, f.Epoch, f.RequiredApplyIndex, true
+	if curEpoch > activeEpoch {
+		return 0, f.Epoch, f.RequiredApplyIndex, false
 	}
-	return f.ClosedTimestampUnixNano, f.Epoch, f.RequiredApplyIndex, false
+	if (curEpoch == activeEpoch && curIndex >= f.RequiredApplyIndex) ||
+		(f.RequiredApplyIndex == 0 && curEpoch <= activeEpoch) {
+		h.advanceSafeTimeAtomic(activeEpoch, f.ClosedTimestampUnixNano, f.RequiredApplyIndex)
+		return f.ClosedTimestampUnixNano, activeEpoch, f.RequiredApplyIndex, true
+	}
+	return f.ClosedTimestampUnixNano, activeEpoch, f.RequiredApplyIndex, false
 }
 
-func (h *PartitionHost) advanceSafeTimeAtomic(ts int64) {
-	if ts <= 0 {
+func (h *PartitionHost) advanceSafeTimeAtomic(epoch uint64, ts int64, reqIndex uint64) {
+	if epoch == 0 || ts <= 0 {
 		return
 	}
 	for {
-		cur := h.safeTimeUnixNano.Load()
-		if ts <= cur {
-			return
+		cur := h.safeTimeState.Load()
+		nextReq := reqIndex
+		if cur != nil {
+			if epoch < cur.epoch {
+				return
+			}
+			if epoch == cur.epoch {
+				if ts < cur.closedTS {
+					return
+				}
+				if nextReq < cur.reqIndex {
+					nextReq = cur.reqIndex
+				}
+				if ts == cur.closedTS && nextReq <= cur.reqIndex {
+					return
+				}
+			}
 		}
-		if h.safeTimeUnixNano.CompareAndSwap(cur, ts) {
+		next := &safeTimeSnapshot{
+			epoch:    epoch,
+			closedTS: ts,
+			reqIndex: nextReq,
+		}
+		if h.safeTimeState.CompareAndSwap(cur, next) {
 			return
 		}
 	}
@@ -102,31 +152,59 @@ func (h *PartitionHost) readBoundedStaleness(
 		return fmt.Errorf("%w: AsOfUnixNano must be >= 0", ErrInvalidConfig)
 	}
 
+	// Short-circuit MaxStaleness == 0 && AsOfUnixNano == 0 directly to
+	// ReadLinearizable with zero polling delay.
+	if opts.MaxStaleness == 0 && opts.AsOfUnixNano == 0 {
+		linOpts := opts
+		linOpts.Consistency = ReadLinearizable
+		return h.Read(ctx, linOpts, fn)
+	}
+
 	nowNs := h.world.Now().UnixNano()
 	targetTS := opts.AsOfUnixNano
-	if targetTS == 0 {
+	explicitAsOf := targetTS > 0
+	if !explicitAsOf {
 		targetTS = nowNs - int64(opts.MaxStaleness)
 	}
 
 	// Fast path (0 mutexes on opMu/applyMu, 0 leader RPCs, 0 allocations):
-	// check atomic cached SafeTimeUnixNano and applied (epoch, index) before
-	// acquiring dbMu.RLock().
-	if h.minFloorSatisfiedAtomic(opts.MinEpoch, opts.MinIndex) {
-		if st := h.safeTimeUnixNano.Load(); st > 0 && st >= targetTS {
-			return h.execReadWithStaleHybridRecovery(ctx, opts.MinEpoch, opts.MinIndex, fn)
+	// enforce closed & sealed checks atomically, verify active epoch matches
+	// cached SafeTime, and pass the merged watermark floor (including reqIndex)
+	// so hybrid remounts re-verify full SafeTime coverage.
+	if h.closedFlag.Load() {
+		return ErrClosed
+	}
+	if vl := h.vlogPtr.Load(); vl != nil {
+		if vl.IsSealed() {
+			return fmt.Errorf("%w: active epoch %d is sealed", ErrEpochSealed, vl.Epoch())
 		}
-		if vl := h.vlogPtr.Load(); vl != nil {
-			if activeLoglet := vl.ActiveLoglet(); activeLoglet != nil {
-				if closedTS, _, _, applied := h.refreshSafeTimeFromLoglet(activeLoglet); applied && closedTS >= targetTS {
-					return h.execReadWithStaleHybridRecovery(ctx, opts.MinEpoch, opts.MinIndex, fn)
+		activeEpoch := vl.Epoch()
+		if st := h.safeTimeState.Load(); st != nil && st.epoch == activeEpoch && st.closedTS >= targetTS {
+			reqEpoch, reqIndex := opts.MinEpoch, opts.MinIndex
+			if st.reqIndex > 0 {
+				reqEpoch, reqIndex = maxWatermarkFloor(reqEpoch, reqIndex, st.epoch, st.reqIndex)
+			}
+			if h.minFloorSatisfiedAtomic(reqEpoch, reqIndex) {
+				return h.execReadWithStaleHybridRecovery(ctx, reqEpoch, reqIndex, fn)
+			}
+		}
+		if activeLoglet := vl.ActiveLoglet(); activeLoglet != nil {
+			if closedTS, fEpoch, fReqIdx, applied := h.refreshSafeTimeFromLoglet(activeLoglet); applied && fEpoch == activeEpoch && closedTS >= targetTS {
+				reqEpoch, reqIndex := opts.MinEpoch, opts.MinIndex
+				if fReqIdx > 0 {
+					reqEpoch, reqIndex = maxWatermarkFloor(reqEpoch, reqIndex, fEpoch, fReqIdx)
+				}
+				if h.minFloorSatisfiedAtomic(reqEpoch, reqIndex) {
+					return h.execReadWithStaleHybridRecovery(ctx, reqEpoch, reqIndex, fn)
 				}
 			}
 		}
 	}
 
-	// Slow path: inspect active loglet safely and either wait briefly for
+	// Slow path: inspect active loglet safely and either wake/wait briefly for
 	// catch-up/tailing to satisfy targetTS or fall back to ReadLinearizable
-	// (never silently serving data older than MaxStaleness).
+	// when safe (never silently serving stale data or serving future AsOfUnixNano
+	// before wall clock reaches AsOfUnixNano).
 	h.opMu.Lock()
 	if h.closed {
 		h.opMu.Unlock()
@@ -147,27 +225,36 @@ func (h *PartitionHost) readBoundedStaleness(
 	}
 
 	if _, hasSP := activeLoglet.(SafeTimeProvider); hasSP {
-		closedTS, reqEpoch, reqIndex, applied := h.refreshSafeTimeFromLoglet(activeLoglet)
-		if closedTS >= targetTS {
-			if !applied && reqIndex > 0 {
-				if err := h.waitForWatermark(ctx, reqEpoch, reqIndex); err != nil {
-					return err
-				}
-				h.advanceSafeTimeAtomic(closedTS)
-			}
-			if opts.MinEpoch > 0 || opts.MinIndex > 0 {
-				if err := h.waitForWatermark(ctx, opts.MinEpoch, opts.MinIndex); err != nil {
-					return err
-				}
-			}
-			return h.execReadWithStaleHybridRecovery(ctx, opts.MinEpoch, opts.MinIndex, fn)
+		closedTS, fEpoch, fReqIdx, applied := h.refreshSafeTimeFromLoglet(activeLoglet)
+		if closedTS >= targetTS && fEpoch == desc.Epoch {
+			return h.finishSafeTimeRead(ctx, opts, closedTS, fEpoch, fReqIdx, applied, fn)
 		}
 
-		// Local SafeTime lags behind targetTS. Give the background tailer /
-		// leader heartbeat a short bounded window (capped at min(25ms, 1/4 of
-		// remaining ctx)) to advance before falling back to ReadLinearizable.
+		// Wake quiescent Raft groups so closed-timestamp heartbeats resume on
+		// healthy idle partitions instead of stalling on quiescence.
+		if waker, ok := activeLoglet.(logletWaker); ok {
+			waker.WakeAll()
+		}
+
+		// Determine bounded wait window:
+		// - For MaxStaleness (or past AsOfUnixNano): cap wait at min(25ms, 1/4
+		//   of remaining ctx) before falling back to ReadLinearizable.
+		// - For future AsOfUnixNano (> Now): MUST NOT fall back to
+		//   ReadLinearizable while Now < AsOfUnixNano; wait until SafeTime >=
+		//   AsOfUnixNano, Now >= AsOfUnixNano, or ctx expires.
 		waitBudget := 25 * time.Millisecond
-		if dl, hasDL := ctx.Deadline(); hasDL {
+		if explicitAsOf && targetTS > h.world.Now().UnixNano() {
+			waitBudget = time.Duration(targetTS-h.world.Now().UnixNano()) + 25*time.Millisecond
+			if dl, hasDL := ctx.Deadline(); hasDL {
+				rem := dl.Sub(h.world.Now())
+				if rem <= 0 {
+					return ctx.Err()
+				}
+				if rem < waitBudget {
+					waitBudget = rem
+				}
+			}
+		} else if dl, hasDL := ctx.Deadline(); hasDL {
 			rem := dl.Sub(h.world.Now())
 			if rem <= 0 {
 				return ctx.Err()
@@ -176,7 +263,8 @@ func (h *PartitionHost) readBoundedStaleness(
 				waitBudget = quarter
 			}
 		}
-		if waitBudget >= 2*time.Millisecond {
+
+		if waitBudget >= time.Millisecond {
 			waitDeadline := h.world.Now().Add(waitBudget)
 			poll := h.readWaitInterval()
 			if poll > 5*time.Millisecond {
@@ -191,20 +279,20 @@ func (h *PartitionHost) readBoundedStaleness(
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				closedTS, reqEpoch, reqIndex, applied = h.refreshSafeTimeFromLoglet(activeLoglet)
-				if closedTS >= targetTS {
-					if !applied && reqIndex > 0 {
-						if err := h.waitForWatermark(ctx, reqEpoch, reqIndex); err != nil {
-							return err
-						}
-						h.advanceSafeTimeAtomic(closedTS)
-					}
-					if opts.MinEpoch > 0 || opts.MinIndex > 0 {
-						if err := h.waitForWatermark(ctx, opts.MinEpoch, opts.MinIndex); err != nil {
-							return err
-						}
-					}
-					return h.execReadWithStaleHybridRecovery(ctx, opts.MinEpoch, opts.MinIndex, fn)
+				if h.closedFlag.Load() {
+					return ErrClosed
+				}
+				if vl := h.vlogPtr.Load(); vl == nil {
+					return ErrNoActiveLoglet
+				} else if vl.IsSealed() {
+					return fmt.Errorf("%w: active epoch %d is sealed", ErrEpochSealed, vl.Epoch())
+				} else if vl.Epoch() != desc.Epoch {
+					// Epoch transitioned while waiting; restart on new epoch.
+					return h.readBoundedStaleness(ctx, opts, fn)
+				}
+				closedTS, fEpoch, fReqIdx, applied = h.refreshSafeTimeFromLoglet(activeLoglet)
+				if closedTS >= targetTS && fEpoch == desc.Epoch {
+					return h.finishSafeTimeRead(ctx, opts, closedTS, fEpoch, fReqIdx, applied, fn)
 				}
 				timer.Reset(poll)
 				var canceled bool
@@ -224,12 +312,49 @@ func (h *PartitionHost) readBoundedStaleness(
 		}
 	}
 
-	// SafeTime frontier could not satisfy MaxStaleness locally: fail closed by
-	// falling back to ReadLinearizable (which verifies active quorum freshness
-	// via LinearizableWatermark or fails if the follower is partitioned).
+	// Never violate explicit future AsOfUnixNano by falling back to
+	// ReadLinearizable at an earlier wall time!
+	if explicitAsOf && h.world.Now().UnixNano() < targetTS {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: AsOfUnixNano %d has not been reached by local clock (%d) or SafeTime",
+			context.DeadlineExceeded, targetTS, h.world.Now().UnixNano())
+	}
+
+	// SafeTime frontier could not satisfy targetTS locally, and wall time >=
+	// targetTS: fail closed by falling back to ReadLinearizable (which verifies
+	// active quorum freshness via LinearizableWatermark or fails if partitioned).
 	linOpts := opts
 	linOpts.Consistency = ReadLinearizable
 	return h.Read(ctx, linOpts, fn)
+}
+
+func (h *PartitionHost) finishSafeTimeRead(
+	ctx context.Context,
+	opts ReadOptions,
+	closedTS int64,
+	fEpoch uint64,
+	fReqIdx uint64,
+	applied bool,
+	fn func(db *treedb.DB) error,
+) error {
+	if !applied && fReqIdx > 0 {
+		if err := h.waitForWatermark(ctx, fEpoch, fReqIdx); err != nil {
+			return err
+		}
+		h.advanceSafeTimeAtomic(fEpoch, closedTS, fReqIdx)
+	}
+	if opts.MinEpoch > 0 || opts.MinIndex > 0 {
+		if err := h.waitForWatermark(ctx, opts.MinEpoch, opts.MinIndex); err != nil {
+			return err
+		}
+	}
+	reqEpoch, reqIndex := opts.MinEpoch, opts.MinIndex
+	if fReqIdx > 0 {
+		reqEpoch, reqIndex = maxWatermarkFloor(reqEpoch, reqIndex, fEpoch, fReqIdx)
+	}
+	return h.execReadWithStaleHybridRecovery(ctx, reqEpoch, reqIndex, fn)
 }
 
 func (h *PartitionHost) minFloorSatisfiedAtomic(minEpoch, minIndex uint64) bool {

@@ -20,41 +20,55 @@ func TestDST_SafeTime_NeverViolatesStalenessAcrossLeaderChanges(t *testing.T) {
 	dsttest.Run(t, dsttest.Options{Seeds: 50}, func(h *dsttest.Harness) {
 		markLocalSafeRead := h.Sometimes("local_safetime_read_served")
 		markLeaderChanged := h.Sometimes("leader_changed_safetime_monotonic")
+		markPartitionFault := h.Sometimes("partition_or_reorder_fault_injected")
 
 		h.Host("safetime-cluster", func(w *dst.World) {
-			ctx, cancel := dst.WithTimeout(w, context.Background(), 30*time.Second)
+			ctx, cancel := dst.WithTimeout(w, context.Background(), 40*time.Second)
 			defer cancel()
 
 			rng := w.Rand()
-			tr := safekeeper.NewMemoryTransport(int64(rng.Uint64()))
-			sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
-				PartitionID:         "p-dst-st",
-				Epoch:               1,
-				NodeIDs:             []uint64{1, 2, 3},
-				TickInterval:        10 * time.Millisecond,
-				ElectionTick:        6,
-				HeartbeatTick:       1,
-				QuiesceIdleTicks:    -1,
-				Transport:           tr,
-				SafeTimeCloseWindow: 30 * time.Millisecond,
-				World:               w,
-			})
-			if err != nil {
-				h.Failf("NewClusterLoglet: %v", err)
-				return
+			tr := safekeeper.NewWorldTransport(w, h.Seed(), 2*time.Millisecond)
+			// Start 3 DISTINCT single-node Loglets sharing ONLY tr so SafeTime
+			// flows exclusively via Raft MsgHeartbeat/MsgHeartbeatResp probes.
+			// Start nodes 3, 2, then 1 so node 1's immediate bootstrap campaign
+			// deterministically reaches registered peers before any randomized
+			// election timeout fires.
+			nodes := make([]*safekeeper.Loglet, 3)
+			for _, id := range []uint64{3, 2, 1} {
+				sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
+					PartitionID:         "p-dst-st",
+					Epoch:               1,
+					NodeIDs:             []uint64{1, 2, 3},
+					LocalNodeID:         id,
+					WorkerCount:         1,
+					TickInterval:        10 * time.Millisecond,
+					ElectionTick:        10,
+					HeartbeatTick:       1,
+					QuiesceIdleTicks:    -1,
+					Transport:           tr,
+					SafeTimeCloseWindow: 30 * time.Millisecond,
+					World:               w,
+				})
+				if err != nil {
+					h.Failf("NewClusterLoglet node %d: %v", id, err)
+					return
+				}
+				nodes[id-1] = sk
+				defer func(l *safekeeper.Loglet) { _ = l.Close() }(sk)
 			}
-			defer func() { _ = sk.Close() }()
 
-			if _, err := sk.WaitLeader(ctx); err != nil {
+			leaderID, err := nodes[0].WaitLeader(ctx)
+			if err != nil {
 				h.Failf("WaitLeader: %v", err)
 				return
 			}
+			followerID := (leaderID % 3) + 1
 
 			primary, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
 				PartitionID:            "p-dst-st",
 				OwnerID:                "primary",
 				DBDir:                  filepath.Join(t.TempDir(), fmt.Sprintf("p-%d", rng.Uint64())),
-				Loglet:                 sk,
+				Loglet:                 nodes[leaderID-1],
 				ApplyFunc:              safeTimeKVApply,
 				DefaultDBProfile:       treedb.ProfileNoWALFast,
 				AllowNoSnapshotBackend: true,
@@ -70,7 +84,7 @@ func TestDST_SafeTime_NeverViolatesStalenessAcrossLeaderChanges(t *testing.T) {
 				PartitionID:            "p-dst-st",
 				OwnerID:                "follower",
 				DBDir:                  filepath.Join(t.TempDir(), fmt.Sprintf("f-%d", rng.Uint64())),
-				Loglet:                 sk,
+				Loglet:                 nodes[followerID-1],
 				ApplyFunc:              safeTimeKVApply,
 				DefaultDBProfile:       treedb.ProfileNoWALFast,
 				AllowNoSnapshotBackend: true,
@@ -95,7 +109,7 @@ func TestDST_SafeTime_NeverViolatesStalenessAcrossLeaderChanges(t *testing.T) {
 
 			const maxStaleness = 250 * time.Millisecond
 
-			for step := 1; step <= 15; step++ {
+			for step := 1; step <= 14; step++ {
 				if _, err := primary.Propose(ctx, fmt.Sprintf("step-%d", step), encodeSafeTimeKV("counter", strconv.Itoa(step)), nil); err != nil {
 					h.Failf("Propose step %d: %v", step, err)
 					return
@@ -103,26 +117,73 @@ func TestDST_SafeTime_NeverViolatesStalenessAcrossLeaderChanges(t *testing.T) {
 				commitNow := w.Now().UnixNano()
 				history = append(history, commitRecord{val: step, commitTimeNs: commitNow})
 
-				// Advance simulated time so closed timestamps tick forward.
-				w.Sleep(time.Duration(25+rng.IntN(30)) * time.Millisecond)
+				// Inject seeded message reordering / follower isolation.
+				if step == 4 || step == 10 {
+					markPartitionFault()
+					if rng.IntN(2) == 0 {
+						tr.SetReorder(true)
+						w.Sleep(25 * time.Millisecond)
+						tr.SetReorder(false)
+					} else {
+						tr.Isolate(followerID)
+						w.Sleep(40 * time.Millisecond)
+						// Read while isolated MUST either satisfy bounded staleness
+						// strictly within SafeTime or fail closed — NEVER return stale data!
+						isoStartNs := w.Now().UnixNano()
+						var isoVal int
+						isoCtx, isoCancel := dst.WithTimeout(w, ctx, 60*time.Millisecond)
+						isoErr := follower.Read(isoCtx, virtuallog.ReadOptions{
+							Consistency:  virtuallog.ReadBoundedStaleness,
+							MaxStaleness: maxStaleness,
+						}, func(db *treedb.DB) error {
+							raw, gerr := db.Get([]byte("counter"))
+							if gerr != nil || len(raw) == 0 {
+								return gerr
+							}
+							v, perr := strconv.Atoi(string(raw))
+							if perr != nil {
+								return perr
+							}
+							isoVal = v
+							return nil
+						})
+						isoCancel()
+						if isoErr == nil {
+							cutoff := isoStartNs - int64(maxStaleness)
+							minReq := 0
+							for _, rec := range history {
+								if rec.commitTimeNs <= cutoff && rec.val > minReq {
+									minReq = rec.val
+								}
+							}
+							if isoVal < minReq {
+								h.Failf("isolated step %d: bounded staleness violated! got %d < %d", step, isoVal, minReq)
+								return
+							}
+						}
+						tr.Heal()
+					}
+				}
+
+				// Advance simulated time so closed timestamps tick forward via
+				// background tailing + MsgHeartbeat (NO manual SyncOnce before Read!).
+				w.Sleep(time.Duration(25+rng.IntN(25)) * time.Millisecond)
 
 				// Inject a real TransferLeader mid-run to prove SafeTime remains
 				// monotonic and never violates bounded staleness across terms.
 				if step == 7 {
-					curLead := sk.LeaderID()
+					curLead := nodes[leaderID-1].LeaderID()
+					if curLead == 0 {
+						curLead = leaderID
+					}
 					nextLead := (curLead % 3) + 1
 					tctx, tcancel := dst.WithTimeout(w, ctx, 2*time.Second)
-					terr := sk.TransferLeader(tctx, nextLead)
+					terr := nodes[curLead-1].TransferLeader(tctx, nextLead)
 					tcancel()
 					if terr == nil {
 						markLeaderChanged()
 					}
-					w.Sleep(40 * time.Millisecond)
-				}
-
-				if _, err := follower.SyncOnce(ctx); err != nil {
-					h.Failf("SyncOnce step %d: %v", step, err)
-					return
+					w.Sleep(50 * time.Millisecond)
 				}
 
 				curST := follower.SafeTimeUnixNano()
@@ -158,7 +219,7 @@ func TestDST_SafeTime_NeverViolatesStalenessAcrossLeaderChanges(t *testing.T) {
 					return
 				}
 				lastObservedVal = readVal
-				if curST >= readStartNs-int64(maxStaleness) {
+				if curST > 0 && curST >= readStartNs-int64(maxStaleness) {
 					markLocalSafeRead()
 				}
 

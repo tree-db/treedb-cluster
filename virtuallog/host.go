@@ -172,7 +172,8 @@ type PartitionHost struct {
 	appliedWM          replication.Watermark
 	hasAppliedWM       bool
 	appliedWMFast      atomic.Pointer[appliedWMCompact]
-	safeTimeUnixNano   atomic.Int64
+	safeTimeState      atomic.Pointer[safeTimeSnapshot]
+	closedFlag         atomic.Bool
 
 	partitionID          string
 	ownerID              string
@@ -2511,6 +2512,7 @@ func (h *PartitionHost) closeHost(localOnly bool) error {
 		return nil
 	}
 	h.closed = true
+	h.closedFlag.Store(true)
 	h.abortReadyAppliesLocked(ErrClosed)
 	h.opMu.Unlock()
 
