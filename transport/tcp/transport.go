@@ -16,6 +16,7 @@ import (
 	"go.etcd.io/raft/v3/raftpb"
 
 	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
+	"github.com/tree-db/treedb-distributed/transport/tlsconfig"
 )
 
 const (
@@ -37,6 +38,17 @@ const (
 // Returning a non-nil error drops the message and closes the connection.
 type PeerAuthorizer func(state *tls.ConnectionState, groupKey string, msg *raftpb.Message) error
 
+// RolePeerAuthorizer returns a PeerAuthorizer that requires inbound Raft
+// messages to arrive over a mutually-authenticated TLS connection whose
+// verified peer leaf certificate carries one of allowedRoles.
+func RolePeerAuthorizer(allowedRoles ...tlsconfig.Role) PeerAuthorizer {
+	roles := append([]tlsconfig.Role(nil), allowedRoles...)
+	return func(state *tls.ConnectionState, _ string, _ *raftpb.Message) error {
+		_, err := tlsconfig.AuthorizeConnectionState(state, roles...)
+		return err
+	}
+}
+
 // TCPConfig configures a multi-host framed TCP/TLS Raft transport.
 //
 // Security note: plaintext listeners (TLSConfig == nil) do not authenticate
@@ -50,6 +62,10 @@ type TCPConfig struct {
 	TLSConfig *tls.Config
 	// ClientTLSConfig, when non-nil, wraps outbound peer connections with TLS.
 	ClientTLSConfig *tls.Config
+	// GetClientTLSConfig, when non-nil, is invoked per outbound dial to obtain
+	// a fresh *tls.Config for the dialed peer host:port (enabling hot-reloaded
+	// CA pools and native DNS+IP SAN verification without InsecureSkipVerify).
+	GetClientTLSConfig func(addr string) (*tls.Config, error)
 	// Peers maps remote Raft node IDs to their default (unscoped) TCP host:port
 	// addresses. Group-specific overrides can be registered via AddScopedPeer.
 	Peers map[uint64]string
@@ -154,18 +170,19 @@ func (p *peerSender) closeConn() {
 // connections and supports multiplexing multiple Raft groups (partitions and
 // epochs) over one listener via ScopedTransport(groupKey).
 type TCPTransport struct {
-	world            *dst.World
-	ln               net.Listener
-	addr             string
-	clientTLSConfig  *tls.Config
-	sendQueueSize    int
-	dialTimeout      time.Duration
-	writeTimeout     time.Duration
-	handshakeTimeout time.Duration
-	readTimeout      time.Duration
-	maxFrameBytes    int
-	authorizer       PeerAuthorizer
-	inboundSem       dst.Chan[struct{}]
+	world              *dst.World
+	ln                 net.Listener
+	addr               string
+	clientTLSConfig    *tls.Config
+	getClientTLSConfig func(addr string) (*tls.Config, error)
+	sendQueueSize      int
+	dialTimeout        time.Duration
+	writeTimeout       time.Duration
+	handshakeTimeout   time.Duration
+	readTimeout        time.Duration
+	maxFrameBytes      int
+	authorizer         PeerAuthorizer
+	inboundSem         dst.Chan[struct{}]
 
 	mu       dst.RWMutex
 	handlers map[handlerKey]safekeeper.MessageHandler
@@ -271,26 +288,32 @@ func NewTCPTransport(cfg TCPConfig) (*TCPTransport, error) {
 		return nil, fmt.Errorf("tcp transport: listen %q: %w", listenAddr, err)
 	}
 
+	var clientTLSConfig *tls.Config
+	if cfg.ClientTLSConfig != nil {
+		clientTLSConfig = cfg.ClientTLSConfig.Clone()
+	}
+
 	ctx, cancel := dst.WithCancel(world, context.Background())
 	t := &TCPTransport{
-		world:            world,
-		ln:               ln,
-		addr:             ln.Addr().String(),
-		clientTLSConfig:  cfg.ClientTLSConfig,
-		sendQueueSize:    sendQueueSize,
-		dialTimeout:      dialTimeout,
-		writeTimeout:     writeTimeout,
-		handshakeTimeout: handshakeTimeout,
-		readTimeout:      readTimeout,
-		maxFrameBytes:    maxFrameBytes,
-		authorizer:       cfg.PeerAuthorizer,
-		inboundSem:       dst.MakeChan[struct{}](world, maxInboundConns),
-		handlers:         make(map[handlerKey]safekeeper.MessageHandler),
-		peers:            make(map[handlerKey]*peerSender),
-		conns:            make(map[net.Conn]struct{}),
-		ctx:              ctx,
-		cancel:           cancel,
-		doneCh:           dst.MakeChan[struct{}](world, 0),
+		world:              world,
+		ln:                 ln,
+		addr:               ln.Addr().String(),
+		clientTLSConfig:    clientTLSConfig,
+		getClientTLSConfig: cfg.GetClientTLSConfig,
+		sendQueueSize:      sendQueueSize,
+		dialTimeout:        dialTimeout,
+		writeTimeout:       writeTimeout,
+		handshakeTimeout:   handshakeTimeout,
+		readTimeout:        readTimeout,
+		maxFrameBytes:      maxFrameBytes,
+		authorizer:         cfg.PeerAuthorizer,
+		inboundSem:         dst.MakeChan[struct{}](world, maxInboundConns),
+		handlers:           make(map[handlerKey]safekeeper.MessageHandler),
+		peers:              make(map[handlerKey]*peerSender),
+		conns:              make(map[net.Conn]struct{}),
+		ctx:                ctx,
+		cancel:             cancel,
+		doneCh:             dst.MakeChan[struct{}](world, 0),
 	}
 
 	peerIDs := make([]uint64, 0, len(cfg.Peers))
@@ -705,20 +728,47 @@ func (t *TCPTransport) dialPeer(ctx context.Context, addr string) (net.Conn, err
 	if err != nil {
 		return nil, err
 	}
-	if t.clientTLSConfig != nil {
-		cfg := t.clientTLSConfig.Clone()
+	var cfg *tls.Config
+	switch {
+	case t.getClientTLSConfig != nil:
+		var cerr error
+		cfg, cerr = t.getClientTLSConfig(addr)
+		if cerr != nil {
+			_ = raw.Close()
+			return nil, cerr
+		}
+		if cfg != nil {
+			cfg = cfg.Clone()
+		}
+	case t.clientTLSConfig != nil:
+		cfg = t.clientTLSConfig.Clone()
+	}
+	if cfg != nil {
 		if dst.Simulated(t.world) && cfg.Time == nil {
 			cfg.Time = t.world.Now
 		}
-		if cfg.ServerName == "" {
+		dialHost := cfg.ServerName
+		if dialHost == "" {
 			if host, _, herr := net.SplitHostPort(addr); herr == nil {
 				cfg.ServerName = host
+				dialHost = host
 			}
 		}
 		tc := tls.Client(raw, cfg)
 		if err := handshakeWithWorld(t.world, dialCtx, tc); err != nil {
 			_ = raw.Close()
 			return nil, err
+		}
+		if dialHost != "" && cfg.InsecureSkipVerify {
+			st := tc.ConnectionState()
+			if len(st.PeerCertificates) == 0 {
+				_ = tc.Close()
+				return nil, errors.New("tcp transport: peer presented no TLS certificates")
+			}
+			if verr := st.PeerCertificates[0].VerifyHostname(dialHost); verr != nil {
+				_ = tc.Close()
+				return nil, fmt.Errorf("tcp transport: verify peer host %q: %w", dialHost, verr)
+			}
 		}
 		return tc, nil
 	}
