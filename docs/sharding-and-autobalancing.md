@@ -116,4 +116,12 @@ Once safety constraints are satisfied, two independent loops balance cluster loa
 
 ### Auto-Balancer Benchmark Results
 
-<!-- M3_BENCH_PLACEHOLDER -->
+All measurements below ran on single-host bare-metal Linux (`AMD Ryzen 7 9700X`, `29 GiB` RAM, `2 TB` NVMe; `go1.26.0`, `CGO_ENABLED=0`, 3-run medians). For fast hotspot mitigation, three live nodes ran on one host with a per-node concurrency cap (`perNodeCap = 2`) under a matched open-loop Zipfian (`s=1.05`) workload calibrated at `1.08×` single-node capacity (`c=64`, `80%` linearizable reads, `20%` replicated writes) so before and after windows reflect genuine single-node saturation without artificial sleeps.
+
+| Scenario & durability | Key convergence / latency result | Moves & data copied | Integrity & soak stability |
+|---|---|---|---|
+| Fast hotspot mitigation (`18` `RF=3` ranges, `fsync=true` NVMe) | Cluster p99 dropped `1,321.21 -> 125.89 ms` (`10.50×`), p50 `663.65 -> 53.39 ms` (`12.43×`); node QPS `[2,610, 0, 0] -> [1,058, 1,136, 988]` | `5` zero-copy lease transfers (`1` cycle), `0` replica bytes copied, `0` streams served | `7,753` verified writes (`0` errors / `0` lost), `0` oscillations |
+| Fast hotspot mitigation (`18` `RF=3` ranges, `fsync=false`) | Cluster p99 dropped `507.67 -> 10.31 ms` (`49.24×`), p50 `198.07 -> 0.08 ms`; node QPS `[58,876, 0, 0] -> [20,955, 22,971, 19,953]` | `5` zero-copy lease transfers (`1` cycle), `0` replica bytes copied, `0` streams served | `156,186` verified writes (`0` errors / `0` lost), `0` oscillations |
+| Online `3 -> 5` scale-out + live Hot↔Cold (`60` `RF=3` ranges + `1` tiering range, `fsync=true`) | Byte skew converged `100.0% -> 8.33%` (`[38, 38, 38, 33, 33]` replicas); QPS skew converged `100.0% -> 0.00%` (`[12, 12, 12, 12, 12]` primaries) | `66` replica moves (`66` streams) and `21` lease transfers across `18` cycles | `0` soak moves / `0` oscillations across `30 × 10s = 300s` simulated planner time (`2.41 s` wall-clock soak / `~12 s` per run) over live foreground traffic (`2.39%` live EWMA QPS max skew); `1` concurrent Hot↔Cold round-trip; `13,525` foreground ops (`183/183` keys verified, `0` errors / `0` lost, Porcupine passed) |
+
+**Scale-out tuning notes:** During the transient `3 -> 5` expansion before equilibrium, one lease transfer reversed (`n1 -> n5 -> n1`) after the slow loop moved a primary replica onto the new node, then settled to `0.00%` primary skew. With the default `MinImprovementRatio = 0.15`, discrete quantization keeps `>= 60`-range clusters under `10%` byte skew (`8.33%`), while smaller `15–45`-range clusters quantize near `11.11%`; lower `MinImprovementRatio` to `0.10` if tighter byte balance is needed at small range counts.

@@ -112,4 +112,29 @@ treedb-node -role=query-only -node-id=olap-1 -partition=analytics \
 
 ## Cold-Tiering and Read-Offload Benchmark Results
 
-<!-- M3_BENCH_PLACEHOLDER -->
+All measurements below ran on single-host bare-metal Linux (`AMD Ryzen 7 9700X`, `29 GiB` RAM, `2 TB` NVMe; `go1.26.0`, `CGO_ENABLED=0`, `fsync=true`) against a local TCP `S3Sim` emulator configured at `4.0 ms` PUT / `2.0 ms` GET rather than live cloud AWS S3 or Cloudflare R2. Live cloud latency will track your bucket's network RTT and object-store service latency.
+
+### Lazy cold mount and `NodeColdCache` speedup (`S3Sim` `4 ms PUT / 2 ms GET`)
+
+Across all three dataset sizes (`8.0 MiB` single run, `256.9 MiB` 3-run median, and `4,099.6 MiB` single run), cold mounts issued `0` full-object `/objects/` GETs and hit `100.0%` warm cache hit rate. Cold miss p50 was `4.43–4.46 ms` across uncached Range GETs.
+
+| Dataset (per-range size) | Mount `/objects/` full GETs | Mount + 1st read p99 (1st-read delta) | Warm RAM p50 (speedup vs cold miss) | Warm NVMe disk p50 (speedup vs cold miss) |
+|---|---:|---|---|---|
+| `8.0 MiB` (`0.8 MiB/range`, `8/10` demoted, single run) | `0` | `65.44 ms` (`+2.53 ms`) | `4.2 µs` (`1,054.4×`) | `53 µs` (`83.6×`) |
+| `256.9 MiB` (`25.7 MiB/range`, `8/10` demoted, 3-run median) | `0` | `81.44 ms` (`+2.59 ms`) | `4.5 µs` (`1,000.0×`) | `47 µs` (`95.2×`) |
+| `4,099.6 MiB` (`205.0 MiB/range`, `16/20` demoted, single run) | `0` | `175.51 ms` (`+2.63 ms`) | `5.7 µs` (`783.3×`) | `58 µs` (`76.7×`) |
+
+The first point read after mount stayed flat at `2.5–2.6 ms` across all three scales; mount p99 latency grew from `62.91 ms` to `78.85 ms` and `172.88 ms` at `25.7–205 MiB/range` because `OpenHybridSnapshot` unpacks `meta.tar.zst` and opens local snapshot metadata up front.
+
+### Physical NVMe space reclamation and lock isolation after 80% cold demotion
+
+Before demotion, `SharedDB` ran `Checkpoint` and `CompactStorageFull` so baseline sizes reflect compacted steady-state disk usage (`stat.Blocks*512`), not transient WAL inflation:
+
+| Dataset (`80%` ranges demoted, `fsync=true`) | Compacted NVMe before -> after | Physically reclaimed (% of demoted share) | Post-demotion maintenance | Integrity verification |
+|---|---|---:|---:|---|
+| `256.9 MiB` (`8/10` demoted, 3-run median) | `261.93 -> 56.05 MiB` | `205.88 MiB` (`98.25%`) | `282.6 ms` | `0` cold keys in `SharedDB`, `0` errors |
+| `4.00 GiB` (`4,099.6 MiB`, `16/20` demoted, single run) | `4,109.27 -> 825.45 MiB` | `3,283.82 MiB` (`99.89%`) | `232.2 ms` | `0` cold keys in `SharedDB`; `1,095/1,095` hot & `512/512` cold keys verified, `0` errors |
+
+On the `4.00 GiB` dataset, demotion and `PurgeRangeKeys` reduced allocated NVMe footprint from `4,109.27 MiB` to `1,876.87 MiB`, and `232.2 ms` of post-demotion maintenance (`Checkpoint`, `ValueLogRewriteOnline`, `CompactStorageFull`) reclaimed the remaining `1,051.42 MiB` down to `825.45 MiB`.
+
+**Lock-isolation profile (`4.00 GiB`, `8` concurrent hot writers + `8` concurrent cold readers):** Across the entire `826.9 s` run, total Go mutex delay was `1.96 s` (`0.23%` of wall time) and `NodeColdCache` did not appear in top mutex or block profile frames, confirming zero shared lock stalls with `SharedDB`. Hot write p50 stayed near flat (`4.09 -> 4.41 ms`, `+7.8%`) while `59,529` cold reads ran concurrently (`20.5 µs` p50, `0.15 ms` p99, `0` errors); hot write p99 shifted `7.77 -> 21.07 ms` from shared host CPU and NVMe `fdatasync` contention rather than mutex blocking.
