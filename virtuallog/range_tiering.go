@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -30,6 +31,15 @@ const (
 	// which a TierCold range is promoted back to TierHot.
 	DefaultHotPromoteQPS = 10.0
 
+	// DefaultDemoteMaxQPS is the default QPS ceiling (matching node telemetry
+	// idleQPSEpsilon) below which both WriteQPS and ReadQPS must fall before a
+	// TierHot range is eligible for demotion to TierCold.
+	DefaultDemoteMaxQPS = 0.01
+
+	// DefaultTierCooldown is the default minimum interval between consecutive
+	// Hot <-> Cold transitions on the same range to prevent flapping.
+	DefaultTierCooldown = 5 * time.Minute
+
 	// DefaultMaxColdWALSegments is the ADR 08 mandatory upper bound on
 	// uncompacted s3cas cold WAL segments so cold-mount RTO stays < 500ms.
 	DefaultMaxColdWALSegments = 64
@@ -45,6 +55,7 @@ const (
 	MaxColdWALBytesCap int64 = 32 << 20
 
 	defaultColdStagePointerThreshold = 64
+	postCommitCleanupTimeout         = 30 * time.Second
 )
 
 var (
@@ -85,6 +96,8 @@ type RangeTieringPolicy struct {
 	Enabled            bool
 	ColdIdleThreshold  time.Duration
 	HotPromoteQPS      float64
+	DemoteMaxQPS       float64
+	Cooldown           time.Duration
 	MaxColdWALSegments int
 	MaxColdWALBytes    int64
 }
@@ -96,6 +109,8 @@ func DefaultRangeTieringPolicy() RangeTieringPolicy {
 		Enabled:            false,
 		ColdIdleThreshold:  DefaultColdIdleThreshold,
 		HotPromoteQPS:      DefaultHotPromoteQPS,
+		DemoteMaxQPS:       DefaultDemoteMaxQPS,
+		Cooldown:           DefaultTierCooldown,
 		MaxColdWALSegments: DefaultMaxColdWALSegments,
 		MaxColdWALBytes:    DefaultMaxColdWALBytes,
 	}
@@ -104,17 +119,22 @@ func DefaultRangeTieringPolicy() RangeTieringPolicy {
 // RangeActivitySnapshot captures point-in-time range activity metrics used by
 // EvaluateRangeTiering.
 type RangeActivitySnapshot struct {
-	RangeID      string
-	Tier         Tier
-	LastActiveAt time.Time
-	WriteQPS     float64
-	ReadQPS      float64
+	RangeID          string
+	Tier             Tier
+	LastActiveAt     time.Time
+	LastTransitionAt time.Time
+	WriteQPS         float64
+	ReadQPS          float64
 }
 
 // TierDecision describes the action chosen by EvaluateRangeTiering.
 type TierDecision struct {
 	Action TierAction
 	Reason string
+}
+
+func isValidNonNegFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
 }
 
 // EvaluateRangeTiering evaluates whether a single range should demote to
@@ -125,21 +145,47 @@ func EvaluateRangeTiering(policy RangeTieringPolicy, hasObjStore bool, snap Rang
 	if !policy.Enabled || !hasObjStore {
 		return TierDecision{Action: TierActionNone, Reason: "auto-tiering disabled or no objstore"}
 	}
+	if !isValidNonNegFloat(snap.WriteQPS) || !isValidNonNegFloat(snap.ReadQPS) ||
+		!isValidNonNegFloat(policy.HotPromoteQPS) || !isValidNonNegFloat(policy.DemoteMaxQPS) ||
+		policy.Cooldown < 0 {
+		return TierDecision{Action: TierActionNone, Reason: "invalid tiering policy or QPS metric"}
+	}
+
 	idleThresh := policy.ColdIdleThreshold
 	if idleThresh <= 0 {
 		idleThresh = DefaultColdIdleThreshold
 	}
 	promoteQPS := policy.HotPromoteQPS
-	if promoteQPS <= 0 {
+	if promoteQPS == 0 {
 		promoteQPS = DefaultHotPromoteQPS
+	}
+	demoteMaxQPS := policy.DemoteMaxQPS
+	if demoteMaxQPS == 0 {
+		demoteMaxQPS = DefaultDemoteMaxQPS
+	}
+	// Guarantee a strict hysteresis band (demoteMaxQPS < promoteQPS) so a range
+	// can never satisfy both demotion and promotion simultaneously.
+	if demoteMaxQPS >= promoteQPS {
+		demoteMaxQPS = promoteQPS * 0.5
+	}
+	cooldown := policy.Cooldown
+	if cooldown == 0 {
+		cooldown = DefaultTierCooldown
+	}
+	if !snap.LastTransitionAt.IsZero() && now.Sub(snap.LastTransitionAt) < cooldown {
+		return TierDecision{
+			Action: TierActionNone,
+			Reason: fmt.Sprintf("within transition cooldown (%s < %s)", now.Sub(snap.LastTransitionAt), cooldown),
+		}
 	}
 
 	switch snap.Tier {
 	case TierHotSafekeeper:
-		if snap.WriteQPS == 0 && !snap.LastActiveAt.IsZero() && now.Sub(snap.LastActiveAt) >= idleThresh {
+		if snap.WriteQPS <= demoteMaxQPS && snap.ReadQPS <= demoteMaxQPS &&
+			!snap.LastActiveAt.IsZero() && now.Sub(snap.LastActiveAt) >= idleThresh {
 			return TierDecision{
 				Action: TierActionDemoteToCold,
-				Reason: fmt.Sprintf("idle %s >= %s", now.Sub(snap.LastActiveAt), idleThresh),
+				Reason: fmt.Sprintf("idle %s >= %s (w=%.4f,r=%.4f <= %.4f)", now.Sub(snap.LastActiveAt), idleThresh, snap.WriteQPS, snap.ReadQPS, demoteMaxQPS),
 			}
 		}
 	case TierColdS3CAS:
@@ -386,8 +432,8 @@ func DemoteRangeToCold(ctx context.Context, cfg DemoteRangeConfig) (*DemoteRange
 	applyFn := h.applyFn
 	applyFactory := h.applyFuncFactory
 	canBatch := h.canBatchApply
-	bounds := h.rangeBounds.Clone()
-	rangeEpoch := h.rangeEpoch.Load()
+	bounds := h.currentRangeBounds()
+	rangeEpoch := h.RangeEpoch()
 	h.opMu.Unlock()
 
 	if curTier != TierHotSafekeeper {
@@ -485,6 +531,26 @@ func DemoteRangeToCold(ctx context.Context, cfg DemoteRangeConfig) (*DemoteRange
 		}
 		return nil, fmt.Errorf("virtuallog: commit _meta TierCold for %q: %w", rangeID, err)
 	}
+
+	// Post-commit fence: once _meta CAS commits TierCold at Epoch+1, step down
+	// the superseded Hot host and guarantee it is ALWAYS closed on every exit
+	// path (so a post-commit failure or partial purge can never leave h open
+	// serving stale/missing keys).
+	h.opMu.Lock()
+	h.role = RoleFollower
+	h.roleCode.Store(roleToCode(RoleFollower))
+	h.opMu.Unlock()
+
+	hotClosed := false
+	closeHotHost := func() {
+		if !hotClosed {
+			hotClosed = true
+			unlockAppend()
+			_ = h.Close()
+		}
+	}
+	defer closeHotHost()
+
 	if cfg.FaultHook != nil {
 		if ferr := cfg.FaultHook(StepAfterMetaCAS); ferr != nil {
 			return nil, ferr
@@ -521,7 +587,7 @@ func DemoteRangeToCold(ctx context.Context, cfg DemoteRangeConfig) (*DemoteRange
 	}
 
 	bCopy := bounds.Clone()
-	mountStart := time.Now()
+	mountStart := world.Now()
 	coldHost, err := OpenPartitionHost(ctx, PartitionHostConfig{
 		PartitionID:      partID,
 		OwnerID:          ownerID,
@@ -543,28 +609,37 @@ func DemoteRangeToCold(ctx context.Context, cfg DemoteRangeConfig) (*DemoteRange
 		HybridOpenOpts: hybridOpts,
 		World:          world,
 	})
-	mountLatency := time.Since(mountStart)
+	mountLatency := world.Now().Sub(mountStart)
 	if err != nil {
 		_ = coldLoglet.Close()
 		_ = os.RemoveAll(coldMountDir)
 		return nil, fmt.Errorf("virtuallog: lazy cold mount %q: %w", rangeID, err)
 	}
-	if cfg.FaultHook != nil {
-		if ferr := cfg.FaultHook(StepAfterColdMount); ferr != nil {
+	cleanupCold := true
+	defer func() {
+		if cleanupCold {
 			_ = coldHost.Close()
 			_ = os.RemoveAll(coldMountDir)
+		}
+	}()
+	if cfg.FaultHook != nil {
+		if ferr := cfg.FaultHook(StepAfterColdMount); ferr != nil {
 			return nil, ferr
 		}
 	}
 
 	// Step 5: Reclaim local NVMe on SharedDB via PurgeRangeKeys (ONLY reached
-	// after BOTH S3 manifest CAS AND _meta CAS committed!).
+	// after BOTH S3 manifest CAS AND _meta CAS committed!). Use a bounded
+	// non-canceled context so caller cancellation cannot leave half-purged keys.
+	purgeCtx, purgeCancel := dst.WithTimeout(world, context.WithoutCancel(ctx), postCommitCleanupTimeout)
+	defer purgeCancel()
+
 	h.applyMu.Lock()
 	h.dbMu.Lock()
 	var purgeStats replication.RangePurgeStats
 	var purgeErr error
 	if !h.dbClosed && h.db != nil && h.applier != nil {
-		purgeStats, purgeErr = replication.PurgeRangeKeys(ctx, h.db, bounds, partID, replication.RangeSnapshotCutOptions{
+		purgeStats, purgeErr = replication.PurgeRangeKeys(purgeCtx, h.db, bounds, partID, replication.RangeSnapshotCutOptions{
 			Bounds:                  bounds,
 			UseSystemRangeNamespace: h.applier.UsesSystemRangeNamespace(),
 			KeyPrefix:               h.keyPrefix,
@@ -575,15 +650,12 @@ func DemoteRangeToCold(ctx context.Context, cfg DemoteRangeConfig) (*DemoteRange
 	h.dbMu.Unlock()
 	h.applyMu.Unlock()
 	if purgeErr != nil {
-		_ = coldHost.Close()
-		_ = os.RemoveAll(coldMountDir)
 		return nil, fmt.Errorf("virtuallog: purge SharedDB range %q after cold handoff: %w", rangeID, purgeErr)
 	}
 
-	// Release appendMu BEFORE closing old hot host (closeHost acquires appendMu).
-	// Hot vlog is already sealed so no writes can enter before Close completes.
-	unlockAppend()
-	_ = h.Close()
+	// Close superseded hot host before pruning hot WAL (closeHotHost unlocks
+	// appendMu first so closeHost never deadlocks).
+	closeHotHost()
 
 	if cfg.PruneHotWAL != nil {
 		if perr := cfg.PruneHotWAL(ctx, sealedWM); perr != nil {
@@ -594,6 +666,7 @@ func DemoteRangeToCold(ctx context.Context, cfg DemoteRangeConfig) (*DemoteRange
 		_, _ = cfg.ColdCache.EnforceDiskBudget()
 	}
 
+	cleanupCold = false
 	return &DemoteRangeResult{
 		RangeID:         rangeID,
 		RangePrefix:     rangePrefix,
@@ -713,7 +786,7 @@ func exportAndPublishStandaloneRangeSnapshot(
 	}
 	defer func() { _ = stageDB.Close() }()
 
-	bounds := h.rangeBounds.Clone()
+	bounds := h.currentRangeBounds()
 	stageApplier, err := replication.NewStateApplier(stageDB, replication.Options{
 		Bounds:                  &bounds,
 		UseSystemRangeNamespace: true,
@@ -905,21 +978,17 @@ func PromoteRangeToHot(ctx context.Context, cfg PromoteRangeConfig) (*PromoteRan
 		ownerID = ch.ownerID
 	}
 	applyFn := cfg.ApplyFunc
-	if applyFn == nil {
-		applyFn = ch.applyFn
-	}
 	applyFactory := cfg.ApplyFuncFactory
-	if applyFactory == nil {
+	if applyFn == nil && applyFactory == nil {
+		applyFn = ch.applyFn
 		applyFactory = ch.applyFuncFactory
 	}
 	canBatch := cfg.CanBatchApply
 	if canBatch == nil {
 		canBatch = ch.canBatchApply
 	}
-	bounds := ch.rangeBounds.Clone()
-	rangeEpoch := ch.rangeEpoch.Load()
-	curETag := ch.expectedETag
-	curSnapID := ch.MountedSnapshotID()
+	bounds := ch.currentRangeBounds()
+	rangeEpoch := ch.RangeEpoch()
 	ch.opMu.Unlock()
 
 	if curTier != TierColdS3CAS {
@@ -937,22 +1006,47 @@ func PromoteRangeToHot(ctx context.Context, cfg PromoteRangeConfig) (*PromoteRan
 		return nil, fmt.Errorf("%w: range %q _meta state (%s, e=%d) != cold host (%s, e=%d)", ErrInvalidTierTransition, rangeID, metaRec.Tier, metaRec.Epoch, curTier, curEpoch)
 	}
 
-	// Step 1: Seal s3cas Epoch E and drain remaining cold WAL tail.
+	// Step 1: Seal s3cas Epoch E and hold ch.applyMu continuously through
+	// reconciliation, hydration, and _meta CAS so no concurrent CheckpointCut
+	// or RunRemoteGC on ch can advance manifest.json's ETag in S3 behind our back.
 	sealedIdx, err := vlog.Seal(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("virtuallog: seal cold epoch %d for %q: %w", curEpoch, rangeID, err)
 	}
 
 	ch.applyMu.Lock()
-	drainErr := ch.replayFromLogletUnderApplyMu(ctx, vlog.ActiveLoglet(), sealedIdx)
-	var sealedWM replication.Watermark
-	if drainErr == nil {
-		sealedWM, drainErr = ch.appliedWatermarkUnderApplyMu()
+	applyLocked := true
+	unlockApply := func() {
+		if applyLocked {
+			ch.applyMu.Unlock()
+			applyLocked = false
+		}
 	}
-	ch.applyMu.Unlock()
-	if drainErr != nil {
+	defer unlockApply()
+
+	if drainErr := ch.replayFromLogletUnderApplyMu(ctx, vlog.ActiveLoglet(), sealedIdx); drainErr != nil {
 		return nil, fmt.Errorf("virtuallog: drain cold epoch %d for %q: %w", curEpoch, rangeID, drainErr)
 	}
+	sealedWM, err := ch.appliedWatermarkUnderApplyMu()
+	if err != nil {
+		return nil, fmt.Errorf("virtuallog: read drained cold watermark for %q: %w", rangeID, err)
+	}
+
+	// Reconcile any pending RunRemoteGC ETag refresh before snapshotting
+	// curETag/curSnapID for _meta CAS.
+	ch.opMu.Lock()
+	pendingGC := ch.pendingGCRefresh
+	ch.opMu.Unlock()
+	if pendingGC {
+		if rerr := ch.reconcilePendingGCRefreshUnderApplyMu(ctx); rerr != nil {
+			return nil, fmt.Errorf("virtuallog: reconcile pending GC ETag before promote %q: %w", rangeID, rerr)
+		}
+	}
+	ch.opMu.Lock()
+	curETag := ch.expectedETag
+	curSnapID := ch.MountedSnapshotID()
+	ch.opMu.Unlock()
+
 	if cfg.FaultHook != nil {
 		if ferr := cfg.FaultHook(StepAfterColdSeal); ferr != nil {
 			return nil, ferr
@@ -977,6 +1071,9 @@ func PromoteRangeToHot(ctx context.Context, cfg PromoteRangeConfig) (*PromoteRan
 	})
 	if err != nil {
 		return nil, fmt.Errorf("virtuallog: hydrate SharedDB range %q: %w", rangeID, err)
+	}
+	if hydrateStats.Watermark != sealedWM {
+		return nil, fmt.Errorf("%w: hydrated SharedDB watermark %+v != sealed cold watermark %+v", replication.ErrWatermarkMismatch, hydrateStats.Watermark, sealedWM)
 	}
 	if cfg.FaultHook != nil {
 		if ferr := cfg.FaultHook(StepAfterHydrateSharedDB); ferr != nil {
@@ -1045,14 +1142,31 @@ func PromoteRangeToHot(ctx context.Context, cfg PromoteRangeConfig) (*PromoteRan
 	if err != nil {
 		_ = hotHost.Close()
 		if errors.Is(err, ErrRangeTierMetaConflict) {
+			// Fenced by a competing owner: reclaim speculatively hydrated keys
+			// and \x00sys/range/<partID>/ metadata so SharedDB leaks zero orphans.
+			purgeCtx, purgeCancel := dst.WithTimeout(world, context.WithoutCancel(ctx), postCommitCleanupTimeout)
+			_, _ = replication.PurgeRangeKeys(purgeCtx, cfg.SharedDB, bounds, partID, replication.RangeSnapshotCutOptions{
+				Bounds:                  bounds,
+				UseSystemRangeNamespace: true,
+				Sync:                    true,
+			})
+			purgeCancel()
 			return nil, fmt.Errorf("%w: %w", ErrFenced, err)
 		}
 		return nil, fmt.Errorf("virtuallog: commit _meta TierHot for %q: %w", rangeID, err)
 	}
 
-	// Step 5: Release appendMu BEFORE closing ColdHost (which cleanly closes
-	// OpenHybridSnapshot's RemoteHandle and s3cas loglet), then delete the
-	// temporary cold mount directory.
+	// Step 5: Step down ColdHost while still holding applyMu so any concurrent
+	// CheckpointCut/RunRemoteGC waiting on applyMu fails closed with
+	// ErrReadOnlyReplica instead of mutating S3 manifest.json after _meta CAS.
+	ch.opMu.Lock()
+	ch.role = RoleFollower
+	ch.roleCode.Store(roleToCode(RoleFollower))
+	ch.opMu.Unlock()
+
+	// Release applyMu and appendMu BEFORE closing ColdHost (closeHost acquires
+	// appendMu -> applyMu -> dbMu).
+	unlockApply()
 	unlockAppend()
 	_ = ch.Close()
 	if trimmedDir := strings.TrimSpace(cfg.ColdMountDir); trimmedDir != "" {
@@ -1072,6 +1186,13 @@ func PromoteRangeToHot(ctx context.Context, cfg PromoteRangeConfig) (*PromoteRan
 	}, nil
 }
 
+// ColdWALDepthProvider is an optional loglet-agnostic interface for reporting
+// current uncompacted cold WAL depth so BoundedColdWALCompactor can trigger
+// compaction when ADR 08 segment or byte caps are reached.
+type ColdWALDepthProvider interface {
+	ColdWALDepth() (segments int, bytes int64, lastIndex uint64)
+}
+
 // BoundedColdWALCompactorConfig configures ADR 08 mandatory non-blocking
 // background COW snapshot compaction bounding uncompacted s3cas cold WAL depth
 // (<= 64 segments or <= 32 MiB) so cold-mount RTO stays < 500ms.
@@ -1079,6 +1200,7 @@ type BoundedColdWALCompactorConfig struct {
 	Host           *PartitionHost
 	MaxWALSegments int
 	MaxWALBytes    int64
+	WALDepthFunc   func() (segments int, bytes int64, lastIndex uint64)
 	TriggerCh      <-chan replication.Watermark
 	TriggerDstCh   dst.Chan[replication.Watermark]
 	Interval       time.Duration
@@ -1102,10 +1224,14 @@ type ColdWALCompactorStats struct {
 // BoundedColdWALCompactor enforces ADR 08 bounded uncompacted cold WAL depth
 // via non-blocking background COW CheckpointCut + WAL pruning.
 type BoundedColdWALCompactor struct {
+	host           *PartitionHost
+	world          *dst.World
 	maxWALSegments int
 	maxWALBytes    int64
+	walDepthFunc   func() (segments int, bytes int64, lastIndex uint64)
 	worker         *MaintenanceWorker
 	triggerCh      chan replication.Watermark
+	triggerDstCh   dst.Chan[replication.Watermark]
 
 	mu                 dst.Mutex
 	compactions        atomic.Uint64
@@ -1134,26 +1260,41 @@ func NewBoundedColdWALCompactor(cfg BoundedColdWALCompactorConfig) (*BoundedCold
 		return nil, fmt.Errorf("%w: MaxWALBytes %d exceeds ADR 08 cap %d", ErrInvalidConfig, maxBytes, MaxColdWALBytesCap)
 	}
 
+	world := cfg.World
+	if world == nil {
+		world = cfg.Host.world
+	}
+	world = dst.Or(world)
+
 	c := &BoundedColdWALCompactor{
+		host:           cfg.Host,
+		world:          world,
 		maxWALSegments: maxSegs,
 		maxWALBytes:    maxBytes,
+		walDepthFunc:   cfg.WALDepthFunc,
 	}
 
 	trigCh := cfg.TriggerCh
-	if trigCh == nil && cfg.TriggerDstCh == (dst.Chan[replication.Watermark]{}) {
-		c.triggerCh = make(chan replication.Watermark, 1)
-		trigCh = c.triggerCh
+	trigDstCh := cfg.TriggerDstCh
+	if trigCh == nil && trigDstCh == (dst.Chan[replication.Watermark]{}) {
+		if dst.Simulated(world) {
+			c.triggerDstCh = dst.MakeChan[replication.Watermark](world, 1)
+			trigDstCh = c.triggerDstCh
+		} else {
+			c.triggerCh = make(chan replication.Watermark, 1)
+			trigCh = c.triggerCh
+		}
 	}
 
 	worker, err := NewMaintenanceWorker(MaintenanceConfig{
 		Host:         cfg.Host,
 		TriggerCh:    trigCh,
-		TriggerDstCh: cfg.TriggerDstCh,
+		TriggerDstCh: trigDstCh,
 		Interval:     cfg.Interval,
 		PruneWAL:     cfg.PruneWAL,
 		RunRemoteGC:  cfg.RunRemoteGC,
 		GCOptions:    cfg.GCOptions,
-		World:        cfg.World,
+		World:        world,
 		OnError:      cfg.OnError,
 		OnCycle: func(res MaintenanceCycleResult) {
 			if !res.Skipped {
@@ -1189,7 +1330,8 @@ func (c *BoundedColdWALCompactor) Stop() {
 }
 
 // TriggerCh returns the compactor's non-blocking send channel when using the
-// built-in buffered trigger queue (nil if an external TriggerCh/TriggerDstCh was supplied).
+// built-in buffered trigger queue (nil under simulated dst.World or when an
+// external TriggerCh/TriggerDstCh was supplied).
 func (c *BoundedColdWALCompactor) TriggerCh() chan<- replication.Watermark {
 	if c == nil {
 		return nil
@@ -1200,7 +1342,13 @@ func (c *BoundedColdWALCompactor) TriggerCh() chan<- replication.Watermark {
 // Trigger enqueues a non-blocking compaction signal when uncompacted s3cas WAL
 // depth reaches MaxWALSegments or MaxWALBytes. Never blocks the caller.
 func (c *BoundedColdWALCompactor) Trigger(wm replication.Watermark) bool {
-	if c == nil || c.triggerCh == nil {
+	if c == nil {
+		return false
+	}
+	if c.triggerDstCh != (dst.Chan[replication.Watermark]{}) {
+		return c.triggerDstCh.TrySend(wm)
+	}
+	if c.triggerCh == nil {
 		return false
 	}
 	select {
@@ -1211,14 +1359,69 @@ func (c *BoundedColdWALCompactor) Trigger(wm replication.Watermark) bool {
 	}
 }
 
+func (c *BoundedColdWALCompactor) shouldCompact() (replication.Watermark, bool) {
+	if c == nil || c.host == nil {
+		return replication.Watermark{}, false
+	}
+	var (
+		segs    int
+		bytesN  int64
+		lastIdx uint64
+		hasData bool
+	)
+	if c.walDepthFunc != nil {
+		segs, bytesN, lastIdx = c.walDepthFunc()
+		hasData = true
+	} else if vl := c.host.VirtualLog(); vl != nil {
+		if active := vl.ActiveLoglet(); active != nil {
+			if dp, ok := active.(ColdWALDepthProvider); ok {
+				segs, bytesN, lastIdx = dp.ColdWALDepth()
+				hasData = true
+			}
+		}
+	}
+	if !hasData || (segs < c.maxWALSegments && bytesN < c.maxWALBytes) {
+		return replication.Watermark{}, false
+	}
+	var epoch uint64
+	if vl := c.host.VirtualLog(); vl != nil {
+		epoch = vl.Epoch()
+	}
+	return replication.Watermark{
+		PartitionID: c.host.partitionID,
+		Epoch:       epoch,
+		Index:       lastIdx,
+	}, true
+}
+
+// CheckAndTrigger inspects current cold WAL depth against MaxWALSegments and
+// MaxWALBytes and enqueues a non-blocking compaction trigger if exceeded.
+func (c *BoundedColdWALCompactor) CheckAndTrigger() bool {
+	wm, needed := c.shouldCompact()
+	if !needed {
+		return false
+	}
+	return c.Trigger(wm)
+}
+
+// MaybeCompact executes CompactOnce synchronously if current cold WAL depth has
+// reached MaxWALSegments or MaxWALBytes, returning (false, zero, nil) otherwise.
+func (c *BoundedColdWALCompactor) MaybeCompact(ctx context.Context) (bool, MaintenanceCycleResult, error) {
+	if _, needed := c.shouldCompact(); !needed {
+		return false, MaintenanceCycleResult{Skipped: true, SkipReason: "below ADR 08 WAL depth threshold"}, nil
+	}
+	res, err := c.CompactOnce(ctx)
+	return true, res, err
+}
+
 // CompactOnce executes one synchronous COW cold snapshot cut + WAL prune cycle.
 func (c *BoundedColdWALCompactor) CompactOnce(ctx context.Context) (MaintenanceCycleResult, error) {
 	if c == nil || c.worker == nil {
 		return MaintenanceCycleResult{}, ErrClosed
 	}
-	start := time.Now()
+	start := c.world.Now()
 	res, err := c.worker.RunOnce(ctx)
-	dur := time.Since(start)
+	dur := c.world.Now().Sub(start)
 	if err == nil && !res.Skipped {
 		c.compactions.Add(1)
 		c.mu.Lock()

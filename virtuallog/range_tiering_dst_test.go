@@ -425,26 +425,74 @@ func TestDST_PerRangeTiering_CrashAndHTTP412DuringEpochHandoff(t *testing.T) {
 			history.RecordWrite(k, v)
 		}
 
-		// Run concurrent GC on BOTH rangePrefix (via coldHost.RunRemoteGC) and
-		// root prefix (via objstore.GarbageCollectRemote) while cold s3cas WAL
-		// segments live under <rangePrefix>/wal/...
-		if _, gcErr := coldHost.RunRemoteGC(ctx, objstore.GCOptions{
+		// Cut 2 additional cold snapshots (total 3 snapshots) via
+		// BoundedColdWALCompactor (exercising simulated dst.World channels +
+		// clock!) so KeepRecentSnapshots=1 deterministically reclaims >= 1
+		// expired snapshot during RunRemoteGC on 100% of seeds and reruns.
+		compactor, cerr := virtuallog.NewBoundedColdWALCompactor(virtuallog.BoundedColdWALCompactorConfig{
+			Host:           coldHost,
+			MaxWALSegments: 8,
+			World:          w,
+			PruneWAL: func(pctx context.Context, durableWM replication.Watermark) error {
+				_, perr := s3cas.PruneWALBefore(pctx, backend, rangePrefix, durableWM)
+				return perr
+			},
+		})
+		if cerr != nil {
+			t.Fatalf("NewBoundedColdWALCompactor dst: %v", cerr)
+		}
+		if _, cerr := compactor.CompactOnce(ctx); cerr != nil {
+			t.Fatalf("compactor.CompactOnce #1 dst: %v", cerr)
+		}
+		midKey := "a/cold-mid-compact"
+		midVal := []byte("cold2-mid-compact-" + strings.Repeat("m", 96))
+		if _, err := coldHost.Propose(ctx, "c2-mid-compact", hybridKVPayload(midKey, midVal), nil); err != nil {
+			t.Fatalf("cold Propose mid-compact: %v", err)
+		}
+		history.RecordWrite(midKey, midVal)
+		if _, cerr := compactor.CompactOnce(ctx); cerr != nil {
+			t.Fatalf("compactor.CompactOnce #2 dst: %v", cerr)
+		}
+		compactor.Stop()
+
+		// Write one more cold tail entry so an active s3cas WAL segment lives
+		// under <rangePrefix>/wal/... during GC!
+		tailKey := "a/cold-post-compact"
+		tailVal := []byte("cold2-post-compact-" + strings.Repeat("t", 96))
+		if _, err := coldHost.Propose(ctx, "c2-post-compact", hybridKVPayload(tailKey, tailVal), nil); err != nil {
+			t.Fatalf("cold Propose post-compact: %v", err)
+		}
+		history.RecordWrite(tailKey, tailVal)
+
+		// Run GC on BOTH rangePrefix (via coldHost.RunRemoteGC) and root prefix
+		// (via objstore.GarbageCollectRemote) while active WAL segments live under /wal/...
+		delCountBeforeGC := len(backend.DeletedKeys())
+		gcStats, gcErr := coldHost.RunRemoteGC(ctx, objstore.GCOptions{
 			KeepRecentSnapshots: 1,
-		}); gcErr != nil && !errors.Is(gcErr, objstore.ErrNotFound) {
+			Now:                 w.Now,
+		})
+		if gcErr != nil {
 			t.Fatalf("rangePrefix GC: %v", gcErr)
+		}
+		if gcStats.ExpiredManifestsDeleted == 0 && gcStats.UnreferencedObjectsDeleted == 0 {
+			t.Fatalf("expected non-vacuous GC sweep of superseded snapshot, got %+v", gcStats)
 		}
 		if _, gcErr := objstore.GarbageCollectRemote(ctx, backend, prefix, objstore.GCOptions{
 			KeepRecentSnapshots: 1,
+			Now:                 w.Now,
 		}); gcErr != nil && !errors.Is(gcErr, objstore.ErrNotFound) {
 			t.Fatalf("root prefix GC: %v", gcErr)
 		}
-		for _, delKey := range backend.DeletedKeys() {
+		for _, delKey := range backend.DeletedKeys()[delCountBeforeGC:] {
 			if strings.Contains(delKey, "/wal/") {
-				t.Fatalf("GC SAFETY VIOLATION: deleted WAL object %q", delKey)
+				t.Fatalf("GC SAFETY VIOLATION: GarbageCollectRemote deleted WAL object %q", delKey)
 			}
 		}
 		if _, gerr := backend.Get(ctx, rootWALSentinel); gerr != nil {
 			t.Fatalf("root WAL sentinel lost after GC: %v", gerr)
+		}
+		if _, gerr := backend.Get(ctx, s3cas.EpochManifestKey(rangePrefix)); gerr != nil {
+			t.Fatalf("active range s3cas epoch_manifest.json lost after GC: %v", gerr)
 		}
 		markGCSafe()
 

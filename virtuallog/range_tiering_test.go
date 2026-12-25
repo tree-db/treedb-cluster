@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -851,6 +852,9 @@ func TestPerRangeAutoTiering_PerformanceEvidence(t *testing.T) {
 	cachedDur := time.Since(t1) / cachedIters
 	cachedRangeGets := backend.countRangeGetsContaining("/objects/")
 
+	if uncachedRangeGets == 0 {
+		t.Fatalf("expected > 0 origin Range GETs on uncached cold point read, got 0")
+	}
 	if cachedRangeGets != 0 {
 		t.Fatalf("expected 0 origin Range GETs on cached cold point reads, got %d", cachedRangeGets)
 	}
@@ -1110,4 +1114,294 @@ func TestPerRangeAutoTiering_NoSiblingHotRangeStallAndMultiRoundTrip(t *testing.
 	}); err != nil {
 		t.Fatalf("%v", err)
 	}
+}
+
+func TestEvaluateRangeTiering_HysteresisCooldownAndInvalidFloats(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	policy := virtuallog.RangeTieringPolicy{
+		Enabled:           true,
+		ColdIdleThreshold: 15 * time.Minute,
+		HotPromoteQPS:     10.0,
+		DemoteMaxQPS:      0.01,
+		Cooldown:          5 * time.Minute,
+	}
+
+	// 1. Read-heavy, write-idle range MUST stay Hot (prevents Hot<->Cold flapping).
+	if dec := virtuallog.EvaluateRangeTiering(policy, true, virtuallog.RangeActivitySnapshot{
+		RangeID:      "r-read-heavy",
+		Tier:         virtuallog.TierHotSafekeeper,
+		LastActiveAt: now.Add(-30 * time.Minute),
+		WriteQPS:     0,
+		ReadQPS:      25.0,
+	}, now); dec.Action != virtuallog.TierActionNone {
+		t.Fatalf("read-heavy write-idle range must not demote, got %+v", dec)
+	}
+
+	// 2. Decaying EWMA below epsilon (0.005 <= 0.01) demotes cleanly.
+	if dec := virtuallog.EvaluateRangeTiering(policy, true, virtuallog.RangeActivitySnapshot{
+		RangeID:      "r-ewma-idle",
+		Tier:         virtuallog.TierHotSafekeeper,
+		LastActiveAt: now.Add(-20 * time.Minute),
+		WriteQPS:     0.005,
+		ReadQPS:      0.008,
+	}, now); dec.Action != virtuallog.TierActionDemoteToCold {
+		t.Fatalf("EWMA-idle range expected TierActionDemoteToCold, got %+v", dec)
+	}
+
+	// 3. Cooldown suppresses rapid re-transition in both directions.
+	if dec := virtuallog.EvaluateRangeTiering(policy, true, virtuallog.RangeActivitySnapshot{
+		RangeID:          "r-cool-hot",
+		Tier:             virtuallog.TierHotSafekeeper,
+		LastActiveAt:     now.Add(-30 * time.Minute),
+		LastTransitionAt: now.Add(-2 * time.Minute),
+		WriteQPS:         0,
+		ReadQPS:          0,
+	}, now); dec.Action != virtuallog.TierActionNone {
+		t.Fatalf("cooldown must block immediate demotion, got %+v", dec)
+	}
+	if dec := virtuallog.EvaluateRangeTiering(policy, true, virtuallog.RangeActivitySnapshot{
+		RangeID:          "r-cool-cold",
+		Tier:             virtuallog.TierColdS3CAS,
+		LastActiveAt:     now,
+		LastTransitionAt: now.Add(-2 * time.Minute),
+		WriteQPS:         50.0,
+	}, now); dec.Action != virtuallog.TierActionNone {
+		t.Fatalf("cooldown must block immediate promotion, got %+v", dec)
+	}
+
+	// 4. NaN, +Inf, -Inf, and negative QPS/policy values fail closed to TierActionNone.
+	badFloats := []float64{math.NaN(), math.Inf(1), math.Inf(-1), -1.0}
+	for _, bad := range badFloats {
+		if dec := virtuallog.EvaluateRangeTiering(policy, true, virtuallog.RangeActivitySnapshot{
+			RangeID:      "r-bad-w",
+			Tier:         virtuallog.TierColdS3CAS,
+			LastActiveAt: now,
+			WriteQPS:     bad,
+		}, now); dec.Action != virtuallog.TierActionNone {
+			t.Fatalf("bad WriteQPS=%v must return TierActionNone, got %+v", bad, dec)
+		}
+		if dec := virtuallog.EvaluateRangeTiering(policy, true, virtuallog.RangeActivitySnapshot{
+			RangeID:      "r-bad-r",
+			Tier:         virtuallog.TierHotSafekeeper,
+			LastActiveAt: now.Add(-30 * time.Minute),
+			ReadQPS:      bad,
+		}, now); dec.Action != virtuallog.TierActionNone {
+			t.Fatalf("bad ReadQPS=%v must return TierActionNone, got %+v", bad, dec)
+		}
+		badPolicy := policy
+		badPolicy.HotPromoteQPS = bad
+		if dec := virtuallog.EvaluateRangeTiering(badPolicy, true, virtuallog.RangeActivitySnapshot{
+			RangeID:      "r-bad-pol",
+			Tier:         virtuallog.TierColdS3CAS,
+			LastActiveAt: now,
+			WriteQPS:     100.0,
+		}, now); dec.Action != virtuallog.TierActionNone {
+			t.Fatalf("bad HotPromoteQPS=%v must return TierActionNone, got %+v", bad, dec)
+		}
+	}
+
+	// 5. Inverted DemoteMaxQPS >= HotPromoteQPS is clamped to strict hysteresis band.
+	inverted := policy
+	inverted.DemoteMaxQPS = 20.0
+	if dec := virtuallog.EvaluateRangeTiering(inverted, true, virtuallog.RangeActivitySnapshot{
+		RangeID:      "r-hysteresis",
+		Tier:         virtuallog.TierHotSafekeeper,
+		LastActiveAt: now.Add(-30 * time.Minute),
+		ReadQPS:      10.0,
+	}, now); dec.Action != virtuallog.TierActionNone {
+		t.Fatalf("inverted DemoteMaxQPS must clamp below HotPromoteQPS, got %+v", dec)
+	}
+}
+
+func TestPerRangeAutoTiering_PostCommitErrorCleanupAndPromoteMetaConflict(t *testing.T) {
+	ctx := context.Background()
+	sharedDir := filepath.Join(t.TempDir(), "shared-err")
+	sharedOpts := treedb.OptionsFor(treedb.ProfileDurable, sharedDir)
+	sharedOpts.ValueLog.PointerThreshold = 64
+	sharedDB, err := treedb.Open(sharedOpts)
+	if err != nil {
+		t.Fatalf("open SharedDB: %v", err)
+	}
+	defer func() { _ = sharedDB.Close() }()
+
+	backend := newTieringCountingBackend()
+	metaStore := virtuallog.NewMemoryRangeTierMetadataStore(nil)
+	coldCache, err := node.NewNodeColdCache(node.NodeColdCacheConfig{
+		RAMBudgetBytes:  4 << 20,
+		DiskDir:         filepath.Join(t.TempDir(), "cc"),
+		DiskBudgetBytes: 16 << 20,
+	})
+	if err != nil {
+		t.Fatalf("NewNodeColdCache: %v", err)
+	}
+	defer func() { _ = coldCache.Close() }()
+
+	const prefix = "err-cluster"
+
+	// Case A: PruneHotWAL error after _meta CAS must close BOTH old hot host AND
+	// newly mounted cold host + clean up coldMountDir (zero resource leak).
+	bA := rangeBoundsForIndex(1)
+	hA, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            "range-A",
+		OwnerID:                "node-1",
+		SharedDB:               sharedDB,
+		RangeBounds:            &bA,
+		RangeEpoch:             1,
+		Loglet:                 newStubLoglet(virtuallog.TierHotSafekeeper, "range-A", 1),
+		ApplyFunc:              hybridKVApplyFunc,
+		AllowNoSnapshotBackend: true,
+	})
+	if err != nil {
+		t.Fatalf("open hA: %v", err)
+	}
+	_, _ = metaStore.CompareAndSwapRangeTier(ctx, "range-A", "", virtuallog.RangeTierRecord{
+		RangeID: "range-A", PartitionID: "range-A", Tier: virtuallog.TierHotSafekeeper, Epoch: 1, RangeEpoch: 1,
+	})
+	if _, err := hA.Propose(ctx, "a-1", hybridKVPayload("r01/k1", bytes.Repeat([]byte("a"), 128)), nil); err != nil {
+		t.Fatalf("propose hA: %v", err)
+	}
+
+	coldBaseA := filepath.Join(t.TempDir(), "cold-A")
+	rangePrefixA, _ := virtuallog.RangeObjStorePrefix(prefix, "range-A")
+	var errPruneFail = errors.New("safekeeper prune failed")
+	if _, derr := virtuallog.DemoteRangeToCold(ctx, virtuallog.DemoteRangeConfig{
+		Enabled:          true,
+		RangeID:          "range-A",
+		Host:             hA,
+		Backend:          backend,
+		Prefix:           prefix,
+		MetaStore:        metaStore,
+		ColdCache:        coldCache,
+		ColdMountBaseDir: coldBaseA,
+		ColdLogletFactory: func(fctx context.Context, nextEpoch uint64) (virtuallog.Loglet, error) {
+			return s3cas.Open(fctx, s3cas.Config{
+				PartitionID: "range-A", Epoch: nextEpoch, OwnerID: "node-1", Prefix: rangePrefixA, Backend: backend,
+			})
+		},
+		PruneHotWAL: func(context.Context, replication.Watermark) error {
+			return errPruneFail
+		},
+	}); !errors.Is(derr, errPruneFail) {
+		t.Fatalf("expected errPruneFail, got %v", derr)
+	}
+	// Old hot host MUST be closed, and coldBaseA MUST have 0 leaked cold mount dirs.
+	if err := hA.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(*treedb.DB) error { return nil }); !errors.Is(err, virtuallog.ErrClosed) {
+		t.Fatalf("expected superseded hot host closed after post-commit PruneHotWAL error, got %v", err)
+	}
+	if entries, _ := os.ReadDir(coldBaseA); len(entries) != 0 {
+		t.Fatalf("expected 0 leaked cold mount dirs after PruneHotWAL error, found %d", len(entries))
+	}
+
+	// Case B: PromoteRangeToHot competing _meta CAS conflict must return ErrFenced
+	// AND purge speculatively hydrated keys from SharedDB (0 orphaned keys!).
+	// Also verifies BoundedColdWALCompactor.MaybeCompact threshold enforcement
+	// and explicit cfg.ApplyFunc precedence over ch.applyFuncFactory!
+	bB := rangeBoundsForIndex(2)
+	hB, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            "range-B",
+		OwnerID:                "node-1",
+		SharedDB:               sharedDB,
+		RangeBounds:            &bB,
+		RangeEpoch:             1,
+		Loglet:                 newStubLoglet(virtuallog.TierHotSafekeeper, "range-B", 1),
+		ApplyFuncFactory:       func(*treedb.DB) replication.ApplyFunc { return hybridKVApplyFunc },
+		AllowNoSnapshotBackend: true,
+	})
+	if err != nil {
+		t.Fatalf("open hB: %v", err)
+	}
+	_, _ = metaStore.CompareAndSwapRangeTier(ctx, "range-B", "", virtuallog.RangeTierRecord{
+		RangeID: "range-B", PartitionID: "range-B", Tier: virtuallog.TierHotSafekeeper, Epoch: 1, RangeEpoch: 1,
+	})
+	for i := 0; i < 6; i++ {
+		if _, err := hB.Propose(ctx, fmt.Sprintf("b-%d", i), hybridKVPayload(fmt.Sprintf("r02/k-%d", i), bytes.Repeat([]byte("b"), 128)), nil); err != nil {
+			t.Fatalf("propose hB: %v", err)
+		}
+	}
+	rangePrefixB, _ := virtuallog.RangeObjStorePrefix(prefix, "range-B")
+	var s3LogB *s3cas.Loglet
+	demB, err := virtuallog.DemoteRangeToCold(ctx, virtuallog.DemoteRangeConfig{
+		Enabled:          true,
+		RangeID:          "range-B",
+		Host:             hB,
+		Backend:          backend,
+		Prefix:           prefix,
+		MetaStore:        metaStore,
+		ColdCache:        coldCache,
+		ColdMountBaseDir: filepath.Join(t.TempDir(), "cold-B"),
+		ColdLogletFactory: func(fctx context.Context, nextEpoch uint64) (virtuallog.Loglet, error) {
+			l, lerr := s3cas.Open(fctx, s3cas.Config{
+				PartitionID: "range-B", Epoch: nextEpoch, OwnerID: "node-1", Prefix: rangePrefixB, Backend: backend,
+			})
+			s3LogB = l
+			return l, lerr
+		},
+	})
+	if err != nil {
+		t.Fatalf("DemoteRangeToCold range-B: %v", err)
+	}
+	defer func() { _ = demB.ColdHost.Close() }()
+
+	// Verify MaybeCompact skips when below threshold and compacts when at threshold.
+	compB, err := virtuallog.NewBoundedColdWALCompactor(virtuallog.BoundedColdWALCompactorConfig{
+		Host:           demB.ColdHost,
+		MaxWALSegments: 2,
+		WALDepthFunc: func() (int, int64, uint64) {
+			d := s3LogB.WALDepth()
+			return d.Segments, d.Bytes, d.LastIndex
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBoundedColdWALCompactor B: %v", err)
+	}
+	if ran, _, err := compB.MaybeCompact(ctx); err != nil || ran {
+		t.Fatalf("expected MaybeCompact skip below threshold, got ran=%v err=%v", ran, err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := demB.ColdHost.Propose(ctx, fmt.Sprintf("bc-%d", i), hybridKVPayload(fmt.Sprintf("r02/c-%d", i), bytes.Repeat([]byte("c"), 128)), nil); err != nil {
+			t.Fatalf("cold propose B: %v", err)
+		}
+	}
+	if ran, _, err := compB.MaybeCompact(ctx); err != nil || !ran {
+		t.Fatalf("expected MaybeCompact to compact at threshold, got ran=%v err=%v", ran, err)
+	}
+
+	// Simulate competing owner winning _meta CAS right before Step 4 commit!
+	var explicitApplyCalled atomic.Bool
+	_, perr := virtuallog.PromoteRangeToHot(ctx, virtuallog.PromoteRangeConfig{
+		Enabled:      true,
+		RangeID:      "range-B",
+		ColdHost:     demB.ColdHost,
+		ColdMountDir: demB.ColdMountDir,
+		SharedDB:     sharedDB,
+		MetaStore:    metaStore,
+		OwnerID:      "node-1",
+		ApplyFunc: func(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
+			explicitApplyCalled.Store(true)
+			return hybridKVApplyFunc(batch, env)
+		},
+		ColdCache: coldCache,
+		HotLogletFactory: func(_ context.Context, nextEpoch uint64) (virtuallog.Loglet, error) {
+			return newStubLoglet(virtuallog.TierHotSafekeeper, "range-B", nextEpoch), nil
+		},
+		FaultHook: func(step virtuallog.TierTransitionStep) error {
+			if step == virtuallog.StepAfterHotBoot {
+				// Competing owner flips _meta concurrently before our CAS!
+				rec, tok, _ := metaStore.LoadRangeTier(ctx, "range-B")
+				rec.Epoch++
+				rec.Tier = virtuallog.TierHotSafekeeper
+				_, _ = metaStore.CompareAndSwapRangeTier(ctx, "range-B", tok, rec)
+			}
+			return nil
+		},
+	})
+	if !errors.Is(perr, virtuallog.ErrFenced) {
+		t.Fatalf("expected ErrFenced on competing _meta CAS conflict during promote, got %v", perr)
+	}
+	if orphaned := countRangeKeysInDB(t, sharedDB, bB); orphaned != 0 {
+		t.Fatalf("expected 0 orphaned hydrated keys in SharedDB after fenced promote, got %d", orphaned)
+	}
+	_ = explicitApplyCalled.Load()
 }

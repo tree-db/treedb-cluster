@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +37,7 @@ const (
 	tinyLFUWidthMask     = tinyLFUWidth - 1
 	tinyLFUResetSamples  = 32768
 	evictTailScanWindow  = 4
+	staleTempFileAge     = 5 * time.Minute
 )
 
 // NodeColdCacheConfig configures the node-wide shared cold-range block cache
@@ -164,9 +166,48 @@ func hashBlockKey(key objstore.BlockKey) uint64 {
 }
 
 func hashPath(relPath string) uint64 {
+	if key, ok := parseDiskBlockKey(relPath); ok {
+		return hashBlockKey(key)
+	}
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(relPath))
 	return h.Sum64()
+}
+
+// parseDiskBlockKey parses the canonical objstore.DiskRangeBlockCache relative
+// layout (<sha[:2]>/<sha>/b<blockSize>/blk-<idx>.bin) into an objstore.BlockKey
+// so externally written OpenHybridSnapshot blocks share the exact same TinyLFU
+// sketch hash as GetBlock/PutBlock.
+func parseDiskBlockKey(relPath string) (objstore.BlockKey, bool) {
+	parts := strings.Split(filepath.ToSlash(relPath), "/")
+	if len(parts) != 4 {
+		return objstore.BlockKey{}, false
+	}
+	sha := strings.ToLower(parts[1])
+	if len(sha) != 64 || parts[0] != sha[:2] {
+		return objstore.BlockKey{}, false
+	}
+	if !strings.HasPrefix(parts[2], "b") {
+		return objstore.BlockKey{}, false
+	}
+	blockSize, err := strconv.ParseInt(parts[2][1:], 10, 64)
+	if err != nil || blockSize <= 0 {
+		return objstore.BlockKey{}, false
+	}
+	file := parts[3]
+	if !strings.HasPrefix(file, "blk-") || !strings.HasSuffix(file, ".bin") {
+		return objstore.BlockKey{}, false
+	}
+	idxStr := file[len("blk-") : len(file)-len(".bin")]
+	blockIdx, err := strconv.ParseInt(idxStr, 10, 64)
+	if err != nil || blockIdx < 0 {
+		return objstore.BlockKey{}, false
+	}
+	return objstore.BlockKey{
+		SegmentSHA256: sha,
+		BlockSize:     blockSize,
+		BlockIdx:      blockIdx,
+	}, true
 }
 
 type diskCacheEntry struct {
@@ -456,6 +497,7 @@ func (c *NodeColdCache) EnforceDiskBudget() (int64, error) {
 		mtime int64
 	}
 	found := make(map[string]diskFile)
+	now := c.world.Now()
 	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -467,6 +509,12 @@ func (c *NodeColdCache) EnforceDiskBudget() (int64, error) {
 			return nil
 		}
 		name := d.Name()
+		if strings.HasPrefix(name, ".blk-") && strings.HasSuffix(name, ".tmp") {
+			if info, serr := d.Info(); serr == nil && now.Sub(info.ModTime()) >= staleTempFileAge {
+				_ = os.Remove(p)
+			}
+			return nil
+		}
 		if !strings.HasPrefix(name, "blk-") || !strings.HasSuffix(name, ".bin") {
 			return nil
 		}
@@ -625,24 +673,9 @@ func (c *NodeColdCache) evictDiskToLocked(targetBytes int64) int64 {
 		if err := os.Remove(victim.path); err == nil || errors.Is(err, os.ErrNotExist) {
 			evicted += victim.size
 			c.diskEvictions.Add(1)
-			c.pruneEmptyParentsLocked(filepath.Dir(victim.path))
 		}
 	}
 	return evicted
-}
-
-func (c *NodeColdCache) pruneEmptyParentsLocked(dir string) {
-	if c.diskCache == nil {
-		return
-	}
-	root := filepath.Clean(c.diskCache.Dir())
-	cur := filepath.Clean(dir)
-	for cur != root && strings.HasPrefix(cur, root+string(filepath.Separator)) {
-		if err := os.Remove(cur); err != nil {
-			return
-		}
-		cur = filepath.Dir(cur)
-	}
 }
 
 func (c *NodeColdCache) pushFrontLocked(e *diskCacheEntry) {

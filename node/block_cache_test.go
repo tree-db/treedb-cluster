@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -197,5 +198,79 @@ func TestNodeColdCache_BudgetEnforcement(t *testing.T) {
 	}
 	if err := bgCache.Close(); err != nil {
 		t.Fatalf("bgCache.Close: %v", err)
+	}
+}
+
+func TestNodeColdCache_ExternalHybridBlocksTinyLFUAndStaleTmpReap(t *testing.T) {
+	t.Parallel()
+
+	diskDir := filepath.Join(t.TempDir(), "ext-cold-cache")
+	const (
+		blockSize  int64 = 4096
+		diskBudget int64 = 24 * 1024 // ~5 blocks max on disk
+	)
+	cache, err := node.NewNodeColdCache(node.NodeColdCacheConfig{
+		RAMBudgetBytes:  8 * 1024, // small RAM so reads also exercise disk
+		DiskDir:         diskDir,
+		DiskBudgetBytes: diskBudget,
+		BlockSize:       blockSize,
+	})
+	if err != nil {
+		t.Fatalf("NewNodeColdCache: %v", err)
+	}
+	defer func() { _ = cache.Close() }()
+
+	// Write 3 hot blocks directly through DiskCache (simulating OpenHybridSnapshot
+	// CachedRangeReaderAt) and record TinyLFU frequency via GetBlock.
+	hotKeys := make([]objstore.BlockKey, 3)
+	hotVals := make([][]byte, 3)
+	for i := range hotKeys {
+		hotKeys[i] = testBlockKey("hybrid-hot", int64(i), blockSize)
+		hotVals[i] = bytes.Repeat([]byte{byte('H' + i)}, int(blockSize))
+		if err := cache.DiskCache().Put(hotKeys[i], hotVals[i]); err != nil {
+			t.Fatalf("direct DiskCache.Put hot %d: %v", i, err)
+		}
+		for hit := 0; hit < 8; hit++ {
+			got, ok := cache.GetBlock(hotKeys[i])
+			if !ok || !bytes.Equal(got, hotVals[i]) {
+				t.Fatalf("GetBlock hot %d hit %d failed (ok=%v)", i, hit, ok)
+			}
+		}
+	}
+
+	// Plant a stale crash-orphaned .blk-*.tmp file and backdate its mtime.
+	staleTmp := filepath.Join(diskDir, ".blk-orphan.tmp")
+	if err := os.WriteFile(staleTmp, bytes.Repeat([]byte("z"), 4096), 0o644); err != nil {
+		t.Fatalf("write stale tmp: %v", err)
+	}
+	oldTime := time.Now().Add(-10 * time.Minute)
+	if err := os.Chtimes(staleTmp, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes stale tmp: %v", err)
+	}
+
+	// Flood with 10 cold one-hit blocks written directly through DiskCache.
+	for i := 0; i < 10; i++ {
+		k := testBlockKey("hybrid-cold-scan", int64(i), blockSize)
+		if err := cache.DiskCache().Put(k, bytes.Repeat([]byte{byte(i + 1)}, int(blockSize))); err != nil {
+			t.Fatalf("direct DiskCache.Put cold %d: %v", i, err)
+		}
+	}
+
+	if _, err := cache.EnforceDiskBudget(); err != nil {
+		t.Fatalf("EnforceDiskBudget: %v", err)
+	}
+	if _, err := os.Stat(staleTmp); !os.IsNotExist(err) {
+		t.Fatalf("expected stale orphan .blk-*.tmp to be reaped, stat err=%v", err)
+	}
+	if actual := dirTotalBytes(t, diskDir); actual > diskBudget {
+		t.Fatalf("on-disk bytes %d > budget %d", actual, diskBudget)
+	}
+
+	// Because EnforceDiskBudget parses canonical paths into BlockKey hashes,
+	// TinyLFU MUST preserve the 3 frequently-accessed OpenHybridSnapshot blocks!
+	for i, k := range hotKeys {
+		if _, ok := cache.DiskCache().Get(k); !ok {
+			t.Fatalf("expected hot externally-written block %d to survive TinyLFU disk eviction", i)
+		}
 	}
 }
