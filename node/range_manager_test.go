@@ -1655,3 +1655,345 @@ func BenchmarkP2PRangeStreamThroughputAndSiblingP99(b *testing.B) {
 	}
 	sibMu.Unlock()
 }
+
+// TestRangeManager_RemoveRange_DeadQuorumReturnsQuickly verifies that removing a
+// 3-voter range after losing quorum (2 of 3 peers closed/unreachable) does NOT
+// hang in linearizable skLoglet.Watermark(ctx) / WaitLeader and returns cleanly
+// in < 1s.
+func TestRangeManager_RemoveRange_DeadQuorumReturnsQuickly(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	desc := rangedir.RangeDescriptor{
+		RangeID:        1,
+		StartKey:       []byte("k00"),
+		EndKey:         []byte("k10"),
+		RangeEpoch:     1,
+		ConsensusEpoch: 1,
+		Voters:         []uint64{1, 2, 3},
+	}
+
+	rms := make([]*RangeManager, 3)
+	for i := 0; i < 3; i++ {
+		rm, err := NewRangeManager(ctx, RangeManagerConfig{
+			NodeID:           uint64(i + 1),
+			OwnerID:          fmt.Sprintf("deadq-node-%d", i+1),
+			DataDir:          filepath.Join(t.TempDir(), fmt.Sprintf("node-%d", i+1)),
+			RaftAddr:         "127.0.0.1:0",
+			P2PStreamAddr:    "127.0.0.1:0",
+			EngineWorkers:    2,
+			TickInterval:     10 * time.Millisecond,
+			ElectionTick:     5,
+			HeartbeatTick:    1,
+			PollInterval:     15 * time.Millisecond,
+			ApplyFuncFactory: makeRangeTestApplyFunc,
+			CanBatchApply:    canBatchKVCommand,
+		})
+		if err != nil {
+			t.Fatalf("NewRangeManager node %d: %v", i+1, err)
+		}
+		rms[i] = rm
+	}
+	defer func() {
+		for _, rm := range rms {
+			if rm != nil {
+				_ = rm.Close()
+			}
+		}
+	}()
+
+	for i, rm := range rms {
+		id := uint64(i + 1)
+		for j, peer := range rms {
+			peerID := uint64(j + 1)
+			if peerID != id {
+				rm.SetPeerAddr(peerID, peer.RaftAddr(), peer.StreamAddr())
+			}
+		}
+	}
+
+	var mountWG sync.WaitGroup
+	mountErrs := make(chan error, 3)
+	for i, rm := range rms {
+		role := virtuallog.RoleFollower
+		if i == 0 {
+			role = virtuallog.RolePrimary
+		}
+		mountWG.Add(1)
+		go func(idx int, mgr *RangeManager, r virtuallog.Role) {
+			defer mountWG.Done()
+			if _, err := mgr.MountRange(ctx, MountRangeConfig{
+				Descriptor:       desc,
+				Role:             r,
+				AutoStartTailing: r == virtuallog.RoleFollower,
+			}); err != nil {
+				mountErrs <- fmt.Errorf("node %d MountRange: %w", idx+1, err)
+			}
+		}(i, rm, role)
+	}
+	mountWG.Wait()
+	close(mountErrs)
+	for merr := range mountErrs {
+		t.Fatalf("%v", merr)
+	}
+
+	// Commit a few writes while all 3 voters are alive so local watermark > 0.
+	h0 := rms[0].Host(desc.RangeID)
+	if h0 == nil {
+		t.Fatalf("node 1 missing host for range 1")
+	}
+	for i := 0; i < 3; i++ {
+		payload, _ := encodeKVCommand(kvOpPut, fmt.Sprintf("k00/key-%d", i), []byte("v"))
+		if _, err := h0.Propose(ctx, fmt.Sprintf("dq-%d", i), payload, nil); err != nil {
+			t.Fatalf("Propose(%d): %v", i, err)
+		}
+	}
+
+	// Kill peers 2 and 3 so node 1 loses quorum permanently.
+	_ = rms[1].Close()
+	rms[1] = nil
+	_ = rms[2].Close()
+	rms[2] = nil
+
+	// Wait past election timeout so node 1 has no active leader quorum.
+	time.Sleep(120 * time.Millisecond)
+
+	remCtx, remCancel := context.WithTimeout(ctx, 1*time.Second)
+	defer remCancel()
+	start := time.Now()
+	err := rms[0].RemoveRange(remCtx, desc.RangeID)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("RemoveRange on dead quorum failed after %v: %v", elapsed, err)
+	}
+	if elapsed >= 1*time.Second {
+		t.Fatalf("RemoveRange on dead quorum took %v, want < 1s", elapsed)
+	}
+	if rms[0].Host(desc.RangeID) != nil {
+		t.Fatalf("expected range 1 to be unmounted after RemoveRange")
+	}
+	if got, gerr := rms[0].DB().Get([]byte("k00/key-0")); gerr == nil && len(got) > 0 {
+		t.Fatalf("expected range 1 keys to be purged after RemoveRange, got %q", string(got))
+	}
+}
+
+// TestRangeManager_SortedSpanOverlapRejection verifies that the O(log R) sorted
+// span index enforces exact interval overlap rejection across predecessor,
+// successor, full-span, unbounded-end, identical-start, adjacent-ok, remove,
+// and UpdateRangeBounds transitions.
+func TestRangeManager_SortedSpanOverlapRejection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	rm, err := NewRangeManager(ctx, RangeManagerConfig{
+		NodeID:           1,
+		OwnerID:          "span-overlap-test",
+		DataDir:          filepath.Join(t.TempDir(), "span-overlap"),
+		RaftAddr:         "127.0.0.1:0",
+		P2PStreamAddr:    "127.0.0.1:0",
+		EngineWorkers:    2,
+		ApplyFuncFactory: makeRangeTestApplyFunc,
+		CanBatchApply:    canBatchKVCommand,
+	})
+	if err != nil {
+		t.Fatalf("NewRangeManager: %v", err)
+	}
+	defer func() { _ = rm.Close() }()
+
+	mount := func(id rangedir.RangeID, start, end string) error {
+		var s, e []byte
+		if start != "" {
+			s = []byte(start)
+		}
+		if end != "" {
+			e = []byte(end)
+		}
+		_, merr := rm.MountRange(ctx, MountRangeConfig{
+			Descriptor: rangedir.RangeDescriptor{
+				RangeID:        id,
+				StartKey:       s,
+				EndKey:         e,
+				RangeEpoch:     1,
+				ConsensusEpoch: 1,
+				Voters:         []uint64{1},
+			},
+			Role: virtuallog.RolePrimary,
+		})
+		return merr
+	}
+
+	// Mount non-contiguous ranges out of order: [d, g), [m, p), [a, c).
+	if err := mount(10, "d", "g"); err != nil {
+		t.Fatalf("mount [d,g): %v", err)
+	}
+	if err := mount(20, "m", "p"); err != nil {
+		t.Fatalf("mount [m,p): %v", err)
+	}
+	if err := mount(30, "a", "c"); err != nil {
+		t.Fatalf("mount [a,c): %v", err)
+	}
+
+	// Exact overlap cases that MUST be rejected with ErrInvalidConfig.
+	overlaps := []struct {
+		name       string
+		id         rangedir.RangeID
+		start, end string
+	}{
+		{"same-start", 100, "d", "e"},
+		{"inside-predecessor", 101, "e", "f"},
+		{"pred-tail-overlap", 102, "f", "h"},
+		{"succ-head-overlap", 103, "k", "n"},
+		{"bridges-multiple", 104, "b", "o"},
+		{"full-keyspace", 105, "", ""},
+		{"unbounded-end-overlaps-succ", 106, "h", ""},
+		{"empty-start-overlaps-first", 107, "", "b"},
+	}
+	for _, tc := range overlaps {
+		err := mount(tc.id, tc.start, tc.end)
+		if !errors.Is(err, virtuallog.ErrInvalidConfig) {
+			t.Fatalf("overlap case %s [%q,%q): err=%v, want ErrInvalidConfig", tc.name, tc.start, tc.end, err)
+		}
+	}
+
+	// Adjacent and gap intervals MUST succeed: ["", a), [c, d), [g, m), [p, +inf).
+	if err := mount(40, "", "a"); err != nil {
+		t.Fatalf("mount [\"\",a): %v", err)
+	}
+	if err := mount(50, "c", "d"); err != nil {
+		t.Fatalf("mount [c,d): %v", err)
+	}
+	if err := mount(60, "g", "m"); err != nil {
+		t.Fatalf("mount [g,m): %v", err)
+	}
+	if err := mount(70, "p", ""); err != nil {
+		t.Fatalf("mount [p,\"\"): %v", err)
+	}
+
+	// Now full keyspace is covered; any additional interval must be rejected.
+	if err := mount(108, "q", "r"); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("expected overlap with [p,+inf), got %v", err)
+	}
+
+	// Shrink range 60 [g, m) -> [g, j) via UpdateRangeBounds, then mount [j, m) cleanly.
+	if err := rm.UpdateRangeBounds(60, []byte("g"), []byte("j"), 2); err != nil {
+		t.Fatalf("UpdateRangeBounds(60 -> [g,j)): %v", err)
+	}
+	if err := mount(61, "j", "m"); err != nil {
+		t.Fatalf("mount [j,m) after split shrink: %v", err)
+	}
+	// Expanding range 60 back across [j, m) must fail without corrupting index.
+	if err := rm.UpdateRangeBounds(60, []byte("g"), []byte("k"), 3); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("expected UpdateRangeBounds overlap error, got %v", err)
+	}
+
+	// Remove range 61 [j, m) and re-expand range 60 -> [g, m) (merge).
+	if err := rm.RemoveRange(ctx, 61); err != nil {
+		t.Fatalf("RemoveRange(61): %v", err)
+	}
+	if err := rm.UpdateRangeBounds(60, []byte("g"), []byte("m"), 3); err != nil {
+		t.Fatalf("UpdateRangeBounds(60 -> [g,m)) after remove: %v", err)
+	}
+}
+
+// BenchmarkRangeManager_Mount2000Ranges measures mounting 2,000 contiguous
+// ranges onto one RangeManager to benchmark MountRange overlap checking.
+func BenchmarkRangeManager_Mount2000Ranges(b *testing.B) {
+	ctx := context.Background()
+	const numRanges = 2000
+	descs := make([]rangedir.RangeDescriptor, numRanges)
+	for i := 0; i < numRanges; i++ {
+		descs[i] = rangedir.RangeDescriptor{
+			RangeID:        rangedir.RangeID(i + 1),
+			StartKey:       []byte(fmt.Sprintf("k%06d", i*10)),
+			EndKey:         []byte(fmt.Sprintf("k%06d", (i+1)*10)),
+			RangeEpoch:     1,
+			ConsensusEpoch: 1,
+			Voters:         []uint64{1},
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for iter := 0; iter < b.N; iter++ {
+		b.StopTimer()
+		rm, err := NewRangeManager(ctx, RangeManagerConfig{
+			NodeID:           1,
+			OwnerID:          "bench-mount-2000",
+			DataDir:          filepath.Join(b.TempDir(), fmt.Sprintf("m2000-%d", iter)),
+			RaftAddr:         "127.0.0.1:0",
+			P2PStreamAddr:    "127.0.0.1:0",
+			EngineWorkers:    4,
+			TickInterval:     50 * time.Millisecond,
+			ElectionTick:     5,
+			HeartbeatTick:    1,
+			ApplyFuncFactory: makeRangeTestApplyFunc,
+			CanBatchApply:    canBatchKVCommand,
+		})
+		if err != nil {
+			b.Fatalf("NewRangeManager: %v", err)
+		}
+		b.StartTimer()
+		for i := range descs {
+			if _, err := rm.MountRange(ctx, MountRangeConfig{
+				Descriptor: descs[i],
+				Role:       virtuallog.RolePrimary,
+			}); err != nil {
+				b.Fatalf("MountRange(%d): %v", i+1, err)
+			}
+		}
+		b.StopTimer()
+		_ = rm.Close()
+	}
+}
+
+// BenchmarkRangeSpanIndex_OverlapCheck2000 directly benchmarks the O(log R)
+// sorted span index against an O(R) linear map scan across 2,000 mounted ranges.
+func BenchmarkRangeSpanIndex_OverlapCheck2000(b *testing.B) {
+	const numRanges = 2000
+	descs := make([]rangedir.RangeDescriptor, numRanges)
+	for i := 0; i < numRanges; i++ {
+		descs[i] = rangedir.RangeDescriptor{
+			RangeID:        rangedir.RangeID(i + 1),
+			StartKey:       []byte(fmt.Sprintf("k%06d", i*10)),
+			EndKey:         []byte(fmt.Sprintf("k%06d", (i+1)*10)),
+			RangeEpoch:     1,
+			ConsensusEpoch: 1,
+		}
+	}
+
+	b.Run("O_logR_SortedSpanIndex_Mount2000", func(b *testing.B) {
+		b.ReportAllocs()
+		for iter := 0; iter < b.N; iter++ {
+			var idx rangeSpanIndex
+			for i := range descs {
+				d := descs[i]
+				pos, _, overlaps := idx.findOverlap(d.StartKey, d.EndKey)
+				if overlaps {
+					b.Fatalf("unexpected overlap at %d", i)
+				}
+				idx.insertAt(pos, rangeSpanEntry{
+					startKey: d.StartKey,
+					endKey:   d.EndKey,
+					rangeID:  d.RangeID,
+					state:    rangeSpanMounted,
+				})
+			}
+		}
+	})
+
+	b.Run("O_R_LinearMapScan_Mount2000", func(b *testing.B) {
+		b.ReportAllocs()
+		for iter := 0; iter < b.N; iter++ {
+			m := make(map[rangedir.RangeID]rangedir.RangeDescriptor, numRanges)
+			for i := range descs {
+				d := descs[i]
+				for _, existing := range m {
+					if existing.OverlapsSpan(d.StartKey, d.EndKey) {
+						b.Fatalf("unexpected overlap at %d", i)
+					}
+				}
+				m[d.RangeID] = d
+			}
+		}
+	})
+}

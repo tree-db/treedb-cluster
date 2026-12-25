@@ -554,9 +554,17 @@ func (c *P2PSnapshotClient) GetWithETag(ctx context.Context, key string) ([]byte
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return nil, "", fmt.Errorf("p2p snapshot client: GET %q: status %d: %s", key, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, "", err
+	var data []byte
+	if resp.ContentLength >= 0 && resp.ContentLength <= 64<<20 {
+		data = make([]byte, resp.ContentLength)
+		if _, err := io.ReadFull(resp.Body, data); err != nil {
+			return nil, "", err
+		}
+	} else {
+		data, err = io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, "", err
+		}
 	}
 	return data, cleanETagHeader(resp.Header.Get("ETag")), nil
 }
@@ -604,12 +612,19 @@ func (c *P2PSnapshotClient) GetRange(ctx context.Context, key string, offset, le
 	if wantLen > length {
 		return nil, fmt.Errorf("p2p snapshot client: GET range %q: Content-Range span %d exceeds requested length %d", key, wantLen, length)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, wantLen+1))
+	data := make([]byte, wantLen)
+	n, err := io.ReadFull(resp.Body, data)
 	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, fmt.Errorf("p2p snapshot client: GET range %q: body length %d != Content-Range span %d", key, n, wantLen)
+		}
 		return nil, err
 	}
-	if int64(len(data)) != wantLen {
-		return nil, fmt.Errorf("p2p snapshot client: GET range %q: body length %d != Content-Range span %d", key, len(data), wantLen)
+	var extra [1]byte
+	if en, eerr := resp.Body.Read(extra[:]); en > 0 {
+		return nil, fmt.Errorf("p2p snapshot client: GET range %q: body length > Content-Range span %d", key, wantLen)
+	} else if eerr != nil && !errors.Is(eerr, io.EOF) {
+		return nil, eerr
 	}
 	return data, nil
 }

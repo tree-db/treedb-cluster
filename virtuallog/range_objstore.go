@@ -13,9 +13,12 @@ import (
 	"hash/fnv"
 	"io"
 	"math"
+	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -45,7 +48,205 @@ const (
 	maxRangeSnapHeaderBytes     = rangeSnapFixedHeaderBytes + replication.MaxPartitionIDBytes + 2*maxRangeSnapKeyBytes + 4
 	maxHydrateChunks            = 1 << 20  // 1,048,576 chunks cap
 	maxHydrateChunkBytes        = 64 << 20 // 64 MiB single-chunk cap
+	defaultPooledRangeChunkCap  = defaultRangeTargetChunkSize
+	maxPooledRangeChunkCap      = 1 << 20 // 1 MiB cap on pooled chunk buffers
 )
+
+var (
+	errShortChunkBody    = errors.New("short chunk body")
+	errOversizeChunkBody = errors.New("oversize chunk body")
+
+	rangeChunkBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, defaultPooledRangeChunkCap)
+			return &b
+		},
+	}
+)
+
+func getRangeChunkBuf(size int) ([]byte, *[]byte) {
+	if size <= 0 {
+		return nil, nil
+	}
+	if size > maxPooledRangeChunkCap {
+		return make([]byte, size), nil
+	}
+	bp := rangeChunkBufPool.Get().(*[]byte)
+	if cap(*bp) < size {
+		allocCap := size
+		if allocCap < defaultPooledRangeChunkCap {
+			allocCap = defaultPooledRangeChunkCap
+		}
+		*bp = make([]byte, size, allocCap)
+		return *bp, bp
+	}
+	return (*bp)[:size], bp
+}
+
+func putRangeChunkBuf(bp *[]byte) {
+	if bp == nil || cap(*bp) > maxPooledRangeChunkCap {
+		return
+	}
+	*bp = (*bp)[:0]
+	rangeChunkBufPool.Put(bp)
+}
+
+func resolveHTTPBackendObjectURL(baseURL, key string) (string, error) {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		return "", errors.New("objstore: HTTPBackend BaseURL is empty")
+	}
+	trimmed := strings.TrimPrefix(strings.TrimSpace(strings.ReplaceAll(key, "\\", "/")), "/")
+	if trimmed == "" {
+		return "", errors.New("objstore: empty object key")
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") || strings.HasPrefix(cleaned, "/") {
+		return "", fmt.Errorf("objstore: invalid object key %q", key)
+	}
+	parts := strings.Split(cleaned, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	return base + "/" + strings.Join(parts, "/"), nil
+}
+
+func httpBackendReadClient(hb *objstore.HTTPBackend) *http.Client {
+	base := http.DefaultClient
+	if hb != nil && hb.Client != nil {
+		base = hb.Client
+	}
+	if hb == nil || len(hb.Headers) == 0 || strings.TrimSpace(hb.BaseURL) == "" {
+		return base
+	}
+	baseParsed, err := url.Parse(strings.TrimSpace(hb.BaseURL))
+	if err != nil || baseParsed.Scheme == "" || baseParsed.Host == "" {
+		return base
+	}
+	cloned := *base
+	prevCheck := cloned.CheckRedirect
+	cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req != nil && req.URL != nil {
+			if !strings.EqualFold(req.URL.Scheme, baseParsed.Scheme) || !strings.EqualFold(req.URL.Host, baseParsed.Host) {
+				return fmt.Errorf("objstore: refused cross-origin redirect to %s://%s", req.URL.Scheme, req.URL.Host)
+			}
+		}
+		if prevCheck != nil {
+			return prevCheck(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &cloned
+}
+
+// readExactChunkBody fills dst completely from r without allocating via
+// io.ReadAll, returning errShortChunkBody on premature clean EOF,
+// errOversizeChunkBody if extra bytes remain past len(dst), or any underlying
+// non-EOF transport error verbatim for transient retry handling.
+func readExactChunkBody(r io.Reader, dst []byte) (int, error) {
+	read := 0
+	for read < len(dst) {
+		n, err := r.Read(dst[read:])
+		read += n
+		if err != nil {
+			if err == io.EOF {
+				if read == len(dst) {
+					break
+				}
+				return read, errShortChunkBody
+			}
+			return read, err
+		}
+	}
+	var extra [1]byte
+	for {
+		n, err := r.Read(extra[:])
+		if n > 0 {
+			return read, errOversizeChunkBody
+		}
+		if err == io.EOF {
+			return read, nil
+		}
+		if err != nil {
+			return read, err
+		}
+	}
+}
+
+func fetchHTTPChunkExact(ctx context.Context, hb *objstore.HTTPBackend, fullKey string, dst []byte) error {
+	u, err := resolveHTTPBackendObjectURL(hb.BaseURL, fullKey)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return err
+	}
+	for k, v := range hb.Headers {
+		req.Header.Set(k, v)
+	}
+	req.Header.Set("Accept-Encoding", "identity")
+	resp, err := httpBackendReadClient(hb).Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("%w: %s", objstore.ErrNotFound, fullKey)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("objstore: GET %q failed with status %d", fullKey, resp.StatusCode)
+	}
+	if resp.ContentLength >= 0 && resp.ContentLength != int64(len(dst)) {
+		return fmt.Errorf("%w: object %q length %d != %d",
+			replication.ErrCorruptEnvelope, fullKey, resp.ContentLength, len(dst))
+	}
+	n, rerr := readExactChunkBody(resp.Body, dst)
+	if rerr != nil {
+		if errors.Is(rerr, errShortChunkBody) {
+			return fmt.Errorf("%w: object %q length %d != %d",
+				replication.ErrCorruptEnvelope, fullKey, n, len(dst))
+		}
+		if errors.Is(rerr, errOversizeChunkBody) {
+			return fmt.Errorf("%w: object %q length > %d",
+				replication.ErrCorruptEnvelope, fullKey, len(dst))
+		}
+		return rerr
+	}
+	return nil
+}
+
+type getIntoBackend interface {
+	GetInto(ctx context.Context, key string, dst []byte) error
+}
+
+// fetchRangeObjectInto downloads fullKey directly into pre-sized dst without
+// io.ReadAll heap churn when backed by *objstore.HTTPBackend or GetInto.
+func fetchRangeObjectInto(ctx context.Context, backend objstore.Backend, fullKey string, dst []byte) error {
+	if hb, ok := backend.(*objstore.HTTPBackend); ok && hb != nil && strings.TrimSpace(hb.BaseURL) != "" {
+		return fetchHTTPChunkExact(ctx, hb, fullKey, dst)
+	}
+	if gib, ok := backend.(getIntoBackend); ok {
+		return gib.GetInto(ctx, fullKey, dst)
+	}
+	raw, err := backend.Get(ctx, fullKey)
+	if err != nil {
+		return err
+	}
+	if len(raw) != len(dst) {
+		return fmt.Errorf("%w: object %q length %d != %d",
+			replication.ErrCorruptEnvelope, fullKey, len(raw), len(dst))
+	}
+	copy(dst, raw)
+	return nil
+}
 
 // RangeChunkRef describes one immutable content-addressed range snapshot chunk
 // stored under <prefix>/objects/<sha256>.
@@ -313,13 +514,21 @@ func FetchRangeSnapshotManifest(
 		return nil, nil, "", fmt.Errorf("%w: unsafe range manifest meta_file %q", replication.ErrCorruptEnvelope, manifest.MetaFile)
 	}
 	metaKey := path.Join(rangePrefix, metaRel)
-	metaRaw, err := backend.Get(ctx, metaKey)
-	if err != nil {
-		return nil, nil, "", err
-	}
-	if int64(len(metaRaw)) != manifest.MetaBytes {
-		return nil, nil, "", fmt.Errorf("%w: range metadata %q length %d != manifest %d",
-			replication.ErrCorruptEnvelope, metaKey, len(metaRaw), manifest.MetaBytes)
+	var metaRaw []byte
+	if manifest.MetaBytes <= maxPooledRangeChunkCap {
+		metaRaw = make([]byte, manifest.MetaBytes)
+		if err := fetchRangeObjectInto(ctx, backend, metaKey, metaRaw); err != nil {
+			return nil, nil, "", err
+		}
+	} else {
+		metaRaw, err = backend.Get(ctx, metaKey)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		if int64(len(metaRaw)) != manifest.MetaBytes {
+			return nil, nil, "", fmt.Errorf("%w: range metadata %q length %d != manifest %d",
+				replication.ErrCorruptEnvelope, metaKey, len(metaRaw), manifest.MetaBytes)
+		}
 	}
 	if gotSHA := sha256HexOf(metaRaw); !strings.EqualFold(gotSHA, manifest.MetaSHA256) {
 		return nil, nil, "", fmt.Errorf("%w: range metadata %q sha256 %s != manifest %s",
@@ -1175,42 +1384,45 @@ func fetchAndVerifyRangeSnapshot(
 					}
 					ch := meta.Chunks[idx]
 					fullKey := joinRangeObjKey(cleanPrefix, ch.ObjectKey)
-					var data []byte
+					dstOff := headerLen + ch.Offset
+					var (
+						data    []byte
+						poolBuf *[]byte
+					)
+					if assembled.file == nil {
+						// Disjoint verified slice inside pre-allocated assembled.mem:
+						// zero intermediate chunk buffer allocation or extra copy.
+						data = assembled.mem[dstOff : dstOff+ch.Bytes]
+					} else {
+						data, poolBuf = getRangeChunkBuf(int(ch.Bytes))
+					}
 					err := retryObjStoreOp(dlCtx, world, maxRetries, retryBase, func() error {
-						raw, gerr := backend.Get(dlCtx, fullKey)
-						if gerr != nil {
-							return gerr
-						}
-						data = raw
-						return nil
+						return fetchRangeObjectInto(dlCtx, backend, fullKey, data)
 					})
 					if err != nil {
+						putRangeChunkBuf(poolBuf)
 						setErr(fmt.Errorf("virtuallog: fetch chunk %d (%s): %w", idx, fullKey, err))
 						return
 					}
-					if int64(len(data)) != ch.Bytes {
-						setErr(fmt.Errorf("%w: chunk %d (%s) length %d != %d",
-							replication.ErrCorruptEnvelope, idx, fullKey, len(data), ch.Bytes))
-						return
-					}
 					if gotSHA := sha256HexOf(data); !strings.EqualFold(gotSHA, ch.SHA256) {
+						putRangeChunkBuf(poolBuf)
 						setErr(fmt.Errorf("%w: chunk %d (%s) sha256 %s != %s",
 							replication.ErrCorruptEnvelope, idx, fullKey, gotSHA, ch.SHA256))
 						return
 					}
 					if gotCRC := crc32.Checksum(data, rangeCastagnoliTable); gotCRC != ch.CRC32C {
+						putRangeChunkBuf(poolBuf)
 						setErr(fmt.Errorf("%w: chunk %d (%s) crc32c %#x != %#x",
 							replication.ErrCorruptEnvelope, idx, fullKey, gotCRC, ch.CRC32C))
 						return
 					}
-					dstOff := headerLen + ch.Offset
 					if assembled.file != nil {
 						if _, werr := assembled.file.WriteAt(data, dstOff); werr != nil {
+							putRangeChunkBuf(poolBuf)
 							setErr(fmt.Errorf("virtuallog: write hydrated chunk %d: %w", idx, werr))
 							return
 						}
-					} else {
-						copy(assembled.mem[dstOff:dstOff+ch.Bytes], data)
+						putRangeChunkBuf(poolBuf)
 					}
 					totalBytesDown.Add(ch.Bytes)
 					chunksVerified.Add(1)
@@ -1429,12 +1641,11 @@ func (c *rangeStreamChunker) flushChunk() error {
 	if len(c.curChunk) == 0 {
 		return nil
 	}
-	out := make([]byte, len(c.curChunk))
-	copy(out, c.curChunk)
 	off := c.nextOffset
-	c.nextOffset += int64(len(out))
+	c.nextOffset += int64(len(c.curChunk))
+	err := c.emit(c.curChunk, off)
 	c.curChunk = c.curChunk[:0]
-	return c.emit(out, off)
+	return err
 }
 
 func (c *rangeStreamChunker) Finish() error {
@@ -1449,6 +1660,7 @@ func (c *rangeStreamChunker) Finish() error {
 type uploadTask struct {
 	fullKey string
 	data    []byte
+	poolBuf *[]byte
 }
 
 type rangeChunkUploadPool struct {
@@ -1549,17 +1761,21 @@ func (p *rangeChunkUploadPool) worker() {
 			return
 		}
 		if ctxErr := p.ctx.Err(); ctxErr != nil {
+			putRangeChunkBuf(task.poolBuf)
 			p.recordErr(ctxErr)
 			continue
 		}
 		if err := p.pace(len(task.data)); err != nil {
+			putRangeChunkBuf(task.poolBuf)
 			p.recordErr(err)
 			continue
 		}
 		_, err := p.backend.PutIfAbsent(p.ctx, task.fullKey, task.data, "application/octet-stream")
+		dataLen := int64(len(task.data))
+		putRangeChunkBuf(task.poolBuf)
 		if err == nil {
 			p.chunksUploaded.Add(1)
-			p.bytesUploaded.Add(int64(len(task.data)))
+			p.bytesUploaded.Add(dataLen)
 			continue
 		}
 		if errors.Is(err, objstore.ErrPreconditionFailed) {
@@ -1597,8 +1813,10 @@ func (p *rangeChunkUploadPool) Submit(chunk []byte, offset int64) error {
 	}
 	p.knownSHAs[shaHex] = struct{}{}
 	fullKey := joinRangeObjKey(p.prefix, relKey)
+	buf, poolBuf := getRangeChunkBuf(len(chunk))
+	copy(buf, chunk)
 	p.expectedUploads++
-	p.jobs.Send(uploadTask{fullKey: fullKey, data: chunk})
+	p.jobs.Send(uploadTask{fullKey: fullKey, data: buf, poolBuf: poolBuf})
 	return nil
 }
 

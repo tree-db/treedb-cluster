@@ -833,8 +833,7 @@ func (t *TCPTransport) handleInboundConn(conn net.Conn) {
 
 	br := bufio.NewReaderSize(conn, 64*1024)
 	var (
-		readScratch    []byte
-		lastGroupKey   string
+		readState      frameReadState
 		lastDeadlineAt time.Time
 	)
 	for {
@@ -848,7 +847,7 @@ func (t *TCPTransport) handleInboundConn(conn net.Conn) {
 				lastDeadlineAt = now
 			}
 		}
-		groupKey, msg, err := readFrameWithScratch(br, t.maxFrameBytes, &readScratch, &lastGroupKey)
+		groupKey, msg, err := readFrameWithState(br, t.maxFrameBytes, &readState)
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) || t.isClosed() {
 				return
