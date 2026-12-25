@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -22,6 +23,27 @@ const (
 	defaultMaxBodyBytes      = 1 << 20 // 1 MiB
 	defaultClientTimeout     = 30 * time.Second
 	defaultMaxResponseBytes  = 8 << 20 // 8 MiB
+
+	// HeaderLeaderURL carries the HTTP base URL of the active control-plane
+	// Raft leader when the Server is backed by a LeaderAwareStore.
+	HeaderLeaderURL = "X-TreeDB-Leader-URL"
+
+	headerForwardedHops = "X-TreeDB-Forwarded-Hops"
+	maxForwardedHops    = 3
+)
+
+// LeaderForwardMode selects how a non-leader control-plane HTTP server handles
+// API requests when backed by a LeaderAwareStore (e.g., MetaRaftStore).
+type LeaderForwardMode string
+
+const (
+	// LeaderForwardProxy transparently reverse-proxies non-leader requests to
+	// the active Raft leader and attaches X-TreeDB-Leader-URL on responses.
+	LeaderForwardProxy LeaderForwardMode = "proxy"
+
+	// LeaderForwardRedirect returns 307 Temporary Redirect with Location and
+	// X-TreeDB-Leader-URL pointing to the active Raft leader.
+	LeaderForwardRedirect LeaderForwardMode = "redirect"
 )
 
 // ServerConfig configures the pure-Go HTTP/JSON Control Plane Server.
@@ -32,6 +54,8 @@ type ServerConfig struct {
 	WriteTimeout      time.Duration
 	IdleTimeout       time.Duration
 	MaxBodyBytes      int64
+	LeaderForwardMode LeaderForwardMode
+	ProxyHTTPClient   *http.Client
 }
 
 // CreatePartitionRequest is the JSON request body for POST /v1/partitions.
@@ -58,12 +82,15 @@ type reconcileResponse struct {
 }
 
 type healthResponse struct {
-	Status string `json:"status"`
+	Status    string `json:"status"`
+	IsLeader  *bool  `json:"is_leader,omitempty"`
+	LeaderURL string `json:"leader_url,omitempty"`
 }
 
 type apiErrorBody struct {
-	Error string `json:"error"`
-	Code  string `json:"code"`
+	Error     string `json:"error"`
+	Code      string `json:"code"`
+	LeaderURL string `json:"leader_url,omitempty"`
 }
 
 // APIError is returned by Client when the Control Plane server responds with a
@@ -98,8 +125,11 @@ func (e *APIError) Unwrap() error {
 type Server struct {
 	ctrl         *Controller
 	mux          *http.ServeMux
+	handler      http.Handler
 	httpServer   *http.Server
 	maxBodyBytes int64
+	forwardMode  LeaderForwardMode
+	proxyClient  *http.Client
 }
 
 // NewServer constructs a Control Plane HTTP Server backed by ctrl.
@@ -123,16 +153,49 @@ func NewServer(ctrl *Controller, cfg ServerConfig) (*Server, error) {
 		cfg.MaxBodyBytes = defaultMaxBodyBytes
 	}
 
+	forwardMode := cfg.LeaderForwardMode
+	switch forwardMode {
+	case "", LeaderForwardProxy:
+		forwardMode = LeaderForwardProxy
+	case LeaderForwardRedirect:
+	default:
+		return nil, fmt.Errorf("%w: invalid leader_forward_mode %q", ErrInvalidArgument, forwardMode)
+	}
+
+	proxyClient := cfg.ProxyHTTPClient
+	if proxyClient == nil {
+		proxyClient = &http.Client{
+			Timeout: defaultClientTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+			Transport: &http.Transport{
+				Proxy: http.ProxyFromEnvironment,
+				DialContext: (&net.Dialer{
+					Timeout:   5 * time.Second,
+					KeepAlive: 30 * time.Second,
+				}).DialContext,
+				MaxIdleConns:          32,
+				MaxIdleConnsPerHost:   16,
+				IdleConnTimeout:       60 * time.Second,
+				ResponseHeaderTimeout: 15 * time.Second,
+			},
+		}
+	}
+
 	s := &Server{
 		ctrl:         ctrl,
 		mux:          http.NewServeMux(),
 		maxBodyBytes: cfg.MaxBodyBytes,
+		forwardMode:  forwardMode,
+		proxyClient:  proxyClient,
 	}
 	s.registerRoutes()
+	s.handler = s.WrapLeaderForward(s.mux)
 
 	s.httpServer = &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           s.mux,
+		Handler:           s.handler,
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 		ReadTimeout:       cfg.ReadTimeout,
 		WriteTimeout:      cfg.WriteTimeout,
@@ -156,12 +219,142 @@ func (s *Server) registerRoutes() {
 
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	s.mux.ServeHTTP(w, r)
+	s.handler.ServeHTTP(w, r)
 }
 
-// Handler returns the Server's http.Handler.
+// Handler returns the Server's http.Handler (including automatic leader
+// forwarding when backed by a LeaderAwareStore).
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	return s.handler
+}
+
+// WrapLeaderForward wraps next with automatic non-leader forwarding (proxy or
+// 307 redirect + X-TreeDB-Leader-URL) when the Controller's MetadataStore
+// implements LeaderAwareStore. Health checks (/v1/health) are always served
+// locally so probes can inspect node readiness and leader metadata.
+func (s *Server) WrapLeaderForward(next http.Handler) http.Handler {
+	if next == nil {
+		return s.mux
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/health" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		las, ok := s.ctrl.Store().(LeaderAwareStore)
+		if !ok || las.IsLeader() {
+			if ok {
+				if leaderURL := strings.TrimRight(strings.TrimSpace(las.LeaderURL()), "/"); leaderURL != "" {
+					w.Header().Set(HeaderLeaderURL, leaderURL)
+				}
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+		s.forwardToLeader(w, r, las)
+	})
+}
+
+func (s *Server) forwardToLeader(w http.ResponseWriter, r *http.Request, las LeaderAwareStore) {
+	leaderURL := strings.TrimRight(strings.TrimSpace(las.LeaderURL()), "/")
+	if leaderURL != "" {
+		w.Header().Set(HeaderLeaderURL, leaderURL)
+	}
+	if leaderURL == "" {
+		writeJSON(w, http.StatusServiceUnavailable, apiErrorBody{
+			Error: ErrNotLeader.Error() + ": no active leader elected",
+			Code:  "not_leader",
+		})
+		return
+	}
+
+	hops, _ := strconv.Atoi(strings.TrimSpace(r.Header.Get(headerForwardedHops)))
+	if hops >= maxForwardedHops {
+		writeJSON(w, http.StatusServiceUnavailable, apiErrorBody{
+			Error:     ErrNotLeader.Error() + ": exceeded leader forward hop limit",
+			Code:      "not_leader",
+			LeaderURL: leaderURL,
+		})
+		return
+	}
+
+	target := leaderURL + r.URL.RequestURI()
+	if s.forwardMode == LeaderForwardRedirect {
+		w.Header().Set("Location", target)
+		writeJSON(w, http.StatusTemporaryRedirect, apiErrorBody{
+			Error:     ErrNotLeader.Error(),
+			Code:      "not_leader",
+			LeaderURL: leaderURL,
+		})
+		return
+	}
+
+	// Transparent internal proxy to the active Raft leader.
+	var bodyReader io.Reader
+	if r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.maxBodyBytes))
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				s.writeError(w, maxErr)
+				return
+			}
+			s.writeError(w, fmt.Errorf("%w: read proxy request body: %v", ErrInvalidArgument, err))
+			return
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+
+	proxyReq, err := http.NewRequestWithContext(r.Context(), r.Method, target, bodyReader)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, apiErrorBody{
+			Error:     fmt.Sprintf("controlplane: build leader proxy request: %v", err),
+			Code:      "not_leader",
+			LeaderURL: leaderURL,
+		})
+		return
+	}
+	if ct := r.Header.Get("Content-Type"); ct != "" {
+		proxyReq.Header.Set("Content-Type", ct)
+	}
+	if acc := r.Header.Get("Accept"); acc != "" {
+		proxyReq.Header.Set("Accept", acc)
+	}
+	if auth := r.Header.Get("Authorization"); auth != "" {
+		proxyReq.Header.Set("Authorization", auth)
+	}
+	proxyReq.Header.Set(headerForwardedHops, strconv.Itoa(hops+1))
+
+	resp, err := s.proxyClient.Do(proxyReq)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, apiErrorBody{
+			Error:     fmt.Sprintf("controlplane: leader proxy failed: %v", err),
+			Code:      "not_leader",
+			LeaderURL: leaderURL,
+		})
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, defaultMaxResponseBytes))
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, apiErrorBody{
+			Error:     fmt.Sprintf("controlplane: read leader proxy response: %v", err),
+			Code:      "not_leader",
+			LeaderURL: leaderURL,
+		})
+		return
+	}
+	for k, vals := range resp.Header {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	if w.Header().Get(HeaderLeaderURL) == "" {
+		w.Header().Set(HeaderLeaderURL, leaderURL)
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(respBody)
 }
 
 // Serve serves HTTP requests on listener ln until Close is called.
@@ -195,7 +388,17 @@ func (s *Server) Close(ctx context.Context) error {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, healthResponse{Status: "ok"})
+	resp := healthResponse{Status: "ok"}
+	if las, ok := s.ctrl.Store().(LeaderAwareStore); ok {
+		isLead := las.IsLeader()
+		leaderURL := strings.TrimRight(strings.TrimSpace(las.LeaderURL()), "/")
+		resp.IsLeader = &isLead
+		resp.LeaderURL = leaderURL
+		if leaderURL != "" {
+			w.Header().Set(HeaderLeaderURL, leaderURL)
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleRegisterNode(w http.ResponseWriter, r *http.Request) {
@@ -373,6 +576,19 @@ func (s *Server) writeError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusConflict, apiErrorBody{
 			Error: err.Error(),
 			Code:  "conflict",
+		})
+	case errors.Is(err, ErrNotLeader):
+		var leaderURL string
+		if las, ok := s.ctrl.Store().(LeaderAwareStore); ok {
+			leaderURL = strings.TrimRight(strings.TrimSpace(las.LeaderURL()), "/")
+			if leaderURL != "" {
+				w.Header().Set(HeaderLeaderURL, leaderURL)
+			}
+		}
+		writeJSON(w, http.StatusServiceUnavailable, apiErrorBody{
+			Error:     err.Error(),
+			Code:      "not_leader",
+			LeaderURL: leaderURL,
 		})
 	case errors.Is(err, ErrUnsupportedOperation):
 		writeJSON(w, http.StatusNotImplemented, apiErrorBody{
@@ -639,6 +855,8 @@ func sentinelForAPIError(status int, code string) error {
 		return ErrNoCapacity
 	case "migration_in_progress":
 		return ErrMigrationInProgress
+	case "not_leader":
+		return ErrNotLeader
 	case "unsupported_operation":
 		return ErrUnsupportedOperation
 	}
