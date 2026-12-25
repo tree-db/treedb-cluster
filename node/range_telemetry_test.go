@@ -276,8 +276,13 @@ func TestRangeTelemetry_ConcurrentRecordSplitAndRollupRace(t *testing.T) {
 		"me-south-1", "af-south-1",
 	}
 
-	var wg sync.WaitGroup
+	var (
+		wg       sync.WaitGroup
+		stopOnce sync.Once
+	)
 	stop := make(chan struct{})
+	closeStop := func() { stopOnce.Do(func() { close(stop) }) }
+	defer closeStop()
 
 	// 8 concurrent readers/writers hammering active ranges and overflowing region buckets.
 	for g := 0; g < 8; g++ {
@@ -307,6 +312,7 @@ func TestRangeTelemetry_ConcurrentRecordSplitAndRollupRace(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer closeStop()
 		now := time.Now().UTC()
 		for tick := 0; tick < 20; tick++ {
 			now = now.Add(2 * time.Second)
@@ -326,7 +332,6 @@ func TestRangeTelemetry_ConcurrentRecordSplitAndRollupRace(t *testing.T) {
 				collector.SplitRange(2, 2, 19, 11)
 			}
 		}
-		close(stop)
 	}()
 
 	wg.Wait()

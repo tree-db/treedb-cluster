@@ -432,7 +432,21 @@ func (c *RangeMetricsCollector) BuildHeartbeatPayload(now time.Time) ([]controlp
 				continue
 			}
 			est := estimateRangeJSONBytes(snap)
-			if usedBytes+est > budget && len(out) > 0 {
+			if est > budget {
+				if len(out) == 0 {
+					usedBytes += est
+					t.hasReported = true
+					t.lastReported = snap.Clone()
+					out = append(out, snap)
+					next = (idx + 1) % n
+					break
+				}
+				// Advance past an oversized entry that cannot fit alongside
+				// already-queued entries so it never stalls the cursor.
+				next = (idx + 1) % n
+				continue
+			}
+			if usedBytes+est > budget {
 				next = idx
 				break
 			}

@@ -502,7 +502,22 @@ func TestRangeTelemetry_ReviewRegressions(t *testing.T) {
 		t.Fatalf("node-a full snapshot did not persist range 100: got %+v ok=%v", gotA, ok)
 	}
 
-	// (e) NodeCapacityStats.Validate rejects NaN, +Inf, -Inf, negative CPULoadRatio, and negative RangeCount.
+	// Non-primary node heartbeat MUST NOT overwrite active primary's PartitionDescriptor.RangeLoad.
+	partState := controlplane.NewClusterState()
+	partState.Partitions["p-owned"] = &controlplane.PartitionDescriptor{
+		PartitionID:   "p-owned",
+		PrimaryNodeID: "node-a",
+		RangeLoad:     &controlplane.RangeLoadStats{RangeID: 300, PartitionID: "p-owned", RangeEpoch: 2, ReadQPS10s: 50},
+	}
+	controlplane.ApplyRangeTelemetryToState(partState, "node-b", nil, []controlplane.RangeLoadStats{
+		{RangeID: 300, PartitionID: "p-owned", RangeEpoch: 9, ReadQPS10s: 9999, LastActiveUnixNano: now.UnixNano()},
+	}, false)
+	if partState.Partitions["p-owned"].RangeLoad.ReadQPS10s != 50 || partState.Partitions["p-owned"].RangeLoad.RangeEpoch != 2 {
+		t.Fatalf("non-primary node-b overwrote node-a partition RangeLoad: %+v", partState.Partitions["p-owned"].RangeLoad)
+	}
+
+	// (e) NodeCapacityStats.Validate rejects NaN, +Inf, -Inf, negative CPULoadRatio, and negative RangeCount
+	// on both RegisterNode and Heartbeat.
 	badCaps := []controlplane.NodeCapacityStats{
 		{CPULoadRatio: math.NaN(), RangeCount: 1},
 		{CPULoadRatio: math.Inf(1), RangeCount: 1},
@@ -513,6 +528,11 @@ func TestRangeTelemetry_ReviewRegressions(t *testing.T) {
 	for i, bc := range badCaps {
 		if err := bc.Validate(); !errors.Is(err, controlplane.ErrInvalidArgument) {
 			t.Fatalf("badCaps[%d] (%+v): expected ErrInvalidArgument, got %v", i, bc, err)
+		}
+		if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+			NodeID: "node-bad-cap", AZ: "az-a", Role: controlplane.NodeRoleCombined, Capacity: &bc,
+		}); !errors.Is(err, controlplane.ErrInvalidArgument) {
+			t.Fatalf("RegisterNode badCaps[%d]: expected ErrInvalidArgument, got %v", i, err)
 		}
 		if _, err := ctrl.Heartbeat(ctx, controlplane.HeartbeatRequest{
 			NodeID:   "node-a",

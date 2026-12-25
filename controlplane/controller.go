@@ -255,6 +255,11 @@ func (c *Controller) RegisterNode(ctx context.Context, info NodeInfo) (*NodeInfo
 	if info.CapacityPartitions < 0 {
 		return nil, fmt.Errorf("%w: capacity_partitions must be >= 0", ErrInvalidArgument)
 	}
+	if info.Capacity != nil {
+		if err := info.Capacity.Validate(); err != nil {
+			return nil, err
+		}
+	}
 
 	var saved *NodeInfo
 	err := c.mutateState(ctx, func(st *ClusterState) (bool, error) {

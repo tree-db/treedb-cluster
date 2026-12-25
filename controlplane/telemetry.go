@@ -251,12 +251,14 @@ func ApplyRangeTelemetryToState(state *ClusterState, nodeID string, capStats *No
 		applied++
 		if merged.PartitionID != "" && state.Partitions != nil {
 			if part, exists := state.Partitions[merged.PartitionID]; exists && part != nil {
-				var partExisting RangeLoadStats
-				if part.RangeLoad != nil {
-					partExisting = *part.RangeLoad
-				}
-				if partMerged, accepted := MergeRangeLoadStats(partExisting, merged); accepted {
-					part.RangeLoad = &partMerged
+				if nodeID == "" || part.PrimaryNodeID == "" || part.PrimaryNodeID == nodeID {
+					var partExisting RangeLoadStats
+					if part.RangeLoad != nil {
+						partExisting = *part.RangeLoad
+					}
+					if partMerged, accepted := MergeRangeLoadStats(partExisting, merged); accepted {
+						part.RangeLoad = &partMerged
+					}
 				}
 			}
 		}
