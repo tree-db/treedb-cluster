@@ -501,6 +501,78 @@ func TestPlacementPolicy_AdversarialEdgeCases(t *testing.T) {
 	if zeroPol.Clone().Regions != nil {
 		t.Fatalf("PlacementPolicy.Clone() retained non-nil zero-len Regions capacity")
 	}
+
+	// 9. SURVIVE REGION must skip zoneless compute nodes cleanly:
+	//    (a) 1 zoned + 1 zoneless compute node in Region B fails closed with ErrInsufficientZones;
+	//    (b) 2 zoned + 1 lower-load zoneless compute node in Region B picks the 2 zoned nodes cleanly.
+	z1Zoneless := st.Clone()
+	z1Zoneless.Nodes["usw-2"].Role = controlplane.NodeRoleSafekeeper
+	z1Zoneless.Nodes["usw-3"].Role = controlplane.NodeRoleSafekeeper
+	z1Zoneless.Nodes["usw-zl"] = &controlplane.NodeInfo{
+		NodeID: "usw-zl", Locality: controlplane.Locality{{Key: "region", Value: "us-west"}},
+		Role: controlplane.NodeRoleCompute, CapacityPartitions: 1000, DiskCapacityBytes: 100 << 30, Health: controlplane.NodeHealthy,
+	}
+	if _, err := controlplane.SolvePlacementPolicy(z1Zoneless, "zl-fail", mrExplicit, ""); !errors.Is(err, controlplane.ErrInsufficientZones) {
+		t.Fatalf("1 zoned + 1 zoneless compute in Region B err = %v, want ErrInsufficientZones", err)
+	}
+
+	z2PlusZoneless := st.Clone()
+	z2PlusZoneless.Nodes["usw-3"].Role = controlplane.NodeRoleSafekeeper
+	z2PlusZoneless.Nodes["usw-1"].ActivePartitions = 10
+	z2PlusZoneless.Nodes["usw-2"].ActivePartitions = 10
+	z2PlusZoneless.Nodes["usw-zl"] = &controlplane.NodeInfo{
+		NodeID: "usw-zl", Locality: controlplane.Locality{{Key: "region", Value: "us-west"}},
+		Role: controlplane.NodeRoleCompute, CapacityPartitions: 1000, DiskCapacityBytes: 100 << 30, Health: controlplane.NodeHealthy,
+	}
+	z2Plan, err := controlplane.SolvePlacementPolicy(z2PlusZoneless, "zl-ok", mrExplicit, "")
+	if err != nil {
+		t.Fatalf("2 zoned + 1 lower-load zoneless compute err: %v", err)
+	}
+	if err := controlplane.ValidatePlacementPlan(z2PlusZoneless, mrExplicit, z2Plan, ""); err != nil {
+		t.Fatalf("ValidatePlacementPlan 2 zoned + zoneless: %v", err)
+	}
+	for _, cid := range append([]string{z2Plan.PrimaryNodeID}, z2Plan.ComputeReplicaNodeIDs...) {
+		if cid == "usw-zl" {
+			t.Fatalf("SURVIVE REGION selected zoneless compute node %q", cid)
+		}
+	}
+
+	// 10. ValidatePlacementPlan enforces explicit region pins and Regions allow-list across modes.
+	wrongPinMR := controlplane.PlacementPolicy{
+		Target: "db:pin", Mode: controlplane.PlacementModeMultiRegion, SurvivalGoal: controlplane.SurvivalGoalRegion,
+		PrimaryRegion: "us-west", SecondaryRegion: "us-east", WitnessRegion: "eu-central",
+	}
+	if err := controlplane.ValidatePlacementPlan(st, wrongPinMR, validPlan, ""); !errors.Is(err, controlplane.ErrInvalidPlacementPolicy) {
+		t.Fatalf("ValidatePlacementPlan mismatched MULTI_REGION pin err = %v, want ErrInvalidPlacementPolicy", err)
+	}
+	restrictedMR := controlplane.PlacementPolicy{
+		Target: "db:allow", Mode: controlplane.PlacementModeMultiRegion, SurvivalGoal: controlplane.SurvivalGoalRegion,
+		Regions: []string{"us-east", "us-west", "ap-south"},
+	}
+	if err := controlplane.ValidatePlacementPlan(st, restrictedMR, validPlan, ""); !errors.Is(err, controlplane.ErrInvalidPlacementPolicy) {
+		t.Fatalf("ValidatePlacementPlan out-of-allowlist MULTI_REGION err = %v, want ErrInvalidPlacementPolicy", err)
+	}
+	globalEastPlan, err := controlplane.SolvePlacementPolicy(st, "g-pin", gPol, "")
+	if err != nil {
+		t.Fatalf("SolvePlacementPolicy GLOBAL east: %v", err)
+	}
+	wrongPinGlobal := controlplane.PlacementPolicy{Target: "g_pin", Mode: controlplane.PlacementModeGlobal, PrimaryRegion: "us-west"}
+	if err := controlplane.ValidatePlacementPlan(st, wrongPinGlobal, globalEastPlan, ""); !errors.Is(err, controlplane.ErrInvalidPlacementPolicy) {
+		t.Fatalf("ValidatePlacementPlan mismatched GLOBAL pin err = %v, want ErrInvalidPlacementPolicy", err)
+	}
+	restrictedGlobal := controlplane.PlacementPolicy{Target: "g_allow", Mode: controlplane.PlacementModeGlobal, PrimaryRegion: "us-east", Regions: []string{"us-east", "us-west"}}
+	if err := controlplane.ValidatePlacementPlan(st, restrictedGlobal, globalEastPlan, ""); !errors.Is(err, controlplane.ErrInvalidPlacementPolicy) {
+		t.Fatalf("ValidatePlacementPlan out-of-allowlist GLOBAL learner err = %v, want ErrInvalidPlacementPolicy", err)
+	}
+	regEastPol := controlplane.PlacementPolicy{Target: "r_allow", Mode: controlplane.PlacementModeRegional, PrimaryRegion: "us-east"}
+	regEastPlan, err := controlplane.SolvePlacementPolicy(st, "r-pin", regEastPol, "")
+	if err != nil {
+		t.Fatalf("SolvePlacementPolicy REGIONAL east: %v", err)
+	}
+	restrictedReg := controlplane.PlacementPolicy{Target: "r_allow", Mode: controlplane.PlacementModeRegional, Regions: []string{"us-west"}}
+	if err := controlplane.ValidatePlacementPlan(st, restrictedReg, regEastPlan, ""); !errors.Is(err, controlplane.ErrInvalidPlacementPolicy) {
+		t.Fatalf("ValidatePlacementPlan out-of-allowlist REGIONAL err = %v, want ErrInvalidPlacementPolicy", err)
+	}
 }
 
 // TestDST_SurviveRegionFullRegionBlackout deterministically simulates sudden

@@ -547,7 +547,7 @@ func (s *PlacementSolver) solveRegional(partID string, pol PlacementPolicy, targ
 	if err != nil {
 		return nil, err
 	}
-	primary, standbys, err := s.pickRegionCompute(r, 2, voters)
+	primary, standbys, err := s.pickRegionCompute(r, 2, voters, false)
 	if err != nil {
 		return nil, err
 	}
@@ -581,7 +581,7 @@ func (s *PlacementSolver) solveGlobal(partID string, pol PlacementPolicy) (*Plac
 	if err != nil {
 		return nil, err
 	}
-	primary, standbys, err := s.pickRegionCompute(home, 2, voters)
+	primary, standbys, err := s.pickRegionCompute(home, 2, voters, false)
 	if err != nil {
 		return nil, err
 	}
@@ -686,14 +686,14 @@ func (s *PlacementSolver) solveMultiRegion(partID string, pol PlacementPolicy) (
 	if err != nil {
 		return nil, err
 	}
-	primaryA, standbysA, err := s.pickRegionCompute(rA, 1, votersA)
+	primaryA, standbysA, err := s.pickRegionCompute(rA, 1, votersA, true)
 	if err != nil {
 		return nil, err
 	}
 	if len(standbysA) < 1 {
 		return nil, fmt.Errorf("%w: SURVIVE REGION Region A %q requires >= 2 distinct-zone eligible compute nodes", ErrInsufficientZones, rA.name)
 	}
-	primaryB, standbysB, err := s.pickRegionCompute(rB, 1, votersB)
+	primaryB, standbysB, err := s.pickRegionCompute(rB, 1, votersB, true)
 	if err != nil {
 		return nil, err
 	}
@@ -795,10 +795,10 @@ func (s *PlacementSolver) betterVoter(a, b int, preferWitness bool) bool {
 	return na.id < nb.id
 }
 
-func (s *PlacementSolver) pickRegionCompute(r *solverRegion, standbyCount int, preferred []int) (int, []int, error) {
+func (s *PlacementSolver) pickRegionCompute(r *solverRegion, standbyCount int, preferred []int, requireZone bool) (int, []int, error) {
 	primary := -1
 	for _, idx := range r.computeNodes {
-		if !s.nodes[idx].computeEligible() {
+		if !s.nodes[idx].computeEligible() || (requireZone && s.nodes[idx].zone == "") {
 			continue
 		}
 		if primary < 0 || s.betterCompute(idx, primary, preferred, true) {
@@ -817,7 +817,7 @@ func (s *PlacementSolver) pickRegionCompute(r *solverRegion, standbyCount int, p
 	for len(standbys) < standbyCount {
 		best := -1
 		for _, idx := range r.computeNodes {
-			if idx == primary || intInSlice(idx, standbys) || !s.nodes[idx].computeEligible() {
+			if idx == primary || intInSlice(idx, standbys) || !s.nodes[idx].computeEligible() || (requireZone && s.nodes[idx].zone == "") {
 				continue
 			}
 			if z := s.nodes[idx].zone; z != "" && zoneInList(z, usedZones[:nZones]) {
@@ -967,6 +967,15 @@ func ValidatePlacementPlan(state *ClusterState, policy PlacementPolicy, plan *Pl
 		if wantRegion == "" {
 			wantRegion = plan.HomeRegion
 		}
+		if wantRegion == "" {
+			return fmt.Errorf("%w: %s requires a non-empty home region", ErrInvalidPlacementPolicy, pol.Mode)
+		}
+		if plan.HomeRegion != "" && plan.HomeRegion != wantRegion {
+			return fmt.Errorf("%w: plan HomeRegion %q != expected region %q", ErrInvalidPlacementPolicy, plan.HomeRegion, wantRegion)
+		}
+		if len(pol.Regions) > 0 && !containsString(pol.Regions, wantRegion) {
+			return fmt.Errorf("%w: assigned region %q is not in allowed regions %v", ErrInvalidPlacementPolicy, wantRegion, pol.Regions)
+		}
 		if len(plan.VoterSafekeeperNodeIDs) != 3 || prim.EffectiveRegion() != wantRegion {
 			return fmt.Errorf("%w: %s requires 3 voters and primary in %q", ErrInvalidPlacementPolicy, pol.Mode, wantRegion)
 		}
@@ -984,6 +993,15 @@ func ValidatePlacementPlan(state *ClusterState, policy PlacementPolicy, plan *Pl
 		}
 
 	case PlacementModeGlobal:
+		if plan.HomeRegion == "" {
+			return fmt.Errorf("%w: GLOBAL plan requires non-empty HomeRegion", ErrInvalidPlacementPolicy)
+		}
+		if pol.PrimaryRegion != "" && plan.HomeRegion != pol.PrimaryRegion {
+			return fmt.Errorf("%w: GLOBAL HomeRegion %q != pinned PrimaryRegion %q", ErrInvalidPlacementPolicy, plan.HomeRegion, pol.PrimaryRegion)
+		}
+		if len(pol.Regions) > 0 && !containsString(pol.Regions, plan.HomeRegion) {
+			return fmt.Errorf("%w: GLOBAL HomeRegion %q is not in allowed regions %v", ErrInvalidPlacementPolicy, plan.HomeRegion, pol.Regions)
+		}
 		if !plan.SafeTimeLocalReads || len(plan.VoterSafekeeperNodeIDs) != 3 || prim.EffectiveRegion() != plan.HomeRegion {
 			return fmt.Errorf("%w: GLOBAL requires SafeTimeLocalReads, primary in home region %q, and 3 home voters", ErrInvalidPlacementPolicy, plan.HomeRegion)
 		}
@@ -1001,10 +1019,18 @@ func ValidatePlacementPlan(state *ClusterState, policy PlacementPolicy, plan *Pl
 		}
 		learnerRegs, followerRegs := make(map[string]bool), make(map[string]bool)
 		for _, lid := range plan.LearnerNodeIDs {
-			learnerRegs[state.Nodes[lid].EffectiveRegion()] = true
+			reg := state.Nodes[lid].EffectiveRegion()
+			if len(pol.Regions) > 0 && !containsString(pol.Regions, reg) {
+				return fmt.Errorf("%w: GLOBAL learner %q region %q not in allowed regions %v", ErrInvalidPlacementPolicy, lid, reg, pol.Regions)
+			}
+			learnerRegs[reg] = true
 		}
 		for _, fid := range plan.FollowerComputeNodeIDs {
-			followerRegs[state.Nodes[fid].EffectiveRegion()] = true
+			reg := state.Nodes[fid].EffectiveRegion()
+			if len(pol.Regions) > 0 && !containsString(pol.Regions, reg) {
+				return fmt.Errorf("%w: GLOBAL follower %q region %q not in allowed regions %v", ErrInvalidPlacementPolicy, fid, reg, pol.Regions)
+			}
+			followerRegs[reg] = true
 		}
 		for _, n := range state.Nodes {
 			if n == nil || n.Health != NodeHealthy || n.DiskUtilization() >= defaultMaxDiskUtilization {
@@ -1023,6 +1049,28 @@ func ValidatePlacementPlan(state *ClusterState, policy PlacementPolicy, plan *Pl
 		}
 
 	case PlacementModeMultiRegion:
+		if plan.HomeRegion == "" || plan.SecondaryRegion == "" || plan.WitnessRegion == "" {
+			return fmt.Errorf("%w: MULTI_REGION plan requires non-empty HomeRegion, SecondaryRegion, and WitnessRegion", ErrInvalidPlacementPolicy)
+		}
+		if plan.HomeRegion == plan.SecondaryRegion || plan.HomeRegion == plan.WitnessRegion || plan.SecondaryRegion == plan.WitnessRegion {
+			return fmt.Errorf("%w: MULTI_REGION plan regions must be distinct", ErrInvalidPlacementPolicy)
+		}
+		if pol.PrimaryRegion != "" && plan.HomeRegion != pol.PrimaryRegion {
+			return fmt.Errorf("%w: MULTI_REGION HomeRegion %q != pinned PrimaryRegion %q", ErrInvalidPlacementPolicy, plan.HomeRegion, pol.PrimaryRegion)
+		}
+		if pol.SecondaryRegion != "" && plan.SecondaryRegion != pol.SecondaryRegion {
+			return fmt.Errorf("%w: MULTI_REGION SecondaryRegion %q != pinned SecondaryRegion %q", ErrInvalidPlacementPolicy, plan.SecondaryRegion, pol.SecondaryRegion)
+		}
+		if pol.WitnessRegion != "" && plan.WitnessRegion != pol.WitnessRegion {
+			return fmt.Errorf("%w: MULTI_REGION WitnessRegion %q != pinned WitnessRegion %q", ErrInvalidPlacementPolicy, plan.WitnessRegion, pol.WitnessRegion)
+		}
+		if len(pol.Regions) > 0 {
+			for _, reg := range []string{plan.HomeRegion, plan.SecondaryRegion, plan.WitnessRegion} {
+				if !containsString(pol.Regions, reg) {
+					return fmt.Errorf("%w: MULTI_REGION region %q is not in allowed regions %v", ErrInvalidPlacementPolicy, reg, pol.Regions)
+				}
+			}
+		}
 		if len(plan.VoterSafekeeperNodeIDs) != 5 || len(plan.WitnessNodeIDs) != 1 {
 			return fmt.Errorf("%w: MULTI_REGION 2+2+1 requires 5 voters and 1 witness", ErrInvalidPlacementPolicy)
 		}
