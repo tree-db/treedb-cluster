@@ -80,4 +80,27 @@ Use `ASYNC ACTIVE_ACTIVE` only for tables where local write availability and sub
 
 ## Measured Async Active-Active and CRDT Performance
 
-<!-- M6_BENCH_PLACEHOLDER -->
+All measurements below ran on single-host bare-metal Linux (`AMD Ryzen 7 9700X`, `8c/16t`, `29 GiB` RAM, `Samsung SSD 990 EVO 2TB` NVMe; `go1.26.0`, `CGO_ENABLED=0`, 5-run medians) across three simulated regions (`us-east`, `eu-central`, `ap-northeast`) separated by an emulated `150 ms` WAN RTT.
+
+**Consistency-model scope:** Asynchronous active-active replication (`ASYNC ACTIVE_ACTIVE`) provides eventual CRDT convergence with zero cross-region write coordination; it is not linearizable ACID or Serializable Snapshot Isolation (`SSI`). Same-key write results below are shown side by side with a live 3-region `150 ms`-RTT synchronous `SSI` Raft quorum comparator so eventual CRDT latencies are never conflated with synchronous ACID transactions.
+
+### Side-by-side same-key write latency and durability (`150 ms` emulated WAN RTT, 5-run median)
+
+Each region issued `2,000` concurrent same-key updates (`LWW_FIELD` + `PN-Counter` + `OR-Set`) while shipping asynchronously over `ClassBulk`:
+
+| Consistency & durability mode | Guarantee | WAN hops | Same-key p50 / p99 (ms) | Per-region write ops/s | Convergence & invariant audit |
+|---|---|---:|---|---:|---|
+| Synchronous `SSI` 3-region Raft quorum (comparator) | Linearizable ACID / `SSI` | `1` WAN RTT | `155.89 / 157.81` (`fsync=false`); `154.17 / 154.86` (`fsync=true`) | `~6.4` (single-key serialized) | Zero write skew; minority partition rejects writes (CP) |
+| Async CRDT (`ProfileCommandWALRelaxed`, `fsync=false`) | Eventual CRDT (AP) | `0` | `0.026 / 0.124–0.160` (`987.8×` lower p99 vs. `SSI`) | `32,668–33,180` | `100%` bit-identical SHA-256 across 3 regions; `3,000/3,000` `PN-Counter` clicks conserved; `0` echo loops |
+| Async CRDT (`ProfileCommandWALDurable`, `fsync=true`, `3` regions sharing `1` NVMe) | Eventual CRDT (AP) | `0` | `1.257–1.260 / 3.415–3.646` (`42.5×` lower p99 vs. `SSI`) | `725–726` | `100%` bit-identical SHA-256 across 3 regions (snapshots & on-disk DB); `3,000/3,000` clicks conserved; `0` echo loops |
+
+### Inbound CRDT merge throughput, split-brain soak, and Range Merkle repair (5-run median)
+
+| Workload & scale | Durability / injection | Measured throughput or latency | Integrity & profiling receipt |
+|---|---|---|---|
+| Inbound CRDT batch merge (`250,000` mixed mutations: `50% LWW_FIELD`, `25% PN-Counter`, `25% OR-Set`, `32,768` keys, `512`/batch) | `ProfileCommandWALRelaxed` (`fsync=false`) | `478,126.0 merged mutations/s` (`522.87 ms`, batch `1.141 / 2.530 ms` p50/p99) | `217,734` conflicts merged, `0` outbound WAL echoes, `100%` on-disk TreeDB SHA-256 parity |
+| Inbound CRDT batch merge (`250,000` mixed mutations, `512`/batch) | `ProfileCommandWALDurable` (`fsync=true`, `wb.WriteSync()`) | `69,939.4 merged mutations/s` (`3,574.52 ms`, batch `10.281 / 14.429 ms` p50/p99) | `217,734` conflicts merged, `0` outbound WAL echoes, `100%` on-disk TreeDB SHA-256 parity |
+| Multi-seed split-brain soak (`1,000` seeds × `3` regions, `84,000` ops) | `6,000` WAL gaps (`TruncateAllLocalWAL`), `3,495` reordered batches, `7,554` duplicates | `1,000/1,000` (`100%`) converged in `124.2–125.1 ms` | `0` diverged seeds, `0` echo loops, exact `PN-Counter` conservation |
+| 256-bucket SipHash-2-4-128 Range Merkle (`250,000` `LWW_FIELD` keys) | In-sync diff; sparse `64`-op (`8/256` buckets); heavy `100,000`-mutation WAL-truncated heal (`83.25 MiB` exchanged) | In-sync `0.023–0.024 ms`; sparse `39.1 ms` (`96.84%` bandwidth savings: `2,370.19 KiB` vs. `73.22 MiB`); heavy `552.1–559.2 ms` (`178,831.7–181,135.9 repaired keys/s`) | `BitIdentical=true`, `IncrementalMatchesFull=true`; `0.74 ms` mutex delay inside `asyncmm` (`82.16 ms` total runtime mutex wait) |
+
+**Single-NVMe and allocation notes:** Under `fsync=true`, all three simulated regions wrote synchronously to one shared consumer NVMe drive, elevating per-commit local latency (`1.26 ms` p50 / `3.65 ms` p99) compared to three physically independent regional disks. Separate heap profiling showed `MergeCompositeCRDT` and `EncodeCompositeCRDT` accounting for `74.0%` (`571.10 MB`) of allocations during same-key composite workloads; threading `crdt.MergeScratch` into composite merges is the main follow-up allocation optimization.
