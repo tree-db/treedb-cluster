@@ -1447,12 +1447,26 @@ func (h *PartitionHost) applyPreFetchedEnvelopes(ctx context.Context, envs []rep
 			h.opMu.Unlock()
 		}
 	}
+	onMismatch := func(env replication.CommandEnvelope, res replication.ApplyResult, mismatchErr error) {
+		if opMuHeld {
+			h.recordRecentErrorLocked(env.Watermark.Epoch, env.Watermark.Index, mismatchErr)
+			h.advanceAppliedWMLocked(res.Watermark)
+		} else {
+			h.opMu.Lock()
+			h.recordRecentErrorLocked(env.Watermark.Epoch, env.Watermark.Index, mismatchErr)
+			h.advanceAppliedWMLocked(res.Watermark)
+			h.opMu.Unlock()
+		}
+		if res.Watermark.Epoch == targetEpoch {
+			appliedAny = true
+		}
+	}
 	var pending []replication.CommandEnvelope
 	flushPending := func() error {
 		if len(pending) == 0 {
 			return nil
 		}
-		ferr := h.applyReplayRunUnderApplyMu(ctx, ba, pending, applyFn, onBatch)
+		ferr := h.applyReplayRunWithMismatchUnderApplyMu(ctx, ba, pending, applyFn, onBatch, onMismatch)
 		pending = pending[:0]
 		return ferr
 	}
@@ -1463,7 +1477,7 @@ func (h *PartitionHost) applyPreFetchedEnvelopes(ctx context.Context, envs []rep
 			}
 			return appliedAny, fmt.Errorf("%w: cannot replay record at index %d without ApplyFunc", ErrInvalidConfig, env.Watermark.Index)
 		}
-		if canBatchApply != nil && ba != nil && canBatchApply(env) {
+		if canBatchApply != nil && ba != nil && !IsBarrierPayload(env.Payload) && canBatchApply(env) {
 			pending = append(pending, env)
 			if len(pending) >= maxApplyBatch {
 				if ferr := flushPending(); ferr != nil {
@@ -1477,6 +1491,10 @@ func (h *PartitionHost) applyPreFetchedEnvelopes(ctx context.Context, envs []rep
 		}
 		res, applyErr := h.applyEnvelopeUnderApplyMu(ctx, env, applyFn)
 		if applyErr != nil {
+			if errors.Is(applyErr, ErrRangeEpochMismatch) && res.Watermark.Index > 0 {
+				onMismatch(env, res, applyErr)
+				continue
+			}
 			return appliedAny, fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, applyErr)
 		}
 		onBatch([]replication.CommandEnvelope{env}, []replication.ApplyResult{res})
@@ -1649,11 +1667,18 @@ func (h *PartitionHost) drainLogletUnlocked(
 			h.opMu.Unlock()
 			progressed = true
 		}
+		onMismatch := func(env replication.CommandEnvelope, res replication.ApplyResult, mismatchErr error) {
+			h.opMu.Lock()
+			h.recordRecentErrorLocked(env.Watermark.Epoch, env.Watermark.Index, mismatchErr)
+			h.advanceAppliedWMLocked(res.Watermark)
+			h.opMu.Unlock()
+			progressed = true
+		}
 		flushPending := func() error {
 			if len(pending) == 0 {
 				return nil
 			}
-			ferr := h.applyReplayRunUnderApplyMu(ctx, ba, pending, applyFn, onBatch)
+			ferr := h.applyReplayRunWithMismatchUnderApplyMu(ctx, ba, pending, applyFn, onBatch, onMismatch)
 			pending = pending[:0]
 			return ferr
 		}
@@ -1691,7 +1716,7 @@ func (h *PartitionHost) drainLogletUnlocked(
 				h.applyMu.Unlock()
 				return curWM, valErr
 			}
-			if canBatchApply != nil && ba != nil && canBatchApply(env) {
+			if canBatchApply != nil && ba != nil && !IsBarrierPayload(env.Payload) && canBatchApply(env) {
 				pending = append(pending, env)
 				fromIndex = rec.Watermark.Index + 1
 				if len(pending) >= maxApplyBatch {
@@ -1708,6 +1733,11 @@ func (h *PartitionHost) drainLogletUnlocked(
 			}
 			res, applyErr := h.applyEnvelopeUnderApplyMu(ctx, env, applyFn)
 			if applyErr != nil {
+				if errors.Is(applyErr, ErrRangeEpochMismatch) && res.Watermark.Index > 0 {
+					onMismatch(env, res, applyErr)
+					fromIndex = rec.Watermark.Index + 1
+					continue
+				}
 				h.applyMu.Unlock()
 				return curWM, fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, applyErr)
 			}
