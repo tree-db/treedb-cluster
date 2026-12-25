@@ -3,6 +3,7 @@ package controlplane
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"time"
 
@@ -17,10 +18,6 @@ const (
 	// ActionMoveReplica migrates a partition replica using learner-staged
 	// AddLearner -> Hydrate -> PromoteLearner -> RemoveOld (+ PurgeRangeKeys).
 	ActionMoveReplica ActionType = "move_replica"
-
-	// NodeDraining marks a node for graceful decommissioning: Priority-1 safety
-	// evacuates 100% of leases first and replicas second.
-	NodeDraining NodeHealth = "draining"
 )
 
 // PlannedAction aliases PlanAction so auto-balancer functions and Planner share
@@ -85,16 +82,16 @@ func (c AutoBalancerConfig) withDefaults() AutoBalancerConfig {
 	if out.SlowLoopCadence <= 0 {
 		out.SlowLoopCadence = defaultSlowLoopCadence
 	}
-	if out.HotspotQPSMultiplier <= 1.0 {
+	if !isFinite(out.HotspotQPSMultiplier) || out.HotspotQPSMultiplier <= 1.0 {
 		out.HotspotQPSMultiplier = defaultHotspotQPSMultiplier
 	}
-	if out.MinImprovementRatio <= 0 || out.MinImprovementRatio >= 1.0 {
+	if !isFinite(out.MinImprovementRatio) || out.MinImprovementRatio <= 0 || out.MinImprovementRatio >= 1.0 {
 		out.MinImprovementRatio = defaultMinImprovementRatio
 	}
 	if out.MoveCooldown <= 0 {
 		out.MoveCooldown = defaultAutoBalancerMoveCooldown
 	}
-	if out.MaxDiskUtilization <= 0 || out.MaxDiskUtilization > 1.0 {
+	if !isFinite(out.MaxDiskUtilization) || out.MaxDiskUtilization <= 0 || out.MaxDiskUtilization > 1.0 {
 		out.MaxDiskUtilization = defaultMaxDiskUtilization
 	}
 	if out.MaxConcurrentHydrationsPerNode <= 0 {
@@ -103,10 +100,10 @@ func (c AutoBalancerConfig) withDefaults() AutoBalancerConfig {
 	if out.MaxConcurrentSnapshotBytes == 0 {
 		out.MaxConcurrentSnapshotBytes = defaultMaxConcurrentSnapshotBytes
 	}
-	out.DiskWeight = maxFloat(0, out.DiskWeight)
-	out.WriteQPSWeight = maxFloat(0, out.WriteQPSWeight)
-	out.ReadQPSWeight = maxFloat(0, out.ReadQPSWeight)
-	out.RangeCountWeight = maxFloat(0, out.RangeCountWeight)
+	out.DiskWeight = sanitizeNonNeg(out.DiskWeight)
+	out.WriteQPSWeight = sanitizeNonNeg(out.WriteQPSWeight)
+	out.ReadQPSWeight = sanitizeNonNeg(out.ReadQPSWeight)
+	out.RangeCountWeight = sanitizeNonNeg(out.RangeCountWeight)
 	if out.DiskWeight == 0 && out.WriteQPSWeight == 0 && out.ReadQPSWeight == 0 && out.RangeCountWeight == 0 {
 		out.DiskWeight, out.WriteQPSWeight = defaultDiskWeight, defaultWriteQPSWeight
 		out.ReadQPSWeight, out.RangeCountWeight = defaultReadQPSWeight, defaultRangeCountWeight
@@ -136,23 +133,19 @@ type ClusterLoadMeans struct {
 // centered at 1.0 for an average node and 0.0 for an empty node.
 func CompositeLoadScore(load NodeLoad, means ClusterLoadMeans, cfg AutoBalancerConfig) float64 {
 	var sum, wSum float64
-	if cfg.DiskWeight > 0 && means.DiskBytes > 0 {
-		sum += cfg.DiskWeight * (load.DiskBytes / means.DiskBytes)
-		wSum += cfg.DiskWeight
+	addDim := func(w, v, m float64) {
+		w = sanitizeNonNeg(w)
+		if w == 0 || !isFinite(m) || m <= 0 {
+			return
+		}
+		sum += w * (sanitizeNonNeg(v) / m)
+		wSum += w
 	}
-	if cfg.WriteQPSWeight > 0 && means.WriteQPS > 0 {
-		sum += cfg.WriteQPSWeight * (load.WriteQPS / means.WriteQPS)
-		wSum += cfg.WriteQPSWeight
-	}
-	if cfg.ReadQPSWeight > 0 && means.ReadQPS > 0 {
-		sum += cfg.ReadQPSWeight * (load.ReadQPS / means.ReadQPS)
-		wSum += cfg.ReadQPSWeight
-	}
-	if cfg.RangeCountWeight > 0 && means.RangeCount > 0 {
-		sum += cfg.RangeCountWeight * (load.RangeCount / means.RangeCount)
-		wSum += cfg.RangeCountWeight
-	}
-	if wSum == 0 {
+	addDim(cfg.DiskWeight, load.DiskBytes, means.DiskBytes)
+	addDim(cfg.WriteQPSWeight, load.WriteQPS, means.WriteQPS)
+	addDim(cfg.ReadQPSWeight, load.ReadQPS, means.ReadQPS)
+	addDim(cfg.RangeCountWeight, load.RangeCount, means.RangeCount)
+	if wSum == 0 || !isFinite(sum) {
 		return 0
 	}
 	return sum / wSum
@@ -164,14 +157,25 @@ func ScoreImbalance(scores []float64) float64 {
 		return 0
 	}
 	var sum, sqSum float64
+	valid := 0
 	for _, s := range scores {
+		if !isFinite(s) {
+			continue
+		}
 		sum += s
+		valid++
 	}
-	mean := sum / float64(len(scores))
+	if valid <= 1 {
+		return 0
+	}
+	mean := sum / float64(valid)
 	for _, s := range scores {
+		if !isFinite(s) {
+			continue
+		}
 		sqSum += sq(s - mean)
 	}
-	return math.Sqrt(sqSum / float64(len(scores)))
+	return math.Sqrt(sqSum / float64(valid))
 }
 
 func hasRangeTelemetry(state *ClusterState) bool {
@@ -282,6 +286,7 @@ type abSnapshot struct {
 	nodes                 []abNodeState
 	nodeIdx               map[string]int
 	ranges                []abRangeState
+	healthyAZs            []bool
 	healthyComputeAZCount int
 	healthyComputeCount   int
 	inFlightBytes         uint64
@@ -341,8 +346,14 @@ func buildAutoBalanceSnapshot(st *ClusterState, cfg AutoBalancerConfig, buildHos
 
 	var statsByPart map[string]RangeLoadStats
 	if len(st.RangeStats) > 0 {
-		statsByPart = make(map[string]RangeLoadStats, len(st.RangeStats))
-		for _, rs := range st.RangeStats {
+		rangeIDs := make([]uint64, 0, len(st.RangeStats))
+		for id := range st.RangeStats {
+			rangeIDs = append(rangeIDs, id)
+		}
+		slices.Sort(rangeIDs)
+		statsByPart = make(map[string]RangeLoadStats, len(rangeIDs))
+		for _, id := range rangeIDs {
+			rs := st.RangeStats[id]
 			if rs.PartitionID == "" {
 				continue
 			}
@@ -355,7 +366,11 @@ func buildAutoBalanceSnapshot(st *ClusterState, cfg AutoBalancerConfig, buildHos
 		}
 	}
 
-	for _, part := range st.Partitions {
+	// Iterate partitions in deterministic PartitionID order so float64 sums
+	// and range index ties are 100% deterministic across runs.
+	partIDs := sortedPartitionIDs(st)
+	for _, pid := range partIDs {
+		part := st.Partitions[pid]
 		if part == nil {
 			continue
 		}
@@ -367,7 +382,7 @@ func buildAutoBalanceSnapshot(st *ClusterState, cfg AutoBalancerConfig, buildHos
 			rl, hasRL = statsByPart[part.PartitionID]
 		}
 
-		fastW, slowW := part.WriteOpsPerSec, part.WriteOpsPerSec
+		fastW, slowW := sanitizeNonNeg(part.WriteOpsPerSec), sanitizeNonNeg(part.WriteOpsPerSec)
 		var fastR float64
 		var sz uint64
 		if hasRL {
@@ -420,7 +435,7 @@ func buildAutoBalanceSnapshot(st *ClusterState, cfg AutoBalancerConfig, buildHos
 			}
 			if newIdx, ok := snap.nodeIdx[part.PendingNewNodeID]; ok {
 				snap.nodes[newIdx].inFlightHydr++
-				if !r.hosts(newIdx) {
+				if part.PendingAction != ActionReplaceSafekeeper && !r.hosts(newIdx) {
 					snap.nodes[newIdx].computeLoad++
 				}
 			}
@@ -429,18 +444,61 @@ func buildAutoBalanceSnapshot(st *ClusterState, cfg AutoBalancerConfig, buildHos
 		snap.ranges = append(snap.ranges, r)
 	}
 
-	healthyAZSeen := make(map[int]bool, 8)
+	snap.healthyAZs = make([]bool, len(azIDs))
 	for i := range snap.nodes {
 		ns := &snap.nodes[i]
 		if ns.healthy && !ns.draining && ns.supportsCompute {
 			snap.healthyComputeCount++
-			if ns.azID >= 0 && ns.effectiveDiskUtil() < cfg.MaxDiskUtilization {
-				healthyAZSeen[ns.azID] = true
+			if ns.azID >= 0 && ns.effectiveDiskUtil() < cfg.MaxDiskUtilization && !snap.healthyAZs[ns.azID] {
+				snap.healthyAZs[ns.azID] = true
+				snap.healthyComputeAZCount++
 			}
 		}
 	}
-	snap.healthyComputeAZCount = len(healthyAZSeen)
 	return snap
+}
+
+// effectiveNodeDiskStats mirrors abNodeState.effectiveDiskUsed / diskCapacity
+// for Controller-side validation (incorporating NodeCapacityStats and hosted
+// RangeLoadStats.ApproxSizeBytes fallbacks).
+func effectiveNodeDiskStats(st *ClusterState, nodeID string) (usedBytes, capBytes uint64) {
+	if st == nil {
+		return 0, 0
+	}
+	n := st.Nodes[nodeID]
+	if n == nil {
+		return 0, 0
+	}
+	usedBytes, capBytes = n.DiskUsedBytes, n.DiskCapacityBytes
+	if n.Capacity != nil {
+		if usedBytes == 0 {
+			usedBytes = n.Capacity.DiskUsedBytes
+		}
+		if capBytes == 0 {
+			capBytes = n.Capacity.DiskTotalBytes
+		}
+	}
+	var hostedBytes uint64
+	for _, p := range st.Partitions {
+		if p == nil || p.RangeLoad == nil || p.RangeLoad.ApproxSizeBytes == 0 {
+			continue
+		}
+		if p.PrimaryNodeID == nodeID || containsString(p.ReplicaNodeIDs, nodeID) {
+			hostedBytes += p.RangeLoad.ApproxSizeBytes
+		}
+	}
+	if hostedBytes > usedBytes {
+		usedBytes = hostedBytes
+	}
+	return usedBytes, capBytes
+}
+
+func effectiveNodeDiskUtil(st *ClusterState, nodeID string) float64 {
+	used, capBytes := effectiveNodeDiskStats(st, nodeID)
+	if capBytes == 0 {
+		return 0
+	}
+	return float64(used) / float64(capBytes)
 }
 
 func makeABAction(typ ActionType, priority int, p *PartitionDescriptor, oldID, newID string, estBytes uint64, reason string) PlanAction {
@@ -456,8 +514,11 @@ func abCooldownElapsed(lastMoved, now time.Time, cooldown time.Duration) bool {
 	return lastMoved.IsZero() || now.IsZero() || cooldown <= 0 || now.Sub(lastMoved) >= cooldown
 }
 
-func isValidLeaseTarget(r *abRangeState, dst *abNodeState, maxDisk float64, colocatedVoters bool) bool {
+func isValidLeaseTarget(r *abRangeState, dst *abNodeState, maxDisk float64, colocatedVoters bool, learnerIDs []string) bool {
 	if !dst.healthy || dst.draining || !dst.supportsCompute || dst.effectiveDiskUtil() >= maxDisk {
+		return false
+	}
+	if len(learnerIDs) > 0 && containsString(learnerIDs, dst.nodeID) {
 		return false
 	}
 	return !colocatedVoters || containsString(r.part.SafekeeperNodeIDs, dst.nodeID)
@@ -468,15 +529,19 @@ func isValidLeaseTarget(r *abRangeState, dst *abNodeState, maxDisk float64, colo
 // (0 byte copies): Priority-1 draining lease evacuation and Priority-3A hotspot
 // QPS shedding subject to MinImprovementRatio hysteresis and MoveCooldown.
 func PlanFastLeaseBalance(st *ClusterState, now time.Time, cfg AutoBalancerConfig) []PlannedAction {
-	return planFastLeaseBalanceWithExclusions(st, now, cfg, nil, 0)
-}
-
-func planFastLeaseBalanceWithExclusions(st *ClusterState, now time.Time, cfg AutoBalancerConfig, plannedPart map[string]bool, priorityFilter int) []PlannedAction {
 	if st == nil || len(st.Partitions) == 0 || len(st.Nodes) == 0 {
 		return nil
 	}
 	cfg = cfg.withDefaults()
-	snap := buildAutoBalanceSnapshot(st, cfg, false, plannedPart)
+	snap := buildAutoBalanceSnapshot(st, cfg, false, nil)
+	return planFastLeaseBalanceOnSnapshot(snap, now, cfg, nil, nil, 0)
+}
+
+func planFastLeaseBalanceOnSnapshot(snap *abSnapshot, now time.Time, cfg AutoBalancerConfig, plannedPart map[string]bool, learnersByPartition map[string][]string, priorityFilter int) []PlannedAction {
+	if snap == nil || len(snap.ranges) == 0 || len(snap.nodes) == 0 {
+		return nil
+	}
+	cfg = cfg.withDefaults()
 
 	fastCfg := cfg
 	fastCfg.DiskWeight, fastCfg.RangeCountWeight = 0, 0
@@ -527,15 +592,16 @@ func planFastLeaseBalanceWithExclusions(st *ClusterState, now time.Time, cfg Aut
 			})
 			for _, rIdx := range src.primaryRanges {
 				r := &snap.ranges[rIdx]
-				if r.planned || r.part.State != PartitionActive {
+				if r.planned || (plannedPart != nil && plannedPart[r.part.PartitionID]) || r.part.State != PartitionActive {
 					continue
 				}
 				colocated := len(r.part.SafekeeperNodeIDs) > 0 && containsString(r.part.SafekeeperNodeIDs, r.part.PrimaryNodeID)
+				learnerIDs := learnersByPartition[r.part.PartitionID]
 				bestDst, bestScore := -1, math.MaxFloat64
 				for i := 0; i < r.replicaCount; i++ {
 					dstIdx := r.replicaAt(i)
 					dst := &snap.nodes[dstIdx]
-					if !isValidLeaseTarget(r, dst, cfg.MaxDiskUtilization, colocated) {
+					if !isValidLeaseTarget(r, dst, cfg.MaxDiskUtilization, colocated, learnerIDs) {
 						continue
 					}
 					sc := fastScore(dst.leaseWriteQPS+r.fastWriteQPS, dst.leaseReadQPS+r.fastReadQPS)
@@ -600,18 +666,19 @@ func planFastLeaseBalanceWithExclusions(st *ClusterState, now time.Time, cfg Aut
 				break
 			}
 			r := &snap.ranges[rIdx]
-			if r.planned || r.part.State != PartitionActive || r.fastTotalQPS() <= 0 || r.replicaCount == 0 || !abCooldownElapsed(r.part.LastMovedAt, now, cfg.MoveCooldown) {
+			if r.planned || (plannedPart != nil && plannedPart[r.part.PartitionID]) || r.part.State != PartitionActive || r.fastTotalQPS() <= 0 || r.replicaCount == 0 || !abCooldownElapsed(r.part.LastMovedAt, now, cfg.MoveCooldown) {
 				continue
 			}
 			srcScoreBefore := fastScore(src.leaseWriteQPS, src.leaseReadQPS)
 			srcScoreAfter := fastScore(maxFloat(0, src.leaseWriteQPS-r.fastWriteQPS), maxFloat(0, src.leaseReadQPS-r.fastReadQPS))
 			colocated := len(r.part.SafekeeperNodeIDs) > 0 && containsString(r.part.SafekeeperNodeIDs, r.part.PrimaryNodeID)
+			learnerIDs := learnersByPartition[r.part.PartitionID]
 
 			bestDst, bestDstAfter := -1, math.MaxFloat64
 			for i := 0; i < r.replicaCount; i++ {
 				dstIdx := r.replicaAt(i)
 				dst := &snap.nodes[dstIdx]
-				if !isValidLeaseTarget(r, dst, cfg.MaxDiskUtilization, colocated) {
+				if !isValidLeaseTarget(r, dst, cfg.MaxDiskUtilization, colocated, learnerIDs) {
 					continue
 				}
 				dstScoreBefore := fastScore(dst.leaseWriteQPS, dst.leaseReadQPS)
@@ -641,15 +708,19 @@ func planFastLeaseBalanceWithExclusions(st *ClusterState, now time.Time, cfg Aut
 // and emits learner-staged ActionMoveReplica moves for Priority-1 emergency
 // disk shed / draining evacuation and Priority-3B byte/QPS/range rebalancing.
 func PlanSlowReplicaRebalance(st *ClusterState, now time.Time, cfg AutoBalancerConfig) []PlannedAction {
-	return planSlowReplicaRebalanceWithExclusions(st, now, cfg, nil, 0)
-}
-
-func planSlowReplicaRebalanceWithExclusions(st *ClusterState, now time.Time, cfg AutoBalancerConfig, plannedPart map[string]bool, priorityFilter int) []PlannedAction {
 	if st == nil || len(st.Partitions) == 0 || len(st.Nodes) == 0 {
 		return nil
 	}
 	cfg = cfg.withDefaults()
-	snap := buildAutoBalanceSnapshot(st, cfg, true, plannedPart)
+	snap := buildAutoBalanceSnapshot(st, cfg, true, nil)
+	return planSlowReplicaRebalanceOnSnapshot(snap, now, cfg, nil, 0)
+}
+
+func planSlowReplicaRebalanceOnSnapshot(snap *abSnapshot, now time.Time, cfg AutoBalancerConfig, plannedPart map[string]bool, priorityFilter int) []PlannedAction {
+	if snap == nil || len(snap.ranges) == 0 || len(snap.nodes) == 0 {
+		return nil
+	}
+	cfg = cfg.withDefaults()
 
 	repCfg := cfg
 	repCfg.ReadQPSWeight = 0
@@ -696,33 +767,37 @@ func planSlowReplicaRebalanceWithExclusions(st *ClusterState, now time.Time, cfg
 		if dstAZ < 0 {
 			return false
 		}
-		var remAZs [8]int
-		remCount := 0
-		addAZ := func(az int) {
-			if az < 0 {
+		var remHealthyAZs [8]int
+		remHealthyCount := 0
+		addHealthyAZ := func(nodeIdx int) {
+			if nodeIdx < 0 || nodeIdx == oldIdx {
 				return
 			}
-			for k := 0; k < remCount; k++ {
-				if remAZs[k] == az {
+			mn := &snap.nodes[nodeIdx]
+			if !mn.healthy || mn.draining || !mn.supportsCompute || mn.effectiveDiskUtil() >= cfg.MaxDiskUtilization {
+				return
+			}
+			az := mn.azID
+			if az < 0 || az >= len(snap.healthyAZs) || !snap.healthyAZs[az] {
+				return
+			}
+			for k := 0; k < remHealthyCount; k++ {
+				if remHealthyAZs[k] == az {
 					return
 				}
 			}
-			if remCount < len(remAZs) {
-				remAZs[remCount] = az
-				remCount++
+			if remHealthyCount < len(remHealthyAZs) {
+				remHealthyAZs[remHealthyCount] = az
+				remHealthyCount++
 			}
 		}
-		if r.primaryIdx >= 0 && r.primaryIdx != oldIdx {
-			addAZ(snap.nodes[r.primaryIdx].azID)
-		}
+		addHealthyAZ(r.primaryIdx)
 		for i := 0; i < r.replicaCount; i++ {
-			if repIdx := r.replicaAt(i); repIdx != oldIdx {
-				addAZ(snap.nodes[repIdx].azID)
-			}
+			addHealthyAZ(r.replicaAt(i))
 		}
-		for k := 0; k < remCount; k++ {
-			if remAZs[k] == dstAZ {
-				return snap.healthyComputeAZCount <= remCount
+		for k := 0; k < remHealthyCount; k++ {
+			if remHealthyAZs[k] == dstAZ {
+				return snap.healthyComputeAZCount <= remHealthyCount
 			}
 		}
 		return true
@@ -770,6 +845,12 @@ func planSlowReplicaRebalanceWithExclusions(st *ClusterState, now time.Time, cfg
 		dst.rangeCount++
 		dst.computeLoad++
 		dst.inFlightHydr++
+		if r.primaryIdx == srcIdx {
+			src.leaseWriteQPS = maxFloat(0, src.leaseWriteQPS-r.fastWriteQPS)
+			src.leaseReadQPS = maxFloat(0, src.leaseReadQPS-r.fastReadQPS)
+			dst.leaseWriteQPS += r.fastWriteQPS
+			dst.leaseReadQPS += r.fastReadQPS
+		}
 		snap.inFlightBytes += r.sizeBytes
 		r.planned = true
 		if plannedPart != nil {
@@ -840,7 +921,7 @@ func planSlowReplicaRebalanceWithExclusions(st *ClusterState, now time.Time, cfg
 					break
 				}
 				r := &snap.ranges[rIdx]
-				if r.planned || r.part.State != PartitionActive {
+				if r.planned || (plannedPart != nil && plannedPart[r.part.PartitionID]) || r.part.State != PartitionActive {
 					continue
 				}
 				sortNodesByScore(destIdxs, true)
@@ -912,7 +993,7 @@ func planSlowReplicaRebalanceWithExclusions(st *ClusterState, now time.Time, cfg
 				for k := 0; k < len(src.hostedRanges); k += stride {
 					rIdx := src.hostedRanges[k]
 					r := &snap.ranges[rIdx]
-					if r.planned || r.part.State != PartitionActive || !abCooldownElapsed(r.part.LastMovedAt, now, cfg.MoveCooldown) || !canPlace(r, srcIdx, dstIdx) {
+					if r.planned || (plannedPart != nil && plannedPart[r.part.PartitionID]) || r.part.State != PartitionActive || !abCooldownElapsed(r.part.LastMovedAt, now, cfg.MoveCooldown) || !canPlace(r, srcIdx, dstIdx) {
 						continue
 					}
 					sz := float64(r.sizeBytes)
@@ -1023,13 +1104,24 @@ func (b *hydrationBudget) release(s *HydrationSlot) {
 }
 
 func firstPositive(a, b, fallback float64) float64 {
-	if a > 0 {
+	if isFinite(a) && a > 0 {
 		return a
 	}
-	if b > 0 {
+	if isFinite(b) && b > 0 {
 		return b
 	}
-	return fallback
+	return sanitizeNonNeg(fallback)
+}
+
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func sanitizeNonNeg(v float64) float64 {
+	if !isFinite(v) || v < 0 {
+		return 0
+	}
+	return v
 }
 
 func sq(x float64) float64 { return x * x }

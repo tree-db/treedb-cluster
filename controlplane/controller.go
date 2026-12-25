@@ -300,7 +300,7 @@ func (c *Controller) RegisterNode(ctx context.Context, info NodeInfo) (*NodeInfo
 		if node.LastHeartbeat.IsZero() {
 			node.LastHeartbeat = now
 		}
-		if node.Health != NodeDraining && !node.Health.Valid() {
+		if !node.Health.Valid() {
 			node.Health = NodeHealthy
 		}
 		if prev, ok := st.Nodes[node.NodeID]; ok && prev != nil {
@@ -450,6 +450,9 @@ func (c *Controller) DrainNode(ctx context.Context, nodeID string) (*NodeInfo, e
 		if !ok || node == nil {
 			return false, fmt.Errorf("%w: node %q", ErrNotFound, nodeID)
 		}
+		if node.Health == NodeDead {
+			return false, fmt.Errorf("%w: cannot drain dead node %q", ErrConflict, nodeID)
+		}
 		if node.Health == NodeDraining {
 			saved = node.Clone()
 			return false, nil
@@ -464,7 +467,8 @@ func (c *Controller) DrainNode(ctx context.Context, nodeID string) (*NodeInfo, e
 	return saved, nil
 }
 
-// UndrainNode transitions a NodeDraining node back to NodeHealthy.
+// UndrainNode transitions a NodeDraining node back to its heartbeat-derived
+// health state (Healthy, Suspect, or Dead) without forging a fresh heartbeat.
 func (c *Controller) UndrainNode(ctx context.Context, nodeID string) (*NodeInfo, error) {
 	nodeID = strings.TrimSpace(nodeID)
 	if err := validateSafeID("node_id", nodeID); err != nil {
@@ -480,8 +484,17 @@ func (c *Controller) UndrainNode(ctx context.Context, nodeID string) (*NodeInfo,
 			saved = node.Clone()
 			return false, nil
 		}
-		node.Health = NodeHealthy
-		node.LastHeartbeat = c.now()
+		nextHealth := NodeHealthy
+		if !node.LastHeartbeat.IsZero() {
+			elapsed := c.now().Sub(node.LastHeartbeat)
+			switch {
+			case elapsed >= c.deadTimeout:
+				nextHealth = NodeDead
+			case elapsed >= c.suspectTimeout:
+				nextHealth = NodeSuspect
+			}
+		}
+		node.Health = nextHealth
 		saved = node.Clone()
 		return true, nil
 	})
@@ -1231,19 +1244,22 @@ func (c *Controller) validatePlannedActionLocked(st *ClusterState, part *Partiti
 		if act.NewNodeID == "" || act.NewNodeID == part.PrimaryNodeID || !containsString(part.ReplicaNodeIDs, act.NewNodeID) {
 			return errStaleAction
 		}
+		if len(learnerIDs) > 0 && containsString(learnerIDs, act.NewNodeID) {
+			return errStaleAction
+		}
 		if len(part.SafekeeperNodeIDs) > 0 && containsString(part.SafekeeperNodeIDs, part.PrimaryNodeID) && !containsString(part.SafekeeperNodeIDs, act.NewNodeID) {
 			return errStaleAction
 		}
-		if !isHealthyCompute(act.NewNodeID) {
+		abCfg := cfg.autoBalancerConfig()
+		if !isHealthyCompute(act.NewNodeID) || effectiveNodeDiskUtil(st, act.NewNodeID) >= abCfg.MaxDiskUtilization {
 			return errStaleAction
 		}
 		if act.Priority == 1 {
 			oldNode := st.Nodes[part.PrimaryNodeID]
-			if oldNode == nil || (oldNode.Health != NodeDraining && oldNode.DiskUtilization() < cfg.MaxDiskUtilization) {
+			if oldNode == nil || (oldNode.Health != NodeDraining && effectiveNodeDiskUtil(st, part.PrimaryNodeID) < abCfg.MaxDiskUtilization) {
 				return errStaleAction
 			}
 		} else {
-			abCfg := cfg.autoBalancerConfig()
 			if !abCooldownElapsed(part.LastMovedAt, c.now(), abCfg.MoveCooldown) {
 				return errStaleAction
 			}
@@ -1256,47 +1272,57 @@ func (c *Controller) validatePlannedActionLocked(st *ClusterState, part *Partiti
 		if act.NewNodeID == "" || act.NewNodeID == part.PrimaryNodeID || containsString(part.ReplicaNodeIDs, act.NewNodeID) {
 			return errStaleAction
 		}
+		abCfg := cfg.autoBalancerConfig()
 		if !isHealthyCompute(act.NewNodeID) || !hasComputeCapacity(act.NewNodeID) {
 			return errStaleAction
 		}
-		abCfg := cfg.autoBalancerConfig()
 		estBytes := act.EstimatedBytes
 		if estBytes == 0 && part.RangeLoad != nil {
 			estBytes = part.RangeLoad.ApproxSizeBytes
 		}
-		if newNode := st.Nodes[act.NewNodeID]; newNode != nil && newNode.DiskCapacityBytes > 0 {
-			if float64(newNode.DiskUsedBytes+estBytes)/float64(newNode.DiskCapacityBytes) >= abCfg.MaxDiskUtilization {
+		if dstUsed, dstCap := effectiveNodeDiskStats(st, act.NewNodeID); dstCap > 0 {
+			if float64(dstUsed+estBytes)/float64(dstCap) >= abCfg.MaxDiskUtilization {
 				return errStaleAction
 			}
 		}
-		// Enforce AZ anti-affinity: never duplicate an AZ when an uncovered healthy AZ exists.
-		healthyAZs := distinctHealthyAZs(st, true, abCfg.MaxDiskUtilization)
+		// Enforce AZ anti-affinity strictly against healthy non-draining
+		// non-overloaded compute AZs (dead/draining/overloaded members do not
+		// count as covering an AZ).
+		healthyAZs := make(map[string]bool)
+		for id, n := range st.Nodes {
+			if n != nil && n.Health == NodeHealthy && n.Role.SupportsCompute() && n.AZ != "" && effectiveNodeDiskUtil(st, id) < abCfg.MaxDiskUtilization {
+				healthyAZs[n.AZ] = true
+			}
+		}
 		if len(healthyAZs) >= 2 {
-			remAZs := make(map[string]bool, 1+len(part.ReplicaNodeIDs))
-			if part.PrimaryNodeID != "" && part.PrimaryNodeID != act.OldNodeID {
-				if n := st.Nodes[part.PrimaryNodeID]; n != nil && n.AZ != "" {
-					remAZs[n.AZ] = true
+			remHealthyAZs := make(map[string]bool, 1+len(part.ReplicaNodeIDs))
+			addHealthyMemberAZ := func(id string) {
+				if id == "" || id == act.OldNodeID {
+					return
+				}
+				n := st.Nodes[id]
+				if n == nil || n.AZ == "" || !healthyAZs[n.AZ] {
+					return
+				}
+				if n.Health == NodeHealthy && n.Role.SupportsCompute() && effectiveNodeDiskUtil(st, id) < abCfg.MaxDiskUtilization {
+					remHealthyAZs[n.AZ] = true
 				}
 			}
+			addHealthyMemberAZ(part.PrimaryNodeID)
 			for _, repID := range part.ReplicaNodeIDs {
-				if repID == act.OldNodeID {
-					continue
-				}
-				if n := st.Nodes[repID]; n != nil && n.AZ != "" {
-					remAZs[n.AZ] = true
-				}
+				addHealthyMemberAZ(repID)
 			}
 			newNode := st.Nodes[act.NewNodeID]
 			if newNode == nil || newNode.AZ == "" {
 				return errStaleAction
 			}
-			if remAZs[newNode.AZ] && len(healthyAZs) > len(remAZs) {
+			if remHealthyAZs[newNode.AZ] && len(healthyAZs) > len(remHealthyAZs) {
 				return errStaleAction
 			}
 		}
 		if act.Priority == 1 {
 			oldNode := st.Nodes[act.OldNodeID]
-			if oldNode == nil || (oldNode.Health != NodeDraining && oldNode.Health != NodeDead && oldNode.DiskUtilization() < abCfg.MaxDiskUtilization) {
+			if oldNode == nil || (oldNode.Health != NodeDraining && oldNode.Health != NodeDead && effectiveNodeDiskUtil(st, act.OldNodeID) < abCfg.MaxDiskUtilization) {
 				return errStaleAction
 			}
 		} else {
@@ -1762,9 +1788,9 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 		defer cancelCleanup()
 
 		var cleanupErr error
-		if errors.Is(execErr, errPrePromoteAbort) && !prepared.MigrationIrreversible {
-			// Learner hydration aborted prior to promotion (voting quorum
-			// untouched): always roll back cleanly to PartitionActive so dead
+		if errors.Is(execErr, errPrePromoteAbort) && !prepared.MigrationIrreversible && prepared.MigrationAttempt == 1 {
+			// Attempt-1 learner hydration aborted prior to promotion (voting
+			// quorum untouched): roll back cleanly to PartitionActive so dead
 			// targets never wedge the partition.
 			cleanupErr = c.rollbackMigration(cleanupCtx, prepared)
 		} else if IsIrreversibleTransition(execErr) || prepared.MigrationIrreversible || prepared.MigrationAttempt > 1 {
@@ -1903,19 +1929,77 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 	return committed, nil
 }
 
+func (c *Controller) markMigrationIrreversible(ctx context.Context, prepared *PartitionDescriptor) error {
+	if prepared == nil || prepared.MigrationIrreversible {
+		return nil
+	}
+	err := c.mutateState(ctx, func(st *ClusterState) (bool, error) {
+		part, ok := st.Partitions[prepared.PartitionID]
+		if !ok || part == nil {
+			return false, fmt.Errorf("%w: partition %q", ErrNotFound, prepared.PartitionID)
+		}
+		if !migrationClaimMatches(part, prepared) {
+			return false, fmt.Errorf(
+				"%w: migration claim (%q attempt=%d owner=%q) lost before irreversible promotion",
+				ErrConflict, prepared.MigrationID, prepared.MigrationAttempt, prepared.MigrationOwner,
+			)
+		}
+		if part.MigrationIrreversible {
+			return false, nil
+		}
+		part.MigrationIrreversible = true
+		part.Version++
+		return true, nil
+	})
+	if err != nil {
+		return err
+	}
+	prepared.MigrationIrreversible = true
+	return nil
+}
+
+func (c *Controller) nodeSupportsSafekeeper(ctx context.Context, nodeID string) bool {
+	if nodeID == "" {
+		return false
+	}
+	st, _, err := c.store.Load(ctx)
+	if err != nil || st == nil {
+		return false
+	}
+	n := st.Nodes[nodeID]
+	return n != nil && n.Role.SupportsSafekeeper()
+}
+
 func (c *Controller) executeMoveReplica(ctx context.Context, prepared *PartitionDescriptor) error {
 	snap := prepared.Clone()
 	if mover, ok := c.executor.(ReplicaLearnerMover); ok {
-		if err := mover.AddReplicaLearner(ctx, snap, prepared.PendingNewNodeID); err != nil {
-			return fmt.Errorf("%w: %w", errPrePromoteAbort, err)
-		}
-		if err := mover.WaitReplicaLearnerHydrated(ctx, snap, prepared.PendingNewNodeID); err != nil {
-			if aborter, hasAbort := c.executor.(ReplicaLearnerAborter); hasAbort {
-				abortCtx, cancelAbort := dst.WithTimeout(c.world, context.WithoutCancel(ctx), defaultCleanupTimeout)
-				_ = aborter.AbortReplicaLearner(abortCtx, snap, prepared.PendingNewNodeID)
-				cancelAbort()
+		if !prepared.MigrationIrreversible {
+			if err := mover.AddReplicaLearner(ctx, snap, prepared.PendingNewNodeID); err != nil {
+				return fmt.Errorf("%w: %w", errPrePromoteAbort, err)
 			}
-			return fmt.Errorf("%w: %w", errPrePromoteAbort, err)
+			if err := mover.WaitReplicaLearnerHydrated(ctx, snap, prepared.PendingNewNodeID); err != nil {
+				if aborter, hasAbort := c.executor.(ReplicaLearnerAborter); hasAbort {
+					abortCtx, cancelAbort := dst.WithTimeout(c.world, context.WithoutCancel(ctx), defaultCleanupTimeout)
+					_ = aborter.AbortReplicaLearner(abortCtx, snap, prepared.PendingNewNodeID)
+					cancelAbort()
+				}
+				return fmt.Errorf("%w: %w", errPrePromoteAbort, err)
+			}
+			// Atomically fence MigrationIrreversible=true in MetadataStore BEFORE
+			// crossing the voting-promotion boundary so a crash after promotion
+			// can NEVER roll back metadata to PartitionActive.
+			if err := c.markMigrationIrreversible(ctx, prepared); err != nil {
+				if aborter, hasAbort := c.executor.(ReplicaLearnerAborter); hasAbort {
+					abortCtx, cancelAbort := dst.WithTimeout(c.world, context.WithoutCancel(ctx), defaultCleanupTimeout)
+					_ = aborter.AbortReplicaLearner(abortCtx, snap, prepared.PendingNewNodeID)
+					cancelAbort()
+				}
+				if errors.Is(err, ErrConflict) {
+					return err
+				}
+				return fmt.Errorf("%w: %w", errPrePromoteAbort, err)
+			}
+			snap.MigrationIrreversible = true
 		}
 		if err := mover.PromoteReplicaLearner(ctx, snap, prepared.PendingNewNodeID); err != nil {
 			return WrapIrreversible(err)
@@ -1943,10 +2027,16 @@ func (c *Controller) executeMoveReplica(ctx context.Context, prepared *Partition
 	}
 
 	// Fallback path for plain ClusterExecutor implementations.
-	if err := c.executor.AddReplica(ctx, snap, prepared.PendingNewNodeID); err != nil {
-		return err
+	if !prepared.MigrationIrreversible {
+		if err := c.executor.AddReplica(ctx, snap, prepared.PendingNewNodeID); err != nil {
+			return err
+		}
+		if err := c.markMigrationIrreversible(ctx, prepared); err != nil {
+			return err
+		}
+		snap.MigrationIrreversible = true
 	}
-	if prepared.PendingOldNodeID != "" && containsString(snap.SafekeeperNodeIDs, prepared.PendingOldNodeID) {
+	if prepared.PendingOldNodeID != "" && containsString(snap.SafekeeperNodeIDs, prepared.PendingOldNodeID) && c.nodeSupportsSafekeeper(ctx, prepared.PendingNewNodeID) {
 		if err := c.executeReplaceSafekeeper(ctx, prepared); err != nil {
 			return WrapIrreversible(err)
 		}

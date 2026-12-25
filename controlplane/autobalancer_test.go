@@ -706,6 +706,415 @@ func TestAutoBalancer_CompositeLoadScoreAndScoreImbalance(t *testing.T) {
 	if imb := controlplane.ScoreImbalance([]float64{1.5, 0.5}); math.Abs(imb-0.5) > 1e-9 {
 		t.Fatalf("skewed ScoreImbalance = %v, want 0.5", imb)
 	}
+	// Advisory A1: NaN/Inf inputs MUST never propagate NaN/Inf.
+	poisonCfg := controlplane.AutoBalancerConfig{
+		HotspotQPSMultiplier: math.NaN(),
+		MinImprovementRatio:  math.Inf(1),
+		MaxDiskUtilization:   math.NaN(),
+		DiskWeight:           math.NaN(),
+		WriteQPSWeight:       math.Inf(1),
+		ReadQPSWeight:        -5,
+		RangeCountWeight:     math.NaN(),
+	}
+	poisonLoad := controlplane.NodeLoad{DiskBytes: math.NaN(), WriteQPS: math.Inf(1), ReadQPS: 100, RangeCount: 10}
+	if s := controlplane.CompositeLoadScore(poisonLoad, means, poisonCfg); math.IsNaN(s) || math.IsInf(s, 0) {
+		t.Fatalf("CompositeLoadScore returned non-finite %v on NaN/Inf input", s)
+	}
+	if imb := controlplane.ScoreImbalance([]float64{math.NaN(), 1.0, math.Inf(1), 2.0}); math.IsNaN(imb) || math.IsInf(imb, 0) {
+		t.Fatalf("ScoreImbalance returned non-finite %v on NaN/Inf input", imb)
+	}
+}
+
+type prePromoteInspectExecutor struct {
+	mockAutoBalanceExecutor
+	store                 controlplane.MetadataStore
+	partID                string
+	sawIrreversibleBefore atomic.Bool
+	failAfterPromote      atomic.Bool
+}
+
+func (e *prePromoteInspectExecutor) PromoteReplicaLearner(ctx context.Context, part *controlplane.PartitionDescriptor, newNodeID string) error {
+	if st, _, err := e.store.Load(ctx); err == nil && st != nil {
+		if p := st.Partitions[e.partID]; p != nil && p.MigrationIrreversible {
+			e.sawIrreversibleBefore.Store(true)
+		}
+	}
+	if err := e.mockAutoBalanceExecutor.PromoteReplicaLearner(ctx, part, newNodeID); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (e *prePromoteInspectExecutor) RemoveReplicaVoter(ctx context.Context, part *controlplane.PartitionDescriptor, oldNodeID string) error {
+	e.record("remove-voter:" + part.PartitionID + ":" + oldNodeID)
+	if e.failAfterPromote.Load() {
+		return errors.New("simulated crash immediately after PromoteReplicaLearner")
+	}
+	return nil
+}
+
+func TestAutoBalancer_PostPromoteCrashAndIrreversibleResume(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	clock := func() time.Time { nowMu.Lock(); defer nowMu.Unlock(); return now }
+	advance := func(d time.Duration) { nowMu.Lock(); now = now.Add(d); nowMu.Unlock() }
+
+	store := controlplane.NewMemoryStore()
+	exec := &prePromoteInspectExecutor{store: store, partID: "p-irrev"}
+	exec.failAfterPromote.Store(true)
+
+	abCfg := controlplane.DefaultAutoBalancerConfig()
+	pCfg := controlplane.DefaultPlannerConfig()
+	pCfg.AutoBalancer = &abCfg
+
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store: store, Executor: exec, PlannerConfig: pCfg,
+		MigrationLeaseTTL: 50 * time.Millisecond, Clock: clock,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	for i, spec := range []struct{ id, az string }{
+		{"n1", "az-1"}, {"n2", "az-2"}, {"n3", "az-3"}, {"n4", "az-4"},
+	} {
+		if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+			NodeID: spec.id, AZ: spec.az, Addr: fmt.Sprintf("10.0.%d.1:7000", i+1),
+			Role: controlplane.NodeRoleCombined, CapacityPartitions: 100, DiskCapacityBytes: 100 << 30,
+		}); err != nil {
+			t.Fatalf("RegisterNode %s: %v", spec.id, err)
+		}
+	}
+	st, tok, _ := store.Load(ctx)
+	st.Partitions["p-irrev"] = &controlplane.PartitionDescriptor{
+		PartitionID: "p-irrev", Tier: controlplane.TierHot, Epoch: 1,
+		PrimaryNodeID: "n1", ReplicaNodeIDs: []string{"n2", "n3"}, SafekeeperNodeIDs: []string{"n1", "n2", "n3"},
+		State: controlplane.PartitionActive, LastMovedAt: now.Add(-10 * time.Minute), LastWriteAt: now,
+		RangeLoad: &controlplane.RangeLoadStats{
+			RangeID: 1, PartitionID: "p-irrev", RangeEpoch: 1,
+			ApproxSizeBytes: 64 << 20, WriteQPS5m: 100, WriteQPS10s: 100,
+		},
+		Version: 1,
+	}
+	st.Nodes["n2"].Health = controlplane.NodeDraining
+	st.Version++
+	if _, err := store.CompareAndSwap(ctx, tok, st); err != nil {
+		t.Fatalf("seed CAS: %v", err)
+	}
+
+	// Attempt 1 crashes immediately after PromoteReplicaLearner (in RemoveReplicaVoter).
+	_, _ = ctrl.ReconcileOnce(ctx)
+	if !exec.sawIrreversibleBefore.Load() {
+		t.Fatalf("MigrationIrreversible=true MUST be CAS-persisted BEFORE PromoteReplicaLearner executes")
+	}
+	mid, err := ctrl.GetPartition(ctx, "p-irrev")
+	if err != nil {
+		t.Fatalf("GetPartition mid: %v", err)
+	}
+	if mid.State != controlplane.PartitionMigrating || !mid.MigrationIrreversible {
+		t.Fatalf("expected PartitionMigrating + MigrationIrreversible=true after post-promote crash, got %+v", mid)
+	}
+
+	// Even if target n4 becomes NodeDead before recovery, irreversible migration MUST NOT roll back!
+	advance(100 * time.Millisecond)
+	st2, tok2, _ := store.Load(ctx)
+	st2.Nodes["n4"].Health = controlplane.NodeDead
+	st2.Version++
+	_, _ = store.CompareAndSwap(ctx, tok2, st2)
+
+	exec.mu.Lock()
+	exec.events = nil
+	exec.abortedLearner = nil
+	exec.mu.Unlock()
+	exec.failAfterPromote.Store(false)
+
+	// Resume MUST skip AddReplicaLearner/WaitReplicaLearnerHydrated/AbortReplicaLearner
+	// and complete PromoteReplicaLearner -> RemoveReplicaVoter -> PurgeRangeKeys!
+	if _, err := ctrl.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("resume ReconcileOnce: %v", err)
+	}
+	exec.mu.Lock()
+	evs := append([]string(nil), exec.events...)
+	aborts := append([]string(nil), exec.abortedLearner...)
+	exec.mu.Unlock()
+	if len(aborts) != 0 {
+		t.Fatalf("irreversible resume MUST NEVER call AbortReplicaLearner, got %v", aborts)
+	}
+	for _, ev := range evs {
+		if len(ev) >= 11 && (ev[:11] == "add-learner" || ev[:7] == "hydrate") {
+			t.Fatalf("irreversible resume MUST skip add-learner/hydrate, got events=%v", evs)
+		}
+	}
+	final, err := ctrl.GetPartition(ctx, "p-irrev")
+	if err != nil || final.State != controlplane.PartitionActive {
+		t.Fatalf("expected PartitionActive after irreversible resume, got %+v err=%v", final, err)
+	}
+}
+
+func TestAutoBalancer_DrainRejectsDeadAndUndrainDerivesStaleHealth(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	clock := func() time.Time { nowMu.Lock(); defer nowMu.Unlock(); return now }
+	advance := func(d time.Duration) { nowMu.Lock(); now = now.Add(d); nowMu.Unlock() }
+
+	if !controlplane.NodeDraining.Valid() {
+		t.Fatalf("NodeDraining.Valid() must be true")
+	}
+
+	store := controlplane.NewMemoryStore()
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store: store, SuspectTimeout: 10 * time.Second, DeadTimeout: 30 * time.Second, Clock: clock,
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	for _, id := range []string{"n1", "n2"} {
+		if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+			NodeID: id, AZ: "az-" + id, Role: controlplane.NodeRoleCombined,
+		}); err != nil {
+			t.Fatalf("RegisterNode %s: %v", id, err)
+		}
+	}
+
+	// Drain n1 while healthy, advance 15s (Suspect) -> UndrainNode MUST derive NodeSuspect without forging LastHeartbeat.
+	if _, err := ctrl.DrainNode(ctx, "n1"); err != nil {
+		t.Fatalf("DrainNode n1: %v", err)
+	}
+	advance(15 * time.Second)
+	undrainedSuspect, err := ctrl.UndrainNode(ctx, "n1")
+	if err != nil {
+		t.Fatalf("UndrainNode n1 suspect: %v", err)
+	}
+	if undrainedSuspect.Health != controlplane.NodeSuspect {
+		t.Fatalf("expected UndrainNode after SuspectTimeout to derive NodeSuspect, got %q", undrainedSuspect.Health)
+	}
+
+	// Drain n2, advance 40s (Dead) -> UndrainNode MUST derive NodeDead!
+	if _, err := ctrl.DrainNode(ctx, "n2"); err != nil {
+		t.Fatalf("DrainNode n2: %v", err)
+	}
+	advance(40 * time.Second)
+	undrainedDead, err := ctrl.UndrainNode(ctx, "n2")
+	if err != nil {
+		t.Fatalf("UndrainNode n2 dead: %v", err)
+	}
+	if undrainedDead.Health != controlplane.NodeDead {
+		t.Fatalf("expected UndrainNode after DeadTimeout to derive NodeDead, got %q", undrainedDead.Health)
+	}
+
+	// DrainNode on NodeDead MUST fail closed with ErrConflict!
+	if _, err := ctrl.DrainNode(ctx, "n2"); !errors.Is(err, controlplane.ErrConflict) {
+		t.Fatalf("expected ErrConflict when draining dead node n2, got %v", err)
+	}
+}
+
+func TestAutoBalancer_TransferLeaseRejectsUnpromotedLearner(t *testing.T) {
+	now := time.Date(2026, 12, 25, 15, 0, 0, 0, time.UTC)
+	st := makeAutoBalancer3NodeCluster(now, 1, 16<<20)
+	// Drain n1 so Fast Loop wants to evacuate lease off n1 to {n2, n3}; mark n2 as unpromoted learner!
+	st.Nodes["n1"].Health = controlplane.NodeDraining
+	// Make n3 also draining so ONLY unpromoted learner n2 looks healthy -> MUST NOT transfer lease to learner n2!
+	st.Nodes["n3"].Health = controlplane.NodeDraining
+
+	abCfg := controlplane.DefaultAutoBalancerConfig()
+	pCfg := controlplane.DefaultPlannerConfig()
+	pCfg.AutoBalancer = &abCfg
+	planner := controlplane.NewPlanner(pCfg)
+
+	learners := map[string][]string{"r-001": {"n2"}}
+	actions := planner.PlanReconcileWithLearners(st, now, learners)
+	for _, act := range actions {
+		if act.Type == controlplane.ActionTransferLease && act.NewNodeID == "n2" {
+			t.Fatalf("ActionTransferLease targeted unpromoted learner n2: %+v", act)
+		}
+	}
+}
+
+func TestAutoBalancer_PreservesAZWithDeadOrDrainingMember(t *testing.T) {
+	now := time.Date(2026, 12, 25, 16, 0, 0, 0, time.UTC)
+	st := controlplane.NewClusterState()
+	// Healthy AZs: az-1 (n1, n1b) and az-2 (n2). az-3 only has dead n3!
+	st.Nodes["n1"] = &controlplane.NodeInfo{NodeID: "n1", AZ: "az-1", Role: controlplane.NodeRoleCombined, CapacityPartitions: 100, DiskCapacityBytes: 100 << 30, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+	st.Nodes["n1b"] = &controlplane.NodeInfo{NodeID: "n1b", AZ: "az-1", Role: controlplane.NodeRoleCombined, CapacityPartitions: 100, DiskCapacityBytes: 100 << 30, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+	st.Nodes["n2"] = &controlplane.NodeInfo{NodeID: "n2", AZ: "az-2", Role: controlplane.NodeRoleCombined, CapacityPartitions: 100, DiskCapacityBytes: 100 << 30, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+	st.Nodes["n3"] = &controlplane.NodeInfo{NodeID: "n3", AZ: "az-3", Role: controlplane.NodeRoleCombined, CapacityPartitions: 100, DiskCapacityBytes: 100 << 30, Health: controlplane.NodeDead, LastHeartbeat: now.Add(-5 * time.Minute)}
+	st.Nodes["n4"] = &controlplane.NodeInfo{NodeID: "n4", AZ: "az-1", Role: controlplane.NodeRoleCombined, CapacityPartitions: 100, DiskCapacityBytes: 100 << 30, Health: controlplane.NodeDraining, LastHeartbeat: now}
+
+	// Make n2 slightly more loaded than n1b so a buggy AZ check that counts dead az-3
+	// as a "covered" AZ would prefer n1b (duplicating az-1!) over uncovered healthy az-2 (n2).
+	st.Nodes["n2"].DiskUsedBytes = 10 << 20
+	st.Partitions["p-az-dead"] = &controlplane.PartitionDescriptor{
+		PartitionID: "p-az-dead", Tier: controlplane.TierHot, Epoch: 1,
+		PrimaryNodeID: "n1", ReplicaNodeIDs: []string{"n3", "n4"}, SafekeeperNodeIDs: []string{"n1", "n3", "n4"},
+		State: controlplane.PartitionActive, LastMovedAt: now.Add(-10 * time.Minute), LastWriteAt: now,
+		RangeLoad: &controlplane.RangeLoadStats{RangeID: 1, PartitionID: "p-az-dead", RangeEpoch: 1, ApproxSizeBytes: 16 << 20},
+		Version:   1,
+	}
+
+	acts := controlplane.PlanSlowReplicaRebalance(st, now, controlplane.DefaultAutoBalancerConfig())
+	if len(acts) != 1 || acts[0].Type != controlplane.ActionMoveReplica || acts[0].OldNodeID != "n4" {
+		t.Fatalf("expected 1 ActionMoveReplica off draining n4, got %+v", acts)
+	}
+	if acts[0].NewNodeID != "n2" {
+		t.Fatalf("expected move to uncovered healthy az-2 (n2), NOT duplicate az-1 (%s): %+v", acts[0].NewNodeID, acts[0])
+	}
+}
+
+func TestAutoBalancer_ConcurrentHydrationSlotSaturation(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 17, 0, 0, 0, time.UTC)
+	store := controlplane.NewMemoryStore()
+	exec := &mockAutoBalanceExecutor{hydrateDelay: 40 * time.Millisecond}
+
+	abCfg := controlplane.DefaultAutoBalancerConfig()
+	abCfg.MaxConcurrentHydrationsPerNode = 1
+	pCfg := controlplane.DefaultPlannerConfig()
+	pCfg.AutoBalancer = &abCfg
+
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store: store, Executor: exec, PlannerConfig: pCfg,
+		Clock: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	for _, spec := range []struct{ id, az string }{
+		{"n1", "az-1"}, {"n2", "az-2"}, {"n3", "az-3"}, {"n4", "az-4"},
+	} {
+		if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+			NodeID: spec.id, AZ: spec.az, Role: controlplane.NodeRoleCombined,
+			CapacityPartitions: 100, DiskCapacityBytes: 100 << 30,
+		}); err != nil {
+			t.Fatalf("RegisterNode %s: %v", spec.id, err)
+		}
+	}
+	st, tok, _ := store.Load(ctx)
+	for i := 1; i <= 4; i++ {
+		pid := fmt.Sprintf("p-hydr-%d", i)
+		st.Partitions[pid] = &controlplane.PartitionDescriptor{
+			PartitionID: pid, Tier: controlplane.TierHot, Epoch: 1,
+			PrimaryNodeID: "n1", ReplicaNodeIDs: []string{"n2", "n3"}, SafekeeperNodeIDs: []string{"n1", "n2", "n3"},
+			State: controlplane.PartitionActive, LastMovedAt: now.Add(-10 * time.Minute), LastWriteAt: now,
+			RangeLoad: &controlplane.RangeLoadStats{RangeID: uint64(i), PartitionID: pid, RangeEpoch: 1, ApproxSizeBytes: 16 << 20},
+			Version:   1,
+		}
+	}
+	st.Version++
+	_, _ = store.CompareAndSwap(ctx, tok, st)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 3; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = ctrl.ReconcileOnce(ctx)
+		}()
+	}
+	wg.Wait()
+
+	if peak := exec.maxConcurrent.Load(); peak > 1 {
+		t.Fatalf("concurrent hydrations targeting n4 exceeded MaxConcurrentHydrationsPerNode=1: peak=%d", peak)
+	}
+}
+
+func TestAutoBalancer_StrictPriorityOrderingAndSharedBudget(t *testing.T) {
+	now := time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)
+	st := controlplane.NewClusterState()
+	const capBytes = 1000 << 20
+	nodes := []controlplane.NodeInfo{
+		{NodeID: "n-a1", AZ: "az-a", Role: controlplane.NodeRoleCombined, CapacityPartitions: 100, DiskCapacityBytes: capBytes, Health: controlplane.NodeHealthy, LastHeartbeat: now},
+		{NodeID: "n-b1", AZ: "az-b", Role: controlplane.NodeRoleCombined, CapacityPartitions: 100, DiskCapacityBytes: capBytes, Health: controlplane.NodeHealthy, LastHeartbeat: now},
+		{NodeID: "n-c1", AZ: "az-c", Role: controlplane.NodeRoleCombined, CapacityPartitions: 100, DiskCapacityBytes: capBytes, Health: controlplane.NodeHealthy, LastHeartbeat: now},
+		{NodeID: "n-d1", AZ: "az-d", Role: controlplane.NodeRoleCombined, CapacityPartitions: 100, DiskCapacityBytes: capBytes, Health: controlplane.NodeHealthy, LastHeartbeat: now},
+		{NodeID: "n-dead", AZ: "az-e", Role: controlplane.NodeRoleCombined, CapacityPartitions: 100, DiskCapacityBytes: capBytes, Health: controlplane.NodeDead, LastHeartbeat: now.Add(-5 * time.Minute)},
+		{NodeID: "n-drain", AZ: "az-f", Role: controlplane.NodeRoleCombined, CapacityPartitions: 100, DiskCapacityBytes: capBytes, Health: controlplane.NodeDraining, LastHeartbeat: now},
+		{NodeID: "sk-over", AZ: "az-g", Role: controlplane.NodeRoleSafekeeper, DiskUsedBytes: 900 << 20, DiskCapacityBytes: capBytes, Health: controlplane.NodeHealthy, LastHeartbeat: now},
+	}
+	for _, n := range nodes {
+		cp := n
+		st.Nodes[n.NodeID] = &cp
+	}
+
+	past := now.Add(-30 * time.Minute)
+	// Name partitions so lexicographical order is OPPOSITE to priority order!
+	// 1. "a-tier" (Priority 2: idle Hot->Cold)
+	st.Partitions["a-tier"] = &controlplane.PartitionDescriptor{
+		PartitionID: "a-tier", Tier: controlplane.TierHot, Epoch: 1,
+		PrimaryNodeID: "n-a1", ReplicaNodeIDs: []string{"n-b1", "n-c1"}, SafekeeperNodeIDs: []string{"n-a1", "n-b1", "n-c1"},
+		State: controlplane.PartitionActive, LastMovedAt: past, LastWriteAt: past,
+		RangeLoad: &controlplane.RangeLoadStats{RangeID: 1, PartitionID: "a-tier", RangeEpoch: 1, ApproxSizeBytes: 10 << 20},
+	}
+	// 2. "b-az" (Priority 1c: AZ violation — primary & replica both in az-a? Use n-a1 + n-a2? Put SK duplicate or compute duplicate!)
+	st.Nodes["n-a2"] = &controlplane.NodeInfo{NodeID: "n-a2", AZ: "az-a", Role: controlplane.NodeRoleCombined, CapacityPartitions: 100, DiskCapacityBytes: capBytes, Health: controlplane.NodeHealthy, LastHeartbeat: now}
+	st.Partitions["b-az"] = &controlplane.PartitionDescriptor{
+		PartitionID: "b-az", Tier: controlplane.TierHot, Epoch: 1,
+		PrimaryNodeID: "n-a1", ReplicaNodeIDs: []string{"n-a2", "n-b1"}, SafekeeperNodeIDs: []string{"n-a1", "n-b1", "n-c1"},
+		State: controlplane.PartitionActive, LastMovedAt: past, LastWriteAt: now, WriteOpsPerSec: 20,
+		RangeLoad: &controlplane.RangeLoadStats{RangeID: 2, PartitionID: "b-az", RangeEpoch: 1, ApproxSizeBytes: 10 << 20, WriteQPS10s: 20, WriteQPS5m: 20},
+	}
+	// 3. "c-drain" (Priority 1b: draining primary lease + draining replica)
+	st.Partitions["c-drain"] = &controlplane.PartitionDescriptor{
+		PartitionID: "c-drain", Tier: controlplane.TierHot, Epoch: 1,
+		PrimaryNodeID: "n-drain", ReplicaNodeIDs: []string{"n-a1", "n-b1"}, SafekeeperNodeIDs: []string{"n-drain", "n-a1", "n-b1"},
+		State: controlplane.PartitionActive, LastMovedAt: past, LastWriteAt: now, WriteOpsPerSec: 20,
+		RangeLoad: &controlplane.RangeLoadStats{RangeID: 3, PartitionID: "c-drain", RangeEpoch: 1, ApproxSizeBytes: 10 << 20, WriteQPS10s: 20, WriteQPS5m: 20},
+	}
+	// 4. "d-sk-over" (Priority 1b: disaggregated overloaded Safekeeper!)
+	st.Partitions["d-sk-over"] = &controlplane.PartitionDescriptor{
+		PartitionID: "d-sk-over", Tier: controlplane.TierHot, Epoch: 1,
+		PrimaryNodeID: "n-a1", ReplicaNodeIDs: []string{"n-b1", "n-c1"}, SafekeeperNodeIDs: []string{"sk-over", "n-b1", "n-c1"},
+		State: controlplane.PartitionActive, LastMovedAt: past, LastWriteAt: now, WriteOpsPerSec: 20,
+		RangeLoad: &controlplane.RangeLoadStats{RangeID: 4, PartitionID: "d-sk-over", RangeEpoch: 1, ApproxSizeBytes: 10 << 20, WriteQPS10s: 20, WriteQPS5m: 20},
+	}
+	// 5. "z-dead" (Priority 0: dead primary — MUST come FIRST despite lexicographically last ID!)
+	st.Partitions["z-dead"] = &controlplane.PartitionDescriptor{
+		PartitionID: "z-dead", Tier: controlplane.TierHot, Epoch: 1,
+		PrimaryNodeID: "n-dead", ReplicaNodeIDs: []string{"n-a1", "n-b1"}, SafekeeperNodeIDs: []string{"n-a1", "n-b1", "n-c1"},
+		State: controlplane.PartitionActive, LastMovedAt: past, LastWriteAt: now, WriteOpsPerSec: 20,
+		RangeLoad: &controlplane.RangeLoadStats{RangeID: 5, PartitionID: "z-dead", RangeEpoch: 1, ApproxSizeBytes: 10 << 20, WriteQPS10s: 20, WriteQPS5m: 20},
+	}
+
+	abCfg := controlplane.DefaultAutoBalancerConfig()
+	abCfg.MaxConcurrentHydrationsPerNode = 1
+	pCfg := controlplane.DefaultPlannerConfig()
+	pCfg.AutoBalancer = &abCfg
+	planner := controlplane.NewPlanner(pCfg)
+
+	actions := planner.PlanReconcileWithLearners(st, now, nil)
+	idxOf := func(pid string, typ controlplane.ActionType) int {
+		for i, a := range actions {
+			if a.PartitionID == pid && a.Type == typ {
+				return i
+			}
+		}
+		return -1
+	}
+
+	iDead := idxOf("z-dead", controlplane.ActionFailoverPrimary)
+	iDrain := idxOf("c-drain", controlplane.ActionTransferLease)
+	iSKOver := idxOf("d-sk-over", controlplane.ActionReplaceSafekeeper)
+	iAZ := idxOf("b-az", controlplane.ActionReplaceReplica)
+	iTier := idxOf("a-tier", controlplane.ActionMigrateTier)
+	if iDead < 0 || iDrain < 0 || iSKOver < 0 || iAZ < 0 || iTier < 0 {
+		t.Fatalf("missing expected priority actions (dead=%d drain=%d skOver=%d az=%d tier=%d): %+v",
+			iDead, iDrain, iSKOver, iAZ, iTier, actions)
+	}
+	if !(iDead < iDrain && iDrain < iSKOver && iSKOver < iAZ && iAZ < iTier) {
+		t.Fatalf("violated strict priority ordering dead(%d) < drain(%d) < skOver(%d) < az(%d) < tier(%d): %+v",
+			iDead, iDrain, iSKOver, iAZ, iTier, actions)
+	}
+	// Verify shared P1->P3B hydration budget: no node exceeds MaxConcurrentHydrationsPerNode=1 across ActionMoveReplica!
+	hydrByNode := make(map[string]int)
+	for _, a := range actions {
+		if a.Type == controlplane.ActionMoveReplica {
+			hydrByNode[a.OldNodeID]++
+			hydrByNode[a.NewNodeID]++
+			if hydrByNode[a.OldNodeID] > 1 || hydrByNode[a.NewNodeID] > 1 {
+				t.Fatalf("shared P1->P3B hydration budget violated (cap=1): %+v (all=%+v)", a, actions)
+			}
+		}
+	}
 }
 
 func BenchmarkAutoBalancer_Plan5000Ranges50Nodes(b *testing.B) {
