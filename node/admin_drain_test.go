@@ -411,3 +411,120 @@ func TestNodeAdmin_V1DrainMultiplePrimaryPartitions(t *testing.T) {
 		}
 	}
 }
+
+func TestSafekeeperServer_AdminDrainFallbackOverDeadPeerAndAuth(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Boot 3-node Safekeeper cluster with AdminBearerToken enabled.
+	const adminTok = "secret-drain-token"
+	nodeIDs := []uint64{1, 2, 3}
+	sks := make([]*SafekeeperServer, 3)
+	for i, id := range nodeIDs {
+		srv, err := NewSafekeeperServer(SafekeeperServerConfig{
+			NodeID:           id,
+			HTTPAddr:         "127.0.0.1:0",
+			RaftAddr:         "127.0.0.1:0",
+			DataDir:          filepath.Join(t.TempDir(), fmt.Sprintf("sk-%d", id)),
+			NodeIDs:          nodeIDs,
+			AdminBearerToken: adminTok,
+			DisableWALSync:   true,
+		})
+		if err != nil {
+			t.Fatalf("NewSafekeeperServer %d: %v", id, err)
+		}
+		sks[i] = srv
+	}
+	t.Cleanup(func() {
+		for _, srv := range sks {
+			if srv != nil {
+				_ = srv.Close(context.Background())
+			}
+		}
+	})
+	for _, srv := range sks {
+		srv.metaMu.Lock()
+		for _, peer := range sks {
+			id, addr := peer.cfg.NodeID, peer.RaftAddr()
+			srv.cfg.Peers[id] = addr
+			if peer != srv {
+				srv.transport.AddPeer(id, addr)
+			}
+		}
+		srv.metaMu.Unlock()
+	}
+	for _, srv := range sks {
+		if _, err := srv.getOrCreateLoglet("p-sk-drain", 1); err != nil {
+			t.Fatalf("getOrCreateLoglet sk %d: %v", srv.cfg.NodeID, err)
+		}
+	}
+
+	// Wait for initial Raft leader.
+	var leaderSK *SafekeeperServer
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, srv := range sks {
+			lg, err := srv.getOrCreateLoglet("p-sk-drain", 1)
+			if err == nil && lg.LeaderID() == srv.cfg.NodeID {
+				leaderSK = srv
+				break
+			}
+		}
+		if leaderSK != nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if leaderSK == nil {
+		t.Fatalf("timed out waiting for safekeeper leader")
+	}
+
+	// Verify AdminBearerToken is enforced (401 without token).
+	reqUnauth, _ := http.NewRequestWithContext(ctx, http.MethodPost, leaderSK.HTTPURL()+"/admin/drain", bytes.NewReader([]byte(`{}`)))
+	respUnauth, err := http.DefaultClient.Do(reqUnauth)
+	if err != nil {
+		t.Fatalf("unauth drain request: %v", err)
+	}
+	_ = respUnauth.Body.Close()
+	if respUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth /admin/drain status=%d, want 401", respUnauth.StatusCode)
+	}
+
+	// Kill the FIRST non-leader candidate peer so AdminDrain MUST time out that
+	// dead candidate and fall back to the remaining healthy voter!
+	deadIdx := -1
+	var healthyID uint64
+	for i, srv := range sks {
+		if srv.cfg.NodeID == leaderSK.cfg.NodeID {
+			continue
+		}
+		if deadIdx == -1 {
+			deadIdx = i
+		} else {
+			healthyID = srv.cfg.NodeID
+		}
+	}
+	_ = sks[deadIdx].Close(context.Background())
+	sks[deadIdx] = nil
+
+	// Issue authenticated POST /admin/drain on leaderSK with a 5s timeout.
+	reqDrain, _ := http.NewRequestWithContext(ctx, http.MethodPost, leaderSK.HTTPURL()+"/admin/drain", bytes.NewReader([]byte(`{"timeout_ms":5000}`)))
+	reqDrain.Header.Set("Authorization", "Bearer "+adminTok)
+	reqDrain.Header.Set("Content-Type", "application/json")
+	respDrain, err := http.DefaultClient.Do(reqDrain)
+	if err != nil {
+		t.Fatalf("auth drain request: %v", err)
+	}
+	rawBody, _ := io.ReadAll(respDrain.Body)
+	_ = respDrain.Body.Close()
+	if respDrain.StatusCode != http.StatusOK {
+		t.Fatalf("auth /admin/drain with dead first peer failed: status=%d body=%s", respDrain.StatusCode, string(rawBody))
+	}
+	var drainResp AdminDrainResponse
+	if err := json.Unmarshal(rawBody, &drainResp); err != nil {
+		t.Fatalf("unmarshal drainResp: %v (raw=%s)", err, string(rawBody))
+	}
+	if !drainResp.OK || drainResp.RemainingPrimaries != 0 || len(drainResp.DrainedPartitions) != 1 || drainResp.DrainedPartitions[0].TargetNodeID != healthyID {
+		t.Fatalf("unexpected drainResp after fallback to healthy peer %d: %+v", healthyID, drainResp)
+	}
+}

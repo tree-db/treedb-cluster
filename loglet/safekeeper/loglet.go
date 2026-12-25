@@ -655,6 +655,14 @@ func worldGo(w *dst.World, fn func()) {
 	w.Go(fn)
 }
 
+type nodeLeadState struct {
+	leadID   uint64
+	term     uint64
+	isLeader bool
+}
+
+var zeroNodeLeadState = &nodeLeadState{}
+
 type skNodeBinding struct {
 	node       *skNode
 	engine     *Engine
@@ -666,9 +674,7 @@ type skNodeBinding struct {
 	detachOnce dst.Once
 	unregOnce  dst.Once
 
-	isLeader     atomic.Bool
-	leadID       atomic.Uint64
-	leadTerm     atomic.Uint64
+	leadState    atomic.Pointer[nodeLeadState]
 	quiescent    atomic.Bool
 	evicted      atomic.Bool
 	wakePending  atomic.Bool
@@ -676,11 +682,27 @@ type skNodeBinding struct {
 	appliedIndex atomic.Uint64
 }
 
+func (b *skNodeBinding) loadLeadState() nodeLeadState {
+	if s := b.leadState.Load(); s != nil {
+		return *s
+	}
+	return nodeLeadState{}
+}
+
+func (b *skNodeBinding) storeLeadState(leadID, term uint64, isLeader bool) nodeLeadState {
+	next := zeroNodeLeadState
+	if leadID != 0 || term != 0 || isLeader {
+		next = &nodeLeadState{leadID: leadID, term: term, isLeader: isLeader}
+	}
+	if prev := b.leadState.Swap(next); prev != nil {
+		return *prev
+	}
+	return nodeLeadState{}
+}
+
 func (b *skNodeBinding) markEvicted() {
 	b.evicted.Store(true)
-	b.isLeader.Store(false)
-	b.leadID.Store(0)
-	b.leadTerm.Store(0)
+	b.leadState.Store(zeroNodeLeadState)
 	b.quiescent.Store(false)
 }
 
@@ -693,9 +715,7 @@ func (b *skNodeBinding) unregisterTransport() {
 }
 
 func (b *skNodeBinding) markDetached() {
-	b.isLeader.Store(false)
-	b.leadID.Store(0)
-	b.leadTerm.Store(0)
+	b.leadState.Store(zeroNodeLeadState)
 	b.quiescent.Store(false)
 	b.wakePending.Store(false)
 	b.detachOnce.Do(func() {
@@ -1147,11 +1167,11 @@ func (l *Loglet) LeaderID() uint64 {
 		bestTerm uint64
 	)
 	for _, id := range l.nodeIDs {
-		if n := l.nodes[id]; n != nil && !n.evicted.Load() && n.isLeader.Load() {
-			term := n.leadTerm.Load()
-			if bestID == 0 || term > bestTerm {
+		if n := l.nodes[id]; n != nil && !n.evicted.Load() {
+			ls := n.loadLeadState()
+			if ls.isLeader && (bestID == 0 || ls.term > bestTerm) {
 				bestID = id
-				bestTerm = term
+				bestTerm = ls.term
 			}
 		}
 	}
@@ -1160,13 +1180,13 @@ func (l *Loglet) LeaderID() uint64 {
 	}
 	for _, id := range l.nodeIDs {
 		if n := l.nodes[id]; n != nil && !n.evicted.Load() {
-			if lead := n.leadID.Load(); lead != 0 {
-				_, isLocal := l.wals[lead]
-				if l.localNodeID != 0 || !isLocal || (l.nodes[lead] != nil && !l.nodes[lead].evicted.Load()) {
-					term := n.leadTerm.Load()
-					if bestID == 0 || term > bestTerm {
-						bestID = lead
-						bestTerm = term
+			ls := n.loadLeadState()
+			if ls.leadID != 0 {
+				_, isLocal := l.wals[ls.leadID]
+				if l.localNodeID != 0 || !isLocal || (l.nodes[ls.leadID] != nil && !l.nodes[ls.leadID].evicted.Load()) {
+					if bestID == 0 || ls.term > bestTerm {
+						bestID = ls.leadID
+						bestTerm = ls.term
 					}
 				}
 			}
@@ -4985,7 +5005,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 				}
 
 				if len(g.pendingReads) > 0 {
-					curLead := g.binding.leadID.Load()
+					curLead := g.binding.loadLeadState().leadID
 					for _, id := range sortedPendingReadKeys(g.pendingReads) {
 						pr := g.pendingReads[id]
 						if curLead == raft.None || (pr.leadID != 0 && curLead != pr.leadID) {
@@ -5024,8 +5044,7 @@ func (w *skWorker) updateStatus(g *skGroup) {
 		if g.evictionHandled {
 			g.binding.markEvicted()
 		} else {
-			g.binding.isLeader.Store(false)
-			g.binding.leadID.Store(0)
+			g.binding.leadState.Store(zeroNodeLeadState)
 			g.binding.quiescent.Store(false)
 		}
 		g.binding.commitIndex.Store(g.commitIndex)
@@ -5039,12 +5058,10 @@ func (w *skWorker) updateStatus(g *skGroup) {
 	}
 	isLeader := st.RaftState == raft.StateLeader
 	term := st.GetTerm()
-	g.binding.leadTerm.Store(term)
-	prevIsLeader := g.binding.isLeader.Swap(isLeader)
-	prevLead := g.binding.leadID.Swap(lead)
+	prev := g.binding.storeLeadState(lead, term, isLeader)
 	g.binding.commitIndex.Store(g.commitIndex)
 	g.binding.appliedIndex.Store(g.appliedIndex)
-	if lead != 0 && (lead != prevLead || (isLeader && !prevIsLeader)) {
+	if lead != 0 && (lead != prev.leadID || term > prev.term || (isLeader && !prev.isLeader)) {
 		g.loglet.onLeadershipUpdated(g.nodeID, lead, term, isLeader)
 	}
 }

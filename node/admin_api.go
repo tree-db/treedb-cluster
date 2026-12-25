@@ -1675,6 +1675,10 @@ func (n *Node) handleDrainCommon(w http.ResponseWriter, r *http.Request) {
 		writeBodyDecodeError(w, err)
 		return
 	}
+	if req.TimeoutMS < 0 {
+		writeMappedError(w, fmt.Errorf("%w: timeout_ms must be >= 0", virtuallog.ErrInvalidConfig))
+		return
+	}
 	ctx := r.Context()
 	if req.TimeoutMS > 0 {
 		var cancel context.CancelFunc
@@ -2116,6 +2120,10 @@ func (s *SafekeeperServer) handleDrainCommon(w http.ResponseWriter, r *http.Requ
 		writeBodyDecodeError(w, err)
 		return
 	}
+	if req.TimeoutMS < 0 {
+		writeMappedError(w, fmt.Errorf("%w: timeout_ms must be >= 0", virtuallog.ErrInvalidConfig))
+		return
+	}
 	ctx := r.Context()
 	if req.TimeoutMS > 0 {
 		var cancel context.CancelFunc
@@ -2141,6 +2149,9 @@ func (s *SafekeeperServer) AdminDrain(ctx context.Context, req AdminDrainRequest
 		return AdminDrainResponse{}, err
 	}
 
+	if req.TimeoutMS < 0 {
+		return AdminDrainResponse{}, fmt.Errorf("%w: timeout_ms must be >= 0", virtuallog.ErrInvalidConfig)
+	}
 	items := s.snapshotReadyLoglets()
 	drained := make([]AdminDrainedPartition, 0, len(items))
 
@@ -2152,8 +2163,15 @@ func (s *SafekeeperServer) AdminDrain(ctx context.Context, req AdminDrainRequest
 
 		var candidates []uint64
 		if req.TargetByPart != nil && req.TargetByPart[item.key.partition] != 0 {
-			candidates = append(candidates, req.TargetByPart[item.key.partition])
+			tid := req.TargetByPart[item.key.partition]
+			if tid == s.cfg.NodeID {
+				return AdminDrainResponse{}, fmt.Errorf("%w: target_node_id %d cannot equal local node %d for (%s, epoch %d)", virtuallog.ErrInvalidConfig, tid, s.cfg.NodeID, item.key.partition, item.key.epoch)
+			}
+			candidates = append(candidates, tid)
 		} else if req.TargetNodeID != 0 {
+			if req.TargetNodeID == s.cfg.NodeID {
+				return AdminDrainResponse{}, fmt.Errorf("%w: target_node_id %d cannot equal local node %d", virtuallog.ErrInvalidConfig, req.TargetNodeID, s.cfg.NodeID)
+			}
 			candidates = append(candidates, req.TargetNodeID)
 		} else {
 			members, merr := sk.Members(ctx)
@@ -2174,14 +2192,36 @@ func (s *SafekeeperServer) AdminDrain(ctx context.Context, req AdminDrainRequest
 			transferredTo uint64
 			lastErr       error
 		)
-		for _, targetID := range candidates {
-			if err := sk.TransferLeader(ctx, targetID); err == nil {
+		for idx, targetID := range candidates {
+			attemptCtx := ctx
+			var attemptCancel context.CancelFunc
+			if len(candidates) > 1 && idx < len(candidates)-1 {
+				// Bound each non-final candidate so a dead/partitioned peer cannot
+				// consume the full drain context and starve healthy fallback voters.
+				perCandidate := 500 * time.Millisecond
+				if deadline, hasDL := ctx.Deadline(); hasDL {
+					if rem := time.Until(deadline); rem > 0 {
+						share := rem / time.Duration(len(candidates)-idx)
+						if share < perCandidate {
+							perCandidate = share
+						}
+					}
+				}
+				if perCandidate < 50*time.Millisecond {
+					perCandidate = 50 * time.Millisecond
+				}
+				attemptCtx, attemptCancel = context.WithTimeout(ctx, perCandidate)
+			}
+			err := sk.TransferLeader(attemptCtx, targetID)
+			if attemptCancel != nil {
+				attemptCancel()
+			}
+			if err == nil {
 				transferredTo = targetID
 				lastErr = nil
 				break
-			} else {
-				lastErr = err
 			}
+			lastErr = err
 		}
 		if lastErr != nil {
 			return AdminDrainResponse{}, fmt.Errorf("transfer leader for (%s, epoch %d): %w", item.key.partition, item.key.epoch, lastErr)

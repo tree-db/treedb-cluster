@@ -328,26 +328,33 @@ func TestSafekeeper_TransferLeader_20HandoffsPauseUnderC32Load(t *testing.T) {
 			target = 1
 		}
 
-		preAck := lastAckNano.Load()
 		start := time.Now()
 		tctx, tcancel := context.WithTimeout(ctx, 2*time.Second)
 		err := sk.TransferLeader(tctx, target)
-		handoffDur := time.Since(start)
+		transferDone := time.Now()
+		handoffDur := transferDone.Sub(start)
 		tcancel()
 		if err != nil {
 			close(stopCh)
 			wg.Wait()
 			t.Fatalf("handoff %d (%d -> %d) failed: %v", i+1, cur, target, err)
 		}
-		// Wait for next post-handoff write commit to observe end-to-end client write pause.
+		// Wait for a write commit strictly after TransferLeader finished so
+		// pauseDur measures true handoff + first post-handoff commit latency
+		// (never matching a pre-transfer write on the old leader).
 		postDeadline := time.Now().Add(2 * time.Second)
 		var postAck int64
 		for time.Now().Before(postDeadline) {
 			postAck = lastAckNano.Load()
-			if postAck > start.UnixNano() && postAck > preAck {
+			if postAck > transferDone.UnixNano() {
 				break
 			}
 			time.Sleep(100 * time.Microsecond)
+		}
+		if postAck <= transferDone.UnixNano() {
+			close(stopCh)
+			wg.Wait()
+			t.Fatalf("handoff %d: no post-handoff write committed before deadline", i+1)
 		}
 		pauseDur := time.Duration(postAck - start.UnixNano())
 		if pauseDur < 0 {

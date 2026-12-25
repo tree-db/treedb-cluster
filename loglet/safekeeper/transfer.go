@@ -116,11 +116,11 @@ func (l *Loglet) isConfirmedLeaderAtTerm(targetNodeID, minTerm uint64) bool {
 	l.nodesMu.RLock()
 	defer l.nodesMu.RUnlock()
 	if targetNode, ok := l.nodes[targetNodeID]; ok && targetNode != nil {
-		if targetNode.evicted.Load() || !targetNode.isLeader.Load() {
+		if targetNode.evicted.Load() {
 			return false
 		}
-		targetTerm := targetNode.leadTerm.Load()
-		if targetTerm < minTerm {
+		targetState := targetNode.loadLeadState()
+		if !targetState.isLeader || targetState.term < minTerm {
 			return false
 		}
 		// Ensure no other local node claims leadership at a >= term.
@@ -128,8 +128,9 @@ func (l *Loglet) isConfirmedLeaderAtTerm(targetNodeID, minTerm uint64) bool {
 			if id == targetNodeID {
 				continue
 			}
-			if other := l.nodes[id]; other != nil && !other.evicted.Load() && other.isLeader.Load() {
-				if other.leadTerm.Load() >= targetTerm {
+			if other := l.nodes[id]; other != nil && !other.evicted.Load() {
+				otherState := other.loadLeadState()
+				if otherState.isLeader && otherState.term >= targetState.term {
 					return false
 				}
 			}
@@ -143,7 +144,8 @@ func (l *Loglet) isConfirmedLeaderAtTerm(targetNodeID, minTerm uint64) bool {
 	}
 	for _, id := range l.nodeIDs {
 		if n := l.nodes[id]; n != nil && !n.evicted.Load() {
-			if n.leadID.Load() == targetNodeID && n.leadTerm.Load() >= minTerm {
+			ns := n.loadLeadState()
+			if ns.leadID == targetNodeID && ns.term >= minTerm {
 				return true
 			}
 		}
@@ -351,7 +353,7 @@ func (l *Loglet) TransferLeader(ctx context.Context, targetNodeID uint64) error 
 		// so waiter.minTerm is armed before the target can win the next term.
 		if curLead := l.LeaderID(); curLead != 0 && curLead != targetNodeID {
 			if leadNode := l.getNode(curLead); leadNode != nil {
-				if t := leadNode.leadTerm.Load(); t > 0 {
+				if t := leadNode.loadLeadState().term; t > 0 {
 					waiter.minTerm.Store(t + 1)
 				}
 			}
@@ -443,8 +445,57 @@ func (l *Loglet) TransferLeader(ctx context.Context, targetNodeID uint64) error 
 			}
 			return rep.err
 		}
-		if rep.alreadyLeader && l.isConfirmedLeaderAtTerm(targetNodeID, rep.term) {
-			return nil
+		if rep.alreadyLeader {
+			minTerm := rep.term
+			if minTerm < 1 {
+				minTerm = 1
+			}
+			waiter.minTerm.Store(minTerm)
+			l.WakeAll()
+			if l.isConfirmedLeaderAtTerm(targetNodeID, minTerm) {
+				return nil
+			}
+			// Target already won term `rep.term` inside the worker batch, but its
+			// status snapshot has not flushed yet. Wait briefly for updateStatus
+			// to publish leadState instead of requiring rep.term+1.
+			leadCh := l.leaderChangeChan()
+			var waitErr error
+			if simWorld {
+				dst.Select(w,
+					dst.OnRecv(waiter.ch, func(err error, _ bool) { waitErr = err }),
+					dst.OnRecv(leadCh, nil),
+					dst.OnRecv(l.closedCh, func(_ struct{}, _ bool) { waitErr = virtuallog.ErrClosed }),
+					dst.OnRecv(l.evictedCh, func(_ struct{}, _ bool) { waitErr = ErrNodeEvicted }),
+					dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { waitErr = ctx.Err() }),
+					dst.OnRecv(w.After(l.tickInterval), nil),
+				)
+			} else {
+				timer := time.NewTimer(l.tickInterval)
+				select {
+				case err := <-waiter.ch.Raw():
+					timer.Stop()
+					return err
+				case <-leadCh.Raw():
+					timer.Stop()
+				case <-l.closedCh.Raw():
+					timer.Stop()
+					return virtuallog.ErrClosed
+				case <-l.evictedCh.Raw():
+					timer.Stop()
+					return ErrNodeEvicted
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+			}
+			if waitErr != nil {
+				return waitErr
+			}
+			if l.isConfirmedLeaderAtTerm(targetNodeID, minTerm) {
+				return nil
+			}
+			continue
 		}
 
 		// By Raft Election Safety, transferring leadership away from rep.leaderID
