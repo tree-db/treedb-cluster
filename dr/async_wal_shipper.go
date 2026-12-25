@@ -32,6 +32,7 @@ const (
 	defaultFlushInterval     = 250 * time.Millisecond
 	defaultMaxBatchRecords   = 512
 	defaultRingCapacity      = 4096
+	maxRingCapacity          = 1 << 24
 	defaultMirrorConcurrency = 8
 	clusterEpochRelKey       = "wal/_cluster/epoch.json"
 )
@@ -111,6 +112,19 @@ type RangeDRManifest struct {
 	UpdatedAtUTC           time.Time           `json:"updated_at_utc"`
 }
 
+func cloneRangeDRManifest(m RangeDRManifest) RangeDRManifest {
+	cp := m
+	cp.StartKey = bytes.Clone(m.StartKey)
+	cp.EndKey = bytes.Clone(m.EndKey)
+	if m.Snapshots != nil {
+		cp.Snapshots = append([]DRSnapshotRef(nil), m.Snapshots...)
+	}
+	if m.Segments != nil {
+		cp.Segments = append([]ShippedWALSegment(nil), m.Segments...)
+	}
+	return cp
+}
+
 type shippedWALPayload struct {
 	SchemaVersion  int           `json:"schema_version"`
 	RangeID        string        `json:"range_id"`
@@ -169,6 +183,12 @@ type queuedItem struct {
 	enqueuedAt time.Time
 }
 
+type pendingRangeQueue struct {
+	entries        []WALEntry
+	closedTS       hlc.Timestamp
+	oldestEnqueued time.Time
+}
+
 // lockFreeWALRing is a bounded Vyukov MPSC ring so foreground Loglet.Append
 // producers incur zero mutex acquisitions or blocking I/O.
 type lockFreeWALRing struct {
@@ -187,6 +207,9 @@ type walRingSlot struct {
 func newLockFreeWALRing(capacity int) *lockFreeWALRing {
 	if capacity < 16 {
 		capacity = defaultRingCapacity
+	}
+	if capacity > maxRingCapacity {
+		capacity = maxRingCapacity
 	}
 	pow2 := uint64(1)
 	for pow2 < uint64(capacity) {
@@ -210,6 +233,7 @@ func (r *lockFreeWALRing) push(it queuedItem) bool {
 				slot.seq.Store(pos + 1)
 				return true
 			}
+			pos = r.head.Load()
 		} else if dif < 0 {
 			return false
 		} else {
@@ -272,6 +296,7 @@ type AsyncWALShipper struct {
 	epochETag string
 	epochMan  DREpochManifest
 	ranges    map[string]*rangeShipState
+	pending   map[string]*pendingRangeQueue
 
 	bgMu     dst.Mutex
 	bgCancel context.CancelFunc
@@ -312,7 +337,9 @@ func NewAsyncWALShipper(cfg ShipperConfig) (*AsyncWALShipper, error) {
 		region: strings.TrimSpace(cfg.Region), drGeneration: drGen, consensusEpoch: epoch,
 		flushInterval: flushInterval, maxBatchRecords: maxBatch, mirrorConcurrency: mirrorConc,
 		world: dst.Or(cfg.World), onFenced: cfg.OnFenced,
-		ring: newLockFreeWALRing(cfg.RingCapacity), ranges: make(map[string]*rangeShipState),
+		ring:    newLockFreeWALRing(cfg.RingCapacity),
+		ranges:  make(map[string]*rangeShipState),
+		pending: make(map[string]*pendingRangeQueue),
 	}, nil
 }
 
@@ -328,7 +355,7 @@ func (s *AsyncWALShipper) Stats() ShipperStats {
 }
 
 func (s *AsyncWALShipper) Start(ctx context.Context) {
-	if s == nil || s.closed.Load() || s.fenced.Load() {
+	if s == nil {
 		return
 	}
 	if ctx == nil {
@@ -336,7 +363,7 @@ func (s *AsyncWALShipper) Start(ctx context.Context) {
 	}
 	s.bgMu.Lock()
 	defer s.bgMu.Unlock()
-	if s.bgCancel != nil {
+	if s.closed.Load() || s.fenced.Load() || s.bgCancel != nil {
 		return
 	}
 	runCtx, cancel := dst.WithCancel(s.world, ctx)
@@ -363,8 +390,8 @@ func (s *AsyncWALShipper) Close() error {
 	if s == nil {
 		return nil
 	}
-	s.closed.Store(true)
 	s.bgMu.Lock()
+	s.closed.Store(true)
 	cancel := s.bgCancel
 	s.bgCancel = nil
 	s.bgMu.Unlock()
@@ -375,6 +402,9 @@ func (s *AsyncWALShipper) Close() error {
 	return nil
 }
 
+// RegisterRange registers or adopts an active range in the CAS-fenced cluster
+// DR epoch manifest and loads/updates its per-range DR manifest and snapshot
+// pointer ETag so restarts and post-promotion gen-2 shippers work seamlessly.
 func (s *AsyncWALShipper) RegisterRange(ctx context.Context, bounds RangeBounds, initialClosedTS hlc.Timestamp) error {
 	if ctx == nil {
 		ctx = dst.WithWorld(context.Background(), s.world)
@@ -393,25 +423,29 @@ func (s *AsyncWALShipper) RegisterRange(ctx context.Context, bounds RangeBounds,
 	cp := RangeBounds{RangeID: bounds.RangeID, StartKey: bytes.Clone(bounds.StartKey), EndKey: bytes.Clone(bounds.EndKey)}
 	st, exists := s.ranges[bounds.RangeID]
 	if !exists {
-		st = &rangeShipState{
-			bounds: cp,
-			manifest: RangeDRManifest{
-				SchemaVersion: drSchemaVersion, RangeID: bounds.RangeID,
-				StartKey: bytes.Clone(bounds.StartKey), EndKey: bytes.Clone(bounds.EndKey),
-				DRGeneration: s.drGeneration, ConsensusEpoch: s.consensusEpoch,
-				ShippedClosedTimestamp: initialClosedTS, UpdatedAtUTC: s.world.Now().UTC(),
-			},
-		}
-		if err := s.persistRangeManifestLocked(ctx, st); err != nil {
+		loaded, err := s.loadOrInitRangeStateLocked(ctx, cp, initialClosedTS)
+		if err != nil {
 			return err
 		}
+		st = loaded
 		s.ranges[bounds.RangeID] = st
-	} else if st.manifest.ShippedClosedTimestamp.Less(initialClosedTS) {
-		st.manifest.ShippedClosedTimestamp = initialClosedTS
-		if err := s.persistRangeManifestLocked(ctx, st); err != nil {
-			return err
+	} else {
+		staged := cloneRangeDRManifest(st.manifest)
+		changed := false
+		if staged.ShippedClosedTimestamp.Less(initialClosedTS) {
+			staged.ShippedClosedTimestamp, changed = initialClosedTS, true
 		}
+		if !bytes.Equal(staged.StartKey, cp.StartKey) || !bytes.Equal(staged.EndKey, cp.EndKey) {
+			staged.StartKey, staged.EndKey, changed = bytes.Clone(cp.StartKey), bytes.Clone(cp.EndKey), true
+		}
+		if changed {
+			if err := s.persistStagedRangeManifestLocked(ctx, st, staged); err != nil {
+				return err
+			}
+		}
+		st.bounds = cp
 	}
+
 	updated, found := false, false
 	for i := range s.epochMan.ActiveRanges {
 		if s.epochMan.ActiveRanges[i].RangeID == cp.RangeID {
@@ -433,6 +467,74 @@ func (s *AsyncWALShipper) RegisterRange(ctx context.Context, bounds RangeBounds,
 	return nil
 }
 
+func (s *AsyncWALShipper) loadOrInitRangeStateLocked(ctx context.Context, cp RangeBounds, initialClosedTS hlc.Timestamp) (*rangeShipState, error) {
+	st := &rangeShipState{bounds: cp}
+	// Adopt any existing snapshot pointer ETag (and fail closed if fenced).
+	ptrKey := joinKey(RangeSnapshotPrefix(s.prefix, cp.RangeID), objstore.DefaultManifestFileName)
+	if snapRaw, snapETag, err := s.drGWE.GetWithETag(ctx, ptrKey); err == nil {
+		var snapMan objstore.SnapshotManifest
+		if uerr := json.Unmarshal(snapRaw, &snapMan); uerr != nil {
+			return nil, fmt.Errorf("dr: decode existing snapshot manifest %q: %w", ptrKey, uerr)
+		}
+		if snapMan.ConsensusEpoch > s.consensusEpoch {
+			return nil, s.tripFence(fmt.Errorf("%w: %w: snapshot manifest %q epoch %d > local %d", ErrFenced, objstore.ErrPreconditionFailed, ptrKey, snapMan.ConsensusEpoch, s.consensusEpoch))
+		}
+		st.snapPtrETag = strings.TrimSpace(snapETag)
+	} else if !errors.Is(err, objstore.ErrNotFound) {
+		return nil, fmt.Errorf("dr: load existing snapshot manifest %q: %w", ptrKey, err)
+	}
+
+	key := rangeDRManifestKey(s.prefix, cp.RangeID)
+	raw, etag, err := s.drGWE.GetWithETag(ctx, key)
+	if err == nil {
+		var loaded RangeDRManifest
+		if uerr := json.Unmarshal(raw, &loaded); uerr != nil {
+			return nil, fmt.Errorf("dr: decode existing range manifest %q: %w", key, uerr)
+		}
+		if loaded.DRGeneration > s.drGeneration {
+			return nil, s.tripFence(fmt.Errorf("%w: %w: range %s generation %d > local %d", ErrFenced, objstore.ErrPreconditionFailed, cp.RangeID, loaded.DRGeneration, s.drGeneration))
+		}
+		st.manifest = loaded
+		st.manifestETag = strings.TrimSpace(etag)
+		st.nextAutoIndex = loaded.LastShippedIndex
+
+		staged := cloneRangeDRManifest(loaded)
+		changed := false
+		if staged.DRGeneration < s.drGeneration {
+			staged.DRGeneration, changed = s.drGeneration, true
+		}
+		if staged.ConsensusEpoch < s.consensusEpoch {
+			staged.ConsensusEpoch, changed = s.consensusEpoch, true
+		}
+		if staged.ShippedClosedTimestamp.Less(initialClosedTS) {
+			staged.ShippedClosedTimestamp, changed = initialClosedTS, true
+		}
+		if !bytes.Equal(staged.StartKey, cp.StartKey) || !bytes.Equal(staged.EndKey, cp.EndKey) {
+			staged.StartKey, staged.EndKey, changed = bytes.Clone(cp.StartKey), bytes.Clone(cp.EndKey), true
+		}
+		if changed {
+			if err := s.persistStagedRangeManifestLocked(ctx, st, staged); err != nil {
+				return nil, err
+			}
+		}
+		return st, nil
+	}
+	if !errors.Is(err, objstore.ErrNotFound) {
+		return nil, fmt.Errorf("dr: load existing range manifest %q: %w", key, err)
+	}
+
+	staged := RangeDRManifest{
+		SchemaVersion: drSchemaVersion, RangeID: cp.RangeID,
+		StartKey: bytes.Clone(cp.StartKey), EndKey: bytes.Clone(cp.EndKey),
+		DRGeneration: s.drGeneration, ConsensusEpoch: s.consensusEpoch,
+		ShippedClosedTimestamp: initialClosedTS, UpdatedAtUTC: s.world.Now().UTC(),
+	}
+	if err := s.persistStagedRangeManifestLocked(ctx, st, staged); err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
 // Enqueue appends one WAL entry into the lock-free ring with zero mutexes.
 func (s *AsyncWALShipper) Enqueue(rangeID string, entry WALEntry) error {
 	if s.fenced.Load() {
@@ -441,8 +543,11 @@ func (s *AsyncWALShipper) Enqueue(rangeID string, entry WALEntry) error {
 	if s.closed.Load() {
 		return ErrShipperClosed
 	}
-	if rangeID == "" {
-		return fmt.Errorf("%w: rangeID is required", ErrInvalidConfig)
+	if err := validateRangeID(rangeID); err != nil {
+		return err
+	}
+	if _, _, ok := entryTimeBounds(entry); !ok {
+		return fmt.Errorf("%w: WAL entry missing HLC timestamp", ErrInvalidConfig)
 	}
 	if !s.ring.push(queuedItem{rangeID: rangeID, entry: entry, enqueuedAt: s.world.Now()}) {
 		return ErrRingFull
@@ -461,8 +566,11 @@ func (s *AsyncWALShipper) AdvanceClosedTimestamp(rangeID string, closedTS hlc.Ti
 	if s.closed.Load() {
 		return ErrShipperClosed
 	}
-	if rangeID == "" || closedTS.IsZero() {
-		return fmt.Errorf("%w: rangeID and non-zero closedTS are required", ErrInvalidConfig)
+	if err := validateRangeID(rangeID); err != nil {
+		return err
+	}
+	if closedTS.IsZero() {
+		return fmt.Errorf("%w: non-zero closedTS is required", ErrInvalidConfig)
 	}
 	if !s.ring.push(queuedItem{isClosedTS: true, rangeID: rangeID, closedTS: closedTS, enqueuedAt: s.world.Now()}) {
 		return ErrRingFull
@@ -497,37 +605,43 @@ func (s *AsyncWALShipper) MirrorRangeSnapshot(ctx context.Context, rangeID strin
 	rangePrefix := RangeSnapshotPrefix(s.prefix, rangeID)
 	fencedDst := &fencedMirrorBackend{
 		inner: s.drBackend, cond: s.drCond,
-		pointerKey: joinKey(rangePrefix, objstore.DefaultManifestFileName), expectedETag: st.snapPtrETag,
+		pointerKey:    joinKey(rangePrefix, objstore.DefaultManifestFileName),
+		expectedETag:  st.snapPtrETag,
+		verifyEpochFn: s.verifyNotFencedLocked,
 	}
 	man, stats, err := objstore.MirrorSnapshot(ctx, s.primary, fencedDst, rangePrefix, objstore.MirrorOptions{
 		Concurrency: s.mirrorConcurrency,
 	})
 	if err != nil {
-		if errors.Is(err, objstore.ErrPreconditionFailed) {
+		if errors.Is(err, ErrFenced) || errors.Is(err, objstore.ErrPreconditionFailed) {
 			return nil, s.tripFence(fmt.Errorf("%w: mirror snapshot %s: %w", ErrFenced, rangeID, err))
 		}
 		return nil, fmt.Errorf("dr: mirror snapshot %s: %w", rangeID, err)
 	}
 	st.snapPtrETag = fencedDst.newETag
-	st.manifest.Snapshots = append(st.manifest.Snapshots, DRSnapshotRef{
+
+	staged := cloneRangeDRManifest(st.manifest)
+	staged.Snapshots = append(staged.Snapshots, DRSnapshotRef{
 		SnapshotID: man.SnapshotID, SnapshotHLC: snapshotHLC,
 		ManifestKey:    path.Join("snapshots", man.SnapshotID, objstore.DefaultManifestFileName),
 		ConsensusEpoch: man.ConsensusEpoch, MirroredAtUTC: s.world.Now().UTC(),
 	})
-	if !snapshotHLC.IsZero() && !snapshotHLC.Less(st.manifest.BaseSnapshotHLC) {
-		st.manifest.BaseSnapshotID, st.manifest.BaseSnapshotHLC = man.SnapshotID, snapshotHLC
+	if !snapshotHLC.IsZero() && !snapshotHLC.Less(staged.BaseSnapshotHLC) {
+		staged.BaseSnapshotID, staged.BaseSnapshotHLC = man.SnapshotID, snapshotHLC
 	}
-	if !snapshotHLC.IsZero() && st.manifest.ShippedClosedTimestamp.Less(snapshotHLC) {
-		st.manifest.ShippedClosedTimestamp = snapshotHLC
+	if !snapshotHLC.IsZero() && staged.ShippedClosedTimestamp.Less(snapshotHLC) {
+		staged.ShippedClosedTimestamp = snapshotHLC
 	}
-	if err := s.persistRangeManifestLocked(ctx, st); err != nil {
+	if err := s.persistStagedRangeManifestLocked(ctx, st, staged); err != nil {
 		return nil, err
 	}
 	return &MirrorRangeSnapshotResult{Manifest: man, Stats: stats, ETag: st.snapPtrETag}, nil
 }
 
-// FlushOnce drains the lock-free ring and ships micro-batched WAL segments
-// strictly under <prefix>/wal/<RangeID>/g<gen>/... with CAS zombie fencing.
+// FlushOnce drains the lock-free ring into a retry-safe pending buffer and
+// ships micro-batched WAL segments strictly under <prefix>/wal/<RangeID>/g<gen>/...
+// Transient errors preserve unshipped entries and ClosedTimestamp updates for
+// retry on the next FlushOnce; st.manifest is committed only post-persist.
 func (s *AsyncWALShipper) FlushOnce(ctx context.Context) (FlushResult, error) {
 	if ctx == nil {
 		ctx = dst.WithWorld(context.Background(), s.world)
@@ -541,102 +655,113 @@ func (s *AsyncWALShipper) FlushOnce(ctx context.Context) (FlushResult, error) {
 		return FlushResult{}, fmt.Errorf("%w: %w", ErrFenced, objstore.ErrPreconditionFailed)
 	}
 
-	type rangeBatch struct {
-		entries  []WALEntry
-		closedTS hlc.Timestamp
-	}
-	batches := make(map[string]*rangeBatch)
-	var oldestEnqueued time.Time
-	drained := 0
+	// Drain lock-free ring into flushMu-protected pending queues so transient
+	// remote errors never lose drained entries or advance ClosedTS past them.
 	for {
 		it, ok := s.ring.pop()
 		if !ok {
 			break
 		}
-		rb := batches[it.rangeID]
-		if rb == nil {
-			rb = &rangeBatch{}
-			batches[it.rangeID] = rb
+		pq := s.pending[it.rangeID]
+		if pq == nil {
+			pq = &pendingRangeQueue{}
+			s.pending[it.rangeID] = pq
 		}
-		if oldestEnqueued.IsZero() || (!it.enqueuedAt.IsZero() && it.enqueuedAt.Before(oldestEnqueued)) {
-			oldestEnqueued = it.enqueuedAt
+		if pq.oldestEnqueued.IsZero() || (!it.enqueuedAt.IsZero() && it.enqueuedAt.Before(pq.oldestEnqueued)) {
+			pq.oldestEnqueued = it.enqueuedAt
 		}
 		if !it.isClosedTS {
-			rb.entries = append(rb.entries, it.entry)
-			drained++
-		} else if rb.closedTS.Less(it.closedTS) {
-			rb.closedTS = it.closedTS
+			pq.entries = append(pq.entries, it.entry)
+		} else if pq.closedTS.Less(it.closedTS) {
+			pq.closedTS = it.closedTS
 		}
 	}
-	if len(batches) == 0 {
+	if len(s.pending) == 0 {
 		return FlushResult{}, nil
 	}
-	defer func() {
-		if drained > 0 {
-			s.pendingRecords.Add(int64(-drained))
-		}
-	}()
 	if err := s.verifyNotFencedLocked(ctx); err != nil {
 		return FlushResult{}, err
 	}
 
 	var res FlushResult
-	for _, rid := range slices.Sorted(maps.Keys(batches)) {
-		rb := batches[rid]
+	var oldestFlushed time.Time
+	for _, rid := range slices.Sorted(maps.Keys(s.pending)) {
+		pq := s.pending[rid]
 		st, ok := s.ranges[rid]
 		if !ok {
 			if err := validateRangeID(rid); err != nil {
 				return res, err
 			}
-			st = &rangeShipState{
-				bounds:   RangeBounds{RangeID: rid},
-				manifest: RangeDRManifest{SchemaVersion: drSchemaVersion, RangeID: rid, DRGeneration: s.drGeneration, ConsensusEpoch: s.consensusEpoch},
-			}
-			s.ranges[rid] = st
-		}
-		for i := 0; i < len(rb.entries); i += s.maxBatchRecords {
-			end := min(i+s.maxBatchRecords, len(rb.entries))
-			seg, err := s.uploadWALChunkLocked(ctx, st, rb.entries[i:end])
+			loaded, err := s.loadOrInitRangeStateLocked(ctx, RangeBounds{RangeID: rid}, hlc.Timestamp{})
 			if err != nil {
 				return res, err
 			}
-			st.manifest.Segments = append(st.manifest.Segments, seg)
-			st.manifest.LastShippedIndex = max(st.manifest.LastShippedIndex, seg.LastIndex)
-			res.RecordsShipped += seg.RecordCount
-			res.SegmentsShipped++
-			res.BytesShipped += seg.Bytes
+			st = loaded
+			s.ranges[rid] = st
 		}
-		if !rb.closedTS.IsZero() && st.manifest.ShippedClosedTimestamp.Less(rb.closedTS) {
-			st.manifest.ShippedClosedTimestamp = rb.closedTS
+
+		staged := cloneRangeDRManifest(st.manifest)
+		stagedNextIdx := st.nextAutoIndex
+		var rangeRecs, rangeSegs int
+		var rangeBytes int64
+		for i := 0; i < len(pq.entries); i += s.maxBatchRecords {
+			end := min(i+s.maxBatchRecords, len(pq.entries))
+			seg, nextIdx, err := s.uploadWALChunkLocked(ctx, rid, stagedNextIdx, pq.entries[i:end])
+			if err != nil {
+				return res, err
+			}
+			stagedNextIdx = nextIdx
+			staged.Segments = append(staged.Segments, seg)
+			staged.LastShippedIndex = max(staged.LastShippedIndex, seg.LastIndex)
+			rangeRecs += seg.RecordCount
+			rangeSegs++
+			rangeBytes += seg.Bytes
 		}
-		if err := s.persistRangeManifestLocked(ctx, st); err != nil {
+		if !pq.closedTS.IsZero() && staged.ShippedClosedTimestamp.Less(pq.closedTS) {
+			staged.ShippedClosedTimestamp = pq.closedTS
+		}
+		if err := s.persistStagedRangeManifestLocked(ctx, st, staged); err != nil {
 			return res, err
 		}
+
+		// Commit local state and clear pending queue ONLY after remote persist succeeds.
+		st.nextAutoIndex = stagedNextIdx
+		if len(pq.entries) > 0 {
+			s.pendingRecords.Add(int64(-len(pq.entries)))
+		}
+		if rangeRecs > 0 {
+			s.recordsShipped.Add(int64(rangeRecs))
+			s.segmentsShipped.Add(int64(rangeSegs))
+			s.bytesShipped.Add(rangeBytes)
+		}
+		res.RecordsShipped += rangeRecs
+		res.SegmentsShipped += rangeSegs
+		res.BytesShipped += rangeBytes
+		if oldestFlushed.IsZero() || (!pq.oldestEnqueued.IsZero() && pq.oldestEnqueued.Before(oldestFlushed)) {
+			oldestFlushed = pq.oldestEnqueued
+		}
+		delete(s.pending, rid)
 	}
-	if res.RecordsShipped > 0 {
-		s.recordsShipped.Add(int64(res.RecordsShipped))
-		s.segmentsShipped.Add(int64(res.SegmentsShipped))
-		s.bytesShipped.Add(res.BytesShipped)
-	}
-	if !oldestEnqueued.IsZero() {
-		if lag := s.world.Since(oldestEnqueued); lag >= 0 {
+	if !oldestFlushed.IsZero() {
+		if lag := s.world.Since(oldestFlushed); lag >= 0 {
 			s.lastFlushLagNS.Store(int64(lag))
 		}
 	}
 	return res, nil
 }
 
-func (s *AsyncWALShipper) uploadWALChunkLocked(ctx context.Context, st *rangeShipState, entries []WALEntry) (ShippedWALSegment, error) {
+func (s *AsyncWALShipper) uploadWALChunkLocked(ctx context.Context, rangeID string, curNextIdx uint64, entries []WALEntry) (ShippedWALSegment, uint64, error) {
 	var minHLC, maxHLC hlc.Timestamp
 	hasTS := false
 	var firstIdx, lastIdx uint64
+	nextIdx := curNextIdx
 	normalized := make([]WALEntry, len(entries))
 	for i, e := range entries {
 		if e.Index == 0 {
-			st.nextAutoIndex++
-			e.Index = st.nextAutoIndex
-		} else if e.Index > st.nextAutoIndex {
-			st.nextAutoIndex = e.Index
+			nextIdx++
+			e.Index = nextIdx
+		} else if e.Index > nextIdx {
+			nextIdx = e.Index
 		}
 		if firstIdx == 0 || e.Index < firstIdx {
 			firstIdx = e.Index
@@ -644,7 +769,7 @@ func (s *AsyncWALShipper) uploadWALChunkLocked(ctx context.Context, st *rangeShi
 		lastIdx = max(lastIdx, e.Index)
 		eMin, eMax, ok := entryTimeBounds(e)
 		if !ok {
-			return ShippedWALSegment{}, fmt.Errorf("%w: WAL entry %d missing HLC timestamp", ErrInvalidConfig, i)
+			return ShippedWALSegment{}, curNextIdx, fmt.Errorf("%w: WAL entry %d missing HLC timestamp", ErrInvalidConfig, i)
 		}
 		if !hasTS {
 			minHLC, maxHLC, hasTS = eMin, eMax, true
@@ -659,26 +784,26 @@ func (s *AsyncWALShipper) uploadWALChunkLocked(ctx context.Context, st *rangeShi
 		normalized[i] = e
 	}
 	raw, err := json.Marshal(shippedWALPayload{
-		SchemaVersion: drSchemaVersion, RangeID: st.bounds.RangeID,
+		SchemaVersion: drSchemaVersion, RangeID: rangeID,
 		DRGeneration: s.drGeneration, ConsensusEpoch: s.consensusEpoch,
 		FirstIndex: firstIdx, LastIndex: lastIdx, MinHLC: minHLC, MaxHLC: maxHLC, Entries: normalized,
 	})
 	if err != nil {
-		return ShippedWALSegment{}, fmt.Errorf("dr: marshal WAL segment: %w", err)
+		return ShippedWALSegment{}, curNextIdx, fmt.Errorf("dr: marshal WAL segment: %w", err)
 	}
 	crcSum := crc32.Checksum(raw, drCastagnoli)
 	shaSum := sha256.Sum256(raw)
 	shaHex := hex.EncodeToString(shaSum[:])
-	fullKey := joinKey(s.prefix, path.Join("wal", st.bounds.RangeID, fmt.Sprintf("g%020d", s.drGeneration),
+	fullKey := joinKey(s.prefix, path.Join("wal", rangeID, fmt.Sprintf("g%020d", s.drGeneration),
 		fmt.Sprintf("i%020d-%020d-%s.drwal", firstIdx, lastIdx, shaHex[:12])))
 	if _, err := s.drCond.PutIfAbsent(ctx, fullKey, raw, "application/json"); err != nil && !errors.Is(err, objstore.ErrPreconditionFailed) {
-		return ShippedWALSegment{}, fmt.Errorf("dr: put WAL segment %q: %w", fullKey, err)
+		return ShippedWALSegment{}, curNextIdx, fmt.Errorf("dr: put WAL segment %q: %w", fullKey, err)
 	}
 	return ShippedWALSegment{
-		RangeID: st.bounds.RangeID, DRGeneration: s.drGeneration, ConsensusEpoch: s.consensusEpoch,
+		RangeID: rangeID, DRGeneration: s.drGeneration, ConsensusEpoch: s.consensusEpoch,
 		FirstIndex: firstIdx, LastIndex: lastIdx, MinHLC: minHLC, MaxHLC: maxHLC,
 		ObjectKey: fullKey, Bytes: int64(len(raw)), CRC32C: crcSum, SHA256: shaHex, RecordCount: len(normalized),
-	}, nil
+	}, nextIdx, nil
 }
 
 func (s *AsyncWALShipper) ensureEpochLoadedLocked(ctx context.Context) error {
@@ -696,6 +821,19 @@ func (s *AsyncWALShipper) ensureEpochLoadedLocked(ctx context.Context) error {
 			return s.tripFence(fmt.Errorf("%w: %w: DR generation %d > local %d", ErrFenced, objstore.ErrPreconditionFailed, loaded.DRGeneration, s.drGeneration))
 		}
 		s.epochMan, s.epochETag = loaded, strings.TrimSpace(etag)
+		needsPersist := false
+		if s.epochMan.DRGeneration < s.drGeneration {
+			s.epochMan.DRGeneration, needsPersist = s.drGeneration, true
+		}
+		if s.epochMan.ConsensusEpoch < s.consensusEpoch {
+			s.epochMan.ConsensusEpoch, needsPersist = s.consensusEpoch, true
+		}
+		if s.region != "" && s.epochMan.Region != s.region {
+			s.epochMan.Region, needsPersist = s.region, true
+		}
+		if needsPersist {
+			return s.persistEpochManifestLocked(ctx)
+		}
 		return nil
 	}
 	if !errors.Is(err, objstore.ErrNotFound) {
@@ -746,9 +884,9 @@ func (s *AsyncWALShipper) persistEpochManifestLocked(ctx context.Context) error 
 	return nil
 }
 
-func (s *AsyncWALShipper) persistRangeManifestLocked(ctx context.Context, st *rangeShipState) error {
-	st.manifest.UpdatedAtUTC = s.world.Now().UTC()
-	raw, err := json.Marshal(&st.manifest)
+func (s *AsyncWALShipper) persistStagedRangeManifestLocked(ctx context.Context, st *rangeShipState, staged RangeDRManifest) error {
+	staged.UpdatedAtUTC = s.world.Now().UTC()
+	raw, err := json.Marshal(&staged)
 	if err != nil {
 		return err
 	}
@@ -760,6 +898,7 @@ func (s *AsyncWALShipper) persistRangeManifestLocked(ctx context.Context, st *ra
 		}
 		return fmt.Errorf("dr: persist range manifest %q: %w", key, err)
 	}
+	st.manifest = staged
 	st.manifestETag = newETag
 	return nil
 }
@@ -781,17 +920,24 @@ func (s *AsyncWALShipper) tripFence(err error) error {
 }
 
 // fencedMirrorBackend wraps DRBackend for objstore.MirrorSnapshot so pointer
-// manifest updates use CAS PutIfMatch / PutIfAbsent instead of unfenced Put.
+// manifest updates re-verify cluster DRGeneration and use CAS PutIfMatch /
+// PutIfAbsent instead of unfenced Put.
 type fencedMirrorBackend struct {
-	inner        objstore.Backend
-	cond         objstore.ConditionalBackend
-	pointerKey   string
-	expectedETag string
-	newETag      string
+	inner         objstore.Backend
+	cond          objstore.ConditionalBackend
+	pointerKey    string
+	expectedETag  string
+	newETag       string
+	verifyEpochFn func(context.Context) error
 }
 
 func (f *fencedMirrorBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
 	if key == f.pointerKey {
+		if f.verifyEpochFn != nil {
+			if err := f.verifyEpochFn(ctx); err != nil {
+				return err
+			}
+		}
 		etag, err := putConditional(ctx, f.cond, key, data, f.expectedETag)
 		if err != nil {
 			return err
@@ -840,6 +986,23 @@ func validateRangeID(id string) error {
 		if (i == 0 && !ok) || (!ok && c != '.' && c != '_' && c != '-') {
 			return fmt.Errorf("%w: invalid range_id %q", ErrInvalidConfig, id)
 		}
+	}
+	return nil
+}
+
+func validateActiveRanges(ranges []RangeBounds) error {
+	if len(ranges) == 0 {
+		return fmt.Errorf("%w: no active ranges in DR epoch manifest", ErrIncompleteFrontier)
+	}
+	seen := make(map[string]struct{}, len(ranges))
+	for _, rb := range ranges {
+		if err := validateRangeID(rb.RangeID); err != nil {
+			return err
+		}
+		if _, dup := seen[rb.RangeID]; dup {
+			return fmt.Errorf("%w: duplicate range_id %q in DR epoch manifest", ErrInvalidConfig, rb.RangeID)
+		}
+		seen[rb.RangeID] = struct{}{}
 	}
 	return nil
 }

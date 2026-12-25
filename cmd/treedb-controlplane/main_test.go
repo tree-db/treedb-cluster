@@ -782,6 +782,21 @@ func TestCLI_DRRecoverDryRunAndExecute(t *testing.T) {
 		t.Fatalf("expected error when --objstore-dr-mirror is omitted")
 	}
 
+	// Trailing positional args (e.g., typo before --dry-run) MUST fail closed
+	// with ErrInvalidConfig rather than silently executing a live cutover!
+	if err := runDRRecover([]string{"--objstore-dr-mirror", "file://" + drDir, "oops", "--dry-run"}, &emptyOut); err == nil {
+		t.Fatalf("expected error on unexpected trailing positional argument")
+	}
+	// Conflicting --prefix and --objstore-prefix MUST fail closed.
+	if err := runDRRecover([]string{
+		"--objstore-dr-mirror", "file://" + drDir,
+		"--prefix", "p1",
+		"--objstore-prefix", "p2",
+		"--dry-run",
+	}, &emptyOut); err == nil {
+		t.Fatalf("expected error on conflicting --prefix and --objstore-prefix")
+	}
+
 	// Seed a 2-range DR mirror state with asymmetric closed timestamps.
 	prefix := "cli-dr-test"
 	shipper, err := dr.NewAsyncWALShipper(dr.ShipperConfig{

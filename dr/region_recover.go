@@ -150,8 +150,8 @@ func ComputeConsistentDRFrontier(ctx context.Context, req DRFrontierRequest) (*D
 	if err := json.Unmarshal(epochRaw, &epochMan); err != nil {
 		return nil, fmt.Errorf("dr: decode epoch manifest: %w", err)
 	}
-	if len(epochMan.ActiveRanges) == 0 {
-		return nil, fmt.Errorf("%w: no active ranges in DR epoch manifest", ErrIncompleteFrontier)
+	if err := validateActiveRanges(epochMan.ActiveRanges); err != nil {
+		return nil, err
 	}
 	manifests := make(map[string]RangeDRManifest, len(epochMan.ActiveRanges))
 	for _, rb := range epochMan.ActiveRanges {
@@ -296,8 +296,8 @@ func ExecuteDRRecover(ctx context.Context, req DRRecoverRequest) (*DRRecoverResu
 	if err := json.Unmarshal(epochRaw, &epochMan); err != nil {
 		return nil, fmt.Errorf("dr: decode epoch manifest %q: %w", epochKey, err)
 	}
-	if len(epochMan.ActiveRanges) == 0 {
-		return nil, fmt.Errorf("%w: no active ranges in DR epoch manifest", ErrIncompleteFrontier)
+	if err := validateActiveRanges(epochMan.ActiveRanges); err != nil {
+		return nil, err
 	}
 	fencedGen := epochMan.DRGeneration
 	nextGen := fencedGen + 1
@@ -345,9 +345,18 @@ func ExecuteDRRecover(ctx context.Context, req DRRecoverRequest) (*DRRecoverResu
 		return nil, fmt.Errorf("%w: invalid SafeHLC %v: %v", ErrInvalidConfig, safeHLC, err)
 	}
 	fencedEpochMan.RecoveredAtHLC, fencedEpochMan.UpdatedAtUTC = safeHLC, world.Now().UTC()
-	if rawWithTSafe, merr := json.Marshal(&fencedEpochMan); merr == nil {
-		_, _ = drCond.PutIfMatch(ctx, epochKey, rawWithTSafe, "application/json", strings.TrimSpace(newEpochETag))
+	rawWithTSafe, merr := json.Marshal(&fencedEpochMan)
+	if merr != nil {
+		return nil, fmt.Errorf("dr: marshal epoch manifest with recovered_at_hlc: %w", merr)
 	}
+	updatedEpochETag, perr := drCond.PutIfMatch(ctx, epochKey, rawWithTSafe, "application/json", strings.TrimSpace(newEpochETag))
+	if perr != nil {
+		if errors.Is(perr, objstore.ErrPreconditionFailed) {
+			return nil, fmt.Errorf("%w: concurrent dr-recover raced updating recovered_at_hlc on %q: %w", ErrFenced, epochKey, perr)
+		}
+		return nil, fmt.Errorf("dr: persist recovered_at_hlc on %q: %w", epochKey, perr)
+	}
+	newEpochETag = strings.TrimSpace(updatedEpochETag)
 
 	if err := os.MkdirAll(req.RestoreDir, 0o755); err != nil { //dst:ok treedb.Open requires host OS paths
 		return nil, fmt.Errorf("dr: mkdir restore dir: %w", err)
@@ -367,10 +376,22 @@ func ExecuteDRRecover(ctx context.Context, req DRRecoverRequest) (*DRRecoverResu
 			intents:  make(map[drIntentKey]txn.WriteIntent), txnRecs: make(map[txn.TxnID]txn.TxnRecord),
 		}
 	}
+	committed := false
+	var createdDirsMu dst.Mutex
+	var createdDirs []string
 	defer func() {
 		for _, rid := range slices.Sorted(maps.Keys(works)) {
 			if rw := works[rid]; rw != nil && rw.db != nil {
 				_ = rw.db.Close()
+				rw.db = nil
+			}
+		}
+		if !committed {
+			createdDirsMu.Lock()
+			dirs := append([]string(nil), createdDirs...)
+			createdDirsMu.Unlock()
+			for _, d := range dirs {
+				_ = os.RemoveAll(d) //dst:ok cleanup partial host OS range dir on recovery failure
 			}
 		}
 	}()
@@ -388,6 +409,9 @@ func ExecuteDRRecover(ctx context.Context, req DRRecoverRequest) (*DRRecoverResu
 			if firstErr.Load() != nil {
 				return
 			}
+			createdDirsMu.Lock()
+			createdDirs = append(createdDirs, rw.localDir)
+			createdDirsMu.Unlock()
 			if rerr := hydrateAndReplayRange(ctx, readBackend, prefix, rw, targetMVCC, safeHLC); rerr != nil {
 				firstErr.CompareAndSwap(nil, &rerr)
 			}
@@ -434,6 +458,21 @@ func ExecuteDRRecover(ctx context.Context, req DRRecoverRequest) (*DRRecoverResu
 	if ep := closeErr.Load(); ep != nil {
 		return nil, *ep
 	}
+	// Final generation & ETag re-verification barrier before BootstrapStore
+	// promotion / returning success so an overlapping newer dr-recover can never
+	// cause split-brain dual promotion.
+	finalRaw, finalETag, verr := drGWE.GetWithETag(ctx, epochKey)
+	if verr != nil {
+		return nil, fmt.Errorf("dr: final verify epoch manifest %q: %w", epochKey, verr)
+	}
+	var finalEpoch DREpochManifest
+	if uerr := json.Unmarshal(finalRaw, &finalEpoch); uerr != nil {
+		return nil, fmt.Errorf("dr: decode final epoch manifest %q: %w", epochKey, uerr)
+	}
+	if finalEpoch.DRGeneration != nextGen || strings.TrimSpace(finalETag) != newEpochETag {
+		return nil, fmt.Errorf("%w: superseded before DR promotion completed (gen=%d want %d)", ErrFenced, finalEpoch.DRGeneration, nextGen)
+	}
+
 	if req.BootstrapStore != nil {
 		if berr := bootstrapRecoveredClusterState(ctx, req.BootstrapStore, sortedRanges, nextEpoch, world.Now().UTC()); berr != nil {
 			return nil, berr
@@ -453,6 +492,7 @@ func ExecuteDRRecover(ctx context.Context, req DRRecoverRequest) (*DRRecoverResu
 			BaseSnapshotID: baseID, WALSegmentsReplayed: rw.walSegsUsed, EntriesApplied: rw.entries,
 		}
 	}
+	committed = true
 	var fbStats objstore.FailoverStats
 	if fb != nil {
 		fbStats = fb.Stats()
@@ -499,30 +539,36 @@ func fenceRangeManifest(ctx context.Context, cond objstore.ConditionalBackend, g
 func fenceRangeSnapshotManifest(ctx context.Context, cond objstore.ConditionalBackend, gwe objstore.GetWithETagBackend, prefix, rangeID string, nextGen, nextEpoch uint64) error {
 	rangePrefix := RangeSnapshotPrefix(prefix, rangeID)
 	ptrKey := joinKey(rangePrefix, objstore.DefaultManifestFileName)
-	raw, etag, err := gwe.GetWithETag(ctx, ptrKey)
-	if err != nil {
-		if errors.Is(err, objstore.ErrNotFound) {
+	for attempt := 0; attempt < 3; attempt++ {
+		raw, etag, err := gwe.GetWithETag(ctx, ptrKey)
+		if err != nil {
+			if errors.Is(err, objstore.ErrNotFound) {
+				return nil
+			}
+			return fmt.Errorf("dr: load snapshot manifest %q: %w", ptrKey, err)
+		}
+		var man objstore.SnapshotManifest
+		if err := json.Unmarshal(raw, &man); err != nil {
+			return fmt.Errorf("dr: decode snapshot manifest %q: %w", ptrKey, err)
+		}
+		if man.ConsensusEpoch >= nextEpoch {
+			return fmt.Errorf("%w: snapshot manifest %q already at epoch %d >= %d", ErrFenced, ptrKey, man.ConsensusEpoch, nextEpoch)
+		}
+		baseSnapID := man.SnapshotID
+		if idx := strings.Index(baseSnapID, "-dr-g"); idx > 0 {
+			baseSnapID = baseSnapID[:idx]
+		}
+		man.SnapshotID = fmt.Sprintf("%s-dr-g%d", baseSnapID, nextGen)
+		man.ConsensusEpoch, man.GCLeaseID, man.GCLeaseExpiresAtUTC = nextEpoch, "", ""
+		_, err = objstore.PublishManifestConditional(ctx, cond, rangePrefix, &man, strings.TrimSpace(etag))
+		if err == nil {
 			return nil
 		}
-		return fmt.Errorf("dr: load snapshot manifest %q: %w", ptrKey, err)
-	}
-	var man objstore.SnapshotManifest
-	if err := json.Unmarshal(raw, &man); err != nil {
-		return fmt.Errorf("dr: decode snapshot manifest %q: %w", ptrKey, err)
-	}
-	baseSnapID := man.SnapshotID
-	if idx := strings.Index(baseSnapID, "-dr-g"); idx > 0 {
-		baseSnapID = baseSnapID[:idx]
-	}
-	man.SnapshotID = fmt.Sprintf("%s-dr-g%d", baseSnapID, nextGen)
-	man.ConsensusEpoch, man.GCLeaseID, man.GCLeaseExpiresAtUTC = nextEpoch, "", ""
-	if _, err := objstore.PublishManifestConditional(ctx, cond, rangePrefix, &man, strings.TrimSpace(etag)); err != nil {
-		if errors.Is(err, objstore.ErrPreconditionFailed) {
-			return fmt.Errorf("%w: fence snapshot manifest %q: %w", ErrFenced, ptrKey, err)
+		if !errors.Is(err, objstore.ErrPreconditionFailed) {
+			return fmt.Errorf("dr: fence snapshot manifest %q: %w", ptrKey, err)
 		}
-		return fmt.Errorf("dr: fence snapshot manifest %q: %w", ptrKey, err)
 	}
-	return nil
+	return fmt.Errorf("%w: exhausted CAS retries fencing snapshot manifest %q", ErrFenced, ptrKey)
 }
 
 func selectBaseSnapshot(rm RangeDRManifest, targetHLC hlc.Timestamp) *DRSnapshotRef {

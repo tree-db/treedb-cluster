@@ -63,20 +63,35 @@ func runDRRecover(args []string, out io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("%w: unexpected positional arguments: %v", dr.ErrInvalidConfig, fs.Args())
+	}
 	if strings.TrimSpace(*drMirrorURI) == "" {
 		return dr.ErrObjStoreRequired
 	}
-	effPrefix := strings.TrimSpace(*prefix)
+	normPrefix := func(p string) string {
+		return strings.Trim(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"), "/")
+	}
+	pFlag := normPrefix(*prefix)
+	pAlias := normPrefix(*objPrefixAlias)
+	if pFlag != "" && pAlias != "" && pFlag != pAlias {
+		return fmt.Errorf("%w: conflicting --prefix %q and --objstore-prefix %q", dr.ErrInvalidConfig, *prefix, *objPrefixAlias)
+	}
+	effPrefix := pFlag
 	if effPrefix == "" {
-		effPrefix = strings.TrimSpace(*objPrefixAlias)
+		effPrefix = pAlias
 	}
 
 	drBackend, drDerivedPrefix, err := openObjStoreURI(*drMirrorURI, *drS3Region, *drS3AccessKey, *drS3SecretKey)
 	if err != nil {
 		return fmt.Errorf("open --objstore-dr-mirror: %w", err)
 	}
+	drDerivedNorm := normPrefix(drDerivedPrefix)
+	if effPrefix != "" && drDerivedNorm != "" && effPrefix != drDerivedNorm {
+		return fmt.Errorf("%w: conflicting --prefix %q and DR URI prefix %q", dr.ErrInvalidConfig, effPrefix, drDerivedPrefix)
+	}
 	if effPrefix == "" {
-		effPrefix = drDerivedPrefix
+		effPrefix = drDerivedNorm
 	}
 
 	var primaryBackend objstore.Backend

@@ -2,6 +2,7 @@ package dr_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -821,5 +822,337 @@ func TestDR_Perf_SustainedLagAnd64RangeCutoverRTO(t *testing.T) {
 		numRanges, enqueueOps, nsPerEnqueue, shipLag, rto, res.WALSegmentsReplayed)
 	if _, err := os.Stat(filepath.Join(restoreDir, "range-64")); err != nil {
 		t.Fatalf("stat recovered range-64: %v", err)
+	}
+}
+
+func TestAsyncWALShipper_TransientErrorPreservesEntriesAndFailFastEnqueue(t *testing.T) {
+	ctx := t.Context()
+	rootPrefix := "transient-retry-dr"
+	drRaw := objstore.NewMemoryBackend()
+	drFault := newFaultBackend(drRaw, "503 transient DR S3 hiccup")
+
+	shipper, err := dr.NewAsyncWALShipper(dr.ShipperConfig{
+		DRBackend:      drFault,
+		Prefix:         rootPrefix,
+		DRGeneration:   1,
+		ConsensusEpoch: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewAsyncWALShipper: %v", err)
+	}
+	defer func() { _ = shipper.Close() }()
+
+	t0 := hlc.Timestamp{WallTime: 1_700_000_000_000_000_000, Logical: 1}
+	t1 := hlc.Timestamp{WallTime: t0.WallTime + int64(50*time.Millisecond), Logical: 1}
+	t2 := hlc.Timestamp{WallTime: t0.WallTime + int64(100*time.Millisecond), Logical: 1}
+
+	// Fail-fast validation on Enqueue and AdvanceClosedTimestamp.
+	if err := shipper.Enqueue("../escape", dr.WALEntry{Kind: controlplane.WALEntryMVCCCommit, RecordTS: t1, CommitTS: t1}); !errors.Is(err, dr.ErrInvalidConfig) {
+		t.Fatalf("Enqueue(bad rangeID) = %v, want ErrInvalidConfig", err)
+	}
+	if err := shipper.Enqueue("range-01", dr.WALEntry{Kind: controlplane.WALEntryMVCCCommit}); !errors.Is(err, dr.ErrInvalidConfig) {
+		t.Fatalf("Enqueue(zero HLC) = %v, want ErrInvalidConfig", err)
+	}
+	if err := shipper.AdvanceClosedTimestamp("../escape", t1); !errors.Is(err, dr.ErrInvalidConfig) {
+		t.Fatalf("AdvanceClosedTimestamp(bad rangeID) = %v, want ErrInvalidConfig", err)
+	}
+
+	if err := shipper.RegisterRange(ctx, dr.RangeBounds{RangeID: "range-01"}, t0); err != nil {
+		t.Fatalf("RegisterRange: %v", err)
+	}
+	for i := 1; i <= 5; i++ {
+		if err := shipper.Enqueue("range-01", dr.WALEntry{
+			Kind: controlplane.WALEntryMVCCCommit, Index: uint64(i), RecordTS: t1, CommitTS: t1,
+			Key: []byte(fmt.Sprintf("k-%d", i)), Value: []byte(fmt.Sprintf("v-%d", i)),
+		}); err != nil {
+			t.Fatalf("Enqueue %d: %v", i, err)
+		}
+	}
+	if err := shipper.AdvanceClosedTimestamp("range-01", t2); err != nil {
+		t.Fatalf("AdvanceClosedTimestamp: %v", err)
+	}
+
+	// Inject transient 503 during FlushOnce -> drained entries MUST be retained!
+	drFault.blackhole.Store(true)
+	if _, err := shipper.FlushOnce(ctx); err == nil {
+		t.Fatalf("expected transient FlushOnce error while DR bucket blackholed")
+	}
+	if st := shipper.Stats(); st.PendingRecords != 5 || st.RecordsShipped != 0 {
+		t.Fatalf("transient error dropped pending records: stats=%+v, want PendingRecords=5 RecordsShipped=0", st)
+	}
+
+	// Clear transient 503 -> retry MUST ship 100% of buffered entries and t2!
+	drFault.blackhole.Store(false)
+	fres, err := shipper.FlushOnce(ctx)
+	if err != nil {
+		t.Fatalf("retry FlushOnce: %v", err)
+	}
+	if fres.RecordsShipped != 5 {
+		t.Fatalf("retry FlushOnce shipped %d records, want 5", fres.RecordsShipped)
+	}
+	if st := shipper.Stats(); st.PendingRecords != 0 || st.RecordsShipped != 5 {
+		t.Fatalf("post-retry stats = %+v, want PendingRecords=0 RecordsShipped=5", st)
+	}
+
+	// Verify all 5 keys recover cleanly at t2.
+	recDir := filepath.Join(t.TempDir(), "recovered")
+	recRes, err := dr.ExecuteDRRecover(ctx, dr.DRRecoverRequest{
+		DRBackend:  drRaw,
+		Prefix:     rootPrefix,
+		RestoreDir: recDir,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteDRRecover: %v", err)
+	}
+	if recRes.SafeHLC != t2 {
+		t.Fatalf("SafeHLC = %v, want %v", recRes.SafeHLC, t2)
+	}
+	t2MVCC, _ := t2.ToMVCCUint64()
+	db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileDurable, recRes.Ranges["range-01"].LocalDir))
+	if err != nil {
+		t.Fatalf("open recovered: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	ms := mvcc.New(db)
+	for i := 1; i <= 5; i++ {
+		ev, gerr := ms.GetAt([]byte(fmt.Sprintf("k-%d", i)), t2MVCC)
+		if gerr != nil || ev.State != mvcc.Present || string(ev.Value) != fmt.Sprintf("v-%d", i) {
+			t.Fatalf("missing/wrong key k-%d after transient retry: state=%v val=%q err=%v", i, ev.State, ev.Value, gerr)
+		}
+	}
+}
+
+func TestDR_ConcurrentOverlappingRecoverPreventsSplitBrain(t *testing.T) {
+	ctx := t.Context()
+	workDir := t.TempDir()
+	rootPrefix := "concurrent-dr"
+	drBucket := objstore.NewMemoryBackend()
+
+	shipper, err := dr.NewAsyncWALShipper(dr.ShipperConfig{
+		DRBackend: drBucket, Prefix: rootPrefix, DRGeneration: 1, ConsensusEpoch: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewAsyncWALShipper: %v", err)
+	}
+	defer func() { _ = shipper.Close() }()
+	t1 := hlc.Timestamp{WallTime: 1_700_000_000_100_000_000, Logical: 1}
+	if err := shipper.RegisterRange(ctx, dr.RangeBounds{RangeID: "range-01"}, t1); err != nil {
+		t.Fatalf("RegisterRange: %v", err)
+	}
+	if err := shipper.Enqueue("range-01", dr.WALEntry{
+		Kind: controlplane.WALEntryMVCCCommit, Index: 1, RecordTS: t1, CommitTS: t1,
+		Key: []byte("k1"), Value: []byte("v1"),
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if _, err := shipper.FlushOnce(ctx); err != nil {
+		t.Fatalf("FlushOnce: %v", err)
+	}
+
+	// Launch 4 concurrent overlapping ExecuteDRRecover callers; at most 1 may win
+	// and every loser MUST fail with ErrFenced and leave zero partial range dirs!
+	const callers = 4
+	startGate := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, callers)
+	dirs := make([]string, callers)
+	for i := 0; i < callers; i++ {
+		i := i
+		dirs[i] = filepath.Join(workDir, fmt.Sprintf("caller-%d", i))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startGate
+			_, errs[i] = dr.ExecuteDRRecover(ctx, dr.DRRecoverRequest{
+				DRBackend:  drBucket,
+				Prefix:     rootPrefix,
+				RestoreDir: dirs[i],
+			})
+		}()
+	}
+	close(startGate)
+	wg.Wait()
+
+	winners := 0
+	for i, err := range errs {
+		if err == nil {
+			winners++
+		} else {
+			if !errors.Is(err, dr.ErrFenced) {
+				t.Fatalf("caller %d err = %v, want ErrFenced", i, err)
+			}
+			if _, serr := os.Stat(filepath.Join(dirs[i], "range-01")); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("loser caller %d left partial range dir behind: stat err=%v", i, serr)
+			}
+		}
+	}
+	if winners != 1 {
+		t.Fatalf("overlapping ExecuteDRRecover winners = %d, want exactly 1 (errs=%v)", winners, errs)
+	}
+}
+
+func TestDR_RejectsInvalidAndDuplicateRangeIDsBeforeMutation(t *testing.T) {
+	ctx := t.Context()
+	workDir := t.TempDir()
+
+	cases := []struct {
+		name   string
+		ranges []dr.RangeBounds
+	}{
+		{name: "path_traversal", ranges: []dr.RangeBounds{{RangeID: "../../victim"}}},
+		{name: "duplicate_range_id", ranges: []dr.RangeBounds{{RangeID: "range-01"}, {RangeID: "range-01"}}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			drBucket := objstore.NewMemoryBackend()
+			prefix := "bad-epoch-" + tc.name
+			epochKey := path.Join(prefix, "wal/_cluster/epoch.json")
+			epochRaw, _ := json.Marshal(dr.DREpochManifest{
+				SchemaVersion:  1,
+				DRGeneration:   1,
+				ConsensusEpoch: 1,
+				ActiveRanges:   tc.ranges,
+			})
+			if _, err := drBucket.PutIfAbsent(ctx, epochKey, epochRaw, "application/json"); err != nil {
+				t.Fatalf("seed bad epoch: %v", err)
+			}
+
+			if _, err := dr.ComputeConsistentDRFrontier(ctx, dr.DRFrontierRequest{
+				DRBackend: drBucket, Prefix: prefix,
+			}); !errors.Is(err, dr.ErrInvalidConfig) {
+				t.Fatalf("ComputeConsistentDRFrontier(%s) = %v, want ErrInvalidConfig", tc.name, err)
+			}
+
+			restoreDir := filepath.Join(workDir, tc.name, "sub", "restore")
+			if _, err := dr.ExecuteDRRecover(ctx, dr.DRRecoverRequest{
+				DRBackend: drBucket, Prefix: prefix, RestoreDir: restoreDir,
+			}); !errors.Is(err, dr.ErrInvalidConfig) {
+				t.Fatalf("ExecuteDRRecover(%s) = %v, want ErrInvalidConfig", tc.name, err)
+			}
+
+			// Verify epoch.json was NOT mutated (DRGeneration still 1).
+			gotRaw, err := drBucket.Get(ctx, epochKey)
+			if err != nil {
+				t.Fatalf("Get epoch: %v", err)
+			}
+			var got dr.DREpochManifest
+			if err := json.Unmarshal(gotRaw, &got); err != nil {
+				t.Fatalf("unmarshal epoch: %v", err)
+			}
+			if got.DRGeneration != 1 {
+				t.Fatalf("invalid epoch was mutated: DRGeneration=%d, want 1", got.DRGeneration)
+			}
+			if _, err := os.Stat(filepath.Join(workDir, tc.name, "victim")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("path traversal created victim directory!")
+			}
+		})
+	}
+}
+
+func TestAsyncWALShipper_RestartAndGen2Adoption(t *testing.T) {
+	ctx := t.Context()
+	workDir := t.TempDir()
+	rootPrefix := "restart-gen2-dr"
+	primary := objstore.NewMemoryBackend()
+	drBucket := objstore.NewMemoryBackend()
+
+	t0 := hlc.Timestamp{WallTime: 1_700_000_000_000_000_000, Logical: 1}
+	t1 := hlc.Timestamp{WallTime: t0.WallTime + int64(50*time.Millisecond), Logical: 1}
+	t2 := hlc.Timestamp{WallTime: t0.WallTime + int64(100*time.Millisecond), Logical: 1}
+	t0MVCC, _ := t0.ToMVCCUint64()
+
+	db, _, _ := seedBankShard(t, ctx, workDir, 0, 2, 1000, t0MVCC, primary, rootPrefix)
+	defer func() { _ = db.Close() }()
+
+	// Gen-1 shipper #1 registers range, mirrors snapshot, ships entry 1, then stops.
+	s1, err := dr.NewAsyncWALShipper(dr.ShipperConfig{
+		PrimaryBackend: primary, DRBackend: drBucket, Prefix: rootPrefix,
+		Region: "us-east", DRGeneration: 1, ConsensusEpoch: 1,
+	})
+	if err != nil {
+		t.Fatalf("s1: %v", err)
+	}
+	if err := s1.RegisterRange(ctx, dr.RangeBounds{RangeID: "range-01"}, t0); err != nil {
+		t.Fatalf("s1 RegisterRange: %v", err)
+	}
+	if _, err := s1.MirrorRangeSnapshot(ctx, "range-01", t0); err != nil {
+		t.Fatalf("s1 MirrorRangeSnapshot: %v", err)
+	}
+	_ = s1.Enqueue("range-01", dr.WALEntry{
+		Kind: controlplane.WALEntryMVCCCommit, Index: 1, RecordTS: t1, CommitTS: t1,
+		Key: []byte("s00/acct-000"), Value: []byte("900"),
+	})
+	_ = s1.AdvanceClosedTimestamp("range-01", t1)
+	if _, err := s1.FlushOnce(ctx); err != nil {
+		t.Fatalf("s1 FlushOnce: %v", err)
+	}
+	_ = s1.Close()
+
+	// Gen-1 shipper #2 restarts cleanly and adopts existing manifest + snapshot ETag!
+	s1Restart, err := dr.NewAsyncWALShipper(dr.ShipperConfig{
+		PrimaryBackend: primary, DRBackend: drBucket, Prefix: rootPrefix,
+		Region: "us-east", DRGeneration: 1, ConsensusEpoch: 1,
+	})
+	if err != nil {
+		t.Fatalf("s1Restart: %v", err)
+	}
+	if err := s1Restart.RegisterRange(ctx, dr.RangeBounds{RangeID: "range-01"}, t0); err != nil {
+		t.Fatalf("s1Restart RegisterRange(adopt): %v", err)
+	}
+	_ = s1Restart.Enqueue("range-01", dr.WALEntry{
+		Kind: controlplane.WALEntryMVCCCommit, Index: 2, RecordTS: t1, CommitTS: t1,
+		Key: []byte("s00/acct-001"), Value: []byte("1100"),
+	})
+	if _, err := s1Restart.FlushOnce(ctx); err != nil {
+		t.Fatalf("s1Restart FlushOnce: %v", err)
+	}
+	_ = s1Restart.Close()
+
+	// Promote DR region (gen 1 -> gen 2, epoch 1 -> epoch 2).
+	if _, err := dr.ExecuteDRRecover(ctx, dr.DRRecoverRequest{
+		PrimaryBackend: primary, DRBackend: drBucket, Prefix: rootPrefix,
+		Region: "eu-central", RestoreDir: filepath.Join(workDir, "rec-g2"),
+	}); err != nil {
+		t.Fatalf("ExecuteDRRecover: %v", err)
+	}
+
+	// A late gen-1 zombie trying to register or mirror MUST be fenced immediately!
+	zombie, err := dr.NewAsyncWALShipper(dr.ShipperConfig{
+		PrimaryBackend: primary, DRBackend: drBucket, Prefix: rootPrefix,
+		Region: "us-east", DRGeneration: 1, ConsensusEpoch: 1,
+	})
+	if err != nil {
+		t.Fatalf("zombie: %v", err)
+	}
+	defer func() { _ = zombie.Close() }()
+	if err := zombie.RegisterRange(ctx, dr.RangeBounds{RangeID: "range-01"}, t2); !errors.Is(err, dr.ErrFenced) {
+		t.Fatalf("zombie RegisterRange err = %v, want ErrFenced", err)
+	}
+
+	// Promoted gen-2 shipper adopts gen-2 range manifest + snapshot ETag and ships new WAL!
+	s2, err := dr.NewAsyncWALShipper(dr.ShipperConfig{
+		PrimaryBackend: primary, DRBackend: drBucket, Prefix: rootPrefix,
+		Region: "eu-central", DRGeneration: 2, ConsensusEpoch: 2,
+	})
+	if err != nil {
+		t.Fatalf("s2: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+	if err := s2.RegisterRange(ctx, dr.RangeBounds{RangeID: "range-01"}, t1); err != nil {
+		t.Fatalf("s2 RegisterRange(gen-2 adopt): %v", err)
+	}
+	if _, err := s2.MirrorRangeSnapshot(ctx, "range-01", t2); err != nil {
+		t.Fatalf("s2 MirrorRangeSnapshot: %v", err)
+	}
+	if err := s2.Enqueue("range-01", dr.WALEntry{
+		Kind: controlplane.WALEntryMVCCCommit, Index: 3, RecordTS: t2, CommitTS: t2,
+		Key: []byte("s00/acct-000"), Value: []byte("950"),
+	}); err != nil {
+		t.Fatalf("s2 Enqueue: %v", err)
+	}
+	_ = s2.AdvanceClosedTimestamp("range-01", t2)
+	if _, err := s2.FlushOnce(ctx); err != nil {
+		t.Fatalf("s2 FlushOnce: %v", err)
 	}
 }
