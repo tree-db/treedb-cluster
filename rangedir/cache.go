@@ -227,62 +227,62 @@ func (c *RangeCache) Refresh(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	for {
-		c.sfMu.Lock()
-		call := c.sfInFlight
-		if call != nil {
-			call.waiters++
-			c.sfMu.Unlock()
-		} else {
-			w := dst.Or(dst.Current())
-			fetchCtx, fetchCancel := dst.WithCancel(w, context.WithoutCancel(ctx))
-			call = &refreshCall{
-				done:       dst.MakeChan[struct{}](w, 0),
-				world:      w,
-				cancelFunc: fetchCancel,
-				waiters:    1,
-			}
-			c.sfInFlight = call
-			c.sfMu.Unlock()
 
-			w.Go(func() {
-				defer func() {
-					if r := recover(); r != nil {
-						call.err = fmt.Errorf("rangedir: refresh panic: %v", r)
-					}
-					fetchCancel()
-					c.sfMu.Lock()
-					if c.sfInFlight == call {
-						c.sfInFlight = nil
-					}
-					call.done.Close()
-					c.sfMu.Unlock()
-				}()
-				descs, version, err := c.dir.Snapshot(fetchCtx)
-				if err == nil {
-					c.mergeDirectorySnapshot(descs, version)
+	c.sfMu.Lock()
+	call := c.sfInFlight
+	if call != nil {
+		call.waiters++
+		c.sfMu.Unlock()
+	} else {
+		w := dst.Or(dst.Current())
+		fetchCtx, fetchCancel := dst.WithCancel(w, context.WithoutCancel(ctx))
+		call = &refreshCall{
+			done:       dst.MakeChan[struct{}](w, 0),
+			world:      w,
+			cancelFunc: fetchCancel,
+			waiters:    1,
+		}
+		c.sfInFlight = call
+		c.sfMu.Unlock()
+
+		w.Go(func() {
+			defer func() {
+				if r := recover(); r != nil {
+					call.err = fmt.Errorf("rangedir: refresh panic: %v", r)
 				}
-				call.err = err
-			})
-		}
-
-		var ctxErr error
-		dst.Select2(call.world, dst.OnRecv(call.done, nil), dst.OnDone(ctx, func() { ctxErr = ctx.Err() }))
-		if ctxErr != nil {
-			c.sfMu.Lock()
-			call.waiters--
-			if call.waiters == 0 && c.sfInFlight == call {
-				c.sfInFlight = nil
-				call.cancelFunc()
+				fetchCancel()
+				c.sfMu.Lock()
+				if c.sfInFlight == call {
+					c.sfInFlight = nil
+				}
+				call.done.Close()
+				c.sfMu.Unlock()
+			}()
+			descs, version, err := c.dir.Snapshot(fetchCtx)
+			if err == nil {
+				c.mergeDirectorySnapshot(descs, version)
 			}
-			c.sfMu.Unlock()
-			return ctxErr
-		}
-		if call.err != nil && ctx.Err() == nil && errors.Is(call.err, context.Canceled) {
-			continue
-		}
-		return call.err
+			call.err = err
+		})
 	}
+
+	var ctxErr error
+	dst.Select2(call.world, dst.OnRecv(call.done, nil), dst.OnDone(ctx, func() { ctxErr = ctx.Err() }))
+	if ctxErr != nil {
+		var cancel context.CancelFunc
+		c.sfMu.Lock()
+		call.waiters--
+		if call.waiters == 0 && c.sfInFlight == call {
+			c.sfInFlight = nil
+			cancel = call.cancelFunc
+		}
+		c.sfMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return ctxErr
+	}
+	return call.err
 }
 
 // Resolve returns the cached RangeDescriptor covering key on the lock-free fast

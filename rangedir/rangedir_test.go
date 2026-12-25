@@ -719,17 +719,22 @@ func TestRangeDirectory_CoexistsWithControlPlaneController(t *testing.T) {
 }
 
 type scriptedMetadataStore struct {
-	inner      controlplane.MetadataStore
-	loads      atomic.Int64
-	startedCh  chan struct{}
-	releaseCh  chan struct{}
-	panicFirst atomic.Bool
+	inner           controlplane.MetadataStore
+	loads           atomic.Int64
+	startedCh       chan struct{}
+	releaseCh       chan struct{}
+	fetchCanceledCh chan struct{}
+	returnErr       error
+	panicFirst      atomic.Bool
 }
 
 func (s *scriptedMetadataStore) Load(ctx context.Context) (*controlplane.ClusterState, string, error) {
 	n := s.loads.Add(1)
 	if n == 1 && s.panicFirst.Load() {
 		panic("injected snapshot store panic")
+	}
+	if s.returnErr != nil {
+		return nil, "", s.returnErr
 	}
 	if s.startedCh != nil && n == 1 {
 		close(s.startedCh)
@@ -738,6 +743,9 @@ func (s *scriptedMetadataStore) Load(ctx context.Context) (*controlplane.Cluster
 		select {
 		case <-s.releaseCh:
 		case <-ctx.Done():
+			if s.fetchCanceledCh != nil {
+				close(s.fetchCanceledCh)
+			}
 			return nil, "", ctx.Err()
 		}
 	}
@@ -781,9 +789,14 @@ func TestRangeCache_SingleflightCancelDeadlineAndPanicSafety(t *testing.T) {
 		go func() { err1Ch <- cache.Refresh(ctx1) }()
 
 		<-store.startedCh
+		caller2Started := make(chan struct{})
 		err2Ch := make(chan error, 1)
-		go func() { err2Ch <- cache.Refresh(context.Background()) }()
-		time.Sleep(10 * time.Millisecond)
+		go func() {
+			close(caller2Started)
+			err2Ch <- cache.Refresh(context.Background())
+		}()
+		<-caller2Started
+		time.Sleep(30 * time.Millisecond)
 
 		cancel1()
 		if err := <-err1Ch; !errors.Is(err, context.Canceled) {
@@ -807,14 +820,19 @@ func TestRangeCache_SingleflightCancelDeadlineAndPanicSafety(t *testing.T) {
 		dir, _ := rangedir.NewDirectory(store)
 		cache := rangedir.NewRangeCache(dir)
 
-		ctx1, cancel1 := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		ctx1, cancel1 := context.WithTimeout(context.Background(), 150*time.Millisecond)
 		defer cancel1()
 		err1Ch := make(chan error, 1)
 		go func() { err1Ch <- cache.Refresh(ctx1) }()
 
 		<-store.startedCh
+		caller2Started := make(chan struct{})
 		err2Ch := make(chan error, 1)
-		go func() { err2Ch <- cache.Refresh(context.Background()) }()
+		go func() {
+			close(caller2Started)
+			err2Ch <- cache.Refresh(context.Background())
+		}()
+		<-caller2Started
 
 		if err := <-err1Ch; !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("caller 1 err = %v, want context.DeadlineExceeded", err)
@@ -825,6 +843,49 @@ func TestRangeCache_SingleflightCancelDeadlineAndPanicSafety(t *testing.T) {
 		}
 		if got := store.loads.Load(); got != 1 {
 			t.Fatalf("expected 1 coalesced Load, got %d", got)
+		}
+	})
+
+	t.Run("MetadataStoreLoadCanceledDoesNotSpin", func(t *testing.T) {
+		store := &scriptedMetadataStore{
+			inner:     newSeededBase(t),
+			returnErr: fmt.Errorf("store aborted: %w", context.Canceled),
+		}
+		dir, _ := rangedir.NewDirectory(store)
+		cache := rangedir.NewRangeCache(dir)
+
+		err := cache.Refresh(context.Background())
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Refresh err = %v, want context.Canceled", err)
+		}
+		if got := store.loads.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 Load (no spin loop), got %d", got)
+		}
+	})
+
+	t.Run("LastWaiterCancelCancelsFetchCtx", func(t *testing.T) {
+		store := &scriptedMetadataStore{
+			inner:           newSeededBase(t),
+			startedCh:       make(chan struct{}),
+			releaseCh:       make(chan struct{}),
+			fetchCanceledCh: make(chan struct{}),
+		}
+		dir, _ := rangedir.NewDirectory(store)
+		cache := rangedir.NewRangeCache(dir)
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		err1Ch := make(chan error, 1)
+		go func() { err1Ch <- cache.Refresh(ctx1) }()
+
+		<-store.startedCh
+		cancel1()
+		if err := <-err1Ch; !errors.Is(err, context.Canceled) {
+			t.Fatalf("sole waiter err = %v, want context.Canceled", err)
+		}
+		select {
+		case <-store.fetchCanceledCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("expected underlying fetchCtx to cancel promptly after last waiter left")
 		}
 	})
 
