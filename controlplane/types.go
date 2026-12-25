@@ -178,11 +178,15 @@ const (
 	// NodeDead indicates the node has exceeded DeadTimeout and must be fenced /
 	// failed over off immediately.
 	NodeDead NodeHealth = "dead"
+
+	// NodeDraining marks a node for graceful decommissioning: Priority-1 safety
+	// evacuates 100% of leases first and replicas second.
+	NodeDraining NodeHealth = "draining"
 )
 
 // Valid reports whether h is a recognized health state.
 func (h NodeHealth) Valid() bool {
-	return h == NodeHealthy || h == NodeSuspect || h == NodeDead
+	return h == NodeHealthy || h == NodeSuspect || h == NodeDead || h == NodeDraining
 }
 
 // PartitionState tracks the lifecycle state of a partition's placement and
