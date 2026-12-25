@@ -31,20 +31,26 @@ var (
 	barrierPayloadMagic = [4]byte{0x00, 'T', 'S', 'M'}
 
 	// ErrRangeEpochMismatch indicates a proposal targeted a stale RangeEpoch,
-	// a key outside this host's active [StartKey, EndKey), or a retired range.
+	// a key outside this host's active [StartKey, EndKey), or a merged range.
 	ErrRangeEpochMismatch = errors.New("virtuallog: range epoch mismatch")
 
-	// ErrRangeRetired indicates a range has been frozen/retired by a merge.
+	// ErrRangeRetired indicates a range has been frozen/sealed for merge or
+	// retired and no longer accepts writes.
 	ErrRangeRetired = errors.New("virtuallog: range retired")
 
 	// ErrPendingBarrierUnpublished indicates a SplitBarrier or MergeBarrier
 	// committed in Raft and applied locally, awaiting _meta Directory
 	// publication before serving writes at the new RangeEpoch.
 	ErrPendingBarrierUnpublished = errors.New("virtuallog: pending split/merge barrier awaits metadata publication")
+
+	// ErrRightRangeNotDrained indicates a replica attempted to apply a
+	// MergeBarrier on R_left before R_right finished draining its sealed WAL up
+	// to (RightSealedEpoch, RightSealedIndex). Retryable once R_right drains.
+	ErrRightRangeNotDrained = errors.New("virtuallog: merge right range not yet drained to sealed watermark")
 )
 
 // RangeBoundsDescriptor is a consensus-agnostic range routing hint returned in
-// RangeEpochMismatchError after a live split or merge so callers can heal
+// RangeEpochMismatchError after a committed split or merge so callers can heal
 // RangeCache and retry in 1 hop (<1 ms).
 type RangeBoundsDescriptor struct {
 	PartitionID string                  `json:"partition_id"`
@@ -60,8 +66,8 @@ func (d RangeBoundsDescriptor) clone() RangeBoundsDescriptor {
 }
 
 // RangeEpochMismatchError carries the host's updated {Left, Right} (after a
-// split) or {Merged} (after a merge) routing descriptors so gateways heal
-// RangeCache without a _meta round-trip.
+// split) or {Merged} (after a committed merge) routing descriptors so gateways
+// heal RangeCache without a _meta round-trip.
 type RangeEpochMismatchError struct {
 	PartitionID   string
 	ExpectedEpoch uint64
@@ -106,13 +112,29 @@ type SplitBarrierPayload struct {
 // MergeBarrierPayload is the deterministic Raft barrier command committed on
 // R_left to atomically expand [A, B) to [A, C) at NextRangeEpoch and retire
 // adjacent co-located R_right = [B, C) with zero user-key copies.
+// RightSealedEpoch / RightSealedIndex carry R_right's sealed WAL watermark so
+// lagging followers fail closed with ErrRightRangeNotDrained until R_right has
+// drained all committed records into SharedDB before R_left expands over [B, C).
 type MergeBarrierPayload struct {
 	LeftPartitionID  string `json:"left_partition_id"`
 	RightPartitionID string `json:"right_partition_id"`
 	RightRangeID     uint64 `json:"right_range_id"`
 	RightStartKey    []byte `json:"right_start_key"`
 	RightEndKey      []byte `json:"right_end_key,omitempty"`
+	RightSealedEpoch uint64 `json:"right_sealed_epoch,omitempty"`
+	RightSealedIndex uint64 `json:"right_sealed_index,omitempty"`
 	NextRangeEpoch   uint64 `json:"next_range_epoch"`
+}
+
+// FrozenMergeState is persisted on R_right when FreezeForMerge seals and drains
+// R_right before R_left commits MergeBarrier. It enables RecoverAllPending to
+// automatically finish an interrupted merge after a leader crash without
+// advertising uncommitted epoch N+1 to clients.
+type FrozenMergeState struct {
+	LeftPartitionID  string `json:"left_partition_id"`
+	LeftRangeID      uint64 `json:"left_range_id"`
+	RightSealedEpoch uint64 `json:"right_sealed_epoch"`
+	RightSealedIndex uint64 `json:"right_sealed_index"`
 }
 
 // SplitApplyResult summarizes an applied SplitBarrier transition.
@@ -138,15 +160,16 @@ type MergeApplyResult struct {
 // immediately restores post-split/post-merge bounds and pending _meta
 // publications idempotently.
 type LocalRangeMeta struct {
-	PartitionID  string                  `json:"partition_id"`
-	Bounds       replication.RangeBounds `json:"bounds"`
-	RangeEpoch   uint64                  `json:"range_epoch"`
-	Retired      bool                    `json:"retired,omitempty"`
-	MergedInto   *RangeBoundsDescriptor  `json:"merged_into,omitempty"`
-	PendingSplit *SplitBarrierPayload    `json:"pending_split,omitempty"`
-	PendingMerge *MergeBarrierPayload    `json:"pending_merge,omitempty"`
-	LastSplit    *SplitBarrierPayload    `json:"last_split,omitempty"`
-	LastMerge    *MergeBarrierPayload    `json:"last_merge,omitempty"`
+	PartitionID    string                  `json:"partition_id"`
+	Bounds         replication.RangeBounds `json:"bounds"`
+	RangeEpoch     uint64                  `json:"range_epoch"`
+	Retired        bool                    `json:"retired,omitempty"`
+	FrozenForMerge *FrozenMergeState       `json:"frozen_for_merge,omitempty"`
+	MergedInto     *RangeBoundsDescriptor  `json:"merged_into,omitempty"`
+	PendingSplit   *SplitBarrierPayload    `json:"pending_split,omitempty"`
+	PendingMerge   *MergeBarrierPayload    `json:"pending_merge,omitempty"`
+	LastSplit      *SplitBarrierPayload    `json:"last_split,omitempty"`
+	LastMerge      *MergeBarrierPayload    `json:"last_merge,omitempty"`
 }
 
 type rangeTransitionHint struct {
@@ -158,6 +181,67 @@ type rangeTransitionHint struct {
 type pendingBarrierState struct {
 	split *SplitBarrierPayload
 	merge *MergeBarrierPayload
+}
+
+// rangeBarrierState packs all structural range routing state into ONE immutable
+// snapshot published via atomic.Pointer so ProposeWithRangeCheck, RangeBounds,
+// RangeEpoch, and error builders never observe torn split/merge state.
+type rangeBarrierState struct {
+	bounds      replication.RangeBounds
+	epoch       uint64
+	retired     bool
+	frozenMerge *FrozenMergeState
+	hint        *rangeTransitionHint
+	pending     *pendingBarrierState
+}
+
+func (s *rangeBarrierState) clone() rangeBarrierState {
+	if s == nil {
+		return rangeBarrierState{}
+	}
+	cp := rangeBarrierState{
+		bounds:  s.bounds.Clone(),
+		epoch:   s.epoch,
+		retired: s.retired,
+	}
+	if s.frozenMerge != nil {
+		fm := *s.frozenMerge
+		cp.frozenMerge = &fm
+	}
+	if s.hint != nil {
+		h := &rangeTransitionHint{left: s.hint.left.clone()}
+		if s.hint.right != nil {
+			r := s.hint.right.clone()
+			h.right = &r
+		}
+		if s.hint.merged != nil {
+			m := s.hint.merged.clone()
+			h.merged = &m
+		}
+		cp.hint = h
+	}
+	if s.pending != nil {
+		cp.pending = &pendingBarrierState{
+			split: cloneSplitPayload(s.pending.split),
+			merge: cloneMergePayload(s.pending.merge),
+		}
+	}
+	return cp
+}
+
+func (h *PartitionHost) loadRangeState() *rangeBarrierState {
+	if st := h.rangeState.Load(); st != nil {
+		return st
+	}
+	return &rangeBarrierState{bounds: h.rangeBounds.Clone()}
+}
+
+// updateRangeStateLocked atomically clones and updates h.rangeState under opMu.
+// Caller MUST hold h.opMu.
+func (h *PartitionHost) updateRangeStateLocked(fn func(next *rangeBarrierState)) {
+	next := h.loadRangeState().clone()
+	fn(&next)
+	h.rangeState.Store(&next)
 }
 
 // IsBarrierPayload reports whether raw is an encoded SplitBarrierPayload or
@@ -317,6 +401,29 @@ func readRawWM(db *treedb.DB, partitionID string) (rawWMMeta, bool, error) {
 	return m, true, nil
 }
 
+func wmReachesSealed(wm replication.Watermark, wantEpoch, wantIndex uint64) bool {
+	if wantEpoch == 0 && wantIndex == 0 {
+		return true
+	}
+	if wm.Epoch > wantEpoch {
+		return true
+	}
+	return wm.Epoch == wantEpoch && wm.Index >= wantIndex
+}
+
+func rawWMAtLeast(m rawWMMeta, has bool, wantEpoch, wantIndex uint64) bool {
+	if wantEpoch == 0 && wantIndex == 0 {
+		return true
+	}
+	if !has {
+		return wantIndex == 0
+	}
+	if m.epoch > wantEpoch {
+		return true
+	}
+	return m.epoch == wantEpoch && m.index >= wantIndex
+}
+
 // ReadLocalRangeMeta reads the persisted local structural metadata for
 // partitionID from db ("\x00sys/range/<partitionID>/\x00meta").
 func ReadLocalRangeMeta(db *treedb.DB, partitionID string) (LocalRangeMeta, bool, error) {
@@ -379,16 +486,24 @@ func (h *PartitionHost) applyRestoredLocalRangeMeta(m *LocalRangeMeta) {
 	if m == nil {
 		return
 	}
-	h.rangeRetired.Store(m.Retired)
+	next := &rangeBarrierState{
+		bounds:  m.Bounds.Clone(),
+		epoch:   m.RangeEpoch,
+		retired: m.Retired,
+	}
+	if m.FrozenForMerge != nil {
+		fm := *m.FrozenForMerge
+		next.frozenMerge = &fm
+	}
 	if m.PendingSplit != nil || m.PendingMerge != nil {
-		h.pendingBarrier.Store(&pendingBarrierState{
+		next.pending = &pendingBarrierState{
 			split: cloneSplitPayload(m.PendingSplit),
 			merge: cloneMergePayload(m.PendingMerge),
-		})
+		}
 	}
 	if m.MergedInto != nil {
 		merged := m.MergedInto.clone()
-		h.rangeTransitionHint.Store(&rangeTransitionHint{
+		next.hint = &rangeTransitionHint{
 			left: RangeBoundsDescriptor{
 				PartitionID: h.partitionID,
 				RangeID:     parseRangeIDFromPartitionID(h.partitionID),
@@ -396,17 +511,14 @@ func (h *PartitionHost) applyRestoredLocalRangeMeta(m *LocalRangeMeta) {
 				RangeEpoch:  m.RangeEpoch,
 			},
 			merged: &merged,
-		})
-		return
-	}
-	if m.LastSplit != nil {
+		}
+	} else if m.LastSplit != nil {
 		leftDesc := RangeBoundsDescriptor{
 			PartitionID: h.partitionID,
 			RangeID:     parseRangeIDFromPartitionID(h.partitionID),
 			Bounds:      m.Bounds.Clone(),
 			RangeEpoch:  m.RangeEpoch,
 		}
-		// Right descriptor bounds can be reconstructed if stored in db.
 		var rightPtr *RangeBoundsDescriptor
 		if rm, ok, _ := ReadLocalRangeMeta(h.db, m.LastSplit.NewPartitionID); ok {
 			rd := RangeBoundsDescriptor{
@@ -417,11 +529,12 @@ func (h *PartitionHost) applyRestoredLocalRangeMeta(m *LocalRangeMeta) {
 			}
 			rightPtr = &rd
 		}
-		h.rangeTransitionHint.Store(&rangeTransitionHint{
+		next.hint = &rangeTransitionHint{
 			left:  leftDesc,
 			right: rightPtr,
-		})
+		}
 	}
+	h.rangeState.Store(next)
 }
 
 // LocalRangeMeta returns the persisted local structural metadata for this host.
@@ -436,27 +549,38 @@ func (h *PartitionHost) LocalRangeMeta() (LocalRangeMeta, bool, error) {
 
 // IsRetired reports whether this range host was frozen/retired by a merge.
 func (h *PartitionHost) IsRetired() bool {
-	return h.rangeRetired.Load()
+	return h.loadRangeState().retired
+}
+
+// FrozenForMergeState returns the persisted freeze state if this right range
+// was frozen for a merge that has not yet been retired from _meta.
+func (h *PartitionHost) FrozenForMergeState() (*FrozenMergeState, bool) {
+	st := h.loadRangeState()
+	if st.frozenMerge == nil {
+		return nil, false
+	}
+	cp := *st.frozenMerge
+	return &cp, true
 }
 
 // PendingSplitBarrier returns any SplitBarrier committed & applied locally that
 // has not yet been confirmed published in _meta Directory.
 func (h *PartitionHost) PendingSplitBarrier() (*SplitBarrierPayload, bool) {
-	st := h.pendingBarrier.Load()
-	if st == nil || st.split == nil {
+	st := h.loadRangeState()
+	if st.pending == nil || st.pending.split == nil {
 		return nil, false
 	}
-	return cloneSplitPayload(st.split), true
+	return cloneSplitPayload(st.pending.split), true
 }
 
 // PendingMergeBarrier returns any MergeBarrier committed & applied locally that
 // has not yet been confirmed published in _meta Directory.
 func (h *PartitionHost) PendingMergeBarrier() (*MergeBarrierPayload, bool) {
-	st := h.pendingBarrier.Load()
-	if st == nil || st.merge == nil {
+	st := h.loadRangeState()
+	if st.pending == nil || st.pending.merge == nil {
 		return nil, false
 	}
-	return cloneMergePayload(st.merge), true
+	return cloneMergePayload(st.pending.merge), true
 }
 
 // SetSplitAppliedHook registers an optional callback invoked after a
@@ -475,23 +599,49 @@ func (h *PartitionHost) SetMergeAppliedHook(fn func(merged RangeBoundsDescriptor
 	h.opMu.Unlock()
 }
 
-func (h *PartitionHost) buildRangeEpochMismatchError(expectedEpoch uint64, key []byte) *RangeEpochMismatchError {
-	curEpoch := h.rangeEpoch.Load()
-	curBounds := h.currentRangeBounds()
+// MarkMergedInto updates a retired right-hand host's in-memory hint with the
+// committed MergedInto descriptor AFTER R_left commits MergeBarrier so brief
+// in-flight references redirect in 1 hop instead of waiting for _meta refresh.
+func (h *PartitionHost) MarkMergedInto(merged RangeBoundsDescriptor) {
+	mergedCopy := merged.clone()
+	h.opMu.Lock()
+	h.updateRangeStateLocked(func(next *rangeBarrierState) {
+		next.retired = true
+		next.frozenMerge = nil
+		if mergedCopy.RangeEpoch > next.epoch {
+			next.epoch = mergedCopy.RangeEpoch
+		}
+		next.hint = &rangeTransitionHint{
+			left: RangeBoundsDescriptor{
+				PartitionID: h.partitionID,
+				RangeID:     parseRangeIDFromPartitionID(h.partitionID),
+				Bounds:      next.bounds.Clone(),
+				RangeEpoch:  next.epoch,
+			},
+			merged: &mergedCopy,
+		}
+	})
+	h.opMu.Unlock()
+}
+
+func (h *PartitionHost) buildRangeEpochMismatchErrorFromState(st *rangeBarrierState, expectedEpoch uint64, key []byte) *RangeEpochMismatchError {
+	if st == nil {
+		st = h.loadRangeState()
+	}
 	leftDesc := RangeBoundsDescriptor{
 		PartitionID: h.partitionID,
 		RangeID:     parseRangeIDFromPartitionID(h.partitionID),
-		Bounds:      curBounds,
-		RangeEpoch:  curEpoch,
+		Bounds:      st.bounds.Clone(),
+		RangeEpoch:  st.epoch,
 	}
 	var rightPtr, mergedPtr *RangeBoundsDescriptor
-	if hint := h.rangeTransitionHint.Load(); hint != nil {
-		if hint.merged != nil {
-			cp := hint.merged.clone()
+	if st.hint != nil {
+		if st.hint.merged != nil {
+			cp := st.hint.merged.clone()
 			mergedPtr = &cp
 		}
-		if hint.right != nil && hint.left.RangeEpoch == curEpoch {
-			cp := hint.right.clone()
+		if st.hint.right != nil && st.hint.left.RangeEpoch == st.epoch {
+			cp := st.hint.right.clone()
 			rightPtr = &cp
 		}
 	}
@@ -502,7 +652,7 @@ func (h *PartitionHost) buildRangeEpochMismatchError(expectedEpoch uint64, key [
 	return &RangeEpochMismatchError{
 		PartitionID:   h.partitionID,
 		ExpectedEpoch: expectedEpoch,
-		ActualEpoch:   curEpoch,
+		ActualEpoch:   st.epoch,
 		Left:          leftDesc,
 		Right:         rightPtr,
 		Merged:        mergedPtr,
@@ -529,13 +679,19 @@ func (h *PartitionHost) advanceWatermarkNoopUnderDBMu(env replication.CommandEnv
 	if err != nil {
 		return replication.Watermark{}, err
 	}
-	if hasCur && cur.epoch == env.Watermark.Epoch && env.Watermark.Index <= cur.index {
-		return replication.Watermark{
-			PartitionID: h.partitionID,
-			Epoch:       cur.epoch,
-			Term:        cur.term,
-			Index:       cur.index,
-		}, nil
+	if hasCur {
+		if env.Watermark.Epoch < cur.epoch {
+			return replication.Watermark{}, fmt.Errorf("%w: partition %q epoch %d < applied epoch %d",
+				ErrStaleEpoch, h.partitionID, env.Watermark.Epoch, cur.epoch)
+		}
+		if cur.epoch == env.Watermark.Epoch && env.Watermark.Index <= cur.index {
+			return replication.Watermark{
+				PartitionID: h.partitionID,
+				Epoch:       cur.epoch,
+				Term:        cur.term,
+				Index:       cur.index,
+			}, nil
+		}
 	}
 	next := cur
 	next.epoch = env.Watermark.Epoch
@@ -561,11 +717,11 @@ func (h *PartitionHost) advanceWatermarkNoopUnderDBMu(env replication.CommandEnv
 	}, nil
 }
 
-// ProposeWithRangeCheck performs a lock-free RangeEpoch + [StartKey, EndKey) +
-// retired/pending-barrier pre-check before proposing through Propose. If the
-// range splits or merges while the proposal is queued behind a barrier, the
-// apply phase deterministically returns *RangeEpochMismatchError carrying the
-// new {Left, Right} or {Merged} descriptors with zero mutated user keys.
+// ProposeWithRangeCheck performs a single-load, lock-free atomic check against
+// {bounds, epoch, retired, pending, hint} before proposing through Propose.
+// If the range splits or merges while the proposal is queued behind a barrier,
+// the apply phase deterministically returns *RangeEpochMismatchError carrying
+// the new {Left, Right} or {Merged} descriptors with zero mutated user keys.
 func (h *PartitionHost) ProposeWithRangeCheck(
 	ctx context.Context,
 	expectedRangeEpoch uint64,
@@ -575,20 +731,21 @@ func (h *PartitionHost) ProposeWithRangeCheck(
 	applyFn replication.ApplyFunc,
 ) (AppendResult, error) {
 	if h.rangeBoundsEnabled {
-		if h.rangeRetired.Load() {
-			return AppendResult{}, h.buildRangeEpochMismatchError(expectedRangeEpoch, key)
-		}
-		if h.requireMetaPublishOnBarrier {
-			if st := h.pendingBarrier.Load(); st != nil && (st.split != nil || st.merge != nil) {
-				return AppendResult{}, ErrPendingBarrierUnpublished
+		st := h.loadRangeState()
+		if st.retired {
+			if st.hint != nil && st.hint.merged != nil {
+				return AppendResult{}, h.buildRangeEpochMismatchErrorFromState(st, expectedRangeEpoch, key)
 			}
+			return AppendResult{}, ErrRangeRetired
 		}
-		curEpoch := h.rangeEpoch.Load()
-		if expectedRangeEpoch > 0 && curEpoch != expectedRangeEpoch {
-			return AppendResult{}, h.buildRangeEpochMismatchError(expectedRangeEpoch, key)
+		if h.requireMetaPublishOnBarrier && st.pending != nil && (st.pending.split != nil || st.pending.merge != nil) {
+			return AppendResult{}, ErrPendingBarrierUnpublished
 		}
-		if len(key) > 0 && !h.currentRangeBounds().ContainsKey(key) {
-			return AppendResult{}, h.buildRangeEpochMismatchError(expectedRangeEpoch, key)
+		if expectedRangeEpoch > 0 && st.epoch != expectedRangeEpoch {
+			return AppendResult{}, h.buildRangeEpochMismatchErrorFromState(st, expectedRangeEpoch, key)
+		}
+		if len(key) > 0 && !st.bounds.ContainsKey(key) {
+			return AppendResult{}, h.buildRangeEpochMismatchErrorFromState(st, expectedRangeEpoch, key)
 		}
 	}
 	return h.Propose(ctx, idempotencyKey, payload, applyFn)
@@ -617,12 +774,12 @@ func (h *PartitionHost) ProposeSplitBarrier(ctx context.Context, p SplitBarrierP
 	if p.NewRangeID == 0 {
 		p.NewRangeID = parseRangeIDFromPartitionID(p.NewPartitionID)
 	}
+	st := h.loadRangeState()
 	if p.NextRangeEpoch == 0 {
-		p.NextRangeEpoch = h.rangeEpoch.Load() + 1
+		p.NextRangeEpoch = st.epoch + 1
 	}
 
-	curBounds := h.currentRangeBounds()
-	if err := validateSplitKeyWithinBounds(curBounds, p.SplitKey); err != nil {
+	if err := validateSplitKeyWithinBounds(st.bounds, p.SplitKey); err != nil {
 		return SplitApplyResult{}, err
 	}
 
@@ -671,14 +828,14 @@ func (h *PartitionHost) ProposeMergeBarrier(ctx context.Context, p MergeBarrierP
 	if p.RightRangeID == 0 {
 		p.RightRangeID = parseRangeIDFromPartitionID(p.RightPartitionID)
 	}
-	curBounds := h.currentRangeBounds()
-	if len(curBounds.EndKey) == 0 || !bytes.Equal(curBounds.EndKey, p.RightStartKey) {
+	st := h.loadRangeState()
+	if len(st.bounds.EndKey) == 0 || !bytes.Equal(st.bounds.EndKey, p.RightStartKey) {
 		return MergeApplyResult{}, fmt.Errorf("%w: merge barrier right start %x != left end %x",
-			ErrInvalidConfig, p.RightStartKey, curBounds.EndKey)
+			ErrInvalidConfig, p.RightStartKey, st.bounds.EndKey)
 	}
-	if p.NextRangeEpoch <= h.rangeEpoch.Load() {
+	if p.NextRangeEpoch <= st.epoch {
 		return MergeApplyResult{}, fmt.Errorf("%w: merge barrier NextRangeEpoch %d <= current %d",
-			ErrStaleEpoch, p.NextRangeEpoch, h.rangeEpoch.Load())
+			ErrStaleEpoch, p.NextRangeEpoch, st.epoch)
 	}
 
 	encoded, err := EncodeMergeBarrierPayload(p)
@@ -703,13 +860,14 @@ func (h *PartitionHost) ProposeMergeBarrier(ctx context.Context, p MergeBarrierP
 	return out, nil
 }
 
-// FreezeForMerge drains all committed writes on this right-hand range into
-// SharedDB, seals its active Loglet so no new writes can commit on any replica,
-// and atomically persists Retired + MergedInto metadata so concurrent callers
-// immediately receive *RangeEpochMismatchError pointing to the merged left range.
+// FreezeForMerge seals this right-hand range's active Loglet, drains every
+// committed record up to the sealed watermark into SharedDB, verifies that the
+// persisted DB watermark has reached the sealed watermark, and atomically
+// persists Retired + FrozenForMerge metadata WITHOUT bumping RangeEpoch or
+// advertising an uncommitted MergedInto descriptor.
 //
-// FreezeForMerge is idempotent if called again after a partial crash.
-func (h *PartitionHost) FreezeForMerge(ctx context.Context, merged RangeBoundsDescriptor) (replication.Watermark, error) {
+// FreezeForMerge is idempotent if re-invoked during crash recovery.
+func (h *PartitionHost) FreezeForMerge(ctx context.Context, leftPartitionID string, leftRangeID uint64) (replication.Watermark, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -718,6 +876,9 @@ func (h *PartitionHost) FreezeForMerge(ctx context.Context, merged RangeBoundsDe
 	}
 	if !h.rangeBoundsEnabled {
 		return replication.Watermark{}, fmt.Errorf("%w: FreezeForMerge requires RangeBounds-enabled PartitionHost", ErrInvalidConfig)
+	}
+	if strings.TrimSpace(leftPartitionID) == "" {
+		return replication.Watermark{}, fmt.Errorf("%w: FreezeForMerge requires non-empty leftPartitionID", ErrInvalidConfig)
 	}
 
 	// Lock hierarchy: appendMu -> applyMu -> opMu -> dbMu.
@@ -738,16 +899,28 @@ func (h *PartitionHost) FreezeForMerge(ctx context.Context, merged RangeBoundsDe
 	}
 	h.opMu.Unlock()
 
-	// Seal active loglet first so no further writes can commit to R_right.
-	var sealedIdx uint64
+	var (
+		sealedEpoch uint64
+		sealedIdx   uint64
+	)
 	if activeLoglet != nil {
+		sealedEpoch = activeLoglet.Epoch()
 		idx, err := activeLoglet.Seal(ctx)
-		if err != nil && !errors.Is(err, ErrEpochSealed) {
-			return replication.Watermark{}, fmt.Errorf("virtuallog: seal right range %q for merge: %w", h.partitionID, err)
+		if err != nil {
+			if !errors.Is(err, ErrEpochSealed) {
+				return replication.Watermark{}, fmt.Errorf("virtuallog: seal right range %q for merge: %w", h.partitionID, err)
+			}
+			// Already sealed on a prior attempt: fetch authoritative sealed watermark!
+			wm, werr := activeLoglet.Watermark(ctx)
+			if werr != nil {
+				return replication.Watermark{}, fmt.Errorf("virtuallog: read sealed right range %q watermark: %w", h.partitionID, werr)
+			}
+			if wm.Epoch > 0 {
+				sealedEpoch = wm.Epoch
+			}
+			idx = wm.Index
 		}
 		sealedIdx = idx
-		// Drain every committed entry up to sealedIdx into SharedDB before
-		// R_left expands over [B, C).
 		if err := h.replayFromLogletUnderApplyMu(ctx, activeLoglet, sealedIdx); err != nil {
 			return replication.Watermark{}, fmt.Errorf("virtuallog: drain sealed right range %q: %w", h.partitionID, err)
 		}
@@ -763,13 +936,30 @@ func (h *PartitionHost) FreezeForMerge(ctx context.Context, merged RangeBoundsDe
 		h.dbMu.Unlock()
 		return replication.Watermark{}, err
 	}
-	mergedCopy := merged.clone()
+	if sealedIdx > 0 && !wmReachesSealed(curWM, sealedEpoch, sealedIdx) {
+		h.dbMu.Unlock()
+		return replication.Watermark{}, fmt.Errorf("%w: right range %q applied watermark (%d,%d) behind sealed (%d,%d)",
+			ErrRightRangeNotDrained, h.partitionID, curWM.Epoch, curWM.Index, sealedEpoch, sealedIdx)
+	}
+	// If the range had zero writes, preserve sealedEpoch/0 as the sealed watermark.
+	if curWM.Epoch == 0 && sealedEpoch > 0 {
+		curWM.PartitionID = h.partitionID
+		curWM.Epoch = sealedEpoch
+	}
+
+	st := h.loadRangeState()
+	frozen := FrozenMergeState{
+		LeftPartitionID:  leftPartitionID,
+		LeftRangeID:      leftRangeID,
+		RightSealedEpoch: curWM.Epoch,
+		RightSealedIndex: curWM.Index,
+	}
 	meta := LocalRangeMeta{
-		PartitionID: h.partitionID,
-		Bounds:      h.currentRangeBounds(),
-		RangeEpoch:  max(h.rangeEpoch.Load(), mergedCopy.RangeEpoch),
-		Retired:     true,
-		MergedInto:  &mergedCopy,
+		PartitionID:    h.partitionID,
+		Bounds:         st.bounds.Clone(),
+		RangeEpoch:     st.epoch, // Keep current epoch; do NOT publish uncommitted N+1!
+		Retired:        true,
+		FrozenForMerge: &frozen,
 	}
 	metaRaw, err := json.Marshal(meta)
 	if err != nil {
@@ -795,20 +985,14 @@ func (h *PartitionHost) FreezeForMerge(ctx context.Context, merged RangeBoundsDe
 	h.dbMu.Unlock()
 
 	h.opMu.Lock()
-	h.rangeRetired.Store(true)
-	if meta.RangeEpoch > h.rangeEpoch.Load() {
-		h.rangeEpoch.Store(meta.RangeEpoch)
-	}
-	h.rangeTransitionHint.Store(&rangeTransitionHint{
-		left: RangeBoundsDescriptor{
-			PartitionID: h.partitionID,
-			RangeID:     parseRangeIDFromPartitionID(h.partitionID),
-			Bounds:      meta.Bounds.Clone(),
-			RangeEpoch:  meta.RangeEpoch,
-		},
-		merged: &mergedCopy,
+	h.updateRangeStateLocked(func(next *rangeBarrierState) {
+		next.retired = true
+		fmCopy := frozen
+		next.frozenMerge = &fmCopy
+		// Do NOT set hint.merged before MergeBarrier commits on R_left!
+		next.hint = nil
 	})
-	h.abortReadyAppliesLocked(h.buildRangeEpochMismatchError(0, nil))
+	h.abortReadyAppliesLocked(ErrRangeRetired)
 	h.opMu.Unlock()
 
 	return curWM, nil
@@ -838,16 +1022,20 @@ func (h *PartitionHost) clearPendingBarrier(ctx context.Context, isSplit bool, r
 	defer h.applyMu.Unlock()
 
 	h.dbMu.Lock()
-	defer h.dbMu.Unlock()
 	if h.dbClosed || h.db == nil {
+		h.dbMu.Unlock()
 		return ErrClosed
 	}
 	meta, found, err := ReadLocalRangeMeta(h.db, h.partitionID)
 	if err != nil {
+		h.dbMu.Unlock()
 		return err
 	}
 	if !found {
-		h.pendingBarrier.Store(nil)
+		h.dbMu.Unlock()
+		h.opMu.Lock()
+		h.updateRangeStateLocked(func(next *rangeBarrierState) { next.pending = nil })
+		h.opMu.Unlock()
 		return nil
 	}
 	changed := false
@@ -862,30 +1050,40 @@ func (h *PartitionHost) clearPendingBarrier(ctx context.Context, isSplit bool, r
 	if changed {
 		raw, err := json.Marshal(meta)
 		if err != nil {
+			h.dbMu.Unlock()
 			return err
 		}
 		batch := h.db.NewBatch()
 		if batch == nil {
+			h.dbMu.Unlock()
 			return treedb.ErrClosed
 		}
 		if err := batch.Set(sysRangeMetaKey(h.partitionID), raw); err != nil {
 			_ = batch.Close()
+			h.dbMu.Unlock()
 			return err
 		}
 		if err := h.commitBatchUnderDBMu(batch); err != nil {
 			_ = batch.Close()
+			h.dbMu.Unlock()
 			return err
 		}
 		_ = batch.Close()
 	}
-	if meta.PendingSplit == nil && meta.PendingMerge == nil {
-		h.pendingBarrier.Store(nil)
-	} else {
-		h.pendingBarrier.Store(&pendingBarrierState{
-			split: cloneSplitPayload(meta.PendingSplit),
-			merge: cloneMergePayload(meta.PendingMerge),
-		})
-	}
+	h.dbMu.Unlock()
+
+	h.opMu.Lock()
+	h.updateRangeStateLocked(func(next *rangeBarrierState) {
+		if meta.PendingSplit == nil && meta.PendingMerge == nil {
+			next.pending = nil
+		} else {
+			next.pending = &pendingBarrierState{
+				split: cloneSplitPayload(meta.PendingSplit),
+				merge: cloneMergePayload(meta.PendingMerge),
+			}
+		}
+	})
+	h.opMu.Unlock()
 	return nil
 }
 
@@ -947,13 +1145,11 @@ func (h *PartitionHost) applySplitBarrierUnderApplyMu(
 		h.dbMu.Unlock()
 		return replication.ApplyResult{}, err
 	}
-	curBounds := h.currentRangeBounds()
-	curEpoch := h.rangeEpoch.Load()
+	st := h.loadRangeState()
+	curBounds := st.bounds.Clone()
+	curEpoch := st.epoch
 
-	// Idempotent duplicate replay check: if watermark already >= env.Watermark
-	// OR host already advanced to >= p.NextRangeEpoch, verify whether this is a
-	// genuine replay of the same split (Duplicate=true) vs a stale racing split
-	// targeting an already-bumped epoch (ErrRangeEpochMismatch).
+	// Idempotent duplicate replay vs stale racing split check.
 	if (hasCurWM && curWM.epoch == env.Watermark.Epoch && env.Watermark.Index <= curWM.index) ||
 		curEpoch >= p.NextRangeEpoch {
 		existingMeta, hasMeta, _ := ReadLocalRangeMeta(h.db, h.partitionID)
@@ -967,7 +1163,7 @@ func (h *PartitionHost) applySplitBarrierUnderApplyMu(
 			if werr != nil {
 				return replication.ApplyResult{}, werr
 			}
-			return replication.ApplyResult{Applied: false, Watermark: wm}, h.buildRangeEpochMismatchError(p.NextRangeEpoch-1, p.SplitKey)
+			return replication.ApplyResult{Applied: false, Watermark: wm}, h.buildRangeEpochMismatchErrorFromState(st, p.NextRangeEpoch-1, p.SplitKey)
 		}
 		leftDesc := RangeBoundsDescriptor{
 			PartitionID: h.partitionID,
@@ -988,7 +1184,6 @@ func (h *PartitionHost) applySplitBarrierUnderApplyMu(
 			Bounds:      rightBounds,
 			RangeEpoch:  max(curEpoch, p.NextRangeEpoch),
 		}
-		// Advance watermark if this is a newer index repeating an already-applied split.
 		wm := env.Watermark
 		if hasCurWM && curWM.epoch == env.Watermark.Epoch && env.Watermark.Index <= curWM.index {
 			wm = replication.Watermark{
@@ -1129,8 +1324,6 @@ func (h *PartitionHost) applySplitBarrierUnderApplyMu(
 	h.applier = newApplier
 	h.applierOpts = newApplierOpts
 	h.rangeBounds = leftBounds.Clone()
-	lbAtomic := leftBounds.Clone()
-	h.rangeBoundsPtr.Store(&lbAtomic)
 	h.dbMu.Unlock()
 
 	leftDesc := RangeBoundsDescriptor{
@@ -1146,14 +1339,18 @@ func (h *PartitionHost) applySplitBarrierUnderApplyMu(
 		RangeEpoch:  p.NextRangeEpoch,
 	}
 
+	// Single atomic publication of {bounds, epoch, hint, pending} — never torn!
 	h.opMu.Lock()
-	h.rangeEpoch.Store(p.NextRangeEpoch)
 	rdCopy := rightDesc.clone()
-	h.rangeTransitionHint.Store(&rangeTransitionHint{
-		left:  leftDesc.clone(),
-		right: &rdCopy,
+	h.updateRangeStateLocked(func(next *rangeBarrierState) {
+		next.bounds = leftBounds.Clone()
+		next.epoch = p.NextRangeEpoch
+		next.hint = &rangeTransitionHint{
+			left:  leftDesc.clone(),
+			right: &rdCopy,
+		}
+		next.pending = &pendingBarrierState{split: splitCopy}
 	})
-	h.pendingBarrier.Store(&pendingBarrierState{split: splitCopy})
 	hook := h.onSplitApplied
 	h.opMu.Unlock()
 
@@ -1199,8 +1396,9 @@ func (h *PartitionHost) applyMergeBarrierUnderApplyMu(
 		h.dbMu.Unlock()
 		return replication.ApplyResult{}, err
 	}
-	curBounds := h.currentRangeBounds()
-	curEpoch := h.rangeEpoch.Load()
+	st := h.loadRangeState()
+	curBounds := st.bounds.Clone()
+	curEpoch := st.epoch
 
 	// Crash-idempotent replay guard (distinguishing genuine replay vs stale racing merge).
 	if (hasCurWM && curWM.epoch == env.Watermark.Epoch && env.Watermark.Index <= curWM.index) ||
@@ -1215,7 +1413,7 @@ func (h *PartitionHost) applyMergeBarrierUnderApplyMu(
 			if werr != nil {
 				return replication.ApplyResult{}, werr
 			}
-			return replication.ApplyResult{Applied: false, Watermark: wm}, h.buildRangeEpochMismatchError(p.NextRangeEpoch-1, p.RightStartKey)
+			return replication.ApplyResult{Applied: false, Watermark: wm}, h.buildRangeEpochMismatchErrorFromState(st, p.NextRangeEpoch-1, p.RightStartKey)
 		}
 		mergedDesc := RangeBoundsDescriptor{
 			PartitionID: h.partitionID,
@@ -1257,6 +1455,23 @@ func (h *PartitionHost) applyMergeBarrierUnderApplyMu(
 		h.dbMu.Unlock()
 		return replication.ApplyResult{}, fmt.Errorf("%w: merge barrier right start %x != left end %x",
 			ErrInvalidConfig, p.RightStartKey, curBounds.EndKey)
+	}
+
+	// Follower / replica drain safety fence: refuse to expand R_left over [B, C)
+	// until R_right on this SharedDB has applied at least (RightSealedEpoch,
+	// RightSealedIndex), preventing lagging R_right replays from overwriting
+	// newer post-merge R_left writes!
+	if p.RightSealedIndex > 0 || p.RightSealedEpoch > 0 {
+		rightWM, hasRightWM, rerr := readRawWM(h.db, p.RightPartitionID)
+		if rerr != nil {
+			h.dbMu.Unlock()
+			return replication.ApplyResult{}, rerr
+		}
+		if !rawWMAtLeast(rightWM, hasRightWM, p.RightSealedEpoch, p.RightSealedIndex) {
+			h.dbMu.Unlock()
+			return replication.ApplyResult{}, fmt.Errorf("%w: right %q local watermark (%d,%d) < sealed (%d,%d)",
+				ErrRightRangeNotDrained, p.RightPartitionID, rightWM.epoch, rightWM.index, p.RightSealedEpoch, p.RightSealedIndex)
+		}
 	}
 
 	mergedBounds := replication.RangeBounds{
@@ -1349,17 +1564,18 @@ func (h *PartitionHost) applyMergeBarrierUnderApplyMu(
 	h.applier = newApplier
 	h.applierOpts = newApplierOpts
 	h.rangeBounds = mergedBounds.Clone()
-	mbAtomic := mergedBounds.Clone()
-	h.rangeBoundsPtr.Store(&mbAtomic)
 	h.dbMu.Unlock()
 
 	h.opMu.Lock()
-	h.rangeEpoch.Store(p.NextRangeEpoch)
-	h.rangeTransitionHint.Store(&rangeTransitionHint{
-		left:   mergedDesc.clone(),
-		merged: &mergedPtr,
+	h.updateRangeStateLocked(func(next *rangeBarrierState) {
+		next.bounds = mergedBounds.Clone()
+		next.epoch = p.NextRangeEpoch
+		next.hint = &rangeTransitionHint{
+			left:   mergedDesc.clone(),
+			merged: &mergedPtr,
+		}
+		next.pending = &pendingBarrierState{merge: mergeCopy}
 	})
-	h.pendingBarrier.Store(&pendingBarrierState{merge: mergeCopy})
 	hook := h.onMergeApplied
 	h.opMu.Unlock()
 

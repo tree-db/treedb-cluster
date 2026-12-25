@@ -88,6 +88,11 @@ type PartitionHostConfig struct {
 	// MarkMergePublished confirms _meta Directory publication after a barrier.
 	RequireMetaPublishOnBarrier bool
 
+	// OnSplitApplied optionally registers a callback invoked immediately after a
+	// SplitBarrier commits locally (including during mount/recovery log replay,
+	// strictly outside dbMu and opMu).
+	OnSplitApplied func(left, right RangeBoundsDescriptor)
+
 	// ApplyFunc applies committed command envelopes during cold-mount tail
 	// replay, catch-up before applying a newer index, and as the default when
 	// Propose is called with a nil applyFn.
@@ -227,11 +232,7 @@ type PartitionHost struct {
 	ownsDB                      bool
 	rangeBoundsEnabled          bool
 	rangeBounds                 replication.RangeBounds
-	rangeBoundsPtr              atomic.Pointer[replication.RangeBounds]
-	rangeEpoch                  atomic.Uint64
-	rangeRetired                atomic.Bool
-	rangeTransitionHint         atomic.Pointer[rangeTransitionHint]
-	pendingBarrier              atomic.Pointer[pendingBarrierState]
+	rangeState                  atomic.Pointer[rangeBarrierState]
 	extractRoutingKey           func(payload []byte) ([]byte, bool)
 	requireMetaPublishOnBarrier bool
 	onSplitApplied              func(left, right RangeBoundsDescriptor)
@@ -519,7 +520,7 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 	if rangeBoundsEnabled && db != nil {
 		if meta, found, merr := ReadLocalRangeMeta(db, cfg.PartitionID); merr == nil && found {
 			if meta.RangeEpoch > initialRangeEpoch ||
-				(meta.RangeEpoch == initialRangeEpoch && (meta.Retired || meta.PendingSplit != nil || meta.PendingMerge != nil || meta.LastSplit != nil || meta.LastMerge != nil)) {
+				(meta.RangeEpoch == initialRangeEpoch && (meta.Retired || meta.FrozenForMerge != nil || meta.PendingSplit != nil || meta.PendingMerge != nil || meta.LastSplit != nil || meta.LastMerge != nil)) {
 				restoredMeta = &meta
 				initialRangeEpoch = meta.RangeEpoch
 				rangeBounds = meta.Bounds.Clone()
@@ -588,6 +589,7 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		rangeBounds:                 rangeBounds,
 		extractRoutingKey:           cfg.ExtractRoutingKey,
 		requireMetaPublishOnBarrier: cfg.RequireMetaPublishOnBarrier,
+		onSplitApplied:              cfg.OnSplitApplied,
 		rangeSnapshotSource:         cfg.RangeSnapshotSource,
 		db:                          db,
 		remoteHandle:                remoteHandle,
@@ -607,11 +609,11 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 	}
 	host.vlogPtr.Store(vlog)
 	host.roleCode.Store(roleToCode(role))
-	host.rangeEpoch.Store(initialRangeEpoch)
-	if rangeBoundsEnabled {
-		rbCopy := rangeBounds.Clone()
-		host.rangeBoundsPtr.Store(&rbCopy)
+	initState := &rangeBarrierState{
+		bounds: rangeBounds.Clone(),
+		epoch:  initialRangeEpoch,
 	}
+	host.rangeState.Store(initState)
 	if restoredMeta != nil {
 		host.applyRestoredLocalRangeMeta(restoredMeta)
 	}
@@ -2006,25 +2008,29 @@ func (h *PartitionHost) applyEnvelopeUnderApplyMu(
 		return replication.ApplyResult{}, ErrClosed
 	}
 	if h.rangeBoundsEnabled {
-		if h.rangeRetired.Load() {
-			wm, werr := h.advanceWatermarkNoopUnderDBMu(env)
-			if werr != nil {
-				return replication.ApplyResult{}, werr
+		st := h.loadRangeState()
+		if st.retired {
+			if st.hint != nil && st.hint.merged != nil {
+				wm, werr := h.advanceWatermarkNoopUnderDBMu(env)
+				if werr != nil {
+					return replication.ApplyResult{}, werr
+				}
+				var key []byte
+				if h.extractRoutingKey != nil {
+					key, _ = h.extractRoutingKey(env.Payload)
+				}
+				return replication.ApplyResult{Applied: false, Watermark: wm}, h.buildRangeEpochMismatchErrorFromState(st, 0, key)
 			}
-			var key []byte
-			if h.extractRoutingKey != nil {
-				key, _ = h.extractRoutingKey(env.Payload)
-			}
-			return replication.ApplyResult{Applied: false, Watermark: wm}, h.buildRangeEpochMismatchError(0, key)
+			return replication.ApplyResult{}, ErrRangeRetired
 		}
 		if h.extractRoutingKey != nil {
 			if key, ok := h.extractRoutingKey(env.Payload); ok {
-				if !h.currentRangeBounds().ContainsKey(key) {
+				if !st.bounds.ContainsKey(key) {
 					wm, werr := h.advanceWatermarkNoopUnderDBMu(env)
 					if werr != nil {
 						return replication.ApplyResult{}, werr
 					}
-					return replication.ApplyResult{Applied: false, Watermark: wm}, h.buildRangeEpochMismatchError(0, key)
+					return replication.ApplyResult{Applied: false, Watermark: wm}, h.buildRangeEpochMismatchErrorFromState(st, 0, key)
 				}
 			}
 		}
@@ -2039,7 +2045,7 @@ func (h *PartitionHost) applyEnvelopeUnderApplyMu(
 		if h.extractRoutingKey != nil {
 			key, _ = h.extractRoutingKey(env.Payload)
 		}
-		return replication.ApplyResult{Applied: false, Watermark: wm}, h.buildRangeEpochMismatchError(0, key)
+		return replication.ApplyResult{Applied: false, Watermark: wm}, h.buildRangeEpochMismatchErrorFromState(h.loadRangeState(), 0, key)
 	}
 	return res, err
 }
@@ -2079,13 +2085,13 @@ func (h *PartitionHost) applyBatchEnvelopesUnderApplyMu(
 		return nil, errors.ErrUnsupported
 	}
 	if h.rangeBoundsEnabled {
-		if h.rangeRetired.Load() {
+		st := h.loadRangeState()
+		if st.retired {
 			return nil, replication.ErrOutOfRangeBounds
 		}
 		if h.extractRoutingKey != nil {
-			curBounds := h.currentRangeBounds()
 			for _, env := range envs {
-				if key, ok := h.extractRoutingKey(env.Payload); ok && !curBounds.ContainsKey(key) {
+				if key, ok := h.extractRoutingKey(env.Payload); ok && !st.bounds.ContainsKey(key) {
 					return nil, replication.ErrOutOfRangeBounds
 				}
 			}

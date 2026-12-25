@@ -631,6 +631,213 @@ func TestAutoSplitWatcher_ThresholdSplitsUsingEstimateRangeSplitKey(t *testing.T
 	}
 }
 
+// gatedRangeLoglet allows pausing a specific Propose's Append return so tests
+// can deterministically force ReadLinearizable / SyncOnce (drainLogletUnlocked)
+// on RolePrimary to replay that entry ahead of the Propose goroutine.
+type gatedRangeLoglet struct {
+	*memRangeLoglet
+	gateKey  string
+	appended chan struct{}
+	release  chan struct{}
+}
+
+func (g *gatedRangeLoglet) Append(ctx context.Context, env replication.CommandEnvelope) (replication.Watermark, error) {
+	wm, err := g.memRangeLoglet.Append(ctx, env)
+	if err == nil && env.IdempotencyKey == g.gateKey {
+		close(g.appended)
+		<-g.release
+	}
+	return wm, err
+}
+
+// TestPropose_ConcurrentReadLinearizableAndSyncOnceAcrossLiveSplit_NoSilentLostWrite
+// is a regression test for Blocking Finding 1: when drainLogletUnlocked runs on
+// RolePrimary (via ReadLinearizable or SyncOnce) and replays a post-split
+// out-of-bounds entry ahead of its in-flight Propose caller, Propose MUST
+// receive *RangeEpochMismatchError and NEVER silently return (AppendResult, nil).
+func TestPropose_ConcurrentReadLinearizableAndSyncOnceAcrossLiveSplit_NoSilentLostWrite(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	db := openSharedTestDB(t)
+	baseLL := newMemRangeLoglet("range-1", 1)
+	ll := &gatedRangeLoglet{
+		memRangeLoglet: baseLL,
+		gateKey:        "oob-after-split",
+		appended:       make(chan struct{}),
+		release:        make(chan struct{}),
+	}
+	bounds := replication.RangeBounds{}
+	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:       "range-1",
+		OwnerID:           "primary-1",
+		SharedDB:          db,
+		RangeBounds:       &bounds,
+		RangeEpoch:        1,
+		Loglet:            ll,
+		ApplyFunc:         smKVApplyFunc,
+		ExtractRoutingKey: kvExtractRoutingKey,
+		CanBatchApply: func(env replication.CommandEnvelope) bool {
+			return !virtuallog.IsBarrierPayload(env.Payload)
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost: %v", err)
+	}
+	defer func() { _ = host.Close() }()
+
+	// Split range-1 at "m" -> ["", "m") at RangeEpoch=2.
+	if _, err := host.ProposeSplitBarrier(ctx, virtuallog.SplitBarrierPayload{
+		ParentPartitionID: "range-1",
+		NewPartitionID:    "range-2",
+		NewRangeID:        2,
+		SplitKey:          []byte("m"),
+		NextRangeEpoch:    2,
+	}); err != nil {
+		t.Fatalf("ProposeSplitBarrier: %v", err)
+	}
+
+	// Start a Propose for out-of-bounds key "z9" that commits into the loglet
+	// and pauses BEFORE returning from Append.
+	proposeErrCh := make(chan error, 1)
+	go func() {
+		_, perr := host.Propose(ctx, "oob-after-split", kvOpEnc([]byte("z9"), []byte("val-z9")), nil)
+		proposeErrCh <- perr
+	}()
+
+	<-ll.appended
+
+	// Force drainLogletUnlocked on RolePrimary via ReadLinearizable AND SyncOnce
+	// while the out-of-bounds Propose is still in-flight!
+	if err := host.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(_ *treedb.DB) error {
+		return nil
+	}); err != nil {
+		close(ll.release)
+		t.Fatalf("ReadLinearizable on primary across post-split oob entry: %v", err)
+	}
+	if _, err := host.SyncOnce(ctx); err != nil {
+		close(ll.release)
+		t.Fatalf("SyncOnce on primary: %v", err)
+	}
+
+	// Release the gated Propose goroutine: it MUST receive RangeEpochMismatchError!
+	close(ll.release)
+	perr := <-proposeErrCh
+	var mismatch *virtuallog.RangeEpochMismatchError
+	if !errors.As(perr, &mismatch) {
+		t.Fatalf("expected *virtuallog.RangeEpochMismatchError (never nil!), got %v", perr)
+	}
+	if mismatch.Right == nil || mismatch.Right.PartitionID != "range-2" {
+		t.Fatalf("expected Right hint range-2 in mismatch error, got %+v", mismatch)
+	}
+	// Verify "z9" was NOT written to SharedDB.
+	if v, err := db.Get([]byte("z9")); err == nil && len(v) > 0 {
+		t.Fatalf("out-of-bounds key z9 should not exist in SharedDB, got %q", v)
+	}
+}
+
+// TestMergeBarrier_FollowerFailsClosedUntilRightRangeDrains verifies that a
+// lagging follower refuses to apply MergeBarrier on R_left (returning
+// ErrRightRangeNotDrained) until R_right has drained up to its sealed WAL
+// watermark, preventing stale R_right replays from overwriting post-merge R_left writes.
+func TestMergeBarrier_FollowerFailsClosedUntilRightRangeDrains(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	pDB := openSharedTestDB(t)
+	fDB := openSharedTestDB(t)
+
+	ll1 := newMemRangeLoglet("range-1", 1)
+	ll2 := newMemRangeLoglet("range-2", 1)
+
+	b1 := replication.RangeBounds{StartKey: nil, EndKey: []byte("m")}
+	b2 := replication.RangeBounds{StartKey: []byte("m"), EndKey: nil}
+
+	pLeft, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: "range-1", OwnerID: "p1", SharedDB: pDB, RangeBounds: &b1, RangeEpoch: 2, Loglet: ll1, ApplyFunc: smKVApplyFunc,
+	})
+	if err != nil {
+		t.Fatalf("pLeft: %v", err)
+	}
+	defer func() { _ = pLeft.Close() }()
+
+	pRight, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: "range-2", OwnerID: "p1", SharedDB: pDB, RangeBounds: &b2, RangeEpoch: 2, Loglet: ll2, ApplyFunc: smKVApplyFunc,
+	})
+	if err != nil {
+		t.Fatalf("pRight: %v", err)
+	}
+	defer func() { _ = pRight.Close() }()
+
+	fLeft, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: "range-1", OwnerID: "f1", SharedDB: fDB, RangeBounds: &b1, RangeEpoch: 2, Loglet: ll1, ApplyFunc: smKVApplyFunc,
+	}, virtuallog.ReplicaOptions{})
+	if err != nil {
+		t.Fatalf("fLeft: %v", err)
+	}
+	defer func() { _ = fLeft.CloseLocalOnly() }()
+
+	fRight, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: "range-2", OwnerID: "f1", SharedDB: fDB, RangeBounds: &b2, RangeEpoch: 2, Loglet: ll2, ApplyFunc: smKVApplyFunc,
+	}, virtuallog.ReplicaOptions{})
+	if err != nil {
+		t.Fatalf("fRight: %v", err)
+	}
+	defer func() { _ = fRight.CloseLocalOnly() }()
+
+	// Write "z1" to pRight so ll2 advances to (Epoch=1, Index=1).
+	if _, err := pRight.Propose(ctx, "r-w1", kvOpEnc([]byte("z1"), []byte("old-right")), nil); err != nil {
+		t.Fatalf("pRight Propose: %v", err)
+	}
+
+	// Freeze pRight -> sealed watermark (Epoch=1, Index=1), then commit MergeBarrier on pLeft.
+	sealedWM, err := pRight.FreezeForMerge(ctx, "range-1", 1)
+	if err != nil {
+		t.Fatalf("FreezeForMerge: %v", err)
+	}
+	if sealedWM.Index != 1 {
+		t.Fatalf("expected sealedWM.Index=1, got %+v", sealedWM)
+	}
+	// Verify pRight does NOT advertise uncommitted epoch 3 yet (returns ErrRangeRetired).
+	if _, err := pRight.ProposeWithRangeCheck(ctx, 2, []byte("z2"), "r-w2", kvOpEnc([]byte("z2"), []byte("x")), nil); !errors.Is(err, virtuallog.ErrRangeRetired) {
+		t.Fatalf("expected ErrRangeRetired on frozen right before merge commit, got %v", err)
+	}
+
+	if _, err := pLeft.ProposeMergeBarrier(ctx, virtuallog.MergeBarrierPayload{
+		LeftPartitionID:  "range-1",
+		RightPartitionID: "range-2",
+		RightRangeID:     2,
+		RightStartKey:    []byte("m"),
+		RightEndKey:      nil,
+		RightSealedEpoch: sealedWM.Epoch,
+		RightSealedIndex: sealedWM.Index,
+		NextRangeEpoch:   3,
+	}); err != nil {
+		t.Fatalf("ProposeMergeBarrier: %v", err)
+	}
+	// Post-merge overwrite of "z1" on pLeft.
+	if _, err := pLeft.Propose(ctx, "l-w2", kvOpEnc([]byte("z1"), []byte("new-merged")), nil); err != nil {
+		t.Fatalf("pLeft post-merge Propose: %v", err)
+	}
+
+	// Follower fLeft attempts SyncOnce BEFORE fRight has drained ll2 -> MUST fail closed with ErrRightRangeNotDrained!
+	if _, err := fLeft.SyncOnce(ctx); !errors.Is(err, virtuallog.ErrRightRangeNotDrained) {
+		t.Fatalf("expected ErrRightRangeNotDrained when fLeft tails before fRight drains, got %v", err)
+	}
+
+	// Now drain fRight first, then retry fLeft.SyncOnce -> succeeds cleanly and preserves "new-merged"!
+	if _, err := fRight.SyncOnce(ctx); err != nil {
+		t.Fatalf("fRight.SyncOnce: %v", err)
+	}
+	if _, err := fLeft.SyncOnce(ctx); err != nil {
+		t.Fatalf("fLeft.SyncOnce after fRight drained: %v", err)
+	}
+	got, err := fDB.Get([]byte("z1"))
+	if err != nil || string(got) != "new-merged" {
+		t.Fatalf("follower fDB key z1: got=%q err=%v want new-merged", got, err)
+	}
+}
+
 // BenchmarkOnlineRangeSplit_128MiB proves O(1) zero-copy split apply latency
 // (<5ms p99 foreground stall, 0 user-key bytes copied on SharedDB) across
 // small (10k keys) and large (100k keys / ~128 MiB) ranges.

@@ -3,8 +3,12 @@ package gateway_test
 import (
 	"context"
 	stdsql "database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -555,5 +559,108 @@ func TestRangeRouter_LiveMergeAndSpanRouting(t *testing.T) {
 	}
 	if mergedTarget.RangeID != splitOut.Left.RangeID {
 		t.Fatalf("expected z99 routed to merged range %d, got %d", splitOut.Left.RangeID, mergedTarget.RangeID)
+	}
+}
+
+type remoteOnlyGWProvider struct {
+	*rangeGatewayHostProvider
+	remoteURL string
+}
+
+func (p *remoteOnlyGWProvider) LocalHost(_ string) *virtuallog.PartitionHost { return nil }
+func (p *remoteOnlyGWProvider) PrimaryCandidates(_ context.Context, _ string, _ bool) ([]string, error) {
+	return []string{p.remoteURL}, nil
+}
+
+// TestRangeRouter_ReadKeyExhaustionAndRemoteForwarding verifies Blocking Finding 4:
+// (1) ReadKey NEVER returns nil without executing fn on retry exhaustion, and
+// (2) SubmitKey transparently forwards to remote primary candidates when
+// LocalHost(partID) == nil on a non-replica gateway node.
+func TestRangeRouter_ReadKeyExhaustionAndRemoteForwarding(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	provider := newRangeGatewayHostProvider(t)
+	defer provider.CloseAll()
+
+	dir, err := rangedir.NewDirectory(controlplane.NewMemoryStore())
+	if err != nil {
+		t.Fatalf("NewDirectory: %v", err)
+	}
+	initDesc, _, err := dir.BootstrapInitialRange(ctx, rangedir.RangeDescriptor{
+		RangeID:           1,
+		RangeEpoch:        1,
+		ConsensusEpoch:    1,
+		Voters:            []uint64{1},
+		LeaseholderNodeID: 1,
+		Tier:              virtuallog.TierHotSafekeeper,
+	})
+	if err != nil {
+		t.Fatalf("BootstrapInitialRange: %v", err)
+	}
+	h1, err := provider.mountRange(ctx, initDesc)
+	if err != nil {
+		t.Fatalf("mountRange: %v", err)
+	}
+
+	// 1. ReadKey retry exhaustion: bump host RangeEpoch ahead of _meta so every
+	//    ReadKey attempt sees host.RangeEpoch() != desc.RangeEpoch. ReadKey MUST
+	//    return ErrRangeEpochMismatch and NEVER nil!
+	h1.SetRangeEpoch(99)
+	cache := rangedir.NewRangeCache(dir)
+	if err := cache.Refresh(ctx); err != nil {
+		t.Fatalf("cache.Refresh: %v", err)
+	}
+	rr, err := gateway.NewRangeRouter(gateway.RangeRouterConfig{
+		Cache:           cache,
+		Provider:        provider,
+		MaxEpochRetries: 2,
+	})
+	if err != nil {
+		t.Fatalf("NewRangeRouter: %v", err)
+	}
+	fnCalled := false
+	_, rerr := rr.ReadKey(ctx, []byte("k1"), virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(_ *treedb.DB) error {
+		fnCalled = true
+		return nil
+	})
+	if !errors.Is(rerr, virtuallog.ErrRangeEpochMismatch) {
+		t.Fatalf("expected ReadKey retry exhaustion to return ErrRangeEpochMismatch, got %v", rerr)
+	}
+	if fnCalled {
+		t.Fatalf("fn should not have been called when epoch mismatched")
+	}
+
+	// 2. Non-replica gateway forwarding: LocalHost(partID) == nil -> SubmitKey
+	//    must forward cleanly to remote primary HTTP endpoint!
+	var fwdHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fwdHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":           true,
+			"watermark":    replication.Watermark{PartitionID: initDesc.PartitionID(), Epoch: 1, Term: 1, Index: 1},
+			"response_b64": base64.StdEncoding.EncodeToString([]byte("fwd-ok")),
+		})
+	}))
+	defer srv.Close()
+
+	remoteProvider := &remoteOnlyGWProvider{
+		rangeGatewayHostProvider: provider,
+		remoteURL:                srv.URL,
+	}
+	remoteRR, err := gateway.NewRangeRouter(gateway.RangeRouterConfig{
+		Cache:    cache,
+		Provider: remoteProvider,
+	})
+	if err != nil {
+		t.Fatalf("NewRangeRouter remote: %v", err)
+	}
+	res, targetDesc, err := remoteRR.SubmitKey(ctx, []byte("k1"), "idem-fwd-1", []byte("payload"))
+	if err != nil {
+		t.Fatalf("SubmitKey remote forwarding failed: %v", err)
+	}
+	if string(res.Response) != "fwd-ok" || targetDesc.RangeID != 1 || fwdHits.Load() != 1 {
+		t.Fatalf("unexpected remote forward outcome: resp=%q desc=%+v hits=%d", res.Response, targetDesc, fwdHits.Load())
 	}
 }

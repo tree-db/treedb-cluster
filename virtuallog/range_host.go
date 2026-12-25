@@ -72,8 +72,8 @@ func isWALPrunedErr(err error) bool {
 // currentRangeBounds returns a lock-free defensive copy of the host's active
 // RangeBounds (safe under concurrent SplitBarrier/MergeBarrier updates).
 func (h *PartitionHost) currentRangeBounds() replication.RangeBounds {
-	if p := h.rangeBoundsPtr.Load(); p != nil {
-		return p.Clone()
+	if st := h.rangeState.Load(); st != nil {
+		return st.bounds.Clone()
 	}
 	return h.rangeBounds.Clone()
 }
@@ -91,13 +91,20 @@ func (h *PartitionHost) RangeBounds() (replication.RangeBounds, bool) {
 // RangeEpoch returns the current monotonic structural RangeEpoch tracked by
 // this PartitionHost without acquiring any mutex.
 func (h *PartitionHost) RangeEpoch() uint64 {
-	return h.rangeEpoch.Load()
+	if st := h.rangeState.Load(); st != nil {
+		return st.epoch
+	}
+	return 0
 }
 
 // SetRangeEpoch atomically updates the structural RangeEpoch tracked by this
 // PartitionHost (used to fence P2P range snapshot exports and installs).
 func (h *PartitionHost) SetRangeEpoch(epoch uint64) {
-	h.rangeEpoch.Store(epoch)
+	h.opMu.Lock()
+	h.updateRangeStateLocked(func(next *rangeBarrierState) {
+		next.epoch = epoch
+	})
+	h.opMu.Unlock()
 }
 
 // SetRangeSnapshotSource configures or replaces the peer-to-peer range
@@ -382,7 +389,7 @@ func (h *PartitionHost) InstallRangeFromReader(ctx context.Context, r io.Reader)
 		maxEpoch = h.vlog.Epoch()
 	}
 	curWM := h.appliedWM
-	expectedRangeEpoch := h.rangeEpoch.Load()
+	expectedRangeEpoch := h.RangeEpoch()
 	h.opMu.Unlock()
 
 	return h.installRangeFromReaderUnderInstallMu(ctx, r, maxEpoch, curWM, expectedRangeEpoch, false, false)
@@ -480,8 +487,8 @@ func (h *PartitionHost) installRangeFromReaderUnderInstallMu(
 		h.opMu.Unlock()
 		return replication.RangeSnapshotStats{}, ErrReadOnlyReplica
 	}
-	if expectedRangeEpoch > 0 && h.rangeEpoch.Load() != expectedRangeEpoch {
-		curEpoch := h.rangeEpoch.Load()
+	if expectedRangeEpoch > 0 && h.RangeEpoch() != expectedRangeEpoch {
+		curEpoch := h.RangeEpoch()
 		h.opMu.Unlock()
 		return replication.RangeSnapshotStats{}, fmt.Errorf("%w: range epoch changed during install (%d -> %d)",
 			ErrFenced, expectedRangeEpoch, curEpoch)
@@ -576,7 +583,7 @@ func (h *PartitionHost) catchUpRangeFromSnapshot(
 	}
 	curWM := h.appliedWM
 	src := h.rangeSnapshotSource
-	expectedRangeEpoch := h.rangeEpoch.Load()
+	expectedRangeEpoch := h.RangeEpoch()
 	h.opMu.Unlock()
 
 	if src == nil {

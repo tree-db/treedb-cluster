@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sync/atomic"
 	"time"
 
 	"github.com/prince776/go-dst-kit/dst"
@@ -31,6 +30,7 @@ const (
 	BarrierStepBeforeCommit               BarrierStep = "before_commit"
 	BarrierStepAfterCommitBeforeBoot      BarrierStep = "after_commit_before_boot"
 	BarrierStepAfterBootBeforeMeta        BarrierStep = "after_boot_before_meta"
+	BarrierStepAfterMetaBeforeMarkPub     BarrierStep = "after_meta_before_mark_published"
 	BarrierStepAfterMeta                  BarrierStep = "after_meta"
 	BarrierStepMergeAfterFreeze           BarrierStep = "merge_after_freeze"
 	BarrierStepMergeAfterCommitBeforeMeta BarrierStep = "merge_after_commit_before_meta"
@@ -81,8 +81,7 @@ type SplitCoordinator struct {
 	onBarrierStep  func(ctx context.Context, step BarrierStep, rangeID RangeID) error
 	world          *dst.World
 
-	mu          dst.Mutex
-	nextRangeID atomic.Uint64
+	mu dst.Mutex
 }
 
 // NewSplitCoordinator constructs a SplitCoordinator over cfg.
@@ -110,26 +109,14 @@ func (sc *SplitCoordinator) hook(ctx context.Context, step BarrierStep, id Range
 	return sc.onBarrierStep(ctx, step, id)
 }
 
-// AllocateRangeID allocates a strictly monotonic, never-reused RangeID above
-// all existing RangeIDs and catalog versions in _meta Directory.
+func (sc *SplitCoordinator) hasReplicaAligner() bool {
+	return sc != nil && sc.replicaAligner != nil
+}
+
+// AllocateRangeID atomically allocates and persists a strictly monotonic,
+// never-reused RangeID in _meta Directory.
 func (sc *SplitCoordinator) AllocateRangeID(ctx context.Context) (RangeID, error) {
-	ranges, ver, err := sc.dir.Snapshot(ctx)
-	if err != nil {
-		return 0, err
-	}
-	var floor uint64 = ver
-	for _, r := range ranges {
-		if uint64(r.RangeID) > floor {
-			floor = uint64(r.RangeID)
-		}
-	}
-	for {
-		cur := sc.nextRangeID.Load()
-		next := max(cur, floor) + 1
-		if sc.nextRangeID.CompareAndSwap(cur, next) {
-			return RangeID(next), nil
-		}
-	}
+	return sc.dir.AllocateRangeID(ctx)
 }
 
 // AdminSplit validates StartKey < splitKey < EndKey, commits SplitBarrier on
@@ -150,7 +137,6 @@ func (sc *SplitCoordinator) AdminSplit(ctx context.Context, parentID RangeID, sp
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 
-	// Finish any pending barrier on parentID before starting a new split.
 	if err := sc.recoverRangeLocked(ctx, parentID); err != nil {
 		return SplitOutcome{}, err
 	}
@@ -218,6 +204,10 @@ func (sc *SplitCoordinator) AdminSplit(ctx context.Context, parentID RangeID, sp
 		return SplitOutcome{}, err
 	}
 
+	if err := sc.hook(ctx, BarrierStepAfterMetaBeforeMarkPub, parentID); err != nil {
+		return SplitOutcome{}, err
+	}
+
 	if err := parentHost.MarkSplitPublished(ctx, leftPub.RangeEpoch); err != nil {
 		return SplitOutcome{}, err
 	}
@@ -237,8 +227,9 @@ func (sc *SplitCoordinator) AdminSplit(ctx context.Context, parentID RangeID, sp
 
 // AdminMerge freezes/seals adjacent co-located rightID, commits MergeBarrier
 // on leftID expanding bounds to [left.StartKey, right.EndKey) at
-// max(left.RangeEpoch, right.RangeEpoch)+1, publishes CommitMergeDescriptors
-// to _meta Directory crash-idempotently, and retires rightID cleanly.
+// max(left.RangeEpoch, right.RangeEpoch)+1 (fenced by R_right's sealed WAL
+// watermark), publishes CommitMergeDescriptors to _meta Directory
+// crash-idempotently, and retires rightID cleanly.
 func (sc *SplitCoordinator) AdminMerge(ctx context.Context, leftID, rightID RangeID) (MergeOutcome, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -259,7 +250,10 @@ func (sc *SplitCoordinator) AdminMerge(ctx context.Context, leftID, rightID Rang
 	if err := sc.recoverRangeLocked(ctx, rightID); err != nil {
 		return MergeOutcome{}, err
 	}
+	return sc.executeMergeLocked(ctx, leftID, rightID, true)
+}
 
+func (sc *SplitCoordinator) executeMergeLocked(ctx context.Context, leftID, rightID RangeID, fireHooks bool) (MergeOutcome, error) {
 	leftDesc, err := sc.lookupRangeByID(ctx, leftID)
 	if err != nil {
 		return MergeOutcome{}, err
@@ -294,33 +288,30 @@ func (sc *SplitCoordinator) AdminMerge(ctx context.Context, leftID, rightID Rang
 	}
 
 	nextEpoch := max(leftDesc.RangeEpoch, rightDesc.RangeEpoch) + 1
-	mergedBounds := replication.RangeBounds{
-		StartKey: cloneCanonicalKey(leftDesc.StartKey),
-		EndKey:   cloneCanonicalKey(rightDesc.EndKey),
-	}
-	mergedHint := virtuallog.RangeBoundsDescriptor{
-		PartitionID: leftID.PartitionID(),
-		RangeID:     uint64(leftID),
-		Bounds:      mergedBounds,
-		RangeEpoch:  nextEpoch,
-	}
 
-	// Step 1: Drain & seal rightHost so zero new writes can commit to [B, C).
-	if _, err := rightHost.FreezeForMerge(ctx, mergedHint); err != nil {
+	// Step 1: Seal, drain, and verify R_right's watermark BEFORE R_left commits
+	// MergeBarrier (without advertising uncommitted epoch N+1 to clients).
+	rightSealedWM, err := rightHost.FreezeForMerge(ctx, leftID.PartitionID(), uint64(leftID))
+	if err != nil {
 		return MergeOutcome{}, err
 	}
 
-	if err := sc.hook(ctx, BarrierStepMergeAfterFreeze, leftID); err != nil {
-		return MergeOutcome{}, err
+	if fireHooks {
+		if err := sc.hook(ctx, BarrierStepMergeAfterFreeze, leftID); err != nil {
+			return MergeOutcome{}, err
+		}
 	}
 
-	// Step 2: Commit MergeBarrier on leftHost expanding bounds to [A, C).
+	// Step 2: Commit MergeBarrier on leftHost carrying R_right's sealed
+	// watermark so followers refuse to expand R_left before R_right drains.
 	payload := virtuallog.MergeBarrierPayload{
 		LeftPartitionID:  leftID.PartitionID(),
 		RightPartitionID: rightID.PartitionID(),
 		RightRangeID:     uint64(rightID),
 		RightStartKey:    cloneCanonicalKey(rightDesc.StartKey),
 		RightEndKey:      cloneCanonicalKey(rightDesc.EndKey),
+		RightSealedEpoch: rightSealedWM.Epoch,
+		RightSealedIndex: rightSealedWM.Index,
 		NextRangeEpoch:   nextEpoch,
 	}
 	applyRes, err := leftHost.ProposeMergeBarrier(ctx, payload)
@@ -328,14 +319,26 @@ func (sc *SplitCoordinator) AdminMerge(ctx context.Context, leftID, rightID Rang
 		return MergeOutcome{}, err
 	}
 
-	if err := sc.hook(ctx, BarrierStepMergeAfterCommitBeforeMeta, leftID); err != nil {
-		return MergeOutcome{}, err
+	// Now that MergeBarrier has committed on R_left, update the co-located
+	// in-memory R_right host with the committed MergedInto redirect hint.
+	rightHost.MarkMergedInto(applyRes.Merged)
+
+	if fireHooks {
+		if err := sc.hook(ctx, BarrierStepMergeAfterCommitBeforeMeta, leftID); err != nil {
+			return MergeOutcome{}, err
+		}
 	}
 
 	// Step 3: Publish CommitMergeDescriptors to _meta Directory idempotently.
 	mergedPub, ver, err := sc.commitMergeIdempotent(ctx, leftDesc, rightDesc)
 	if err != nil {
 		return MergeOutcome{}, err
+	}
+
+	if fireHooks {
+		if err := sc.hook(ctx, BarrierStepAfterMetaBeforeMarkPub, leftID); err != nil {
+			return MergeOutcome{}, err
+		}
 	}
 
 	if err := leftHost.MarkMergePublished(ctx, mergedPub.RangeEpoch); err != nil {
@@ -346,8 +349,10 @@ func (sc *SplitCoordinator) AdminMerge(ctx context.Context, leftID, rightID Rang
 	}
 	sc.updateCacheAfterMerge(leftDesc, rightDesc, mergedPub)
 
-	if err := sc.hook(ctx, BarrierStepAfterMeta, leftID); err != nil {
-		return MergeOutcome{}, err
+	if fireHooks {
+		if err := sc.hook(ctx, BarrierStepAfterMeta, leftID); err != nil {
+			return MergeOutcome{}, err
+		}
 	}
 
 	return MergeOutcome{
@@ -358,10 +363,9 @@ func (sc *SplitCoordinator) AdminMerge(ctx context.Context, leftID, rightID Rang
 	}, nil
 }
 
-// RecoverPendingBarriers finishes any SplitBarrier or MergeBarrier that
-// committed in rangeID's Raft log before a leader crash prevented _meta
-// Directory publication, ensuring the new leader completes _meta publication
-// and local range boot/retirement before serving new RangeEpoch+1 writes.
+// RecoverPendingBarriers finishes any SplitBarrier, MergeBarrier, or
+// FrozenForMerge state affecting rangeID so the recovered leader completes
+// _meta publication and range boot/retirement before serving RangeEpoch+1 writes.
 func (sc *SplitCoordinator) RecoverPendingBarriers(ctx context.Context, rangeID RangeID) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -371,8 +375,10 @@ func (sc *SplitCoordinator) RecoverPendingBarriers(ctx context.Context, rangeID 
 	return sc.recoverRangeLocked(ctx, rangeID)
 }
 
-// RecoverAllPending inspects all ranges currently listed in _meta Directory and
-// completes any persisted unpublished SplitBarrier or MergeBarrier.
+// RecoverAllPending inspects all ranges in _meta Directory and completes:
+//  1. Any PendingSplitBarrier (whether _meta updated before crash or not),
+//  2. Any PendingMergeBarrier (whether _meta updated before crash or not), AND
+//  3. Any right-hand range left FrozenForMerge before MergeBarrier committed.
 func (sc *SplitCoordinator) RecoverAllPending(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -384,9 +390,44 @@ func (sc *SplitCoordinator) RecoverAllPending(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Pass 1: finish any already-committed PendingSplit / PendingMerge barriers.
 	for _, d := range snap {
 		if err := sc.recoverRangeLocked(ctx, d.RangeID); err != nil {
 			return err
+		}
+	}
+
+	// Pass 2: reload snapshot and finish any range left frozen-for-merge while
+	// still present in _meta (e.g., crash at BarrierStepMergeAfterFreeze).
+	snap, _, err = sc.dir.Snapshot(ctx)
+	if err != nil {
+		return err
+	}
+	for i := 0; i < len(snap); i++ {
+		d := snap[i]
+		host := sc.registry.Host(d.RangeID)
+		if host == nil {
+			continue
+		}
+		frozen, ok := host.FrozenForMergeState()
+		if !ok {
+			if meta, found, merr := host.LocalRangeMeta(); merr == nil && found && meta.FrozenForMerge != nil {
+				frozen = meta.FrozenForMerge
+				ok = true
+			}
+		}
+		if !ok || frozen == nil {
+			continue
+		}
+		leftID := RangeID(frozen.LeftRangeID)
+		if !leftID.Valid() && i > 0 {
+			leftID = snap[i-1].RangeID
+		}
+		if !leftID.Valid() {
+			return fmt.Errorf("%w: frozen range %d has no valid left merge target", ErrInvalidRangeLayout, d.RangeID)
+		}
+		if _, err := sc.executeMergeLocked(ctx, leftID, d.RangeID, false); err != nil {
+			return fmt.Errorf("rangedir: recover frozen merge (%d <- %d): %w", leftID, d.RangeID, err)
 		}
 	}
 	return nil
@@ -399,36 +440,57 @@ func (sc *SplitCoordinator) recoverRangeLocked(ctx context.Context, rangeID Rang
 	}
 
 	if pendingSplit, ok := host.PendingSplitBarrier(); ok {
-		parentDesc, err := sc.lookupRangeByID(ctx, rangeID)
+		snap, _, err := sc.dir.Snapshot(ctx)
 		if err != nil {
 			return err
+		}
+		lIdx := findRangeID(snap, rangeID)
+		if lIdx < 0 {
+			return fmt.Errorf("%w: parent range %d missing from _meta during split recovery", ErrRangeNotFound, rangeID)
 		}
 		newID := RangeID(pendingSplit.NewRangeID)
-		leftDesc := parentDesc.Clone()
-		leftDesc.EndKey = cloneCanonicalKey(pendingSplit.SplitKey)
-		leftDesc.RangeEpoch = pendingSplit.NextRangeEpoch
+		rIdx := findRangeID(snap, newID)
 
-		rightDesc := parentDesc.Clone()
-		rightDesc.RangeID = newID
-		rightDesc.StartKey = cloneCanonicalKey(pendingSplit.SplitKey)
-		rightDesc.EndKey = cloneCanonicalKey(parentDesc.EndKey)
-		rightDesc.RangeEpoch = pendingSplit.NextRangeEpoch
-		if rm, ok, _ := virtuallog.ReadLocalRangeMeta(host.DB(), pendingSplit.NewPartitionID); ok {
-			rightDesc.StartKey = cloneCanonicalKey(rm.Bounds.StartKey)
-			rightDesc.EndKey = cloneCanonicalKey(rm.Bounds.EndKey)
-		}
+		var leftPub, rightPub RangeDescriptor
+		switch {
+		case rIdx == lIdx+1 &&
+			bytes.Equal(snap[lIdx].EndKey, pendingSplit.SplitKey) &&
+			bytes.Equal(snap[rIdx].StartKey, pendingSplit.SplitKey) &&
+			snap[lIdx].RangeEpoch >= pendingSplit.NextRangeEpoch:
+			// Crash occurred AFTER CommitSplitDescriptors succeeded in _meta
+			// and BEFORE MarkSplitPublished cleared local PendingSplit!
+			leftPub, rightPub = snap[lIdx], snap[rIdx]
+			if _, err := sc.registry.BootSplitRight(ctx, leftPub, rightPub); err != nil {
+				return err
+			}
+			if err := host.MarkSplitPublished(ctx, leftPub.RangeEpoch); err != nil {
+				return err
+			}
+			sc.updateCacheAfterSplit(snap[lIdx], leftPub, rightPub)
 
-		leftPub, rightPub, _, err := sc.commitSplitIdempotent(ctx, parentDesc, pendingSplit.SplitKey, newID)
-		if err != nil {
-			return err
+		case snap[lIdx].RangeEpoch < pendingSplit.NextRangeEpoch:
+			// Crash occurred AFTER SplitBarrier committed locally and BEFORE
+			// _meta published CommitSplitDescriptors!
+			parentDesc := snap[lIdx]
+			leftPub, rightPub, _, err = sc.commitSplitIdempotent(ctx, parentDesc, pendingSplit.SplitKey, newID)
+			if err != nil {
+				return err
+			}
+			if _, err := sc.registry.BootSplitRight(ctx, leftPub, rightPub); err != nil {
+				return err
+			}
+			if err := host.MarkSplitPublished(ctx, leftPub.RangeEpoch); err != nil {
+				return err
+			}
+			sc.updateCacheAfterSplit(parentDesc, leftPub, rightPub)
+
+		default:
+			// _meta has already moved strictly past pendingSplit.NextRangeEpoch
+			// (e.g., subsequent split/merge): clear stale PendingSplit cleanly.
+			if err := host.MarkSplitPublished(ctx, pendingSplit.NextRangeEpoch); err != nil {
+				return err
+			}
 		}
-		if _, err := sc.registry.BootSplitRight(ctx, leftPub, rightPub); err != nil {
-			return err
-		}
-		if err := host.MarkSplitPublished(ctx, leftPub.RangeEpoch); err != nil {
-			return err
-		}
-		sc.updateCacheAfterSplit(parentDesc, leftPub, rightPub)
 	}
 
 	if pendingMerge, ok := host.PendingMergeBarrier(); ok {
@@ -446,7 +508,8 @@ func (sc *SplitCoordinator) recoverRangeLocked(ctx context.Context, rangeID Rang
 				return cerr
 			}
 		} else if errors.Is(rerr, ErrRangeNotFound) && leftDesc.RangeEpoch >= pendingMerge.NextRangeEpoch {
-			// Already committed in _meta before crash!
+			// Crash occurred AFTER CommitMergeDescriptors succeeded in _meta
+			// and BEFORE MarkMergePublished cleared local PendingMerge!
 			mergedPub = leftDesc
 		} else {
 			return rerr
@@ -475,7 +538,6 @@ func (sc *SplitCoordinator) commitSplitIdempotent(
 	if !errors.Is(err, ErrStaleRangeEpoch) && !errors.Is(err, ErrInvalidRangeLayout) {
 		return RangeDescriptor{}, RangeDescriptor{}, 0, err
 	}
-	// Crash-idempotency check: verify whether the split was already published in _meta.
 	snap, snapVer, serr := sc.dir.Snapshot(ctx)
 	if serr != nil {
 		return RangeDescriptor{}, RangeDescriptor{}, 0, err
@@ -502,7 +564,6 @@ func (sc *SplitCoordinator) commitMergeIdempotent(
 	if !errors.Is(err, ErrStaleRangeEpoch) && !errors.Is(err, ErrRangeNotFound) {
 		return RangeDescriptor{}, 0, err
 	}
-	// Crash-idempotency check: verify whether the merge was already published in _meta.
 	snap, snapVer, serr := sc.dir.Snapshot(ctx)
 	if serr != nil {
 		return RangeDescriptor{}, 0, err
@@ -671,7 +732,10 @@ func (w *AutoSplitWatcher) CheckOnce(ctx context.Context) (splits int, merges in
 			left, right := snap[i], snap[i+1]
 			lsz, lok := sizes[left.RangeID]
 			rsz, rok := sizes[right.RangeID]
-			if !lok || !rok || !replicaSetsEqual(left, right) {
+			if !lok || !rok {
+				continue
+			}
+			if !replicaSetsEqual(left, right) && !w.coord.hasReplicaAligner() {
 				continue
 			}
 			if lsz+rsz <= w.mergeSizeBytes {

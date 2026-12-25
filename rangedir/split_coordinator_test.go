@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -290,12 +291,15 @@ func TestSplitCoordinator_MergeReplicaMismatchAndAlignerAndAutoMerge(t *testing.
 		t.Fatalf("expected ErrInvalidRangeLayout on mismatched replicas, got %v", err)
 	}
 
-	// With ReplicaAligner configured, AdminMerge aligns right to match left and merges cleanly!
+	// With ReplicaAligner configured, AutoSplitWatcher invokes AdminMerge ->
+	// ReplicaAligner automatically to align right's replicas before merging!
+	var alignerCalled atomic.Bool
 	alignedCoord, err := rangedir.NewSplitCoordinator(rangedir.SplitCoordinatorConfig{
 		Directory: dir,
 		Cache:     cache,
 		Registry:  reg,
 		ReplicaAligner: func(ctx context.Context, left, right rangedir.RangeDescriptor) (rangedir.RangeDescriptor, rangedir.RangeDescriptor, error) {
+			alignerCalled.Store(true)
 			alignedR, _, uerr := dir.UpdateRangeReplicas(ctx, right.RangeID, right.RangeEpoch,
 				left.Voters, left.Learners, left.LeaseholderNodeID, right.ConsensusEpoch+1, left.Tier)
 			if uerr != nil {
@@ -309,7 +313,8 @@ func TestSplitCoordinator_MergeReplicaMismatchAndAlignerAndAutoMerge(t *testing.
 		t.Fatalf("NewSplitCoordinator aligned: %v", err)
 	}
 
-	// AutoSplitWatcher with low-watermark MergeSizeBytes triggers auto-merge cleanly!
+	// AutoSplitWatcher with low-watermark MergeSizeBytes triggers auto-merge
+	// AND genuinely invokes alignedCoord's ReplicaAligner!
 	watcher, err := rangedir.NewAutoSplitWatcher(rangedir.AutoSplitConfig{
 		Coordinator:    alignedCoord,
 		Directory:      dir,
@@ -320,19 +325,32 @@ func TestSplitCoordinator_MergeReplicaMismatchAndAlignerAndAutoMerge(t *testing.
 	if err != nil {
 		t.Fatalf("NewAutoSplitWatcher: %v", err)
 	}
-	// First align replicas via AdminMerge or direct check: AutoSplitWatcher skips
-	// non-equal replicas, so align right first and verify watcher merges!
-	if _, _, err := dir.UpdateRangeReplicas(ctx, updatedRight.RangeID, updatedRight.RangeEpoch,
-		splitOut.Left.Voters, splitOut.Left.Learners, splitOut.Left.LeaseholderNodeID,
-		updatedRight.ConsensusEpoch+1, splitOut.Left.Tier); err != nil {
-		t.Fatalf("align right for auto-merge: %v", err)
-	}
 	_, merges, err := watcher.CheckOnce(ctx)
 	if err != nil {
 		t.Fatalf("watcher.CheckOnce: %v", err)
 	}
 	if merges != 1 {
 		t.Fatalf("expected 1 auto-merge, got %d", merges)
+	}
+	if !alignerCalled.Load() {
+		t.Fatalf("expected ReplicaAligner callback to be invoked by watcher.CheckOnce -> AdminMerge")
+	}
+
+	// Verify retired RangeIDs are NEVER reused after merge + coordinator restart!
+	restartedCoord, err := rangedir.NewSplitCoordinator(rangedir.SplitCoordinatorConfig{
+		Directory: dir,
+		Cache:     cache,
+		Registry:  reg,
+	})
+	if err != nil {
+		t.Fatalf("restarted NewSplitCoordinator: %v", err)
+	}
+	nextID, err := restartedCoord.AllocateRangeID(ctx)
+	if err != nil {
+		t.Fatalf("restarted AllocateRangeID: %v", err)
+	}
+	if nextID <= splitOut.Right.RangeID {
+		t.Fatalf("reused retired RangeID after merge+restart: allocated %d <= retired %d", nextID, splitOut.Right.RangeID)
 	}
 
 	snap, _, err := dir.Snapshot(ctx)

@@ -165,7 +165,8 @@ func (rr *RangeRouter) ApplyMismatchError(stale rangedir.RangeDescriptor, err er
 }
 
 // SubmitKey routes a single-key replicated mutation through RangeCache with
-// transparent 1-hop retry on RangeEpochMismatchError across live splits/merges.
+// transparent 1-hop retry on RangeEpochMismatchError across live splits/merges,
+// including multi-node forwarding when the target range is not mounted locally.
 func (rr *RangeRouter) SubmitKey(
 	ctx context.Context,
 	key []byte,
@@ -186,14 +187,7 @@ func (rr *RangeRouter) SubmitKey(
 		}
 		partID := desc.PartitionID()
 		host := rr.provider.LocalHost(partID)
-		if host == nil {
-			lastErr = fmt.Errorf("%w: range %s not mounted locally", virtuallog.ErrNoActiveLoglet, partID)
-			if rerr := rr.cache.Refresh(ctx); rerr != nil {
-				return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, lastErr
-			}
-			continue
-		}
-		if host.Role() == virtuallog.RolePrimary {
+		if host != nil && host.Role() == virtuallog.RolePrimary {
 			res, err := host.ProposeWithRangeCheck(ctx, desc.RangeEpoch, key, idemKey, payload, nil)
 			if err == nil {
 				rr.provider.RecordWrite(partID)
@@ -201,24 +195,41 @@ func (rr *RangeRouter) SubmitKey(
 			}
 			lastErr = err
 			if rr.ApplyMismatchError(desc, err) {
-				if _, ok := rr.cache.Lookup(key); !ok {
+				nextDesc, ok := rr.cache.Lookup(key)
+				if !ok || (nextDesc.RangeID == desc.RangeID && nextDesc.RangeEpoch == desc.RangeEpoch) {
 					_ = rr.cache.Refresh(ctx)
 				}
 				continue
 			}
-			if errors.Is(err, virtuallog.ErrEpochSealed) || errors.Is(err, virtuallog.ErrRangeRetired) || errors.Is(err, virtuallog.ErrClosed) {
+			if isRetryableRangeErr(err) {
+				if errors.Is(err, virtuallog.ErrNotLeader) || errors.Is(err, virtuallog.ErrReadOnlyReplica) {
+					if fwdResp, fwdErr := rr.base.submitReplicated(ctx, partID, idemKey, payload, nil); fwdErr == nil {
+						return virtuallog.AppendResult{Response: fwdResp}, desc, nil
+					} else {
+						lastErr = fwdErr
+					}
+				}
 				_ = rr.cache.Refresh(ctx)
 				continue
 			}
 			return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, err
 		}
-		// Follower path: forward to primary for partID.
+
+		// Non-replica gateway (host == nil) or local follower: forward to the
+		// active primary for partID over pooled HTTP client!
 		resp, err := rr.base.submitReplicated(ctx, partID, idemKey, payload, nil)
 		if err == nil {
 			return virtuallog.AppendResult{Response: resp}, desc, nil
 		}
 		lastErr = err
-		if rr.ApplyMismatchError(desc, err) || isRetryableRangeErr(err) {
+		if rr.ApplyMismatchError(desc, err) {
+			nextDesc, ok := rr.cache.Lookup(key)
+			if !ok || (nextDesc.RangeID == desc.RangeID && nextDesc.RangeEpoch == desc.RangeEpoch) {
+				_ = rr.cache.Refresh(ctx)
+			}
+			continue
+		}
+		if isRetryableRangeErr(err) || isRetryableForwardError(err) {
 			_ = rr.cache.Refresh(ctx)
 			continue
 		}
@@ -231,7 +242,8 @@ func (rr *RangeRouter) SubmitKey(
 }
 
 // ReadKey routes a single-key read barrier through RangeCache with transparent
-// 1-hop retry on RangeEpochMismatchError across live splits/merges.
+// 1-hop retry on RangeEpochMismatchError across live splits/merges. Never
+// returns nil without invoking fn.
 func (rr *RangeRouter) ReadKey(
 	ctx context.Context,
 	key []byte,
@@ -257,6 +269,7 @@ func (rr *RangeRouter) ReadKey(
 			continue
 		}
 		if host.IsRetired() || host.RangeEpoch() != desc.RangeEpoch {
+			lastErr = virtuallog.ErrRangeEpochMismatch
 			_ = rr.cache.Refresh(ctx)
 			continue
 		}
@@ -275,11 +288,21 @@ func (rr *RangeRouter) ReadKey(
 			return rangedir.RangeDescriptor{}, err
 		}
 		lastErr = err
-		if rr.ApplyMismatchError(desc, err) || isRetryableRangeErr(err) {
+		if rr.ApplyMismatchError(desc, err) {
+			nextDesc, ok := rr.cache.Lookup(key)
+			if !ok || (nextDesc.RangeID == desc.RangeID && nextDesc.RangeEpoch == desc.RangeEpoch) {
+				_ = rr.cache.Refresh(ctx)
+			}
+			continue
+		}
+		if isRetryableRangeErr(err) {
 			_ = rr.cache.Refresh(ctx)
 			continue
 		}
 		return rangedir.RangeDescriptor{}, err
+	}
+	if lastErr == nil {
+		lastErr = virtuallog.ErrRangeEpochMismatch
 	}
 	return rangedir.RangeDescriptor{}, lastErr
 }
