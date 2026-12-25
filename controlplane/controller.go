@@ -167,6 +167,29 @@ func (c *Controller) now() time.Time {
 	return c.clock().UTC()
 }
 
+// Store returns the Controller's underlying MetadataStore.
+func (c *Controller) Store() MetadataStore {
+	return c.store
+}
+
+// checkLeaderFence verifies active quorum leadership when c.store implements
+// LeaderAwareStore. If expectedTerm > 0 and the authoritative leader tenure
+// has changed, checkLeaderFence fails closed with ErrNotLeader.
+func (c *Controller) checkLeaderFence(ctx context.Context, expectedTerm uint64) (uint64, error) {
+	las, ok := c.store.(LeaderAwareStore)
+	if !ok {
+		return 0, nil
+	}
+	term, err := las.LeaderTerm(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if expectedTerm > 0 && term != expectedTerm {
+		return 0, fmt.Errorf("%w: leader tenure changed %d -> %d", ErrNotLeader, expectedTerm, term)
+	}
+	return term, nil
+}
+
 func (c *Controller) nextMigrationID(partID string, epoch uint64) string {
 	seq := c.migSeq.Add(1)
 	return fmt.Sprintf("mig-%s-e%d-%d-%d", partID, epoch, c.now().UnixNano(), seq)
@@ -670,6 +693,11 @@ func (c *Controller) ReconcileOnce(ctx context.Context) ([]PlanAction, error) {
 		return nil, err
 	}
 
+	leaderTerm, err := c.checkLeaderFence(ctx, 0)
+	if err != nil {
+		return nil, err
+	}
+
 	var (
 		executed []PlanAction
 		errs     []error
@@ -686,6 +714,10 @@ func (c *Controller) ReconcileOnce(ctx context.Context) ([]PlanAction, error) {
 	}
 
 	for _, partID := range sortedPartitionIDs(st) {
+		if _, ferr := c.checkLeaderFence(ctx, leaderTerm); ferr != nil {
+			errs = append(errs, ferr)
+			return executed, errors.Join(errs...)
+		}
 		part := st.Partitions[partID]
 		if part == nil || part.State != PartitionMigrating {
 			continue
@@ -693,11 +725,19 @@ func (c *Controller) ReconcileOnce(ctx context.Context) ([]PlanAction, error) {
 		resumedAction, claimed, rerr := c.resumeInterruptedMigration(ctx, partID)
 		if rerr != nil {
 			errs = append(errs, rerr)
+			if errors.Is(rerr, ErrNotLeader) {
+				return executed, errors.Join(errs...)
+			}
 			continue
 		}
 		if claimed && resumedAction.Type != "" {
 			executed = append(executed, resumedAction)
 		}
+	}
+
+	if _, ferr := c.checkLeaderFence(ctx, leaderTerm); ferr != nil {
+		errs = append(errs, ferr)
+		return executed, errors.Join(errs...)
 	}
 
 	// Step 2: Evaluate liveness transitions at current clock.
@@ -723,12 +763,19 @@ func (c *Controller) ReconcileOnce(ctx context.Context) ([]PlanAction, error) {
 			errs = append(errs, err)
 			break
 		}
+		if _, ferr := c.checkLeaderFence(ctx, leaderTerm); ferr != nil {
+			errs = append(errs, ferr)
+			break
+		}
 		if aerr := c.executePlannedAction(ctx, act); aerr != nil {
 			if errors.Is(aerr, errStaleAction) {
 				// Partition or target node changed since planning; skip cleanly.
 				continue
 			}
 			errs = append(errs, aerr)
+			if errors.Is(aerr, ErrNotLeader) {
+				break
+			}
 			continue
 		}
 		executed = append(executed, act)
@@ -1149,6 +1196,13 @@ func (c *Controller) resumeInterruptedMigration(ctx context.Context, partID stri
 }
 
 func (c *Controller) completePreparedMigration(ctx context.Context, prepared *PartitionDescriptor) (*PartitionDescriptor, error) {
+	// Verify quorum leadership BEFORE starting the lease renewer or issuing any
+	// ClusterExecutor RPC so a deposed Meta-Raft leader aborts stale claims.
+	leaderTerm, fenceErr := c.checkLeaderFence(ctx, 0)
+	if fenceErr != nil {
+		return nil, fenceErr
+	}
+
 	// Keep the migration execution lease alive while ClusterExecutor runs outside
 	// store locks; stop and join the renewer cleanly before Step 3 CAS commit/rollback.
 	execCtx, cancelExec := dst.WithCancel(c.world, ctx)
@@ -1192,6 +1246,11 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 					done = true
 				}),
 				dst.OnRecv(ticker.C, func(time.Time, bool) {
+					if las, ok := c.store.(LeaderAwareStore); ok && !las.IsLeader() {
+						cancelExec()
+						done = true
+						return
+					}
 					leaseMu.Lock()
 					deadline := confirmedLeaseUntil
 					leaseMu.Unlock()
@@ -1205,6 +1264,12 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 						return
 					}
 					attemptCtx, cancelAttempt := dst.WithTimeout(c.world, renewCtx, attemptWait)
+					if _, ferr := c.checkLeaderFence(attemptCtx, leaderTerm); ferr != nil {
+						cancelAttempt()
+						cancelExec()
+						done = true
+						return
+					}
 					stillOwned, newLeaseUntil, rerr := c.renewMigrationLease(attemptCtx, prepared)
 					cancelAttempt()
 
