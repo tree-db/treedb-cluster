@@ -239,6 +239,7 @@ const (
 type NodeInfo struct {
 	NodeID                           string             `json:"node_id"`
 	AZ                               string             `json:"az"`
+	Locality                         Locality           `json:"locality,omitempty"`
 	Addr                             string             `json:"addr,omitempty"`
 	SafekeeperAddr                   string             `json:"safekeeper_addr,omitempty"`
 	Role                             NodeRole           `json:"role"`
@@ -271,6 +272,9 @@ func (n *NodeInfo) Clone() *NodeInfo {
 	if n.Capacity != nil {
 		capCopy := n.Capacity.Clone()
 		cp.Capacity = &capCopy
+	}
+	if len(n.Locality) > 0 {
+		cp.Locality = n.Locality.Clone()
 	}
 	return &cp
 }
@@ -350,12 +354,13 @@ func (p *PartitionDescriptor) clearPending() {
 // ClusterState is the root metadata document persisted atomically via CAS in
 // MetadataStore.
 type ClusterState struct {
-	Version      uint64                          `json:"version"`
-	Nodes        map[string]*NodeInfo            `json:"nodes"`
-	Partitions   map[string]*PartitionDescriptor `json:"partitions"`
-	RangeStats   map[uint64]RangeLoadStats       `json:"range_stats,omitempty"`
-	RangeCatalog json.RawMessage                 `json:"range_catalog,omitempty"`
-	UpdatedAt    time.Time                       `json:"updated_at"`
+	Version           uint64                          `json:"version"`
+	Nodes             map[string]*NodeInfo            `json:"nodes"`
+	Partitions        map[string]*PartitionDescriptor `json:"partitions"`
+	PlacementPolicies map[string]*PlacementPolicy     `json:"placement_policies,omitempty"`
+	RangeStats        map[uint64]RangeLoadStats       `json:"range_stats,omitempty"`
+	RangeCatalog      json.RawMessage                 `json:"range_catalog,omitempty"`
+	UpdatedAt         time.Time                       `json:"updated_at"`
 }
 
 // NewClusterState constructs an initialized empty ClusterState.
@@ -391,6 +396,12 @@ func (s *ClusterState) Clone() *ClusterState {
 	}
 	for id, p := range s.Partitions {
 		cp.Partitions[id] = p.Clone()
+	}
+	if len(s.PlacementPolicies) > 0 {
+		cp.PlacementPolicies = make(map[string]*PlacementPolicy, len(s.PlacementPolicies))
+		for k, pol := range s.PlacementPolicies {
+			cp.PlacementPolicies[k] = pol.Clone()
+		}
 	}
 	return cp
 }
