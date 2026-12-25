@@ -24,8 +24,9 @@
 | Bare-metal 3-node cluster with zero object storage | `selfhosted` (`treedb-node`, binary) | Linearizable single-partition Raft + optional `SafeTime` follower reads | [Architecture](docs/architecture.md), [HA & mTLS](docs/multi-protocol-ha-mtls.md) |
 | Elastic compute + idle tenant cost savings on S3/R2 | `cloud-hot` + `cloud-cold` + `NodeColdCache` (binary + Go library) | Hot Raft epochs with automatic Cold `s3cas` demotion | [S3/R2 cold tiering](docs/s3-r2-cold-tiering.md) |
 | Cross-shard ledgers, inventory, or multi-table SQL/Mongo/Native ACID | `SharedDB` ranges + `txn.TxnCoordinator` (Go library) | 1-RTT Parallel Commit (`SSI` default, opt-in `SI`) over standard NTP HLC | [Distributed transactions](docs/distributed-transactions-ssi-si.md) |
-| Instant staging branches, PITR, or isolated `GROUP BY` / hybrid search | S3/R2 + `PITRBranchManager` (Go library) + `-role=query-only` workers (binary + Go library) | Zero-copy metadata branching; zero OLTP primary RPCs or Raft votes | [Branching & query workers](docs/s3-r2-branching-and-query-workers.md) |
-| Multi-region compliance, low-RTT local writes, or `RPO = 0` region survival | `REGIONAL BY ROW`, `GLOBAL`, `SURVIVE REGION` `2+2+1` (Go library), or `SURVIVE ZONE` + `dr-recover` (binary) | Geo-pinned quorums, dual-lane WAN pacing, or CAS-fenced S3/R2 DR cutover | [Multi-region & DR](docs/multi-region-topologies-and-dr.md) |
+| Instant staging branches, PITR, or isolated `GROUP BY` / hybrid search | S3/R2 + `PITRBranchManager` + `node.QueryOnlyHostManager` with `RangeCache` (Go library; standalone `-role=query-only` daemon enforces read-only isolation without HTTP query routes) | Zero-copy metadata branching; zero OLTP primary RPCs or Raft votes | [Branching & query workers](docs/s3-r2-branching-and-query-workers.md) |
+| Multi-region compliance, low-RTT local writes, or synchronous `RPO = 0` region survival | `REGIONAL BY ROW`, `GLOBAL`, or `SURVIVE REGION` `2+2+1` (Go library) | Geo-pinned quorums, dual-lane WAN pacing, and synchronous `RPO = 0` region survival (`2+2+1`) | [Multi-region & DR](docs/multi-region-topologies-and-dr.md) |
+| Local-region writes (`0` WAN RTTs) with cross-region disaster recovery | `SURVIVE ZONE` + `dr.AsyncWALShipper` (Go library) + `treedb-controlplane dr-recover` (binary) | Asynchronous DR with CAS-fenced `RPO = 0` at `T_safe` (commits acknowledged after `T_safe` can be lost) | [Multi-region & DR](docs/multi-region-topologies-and-dr.md) |
 | Multi-region local writes surviving inter-region network partitions | Opt-in `ASYNC ACTIVE_ACTIVE` (`LWW_ROW`, `LWW_FIELD`, `CRDT`, Go library) | Eventual bit-identical convergence with Range Merkle anti-entropy | [Async active-active & CRDTs](docs/async-active-active-crdts.md) |
 
 ## Deployment Modes at a Glance
@@ -37,7 +38,7 @@ Operators choose between bare-metal local replication (zero object storage requi
 | `selfhosted` | Embedded WAL-only Raft quorum (`safekeeper`, backed by `go.etcd.io/raft/v3`) inside `treedb-node` | Local peer-to-peer HTTP snapshots (zero S3) | Bare-metal or VM 3-node clusters |
 | `cloud-hot` | Standalone 3-AZ `treedb-safekeeper` Raft WAL pool | S3/R2 or filesystem object store | Disaggregated stateless compute + durable WAL tier |
 | `cloud-cold` | Conditional object-store CAS WAL (`loglet/s3cas`, zero Raft) | S3/R2 or filesystem object store | Idle or serverless tenants paying object-store rates |
-| `query-only` (`-role=query-only`) | None (joins zero Raft quorums, writes zero WALs) | S3/R2 published range snapshots + `NodeColdCache` | Stateless analytical and vector read offload |
+| `query-only` (`-role=query-only`) | None (joins zero Raft quorums, writes zero WALs) | S3/R2 published range snapshots + `NodeColdCache` | Read-only isolated host (embed `QueryOnlyHostManager` + `RangeCache` for analytical/vector offload) |
 
 ## Quickstart
 
@@ -110,7 +111,7 @@ curl -sS http://127.0.0.1:8081/admin/status
 
 ## Standalone Binaries vs. Embedded Go Library Layers
 
-The three standalone binaries (`treedb-node`, `treedb-safekeeper`, and `treedb-controlplane`) provide partition-level Raft replication, multi-protocol gateways, TLS 1.3 / mTLS, `-objstore` cold tiering, `-role=query-only` read-offload daemons, Meta-Raft control plane management, and `treedb-controlplane dr-recover` disaster-recovery cutover out of the box. Multi-range `SharedDB` sharding, distributed `SSI`/`SI` transaction coordinators, `PITRBranchManager` branching, `distexec` query planning, SQL locality and conflict-policy DDL parsers, dual-lane WAN transport, and `asyncmm` CRDT shippers are exposed as composable pure-Go library packages documented across the guides above.
+The three standalone binaries (`treedb-node`, `treedb-safekeeper`, and `treedb-controlplane`) provide partition-level Raft replication, multi-protocol gateways, TLS 1.3 / mTLS, `-objstore` cold tiering, read-only `-role=query-only` host processes (with fail-closed write rejection and zero Raft participation), Meta-Raft control plane management, and `treedb-controlplane dr-recover` disaster-recovery cutover out of the box. Multi-range `SharedDB` sharding, distributed `SSI`/`SI` transaction coordinators, `PITRBranchManager` branching, in-process analytical read offload (`Node.QueryOnlyManager()` / `node.QueryOnlyHostManager` with `QueryOnlyConfig.RangeCache` set), `distexec` query planning, SQL locality and conflict-policy DDL parsers, dual-lane WAN transport, `dr.AsyncWALShipper`, and `asyncmm` CRDT shippers are exposed as composable pure-Go library packages documented across the guides above.
 
 ## License
 

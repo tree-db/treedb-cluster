@@ -9,7 +9,7 @@ Single-range Raft replication serializes writes within one key range, but real a
 Every transaction timestamp is an `hlc.Timestamp` pairing physical Unix nanoseconds (`WallTime`) with a causal tie-breaker (`Logical`). `hlc.Clock` quantizes `WallTime` to `100 ns` ticks with an 8-bit logical counter (`0..255`), projecting each timestamp into a non-zero, order-preserving 64-bit integer (`ToMVCCUint64`) for `treedb.dev/engine/mvcc.Store` using lock-free atomic CAS operations.
 
 - **Default standard NTP (`hlc.ClockSourceNTP`):** Reads the OS wall clock (`time.Now`) with a default `MaxOffset` uncertainty bound of `250 ms` (`hlc.DefaultMaxOffset`). No kernel modules or specialized hardware are required.
-- **Peer clock-offset self-fencing (`hlc.OffsetMonitor`):** Aggregates RTT-compensated clock offsets exchanged on cluster heartbeats. Once a majority of at least `2` peers reports local drift beyond `80%` of `MaxOffset` (`200 ms` at the default `250 ms` offset), the monitor latches `hlc.ErrSelfFenced` and invokes `OnSelfFence` so a drifting node stops serving before external consistency can break. Isolated rogue peers are ignored by the majority-median check.
+- **Peer clock-offset self-fencing (`hlc.OffsetMonitor`):** Aggregates RTT-compensated clock offsets exchanged on cluster heartbeats. Once over half of at least `2` peers reports local drift beyond `80%` of `MaxOffset` (`200 ms` at the default `250 ms` offset), the monitor latches `hlc.ErrSelfFenced` and invokes `OnSelfFence` so a drifting node can stop serving before external consistency breaks. Isolated rogue peers are ignored by the majority-median check. `TxnCoordinator` does not instantiate or poll `OffsetMonitor` automatically; the host application must call `RecordPeerSample`, invoke `CheckHealthy`, and stop serving when fenced.
 - **Optional low-uncertainty hardware sources (`hlc.OpenClockSource`):** Go callers can select a clock provider via `hlc.ParseClockSourceMode` (`ntp`, `auto`, `clockbound`, or `ptp`) and `hlc.OpenClockSource(hlc.SelectClockSourceConfig{...})`:
   - `clockbound` reads the pure-Go Linux shared-memory seqlock published by the AWS ClockBound v2 daemon (`/var/run/clockbound/shm0`) and falls back to `FallbackMaxOffset` whenever status degrades (`FREE_RUNNING`, `UNKNOWN`, `DISRUPTED`, or expired window).
   - `ptp` polls Linux `adjtimex` (`timex.Maxerror` by default, or `Esterror` when configured) every `100 ms` for `linuxptp` (`phc2sys`) or hardware-timestamped `chrony` setups.
@@ -69,10 +69,12 @@ SELECT id, qty FROM inventory WHERE id = 'sku1';
 UPDATE inventory SET qty = 0 WHERE id = 'sku1';
 COMMIT;
 
+-- Capture a timestamp after INSERT and before UPDATE to read 'on_call';
+-- the literal below illustrates accepted RFC3339 syntax.
 SELECT id, status FROM doctors WHERE id = 'doc_a' AS OF SYSTEM TIME '2026-12-25T10:00:00Z';
 ```
 
-`AS OF SYSTEM TIME` accepts either an RFC3339 timestamp string or positive Unix nanoseconds and executes a read-only snapshot transaction (`BeginReadOnlyAt`) without acquiring write intents.
+`AS OF SYSTEM TIME` accepts either an RFC3339 timestamp string or positive Unix nanoseconds and executes a read-only snapshot transaction (`BeginReadOnlyAt`) without acquiring write intents. Pass a timestamp captured after the `INSERT` and before the `UPDATE` (such as `clk.Now().WallTime`) so the historical read returns the pre-update `'on_call'` row rather than an empty pre-insert snapshot.
 
 ### Multi-protocol gateway adapters and conflict mapping
 

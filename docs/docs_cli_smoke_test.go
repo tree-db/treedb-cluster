@@ -1153,14 +1153,14 @@ func TestSmokeTestHelpers_StrictValidation(t *testing.T) {
 	if !drFlags["objstore-dr-mirror"] || !drFlags["dry-run"] || !drFlags["restore-dir"] {
 		t.Fatalf("missing core dr-recover flags: %v", drFlags)
 	}
-	if _, err := validateDRRecoverURI("r2://only-account"); err == nil {
+	if _, _, err := validateDRRecoverURI("r2://only-account"); err == nil {
 		t.Fatalf("expected malformed r2:// URI without bucket to fail")
 	}
-	if _, err := validateDRRecoverURI("s3://my-bucket/prefix"); err != nil {
-		t.Fatalf("expected valid s3:// URI to pass, got: %v", err)
+	if _, p, err := validateDRRecoverURI("s3://my-bucket/prefix"); err != nil || p != "prefix" {
+		t.Fatalf("expected valid s3:// URI with derived prefix, got p=%q err=%v", p, err)
 	}
-	if _, err := validateDRRecoverURI("r2://acct123/my-bucket/prefix"); err != nil {
-		t.Fatalf("expected valid r2:// URI to pass, got: %v", err)
+	if _, p, err := validateDRRecoverURI("r2://acct123/my-bucket/prefix"); err != nil || p != "prefix" {
+		t.Fatalf("expected valid r2:// URI with derived prefix, got p=%q err=%v", p, err)
 	}
 	if err := validateDRRecoverCommandSemantics(map[string]string{
 		"objstore-dr-mirror": "s3://dr-bucket/p",
@@ -1178,6 +1178,56 @@ func TestSmokeTestHelpers_StrictValidation(t *testing.T) {
 		"dry-run":            "true",
 	}, []string{"extra-pos"}); err == nil {
 		t.Fatalf("expected dr-recover with unexpected positional arg to fail")
+	}
+	// Thread #7: -- terminates flags and routes trailing tokens into positional args.
+	if fv, pos, _, _, err := parseDRRecoverTokens([]string{"-objstore-dr-mirror=file:///tmp/dr", "-dry-run", "--", "extra-pos"}, drFlags); err != nil {
+		t.Fatalf("parseDRRecoverTokens(-- extra-pos) unexpected parse error: %v", err)
+	} else if len(pos) != 1 || pos[0] != "extra-pos" {
+		t.Fatalf("expected positional [extra-pos] after --, got %v", pos)
+	} else if serr := validateDRRecoverCommandSemantics(fv, pos); serr == nil {
+		t.Fatalf("expected positional arg after -- to be rejected")
+	}
+	// Thread #8: missing value for value-bearing flag and malformed -dry-run=.
+	if _, _, _, _, err := parseDRRecoverTokens([]string{"-objstore-dr-mirror=file:///tmp/dr", "-objstore"}, drFlags); err == nil {
+		t.Fatalf("expected trailing -objstore without value to fail")
+	}
+	if _, _, _, _, err := parseDRRecoverTokens([]string{"-objstore", "-dry-run"}, drFlags); err == nil {
+		t.Fatalf("expected -objstore followed immediately by -dry-run to fail")
+	}
+	if _, _, _, _, err := parseDRRecoverTokens([]string{"-objstore-dr-mirror=file:///tmp/dr", "-dry-run="}, drFlags); err == nil {
+		t.Fatalf("expected -dry-run= with empty bool value to fail")
+	}
+	if _, _, hasDry, _, err := parseDRRecoverTokens([]string{"-objstore-dr-mirror=file:///tmp/dr", "-dry-run"}, drFlags); err != nil || !hasDry {
+		t.Fatalf("expected bare -dry-run to succeed, got hasDry=%v err=%v", hasDry, err)
+	}
+	// Thread #9: conflicting -prefix / -objstore-prefix and conflicting DR URI prefix.
+	if err := validateDRRecoverCommandSemantics(map[string]string{
+		"objstore-dr-mirror": "file:///tmp/dr",
+		"prefix":             "a",
+		"objstore-prefix":    "b",
+		"dry-run":            "true",
+	}, nil); err == nil {
+		t.Fatalf("expected conflicting -prefix and -objstore-prefix to fail")
+	}
+	if err := validateDRRecoverCommandSemantics(map[string]string{
+		"objstore-dr-mirror": "s3://dr-bucket/cluster-a",
+		"dr-s3-region":       "eu-central-1",
+		"dr-s3-access-key":   "k",
+		"dr-s3-secret-key":   "s",
+		"prefix":             "cluster-b",
+		"dry-run":            "true",
+	}, nil); err == nil {
+		t.Fatalf("expected conflicting -prefix and DR URI derived prefix to fail")
+	}
+	if err := validateDRRecoverCommandSemantics(map[string]string{
+		"objstore-dr-mirror": "s3://dr-bucket/cluster-a",
+		"dr-s3-region":       "eu-central-1",
+		"dr-s3-access-key":   "k",
+		"dr-s3-secret-key":   "s",
+		"prefix":             "cluster-a",
+		"dry-run":            "true",
+	}, nil); err != nil {
+		t.Fatalf("expected matching -prefix and DR URI derived prefix to pass, got %v", err)
 	}
 }
 
@@ -1341,17 +1391,21 @@ func TestDocs_SQLDDLAndDRCommandsParseCleanly(t *testing.T) {
 		drRecoverCmds, drRecoverFlags, localityDDLs, asyncConflictDDLs, guardrailChecks, sqlTxnStmts, beginIsoStmts, asOfQueries, forUpdateQueries)
 }
 
-func validateDRRecoverURI(rawURI string) (string, error) {
+func normDRPrefix(p string) string {
+	return strings.Trim(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"), "/")
+}
+
+func validateDRRecoverURI(rawURI string) (string, string, error) {
 	trimmed := strings.TrimSpace(rawURI)
 	if trimmed == "" {
-		return "", errors.New("empty object-store URI")
+		return "", "", errors.New("empty object-store URI")
 	}
 	if !strings.Contains(trimmed, "://") {
-		return "file", nil
+		return "file", "", nil
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return "", fmt.Errorf("parse URI %q: %w", trimmed, err)
+		return "", "", fmt.Errorf("parse URI %q: %w", trimmed, err)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	switch scheme {
@@ -1361,28 +1415,32 @@ func validateDRRecoverURI(rawURI string) (string, error) {
 			dir = filepath.Join(u.Host, dir)
 		}
 		if strings.TrimSpace(dir) == "" {
-			return "", fmt.Errorf("empty file:// directory in %q", trimmed)
+			return "", "", fmt.Errorf("empty file:// directory in %q", trimmed)
 		}
-		return "file", nil
+		return "file", "", nil
 	case "http", "https":
 		if strings.TrimSpace(u.Host) == "" {
-			return "", fmt.Errorf("missing host in %q", trimmed)
+			return "", "", fmt.Errorf("missing host in %q", trimmed)
 		}
-		return scheme, nil
+		return scheme, "", nil
 	case "s3":
 		if strings.TrimSpace(u.Host) == "" {
-			return "", fmt.Errorf("missing s3 bucket in %q", trimmed)
+			return "", "", fmt.Errorf("missing s3 bucket in %q", trimmed)
 		}
-		return "s3", nil
+		return "s3", strings.Trim(u.Path, "/"), nil
 	case "r2":
 		accountID := strings.TrimSpace(u.Host)
 		parts := strings.SplitN(strings.Trim(u.Path, "/"), "/", 2)
 		if accountID == "" || len(parts) == 0 || parts[0] == "" {
-			return "", fmt.Errorf("expected r2://<account-id>/<bucket>[/<prefix>], got %q", trimmed)
+			return "", "", fmt.Errorf("expected r2://<account-id>/<bucket>[/<prefix>], got %q", trimmed)
 		}
-		return "r2", nil
+		derived := ""
+		if len(parts) == 2 {
+			derived = parts[1]
+		}
+		return "r2", derived, nil
 	default:
-		return "", fmt.Errorf("unsupported dr-recover URI scheme %q in %q", u.Scheme, trimmed)
+		return "", "", fmt.Errorf("unsupported dr-recover URI scheme %q in %q", u.Scheme, trimmed)
 	}
 }
 
@@ -1390,13 +1448,26 @@ func validateDRRecoverCommandSemantics(flagVals map[string]string, positional []
 	if len(positional) > 0 {
 		return fmt.Errorf("unexpected positional arguments: %v", positional)
 	}
+	pFlag := normDRPrefix(flagVals["prefix"])
+	pAlias := normDRPrefix(flagVals["objstore-prefix"])
+	if pFlag != "" && pAlias != "" && pFlag != pAlias {
+		return fmt.Errorf("conflicting -prefix %q and -objstore-prefix %q", flagVals["prefix"], flagVals["objstore-prefix"])
+	}
+	effPrefix := pFlag
+	if effPrefix == "" {
+		effPrefix = pAlias
+	}
 	drURI := strings.TrimSpace(flagVals["objstore-dr-mirror"])
 	if drURI == "" {
 		return errors.New("missing required -objstore-dr-mirror flag")
 	}
-	drScheme, err := validateDRRecoverURI(drURI)
+	drScheme, drDerivedPrefix, err := validateDRRecoverURI(drURI)
 	if err != nil {
 		return fmt.Errorf("-objstore-dr-mirror: %w", err)
+	}
+	drDerivedNorm := normDRPrefix(drDerivedPrefix)
+	if effPrefix != "" && drDerivedNorm != "" && effPrefix != drDerivedNorm {
+		return fmt.Errorf("conflicting -prefix %q and DR URI prefix %q", effPrefix, drDerivedPrefix)
 	}
 	switch drScheme {
 	case "s3":
@@ -1413,7 +1484,7 @@ func validateDRRecoverCommandSemantics(flagVals map[string]string, positional []
 		}
 	}
 	if primURI := strings.TrimSpace(flagVals["objstore"]); primURI != "" {
-		primScheme, err := validateDRRecoverURI(primURI)
+		primScheme, _, err := validateDRRecoverURI(primURI)
 		if err != nil {
 			return fmt.Errorf("-objstore: %w", err)
 		}
@@ -1437,6 +1508,64 @@ func validateDRRecoverCommandSemantics(flagVals map[string]string, positional []
 		return errors.New("-restore-dir is required unless -dry-run is set")
 	}
 	return nil
+}
+
+func parseDRRecoverTokens(tokens []string, validDRFlags map[string]bool) (flagVals map[string]string, positional []string, hasDryRun bool, flagCount int, err error) {
+	flagVals = make(map[string]string)
+	for j := 0; j < len(tokens); j++ {
+		tok := tokens[j]
+		if tok == "&" {
+			break
+		}
+		if tok == "--" {
+			for k := j + 1; k < len(tokens); k++ {
+				if tokens[k] == "&" {
+					break
+				}
+				positional = append(positional, tokens[k])
+			}
+			break
+		}
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			positional = append(positional, tok)
+			continue
+		}
+		rawFlag := strings.TrimLeft(tok, "-")
+		name := rawFlag
+		val := ""
+		hasEq := false
+		if eq := strings.IndexByte(rawFlag, '='); eq >= 0 {
+			name = rawFlag[:eq]
+			val = rawFlag[eq+1:]
+			hasEq = true
+		}
+		if !validDRFlags[name] {
+			return nil, nil, false, flagCount, fmt.Errorf("treedb-controlplane dr-recover does not define flag %q (token %q)", "-"+name, tok)
+		}
+		flagCount++
+		if name == "dry-run" {
+			hasDryRun = true
+			if !hasEq {
+				flagVals[name] = "true"
+				continue
+			}
+			parsedBool, berr := strconv.ParseBool(val)
+			if berr != nil {
+				return nil, nil, false, flagCount, fmt.Errorf("invalid boolean value %q for -dry-run: %v", val, berr)
+			}
+			flagVals[name] = strconv.FormatBool(parsedBool)
+			continue
+		}
+		if !hasEq {
+			if j+1 >= len(tokens) || tokens[j+1] == "&" || tokens[j+1] == "--" || (strings.HasPrefix(tokens[j+1], "-") && tokens[j+1] != "-") {
+				return nil, nil, false, flagCount, fmt.Errorf("flag %q requires an argument", "-"+name)
+			}
+			val = tokens[j+1]
+			j++
+		}
+		flagVals[name] = val
+	}
+	return flagVals, positional, hasDryRun, flagCount, nil
 }
 
 func verifyDRRecoverShellBlock(t *testing.T, docRel string, blk fencedBlock, cpBin string, validDRFlags map[string]bool) (int, int) {
@@ -1484,49 +1613,22 @@ func verifyDRRecoverShellBlock(t *testing.T, docRel string, blk fencedBlock, cpB
 			}
 			cmdCount++
 
-			// Build safe dry-run probe args to validate every flag against the real compiled binary's FlagSet.Parse.
+			// Parse and validate documented flags + URIs + prefixes BEFORE substituting safe local temp paths for the compiled binary probe.
+			flagVals, positional, hasDryRun, parsedFlags, parseErr := parseDRRecoverTokens(tokens[idx+2:], validDRFlags)
+			flagCount += parsedFlags
+			if parseErr != nil {
+				t.Errorf("%s:%d: %v", docRel, cmd.lineNum, parseErr)
+				continue
+			}
+			if err := validateDRRecoverCommandSemantics(flagVals, positional); err != nil {
+				t.Errorf("%s:%d: treedb-controlplane dr-recover command invalid: %v", docRel, cmd.lineNum, err)
+			}
+
 			probeArgs := []string{"dr-recover"}
-			flagVals := make(map[string]string)
-			var positional []string
-			hasDryRun := false
-			for j := idx + 2; j < len(tokens); j++ {
-				tok := tokens[j]
-				if tok == "--" || tok == "&" {
-					break
-				}
-				if !strings.HasPrefix(tok, "-") || tok == "-" {
-					positional = append(positional, tok)
-					continue
-				}
-				rawFlag := strings.TrimLeft(tok, "-")
-				name := rawFlag
-				val := ""
-				hasEq := false
-				if eq := strings.IndexByte(rawFlag, '='); eq >= 0 {
-					name = rawFlag[:eq]
-					val = rawFlag[eq+1:]
-					hasEq = true
-				}
-				if !validDRFlags[name] {
-					t.Errorf("%s:%d: treedb-controlplane dr-recover does not define flag %q (token %q)", docRel, cmd.lineNum, "-"+name, tok)
-					continue
-				}
-				flagCount++
-				if name == "dry-run" {
-					hasDryRun = true
-					if !hasEq || val == "" {
-						val = "true"
-					}
-					flagVals[name] = val
-					probeArgs = append(probeArgs, "-dry-run="+val)
-					continue
-				}
-				if !hasEq && j+1 < len(tokens) && !strings.HasPrefix(tokens[j+1], "-") {
-					val = tokens[j+1]
-					j++
-				}
-				flagVals[name] = val
+			for name, val := range flagVals {
 				switch name {
+				case "dry-run":
+					probeArgs = append(probeArgs, "-dry-run="+val)
 				case "objstore", "objstore-dr-mirror":
 					probeArgs = append(probeArgs, "-"+name+"=file://"+filepath.Join(t.TempDir(), "probe-"+name))
 				case "restore-dir":
@@ -1538,9 +1640,6 @@ func verifyDRRecoverShellBlock(t *testing.T, docRel string, blk fencedBlock, cpB
 						probeArgs = append(probeArgs, "-"+name+"="+val)
 					}
 				}
-			}
-			if err := validateDRRecoverCommandSemantics(flagVals, positional); err != nil {
-				t.Errorf("%s:%d: treedb-controlplane dr-recover command invalid: %v", docRel, cmd.lineNum, err)
 			}
 			if !hasDryRun {
 				probeArgs = append(probeArgs, "-dry-run")
