@@ -115,11 +115,12 @@ type TCPConfig struct {
 	// BulkQueueSize sets the outbound ClassBulk queue capacity per peer when
 	// EnableWANLanes is true (defaults to SendQueueSize).
 	BulkQueueSize int
-	// WANControlBufferBytes overrides the Express socket SO_SNDBUF/SO_RCVBUF
+	// WANControlBufferBytes overrides the outbound Express socket SO_SNDBUF
 	// hint when EnableWANLanes is true (0 uses DefaultWANControlBufferBytes; <0 disables).
 	WANControlBufferBytes int
-	// WANBulkBufferBytes overrides the Bulk socket SO_SNDBUF/SO_RCVBUF hint
-	// for high-BDP WAN links when EnableWANLanes is true (0 uses DefaultWANBulkBufferBytes; <0 disables).
+	// WANBulkBufferBytes overrides the outbound Bulk socket SO_SNDBUF and
+	// inbound WAN socket SO_RCVBUF hint for high-BDP WAN links when
+	// EnableWANLanes is true (0 uses DefaultWANBulkBufferBytes; <0 leaves OS autotuning intact).
 	WANBulkBufferBytes int
 	// WrapOutboundConn optionally wraps each newly dialed lane connection
 	// (used by deterministic fault-injection tests to simulate asymmetric
@@ -827,7 +828,7 @@ func (t *TCPTransport) handleInboundConn(conn net.Conn) {
 		tlsState = &st
 	}
 	if t.enableWANLanes {
-		tuneLaneSocket(conn, ClassControl, t.wanControlBufBytes, t.wanBulkBufBytes)
+		tuneInboundLaneSocket(conn, t.wanBulkBufBytes)
 	}
 
 	br := bufio.NewReaderSize(conn, 64*1024)

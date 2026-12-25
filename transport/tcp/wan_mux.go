@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"net"
 	"sort"
-	"sync/atomic"
 	"time"
 
 	"github.com/prince776/go-dst-kit/dst"
@@ -53,6 +52,8 @@ const (
 	DefaultWANBulkBufferBytes = 4 << 20
 
 	maxExpressCoalesceBytes = 64 << 10
+	hbProbeExpireTimeout    = 5 * time.Second
+	hbProbeRingCap          = 16
 )
 
 // ClassifyRaftMessage deterministically classifies a Raft message into
@@ -224,6 +225,8 @@ type expressLane struct {
 func (l *expressLane) stop() {
 	l.qMu.Lock()
 	l.closed = true
+	l.controlRing.drainAndRelease()
+	l.oltpRing.drainAndRelease()
 	l.qMu.Unlock()
 	l.stopConn()
 }
@@ -298,11 +301,68 @@ type bulkLane struct {
 }
 
 type multiLanePeer struct {
-	key                 handlerKey
-	addr                string
-	express             *expressLane
-	bulk                *bulkLane
-	lastHeartbeatSentNs atomic.Int64
+	key     handlerKey
+	addr    string
+	express *expressLane
+	bulk    *bulkLane
+
+	// Bounded FIFO probe ring for a single selected non-TDST Raft group per peer.
+	// Because Express runs over a single ordered TCP stream, matching sends and
+	// responses in FIFO order for one group yields exact RTTs even with hundreds
+	// of multiplexed groups or when congested RTT exceeds the heartbeat interval.
+	hbProbeMu           dst.Mutex
+	hbProbeGroup        string
+	hbProbeRing         [hbProbeRingCap]int64
+	hbProbeHead         int
+	hbProbeSize         int
+	hbProbeLastActiveNs int64
+}
+
+func (p *multiLanePeer) resetHBProbe() {
+	p.hbProbeMu.Lock()
+	p.hbProbeGroup = ""
+	p.hbProbeHead = 0
+	p.hbProbeSize = 0
+	p.hbProbeLastActiveNs = 0
+	p.hbProbeMu.Unlock()
+}
+
+func (p *multiLanePeer) recordHBProbeSend(groupKey string, nowNs int64) {
+	p.hbProbeMu.Lock()
+	defer p.hbProbeMu.Unlock()
+	if p.hbProbeSize > 0 && nowNs-p.hbProbeRing[p.hbProbeHead] > int64(hbProbeExpireTimeout) {
+		// Stale unacknowledged probe (e.g. dropped or group stopped): reset selection.
+		p.hbProbeGroup = ""
+		p.hbProbeHead = 0
+		p.hbProbeSize = 0
+	}
+	if p.hbProbeGroup == "" || (p.hbProbeSize == 0 && nowNs-p.hbProbeLastActiveNs > int64(hbProbeExpireTimeout)) {
+		p.hbProbeGroup = groupKey
+		p.hbProbeHead = 0
+		p.hbProbeSize = 0
+	}
+	if p.hbProbeGroup != groupKey {
+		return
+	}
+	p.hbProbeLastActiveNs = nowNs
+	if p.hbProbeSize < hbProbeRingCap {
+		tail := (p.hbProbeHead + p.hbProbeSize) % hbProbeRingCap
+		p.hbProbeRing[tail] = nowNs
+		p.hbProbeSize++
+	}
+}
+
+func (p *multiLanePeer) consumeHBProbeResp(groupKey string, nowNs int64) int64 {
+	p.hbProbeMu.Lock()
+	defer p.hbProbeMu.Unlock()
+	if p.hbProbeGroup != groupKey || p.hbProbeSize == 0 {
+		return 0
+	}
+	sentNs := p.hbProbeRing[p.hbProbeHead]
+	p.hbProbeHead = (p.hbProbeHead + 1) % hbProbeRingCap
+	p.hbProbeSize--
+	p.hbProbeLastActiveNs = nowNs
+	return sentNs
 }
 
 func (p *multiLanePeer) stop()     { p.express.stop(); p.bulk.stopConn() }
@@ -403,7 +463,9 @@ func (pool *MultiLanePeerPool) StopAll() {
 	pool.mu.Unlock()
 }
 
-func tuneLaneSocket(conn net.Conn, lane TrafficClass, controlBufBytes, bulkBufBytes int) {
+// tuneOutboundLaneSocket tunes write-only outbound peer sockets (TCP_NODELAY
+// on Express, SO_SNDBUF hints per lane) without clamping SO_RCVBUF.
+func tuneOutboundLaneSocket(conn net.Conn, lane TrafficClass, controlBufBytes, bulkBufBytes int) {
 	if conn == nil {
 		return
 	}
@@ -419,12 +481,32 @@ func tuneLaneSocket(conn net.Conn, lane TrafficClass, controlBufBytes, bulkBufBy
 		_ = tcpConn.SetNoDelay(true)
 		if controlBufBytes > 0 {
 			_ = tcpConn.SetWriteBuffer(controlBufBytes)
-			_ = tcpConn.SetReadBuffer(controlBufBytes)
 		}
 		return
 	}
 	if bulkBufBytes > 0 {
 		_ = tcpConn.SetWriteBuffer(bulkBufBytes)
+	}
+}
+
+// tuneInboundLaneSocket tunes accepted read-only inbound WAN sockets. Because
+// both Express and high-BDP Bulk outbound lanes dial the same listener,
+// SO_RCVBUF uses bulkBufBytes (when > 0; < 0 leaves OS autotuning untouched) so
+// high-BDP Bulk receive windows are never clamped to Express control size.
+func tuneInboundLaneSocket(conn net.Conn, bulkBufBytes int) {
+	if conn == nil {
+		return
+	}
+	raw := conn
+	if tc, ok := conn.(*tls.Conn); ok {
+		raw = tc.NetConn()
+	}
+	tcpConn, ok := raw.(*net.TCPConn)
+	if !ok {
+		return
+	}
+	_ = tcpConn.SetNoDelay(true)
+	if bulkBufBytes > 0 {
 		_ = tcpConn.SetReadBuffer(bulkBufBytes)
 	}
 }
@@ -434,7 +516,7 @@ func (t *TCPTransport) dialLanePeer(ctx context.Context, addr string, lane Traff
 	if err != nil {
 		return nil, err
 	}
-	tuneLaneSocket(conn, lane, t.wanControlBufBytes, t.wanBulkBufBytes)
+	tuneOutboundLaneSocket(conn, lane, t.wanControlBufBytes, t.wanBulkBufBytes)
 	if t.wrapOutboundConn != nil {
 		conn = t.wrapOutboundConn(lane, addr, conn)
 	}
@@ -607,9 +689,6 @@ func (t *TCPTransport) sendScopedWAN(ctx context.Context, groupKey string, msg *
 
 	switch class {
 	case ClassControl:
-		if msg.GetType() == raftpb.MsgHeartbeat {
-			peer.lastHeartbeatSentNs.Store(t.world.Now().UnixNano())
-		}
 		if peer.express.ctx.Err() != nil {
 			frame.release()
 			t.recordClassDrops(ClassControl, 1)
@@ -622,6 +701,12 @@ func (t *TCPTransport) sendScopedWAN(ctx context.Context, groupKey string, msg *
 		}
 		if evicted {
 			t.controlEvicted.Add(1)
+			peer.resetHBProbe()
+		}
+		if msg.GetType() == raftpb.MsgHeartbeat {
+			if _, hasTDST := parseSafeTimeProbeSentNs(msg.GetContext()); !hasTDST {
+				peer.recordHBProbeSend(groupKey, t.world.Now().UnixNano())
+			}
 		}
 	case ClassOLTP:
 		if peer.express.ctx.Err() != nil {
@@ -646,20 +731,31 @@ func (t *TCPTransport) sendScopedWAN(ctx context.Context, groupKey string, msg *
 	return nil
 }
 
+func parseSafeTimeProbeSentNs(raw []byte) (int64, bool) {
+	if len(raw) != 36 || raw[0] != 'T' || raw[1] != 'D' || raw[2] != 'S' || raw[3] != 'T' {
+		return 0, false
+	}
+	sentNs := int64(binary.BigEndian.Uint64(raw[28:36]))
+	if sentNs <= 0 {
+		return 0, false
+	}
+	return sentNs, true
+}
+
 func (t *TCPTransport) observeHeartbeatRespRTT(groupKey string, msg *raftpb.Message) {
 	if t.bulkPacer == nil || t.wanPool == nil || msg.GetType() != raftpb.MsgHeartbeatResp {
 		return
 	}
+	nowNs := t.world.Now().UnixNano()
 	var sentNs int64
-	if raw := msg.GetContext(); len(raw) == 36 && raw[0] == 'T' && raw[1] == 'D' && raw[2] == 'S' && raw[3] == 'T' {
-		sentNs = int64(binary.BigEndian.Uint64(raw[28:36]))
+	if probeNs, ok := parseSafeTimeProbeSentNs(msg.GetContext()); ok {
+		sentNs = probeNs
 	} else if peer := t.wanPool.Lookup(groupKey, msg.GetFrom()); peer != nil {
-		sentNs = peer.lastHeartbeatSentNs.Swap(0)
+		sentNs = peer.consumeHBProbeResp(groupKey, nowNs)
 	}
 	if sentNs <= 0 {
 		return
 	}
-	nowNs := t.world.Now().UnixNano()
 	if nowNs > sentNs {
 		rtt := time.Duration(nowNs - sentNs)
 		if rtt > 0 && rtt < 30*time.Second {
@@ -696,7 +792,17 @@ func (t *TCPTransport) expressWriteLoop(peer *multiLanePeer) {
 			ok    bool
 		)
 		if pendingFrame.data != nil {
-			frame, class, pendingFrame, ok = pendingFrame, pendingClass, outboundFrame{}, true
+			// Avoid 1-frame priority inversion if a ClassControl frame arrived while
+			// a ClassOLTP frame was deferred across a coalesce boundary.
+			if pendingClass == ClassOLTP {
+				if ctrlFrame, gotCtrl := lane.popForCoalesce(ClassControl); gotCtrl {
+					frame, class, ok = ctrlFrame, ClassControl, true
+				} else {
+					frame, class, pendingFrame, ok = pendingFrame, pendingClass, outboundFrame{}, true
+				}
+			} else {
+				frame, class, pendingFrame, ok = pendingFrame, pendingClass, outboundFrame{}, true
+			}
 		} else {
 			frame, class, ok = lane.popNext()
 		}
@@ -716,6 +822,9 @@ func (t *TCPTransport) expressWriteLoop(peer *multiLanePeer) {
 		connected, stopped := t.ensureLaneConn(&lane.laneConn, &conn, lane.addr, ClassControl, class, &backoff)
 		if !connected {
 			frame.release()
+			if class == ClassControl {
+				peer.resetHBProbe()
+			}
 			if stopped {
 				return
 			}
@@ -753,9 +862,13 @@ func (t *TCPTransport) expressWriteLoop(peer *multiLanePeer) {
 			}
 		}
 
+		prevConn := conn
 		stopped = t.writeLaneWithReconnect(&lane.laneConn, &conn, lane.addr, ClassControl, class, frameCount, func(c net.Conn) error {
 			return t.writeAllConn(c, payload)
 		})
+		if conn != prevConn {
+			peer.resetHBProbe()
+		}
 		frame.release()
 		if stopped {
 			return

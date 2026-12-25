@@ -2,6 +2,7 @@ package tcp
 
 import (
 	"context"
+	"math"
 	"time"
 
 	"github.com/prince776/go-dst-kit/dst"
@@ -168,7 +169,14 @@ func (p *BulkPacer) effectiveBytesPerSecLocked() int64 {
 	if p.maxBytesPerSec <= 0 {
 		return 0
 	}
-	eff := int64(float64(p.maxBytesPerSec) * p.rateScale)
+	if p.rateScale >= 1.0 {
+		return p.maxBytesPerSec
+	}
+	scaled := float64(p.maxBytesPerSec) * p.rateScale
+	if scaled >= float64(p.maxBytesPerSec) {
+		return p.maxBytesPerSec
+	}
+	eff := int64(scaled)
 	if eff < 1 {
 		eff = 1
 	}
@@ -267,10 +275,16 @@ func (p *BulkPacer) Wait(ctx context.Context, n int) error {
 
 		var waitDur time.Duration
 		if p.tokens < 0 {
+			const maxPacerWaitDur = time.Duration(math.MaxInt64 / 2)
+			const maxPacerWaitSec = float64(maxPacerWaitDur) / float64(time.Second)
 			waitSec := (-p.tokens) / float64(effRate)
-			waitDur = time.Duration(waitSec * float64(time.Second))
-			if waitDur <= 0 {
-				waitDur = time.Microsecond
+			if math.IsNaN(waitSec) || math.IsInf(waitSec, 1) || waitSec >= maxPacerWaitSec {
+				waitDur = maxPacerWaitDur
+			} else {
+				waitDur = time.Duration(waitSec * float64(time.Second))
+				if waitDur <= 0 {
+					waitDur = time.Microsecond
+				}
 			}
 			p.waitCount++
 			p.totalWaitTime += waitDur
