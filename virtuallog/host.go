@@ -1,6 +1,7 @@
 package virtuallog
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -44,15 +45,37 @@ type PartitionHostConfig struct {
 
 	// SharedDB, when non-nil, mounts this PartitionHost onto a caller-owned
 	// shared *treedb.DB instead of opening a dedicated DB rooted at DBDir.
-	// Multiple partitions may share one *treedb.DB by providing distinct,
-	// non-empty ApplierOpts.KeyPrefix values. When SharedDB is set:
-	//   - ApplierOpts.KeyPrefix MUST be non-empty (fails closed with ErrInvalidConfig).
+	// Multiple partitions may share one *treedb.DB either via legacy Phase 1.5
+	// per-partition ApplierOpts.KeyPrefix OR via Phase 2 unified-keyspace
+	// RangeBounds (unprefixed user keys in [StartKey, EndKey) with system
+	// watermarks under "\x00sys/range/<PartitionID>/"). When SharedDB is set:
+	//   - Either ApplierOpts.KeyPrefix != "" OR RangeBounds != nil MUST be set
+	//     (setting neither or BOTH fails closed with ErrInvalidConfig).
 	//   - HybridMount MUST be false (fails closed with ErrInvalidConfig).
-	//   - Backend MUST be nil (whole-DBDir snapshot restore/export is incompatible
-	//     with a shared multi-partition DB; fails closed with ErrInvalidConfig).
+	//   - Backend MUST be nil on SharedDB hosts (whole-DB snapshot adapters are
+	//     incompatible with shared multi-range DBs; range-scoped object-store
+	//     staging is deferred to M2-5).
 	//   - DBDir is optional and not opened or swapped.
 	//   - Close and CloseLocalOnly do NOT close SharedDB.
 	SharedDB *treedb.DB
+
+	// RangeBounds, when non-nil, enables unified-keyspace [StartKey, EndKey)
+	// multi-range hosting: StateApplier is configured with
+	// UseSystemRangeNamespace=true and Bounds=RangeBounds so user keys remain
+	// unprefixed in [StartKey, EndKey) while per-range consensus watermarks and
+	// idempotency entries live under "\x00sys/range/<PartitionID>/".
+	// Cannot be combined with a non-empty ApplierOpts.KeyPrefix.
+	RangeBounds *replication.RangeBounds
+
+	// RangeEpoch optionally records the monotonic structural RangeEpoch for
+	// RangeBounds-enabled hosts (used to fence P2P range snapshot streaming).
+	RangeEpoch uint64
+
+	// RangeSnapshotSource optionally provides peer-to-peer range snapshot
+	// streaming so a RangeBounds-enabled SharedDB replica encountering
+	// ErrWALPruned / compacted WAL logs can hydrate [StartKey, EndKey) without
+	// closing or swapping SharedDB.
+	RangeSnapshotSource RangeSnapshotSource
 
 	// ApplyFunc applies committed command envelopes during cold-mount tail
 	// replay, catch-up before applying a newer index, and as the default when
@@ -190,6 +213,11 @@ type PartitionHost struct {
 	hybridMount          bool
 	hybridOpenOpts       objstore.OpenOptions
 	ownsDB               bool
+	rangeBoundsEnabled   bool
+	rangeBounds          replication.RangeBounds
+	rangeEpoch           atomic.Uint64
+	rangeSnapshotSource  RangeSnapshotSource
+	rangeInstallMu       dst.Mutex
 
 	db                *treedb.DB
 	remoteHandle      *objstore.RemoteHandle
@@ -271,9 +299,48 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 	if strings.TrimSpace(cfg.PartitionID) == "" {
 		return nil, fmt.Errorf("%w: partition_id is empty", ErrInvalidConfig)
 	}
+	applierOpts := cfg.ApplierOpts
+	hasKeyPrefix := strings.TrimSpace(applierOpts.KeyPrefix) != ""
+	var (
+		rangeBoundsEnabled bool
+		rangeBounds        replication.RangeBounds
+	)
+	if cfg.RangeBounds != nil {
+		if hasKeyPrefix {
+			return nil, fmt.Errorf("%w: RangeBounds cannot be combined with ApplierOpts.KeyPrefix", ErrInvalidConfig)
+		}
+		if err := cfg.RangeBounds.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: invalid RangeBounds: %v", ErrInvalidConfig, err)
+		}
+		if applierOpts.Bounds != nil && (!bytes.Equal(applierOpts.Bounds.StartKey, cfg.RangeBounds.StartKey) || !bytes.Equal(applierOpts.Bounds.EndKey, cfg.RangeBounds.EndKey)) {
+			return nil, fmt.Errorf("%w: cfg.RangeBounds conflicts with ApplierOpts.Bounds", ErrInvalidConfig)
+		}
+		rangeBounds = cfg.RangeBounds.Clone()
+		boundsPtr := rangeBounds.Clone()
+		applierOpts.UseSystemRangeNamespace = true
+		applierOpts.Bounds = &boundsPtr
+		rangeBoundsEnabled = true
+	} else if applierOpts.UseSystemRangeNamespace || applierOpts.Bounds != nil {
+		if hasKeyPrefix {
+			return nil, fmt.Errorf("%w: UseSystemRangeNamespace/Bounds cannot be combined with ApplierOpts.KeyPrefix", ErrInvalidConfig)
+		}
+		if cfg.SharedDB != nil && (!applierOpts.UseSystemRangeNamespace || applierOpts.Bounds == nil) {
+			return nil, fmt.Errorf("%w: SharedDB range mode requires both UseSystemRangeNamespace and RangeBounds", ErrInvalidConfig)
+		}
+		if applierOpts.Bounds != nil {
+			if err := applierOpts.Bounds.Validate(); err != nil {
+				return nil, fmt.Errorf("%w: invalid ApplierOpts.Bounds: %v", ErrInvalidConfig, err)
+			}
+			rangeBounds = applierOpts.Bounds.Clone()
+			boundsPtr := rangeBounds.Clone()
+			applierOpts.Bounds = &boundsPtr
+			rangeBoundsEnabled = true
+		}
+	}
+
 	if cfg.SharedDB != nil {
-		if strings.TrimSpace(cfg.ApplierOpts.KeyPrefix) == "" {
-			return nil, fmt.Errorf("%w: SharedDB requires non-empty ApplierOpts.KeyPrefix", ErrInvalidConfig)
+		if !hasKeyPrefix && !rangeBoundsEnabled {
+			return nil, fmt.Errorf("%w: SharedDB requires either non-empty ApplierOpts.KeyPrefix or RangeBounds", ErrInvalidConfig)
 		}
 		if cfg.HybridMount {
 			return nil, fmt.Errorf("%w: SharedDB cannot be combined with HybridMount", ErrInvalidConfig)
@@ -429,7 +496,7 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 
 	if applier == nil {
 		var err error
-		applier, err = replication.NewStateApplier(db, cfg.ApplierOpts)
+		applier, err = replication.NewStateApplier(db, applierOpts)
 		if err != nil {
 			closeOpened()
 			return nil, fmt.Errorf("virtuallog: create state applier: %w", err)
@@ -437,7 +504,7 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 	}
 
 	if cfg.SharedDB != nil || (cfg.Backend == nil && cfg.AllowNoSnapshotBackend) || (cfg.HybridMount && remoteHandle == nil) {
-		if err := validateLocalWatermark(db, applier, cfg.ApplierOpts.KeyPrefix, cfg.PartitionID, cfg.Loglet.Epoch()); err != nil {
+		if err := validateLocalWatermark(db, applier, applierOpts.KeyPrefix, cfg.PartitionID, cfg.Loglet.Epoch()); err != nil {
 			closeOpened()
 			return nil, err
 		}
@@ -467,38 +534,42 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 
 	world := dst.Or(cfg.World)
 	host := &PartitionHost{
-		world:             world,
-		partitionID:       cfg.PartitionID,
-		ownerID:           cfg.OwnerID,
-		dbDir:             cleanDir,
-		backend:           cfg.Backend,
-		prefix:            cfg.Prefix,
-		keyPrefix:         cfg.ApplierOpts.KeyPrefix,
-		applyFn:           applyFn,
-		applyFuncFactory:  cfg.ApplyFuncFactory,
-		canBatchApply:     cfg.CanBatchApply,
-		applierOpts:       cfg.ApplierOpts,
-		dbOpts:            dbOptsCopy,
-		hybridMount:       cfg.HybridMount,
-		hybridOpenOpts:    hybridOpenOptsCopy,
-		ownsDB:            ownsDB,
-		db:                db,
-		remoteHandle:      remoteHandle,
-		lastManifest:      lastManifest,
-		hybridManifestKey: hybridManifestKey,
-		hybridManifestRaw: hybridManifestRaw,
-		applier:           applier,
-		vlog:              vlog,
-		expectedETag:      expectedETag,
-		role:              role,
-		closeDone:         dst.MakeChan[struct{}](world, 0),
-		tailInterval:      defaultReplicaPollInterval,
-		activeAppends:     make(map[uint64]uint64),
-		readyApplies:      make(map[uint64]*proposeApplyReq),
-		recentResults:     make(map[uint64]AppendResult),
+		world:               world,
+		partitionID:         cfg.PartitionID,
+		ownerID:             cfg.OwnerID,
+		dbDir:               cleanDir,
+		backend:             cfg.Backend,
+		prefix:              cfg.Prefix,
+		keyPrefix:           applierOpts.KeyPrefix,
+		applyFn:             applyFn,
+		applyFuncFactory:    cfg.ApplyFuncFactory,
+		canBatchApply:       cfg.CanBatchApply,
+		applierOpts:         applierOpts,
+		dbOpts:              dbOptsCopy,
+		hybridMount:         cfg.HybridMount,
+		hybridOpenOpts:      hybridOpenOptsCopy,
+		ownsDB:              ownsDB,
+		rangeBoundsEnabled:  rangeBoundsEnabled,
+		rangeBounds:         rangeBounds,
+		rangeSnapshotSource: cfg.RangeSnapshotSource,
+		db:                  db,
+		remoteHandle:        remoteHandle,
+		lastManifest:        lastManifest,
+		hybridManifestKey:   hybridManifestKey,
+		hybridManifestRaw:   hybridManifestRaw,
+		applier:             applier,
+		vlog:                vlog,
+		expectedETag:        expectedETag,
+		role:                role,
+		closeDone:           dst.MakeChan[struct{}](world, 0),
+		tailInterval:        defaultReplicaPollInterval,
+		activeAppends:       make(map[uint64]uint64),
+		readyApplies:        make(map[uint64]*proposeApplyReq),
+		recentResults:       make(map[uint64]AppendResult),
 	}
 	host.vlogPtr.Store(vlog)
 	host.roleCode.Store(roleToCode(role))
+	host.rangeEpoch.Store(cfg.RangeEpoch)
 	etagCopy := expectedETag
 	host.etagPtr.Store(&etagCopy)
 	if lastManifest != nil {
@@ -513,8 +584,19 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 	host.setAppliedWMLocked(initWM)
 
 	if err := host.replayFromLogletUnderApplyMu(ctx, cfg.Loglet, 0); err != nil {
-		closeOpened()
-		return nil, fmt.Errorf("virtuallog: replay committed tail on mount: %w", err)
+		if isWALPrunedErr(err) && host.canCatchUpRangeFromSnapshot() {
+			if _, catchErr := host.catchUpRangeFromSnapshot(ctx, cfg.Loglet.Epoch(), initWM, true); catchErr != nil {
+				closeOpened()
+				return nil, fmt.Errorf("virtuallog: range snapshot catch-up on mount (%v): %w", err, catchErr)
+			}
+			if replayErr := host.replayFromLogletUnderApplyMu(ctx, cfg.Loglet, 0); replayErr != nil {
+				closeOpened()
+				return nil, fmt.Errorf("virtuallog: replay committed tail after range snapshot mount: %w", replayErr)
+			}
+		} else {
+			closeOpened()
+			return nil, fmt.Errorf("virtuallog: replay committed tail on mount: %w", err)
+		}
 	}
 	host.refreshSafeTimeFromLoglet(cfg.Loglet)
 	return host, nil
@@ -547,6 +629,12 @@ func validateLocalWatermark(
 	}
 	if appliedWM.Epoch > logletEpoch {
 		return fmt.Errorf("%w: local DB watermark epoch %d > loglet epoch %d", ErrStaleEpoch, appliedWM.Epoch, logletEpoch)
+	}
+	// Unified-keyspace multi-range hosts isolate each range's watermark under
+	// "\x00sys/range/<partitionID>/wm" inside a shared DB that legitimately
+	// contains sibling ranges' watermarks, so skip the legacy single-prefix scan.
+	if applier.UsesSystemRangeNamespace() {
+		return nil
 	}
 
 	// Also verify no persisted watermark for a different partition exists inside

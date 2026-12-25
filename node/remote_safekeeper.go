@@ -24,7 +24,7 @@ import (
 
 const (
 	defaultRemoteDialTimeout       = 2 * time.Second
-	defaultRemoteRespHeaderTimeout = 10 * time.Second
+	defaultRemoteRespHeaderTimeout = 30 * time.Second
 	defaultRemoteMaxResponseBytes  = 32 << 20 // 32 MiB
 	defaultEnsurePeerTimeout       = 2 * time.Second
 	remoteFailoverRounds           = 2
