@@ -538,3 +538,153 @@ func TestNativeWire_MultiRangeTxn(t *testing.T) {
 		t.Fatalf("AbortTxn: %v", err)
 	}
 }
+
+// TestRegression_GatewayAdapters_ActiveOrderEvictionAndFailClosed verifies:
+//  1. Completing > 4,096 transactions in MongoMultiShardTxnAdapter and
+//     NativeTxnHandler never evicts an open in-flight prepared transaction.
+//  2. Calling RecordCoordinatorDecision(DecisionCommit) or CommitShardTransaction
+//     on an unknown/unprepared txnID fails closed with collections.ErrTxnConflict.
+//  3. SELECT ... FOR UPDATE inside BEGIN READ ONLY returns SQLSTATE 25006.
+func TestRegression_GatewayAdapters_ActiveOrderEvictionAndFailClosed(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("MongoAdapter_4100CompletionsAndFailClosed", func(t *testing.T) {
+		coord, _ := buildGatewayMultiShardCoordinator(t, [][]byte{[]byte("mongo/shard-1/")})
+		adapter, err := gateway.NewMongoMultiShardTxnAdapter(coord, map[string]string{
+			"orders":  "shard-0",
+			"wallets": "shard-1",
+		})
+		if err != nil {
+			t.Fatalf("NewMongoMultiShardTxnAdapter: %v", err)
+		}
+
+		// Hold one long-lived transaction prepared across >4,096 completed transactions!
+		longID := "txn-long-lived"
+		if _, err := adapter.PrepareShardTransaction(ctx, longID, "shard-0", 1, []mongogateway.ClusterTxnWrite{
+			{Collection: "orders", DocumentID: []byte("long-o"), Document: []byte(`{"v":1}`), Op: mongogateway.ClusterTxnWritePut},
+		}); err != nil {
+			t.Fatalf("prepare long-lived shard-0: %v", err)
+		}
+
+		for i := 0; i < 4105; i++ {
+			tid := fmt.Sprintf("txn-short-%d", i)
+			if _, err := adapter.PrepareShardTransaction(ctx, tid, "shard-1", 1, []mongogateway.ClusterTxnWrite{
+				{Collection: "wallets", DocumentID: []byte("w-loop"), Document: []byte(`{"v":1}`), Op: mongogateway.ClusterTxnWritePut},
+			}); err != nil {
+				t.Fatalf("short prepare %d: %v", i, err)
+			}
+			if err := adapter.RecordCoordinatorDecision(ctx, tid, mongogateway.DecisionCommit, []mongogateway.ShardParticipant{{GroupID: "shard-1"}}); err != nil {
+				t.Fatalf("short decision %d: %v", i, err)
+			}
+			if err := adapter.CommitShardTransaction(ctx, tid, "shard-1", 1); err != nil {
+				t.Fatalf("short commit %d: %v", i, err)
+			}
+		}
+
+		// The long-lived transaction MUST NOT have been evicted and must commit cleanly!
+		if err := adapter.RecordCoordinatorDecision(ctx, longID, mongogateway.DecisionCommit, []mongogateway.ShardParticipant{{GroupID: "shard-0"}}); err != nil {
+			t.Fatalf("long-lived RecordCoordinatorDecision failed (evicted!): %v", err)
+		}
+		if err := adapter.CommitShardTransaction(ctx, longID, "shard-0", 1); err != nil {
+			t.Fatalf("long-lived CommitShardTransaction failed: %v", err)
+		}
+		doc, ok, err := adapter.GetShardDocument(ctx, "shard-0", "orders", []byte("long-o"))
+		if err != nil || !ok || string(doc) != `{"v":1}` {
+			t.Fatalf("long-lived committed doc = (%q,%v,%v), want {\"v\":1}", doc, ok, err)
+		}
+
+		// Fail-closed check on unknown/unprepared txnID.
+		if err := adapter.RecordCoordinatorDecision(ctx, "txn-never-prepared", mongogateway.DecisionCommit, []mongogateway.ShardParticipant{{GroupID: "shard-0"}}); err != collections.ErrTxnConflict {
+			t.Fatalf("expected ErrTxnConflict on unprepared RecordCoordinatorDecision, got %v", err)
+		}
+		if err := adapter.CommitShardTransaction(ctx, "txn-never-prepared", "shard-0", 1); err != collections.ErrTxnConflict {
+			t.Fatalf("expected ErrTxnConflict on unprepared CommitShardTransaction, got %v", err)
+		}
+	})
+
+	t.Run("NativeHandler_4100CompletionsAndFailClosed", func(t *testing.T) {
+		coord, _ := buildGatewayMultiShardCoordinator(t, [][]byte{[]byte("native/shard-1/")})
+		handler, err := gateway.NewNativeTxnHandler(coord, map[string]string{
+			"accounts": "shard-0",
+			"ledger":   "shard-1",
+		})
+		if err != nil {
+			t.Fatalf("NewNativeTxnHandler: %v", err)
+		}
+
+		longID := "native-long-lived"
+		if _, err := handler.PrepareShardTransaction(ctx, longID, "shard-0", 1, []nativewire.ClusterTxnWrite{
+			{Collection: "accounts", DocumentID: []byte("long-a"), Document: []byte(`{"v":2}`), Op: nativewire.ClusterTxnWritePut},
+		}); err != nil {
+			t.Fatalf("prepare long-lived: %v", err)
+		}
+
+		for i := 0; i < 4105; i++ {
+			tid := fmt.Sprintf("native-short-%d", i)
+			if _, err := handler.PrepareShardTransaction(ctx, tid, "shard-1", 1, []nativewire.ClusterTxnWrite{
+				{Collection: "ledger", DocumentID: []byte("l-loop"), Document: []byte(`{"v":2}`), Op: nativewire.ClusterTxnWritePut},
+			}); err != nil {
+				t.Fatalf("short prepare %d: %v", i, err)
+			}
+			if err := handler.RecordCoordinatorDecision(ctx, tid, nativewire.DecisionCommit, []nativewire.ShardParticipant{{GroupID: "shard-1"}}); err != nil {
+				t.Fatalf("short decision %d: %v", i, err)
+			}
+			if err := handler.CommitShardTransaction(ctx, tid, "shard-1", 1); err != nil {
+				t.Fatalf("short commit %d: %v", i, err)
+			}
+		}
+
+		if err := handler.RecordCoordinatorDecision(ctx, longID, nativewire.DecisionCommit, []nativewire.ShardParticipant{{GroupID: "shard-0"}}); err != nil {
+			t.Fatalf("long-lived RecordCoordinatorDecision failed (evicted!): %v", err)
+		}
+		if err := handler.CommitShardTransaction(ctx, longID, "shard-0", 1); err != nil {
+			t.Fatalf("long-lived CommitShardTransaction failed: %v", err)
+		}
+		doc, ok, err := handler.GetShardDocument(ctx, "shard-0", "accounts", []byte("long-a"))
+		if err != nil || !ok || string(doc) != `{"v":2}` {
+			t.Fatalf("long-lived committed doc = (%q,%v,%v), want {\"v\":2}", doc, ok, err)
+		}
+
+		if err := handler.RecordCoordinatorDecision(ctx, "native-never-prepared", nativewire.DecisionCommit, []nativewire.ShardParticipant{{GroupID: "shard-0"}}); err != collections.ErrTxnConflict {
+			t.Fatalf("expected ErrTxnConflict on unprepared RecordCoordinatorDecision, got %v", err)
+		}
+		if err := handler.CommitShardTransaction(ctx, "native-never-prepared", "shard-0", 1); err != collections.ErrTxnConflict {
+			t.Fatalf("expected ErrTxnConflict on unprepared CommitShardTransaction, got %v", err)
+		}
+	})
+
+	t.Run("SQL_ReadOnly_ForUpdate_Emits_25006", func(t *testing.T) {
+		coord, _ := buildGatewayMultiShardCoordinator(t, nil)
+		pgSrv, sqlDB, err := gateway.NewDistributedPGServer(coord)
+		if err != nil {
+			t.Fatalf("NewDistributedPGServer: %v", err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer func() {
+			_ = pgSrv.Close()
+			_ = ln.Close()
+			_ = sqlDB.Close()
+		}()
+		go func() { _ = pgSrv.Serve(ln) }()
+
+		c := dialPGTest(t, ln.Addr().String())
+		defer func() { _ = c.Close() }()
+		if res := c.SimpleQuery(`CREATE TABLE items (id TEXT PRIMARY KEY, v INT)`); res.err != nil {
+			t.Fatalf("CREATE TABLE: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO items (id, v) VALUES ('i1', 1)`); res.err != nil {
+			t.Fatalf("INSERT: %v", res.err)
+		}
+		if res := c.SimpleQuery(`BEGIN READ ONLY`); res.err != nil {
+			t.Fatalf("BEGIN READ ONLY: %v", res.err)
+		}
+		fuRes := c.SimpleQuery(`SELECT id, v FROM items WHERE id = 'i1' FOR UPDATE`)
+		if fuRes.err == nil || !strings.Contains(fuRes.err.Error(), "25006") {
+			t.Fatalf("expected SQLSTATE 25006 for SELECT FOR UPDATE in BEGIN READ ONLY, got: %+v", fuRes)
+		}
+		_ = c.SimpleQuery(`ROLLBACK`)
+	})
+}

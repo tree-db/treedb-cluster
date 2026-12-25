@@ -51,11 +51,12 @@ type CoordinatorStatsSnapshot struct {
 }
 
 type asyncResolveTask struct {
-	txnID     TxnID
-	anchorKey []byte
-	commitTS  hlc.Timestamp
-	state     TxnState
-	keys      [][]byte
+	txnID         TxnID
+	anchorKey     []byte
+	commitTS      hlc.Timestamp
+	state         TxnState
+	expectedEpoch uint32
+	keys          [][]byte
 }
 
 // TxnCoordinator orchestrates single-range 1-phase fast-path commits,
@@ -216,10 +217,22 @@ func (c *TxnCoordinator) asyncResolveWorker() {
 }
 
 func (c *TxnCoordinator) executeResolveTask(ctx context.Context, task asyncResolveTask) {
+	resolvedState := task.state
+	resolvedCommitTS := task.commitTS
 	if len(task.anchorKey) > 0 {
-		if sid, err := c.rpc.RouteKey(task.anchorKey); err == nil {
-			_, _ = c.rpc.FinalizeStagingRecord(ctx, sid, task.anchorKey, task.txnID, task.state, task.commitTS)
+		sid, err := c.rpc.RouteKey(task.anchorKey)
+		if err != nil {
+			return
 		}
+		finalRec, err := c.rpc.FinalizeStagingRecord(ctx, sid, task.anchorKey, task.txnID, task.state, task.commitTS, task.expectedEpoch)
+		if err != nil || !finalRec.State.IsTerminal() {
+			// Do NOT resolve participant intents unless the anchor record reached
+			// an authoritative terminal state; on-read RecoverStagingTxn will drive
+			// deterministic convergence.
+			return
+		}
+		resolvedState = finalRec.State
+		resolvedCommitTS = finalRec.CommitTS
 	}
 	byShard := make(map[string][][]byte)
 	for _, k := range task.keys {
@@ -233,7 +246,7 @@ func (c *TxnCoordinator) executeResolveTask(ctx context.Context, task asyncResol
 	}
 	sort.Strings(sids)
 	for _, sid := range sids {
-		_ = c.rpc.ResolveIntentBatch(ctx, sid, task.txnID, task.state, task.commitTS, byShard[sid])
+		_ = c.rpc.ResolveIntentBatch(ctx, sid, task.txnID, resolvedState, resolvedCommitTS, byShard[sid])
 	}
 	c.asyncResolved.Add(1)
 }
@@ -563,13 +576,15 @@ func (tx *CoordinatorTx) handleUncertaintyBump(ctx context.Context, observedTS h
 	}
 	tx.readTS = newTS
 	tx.refreshedTS = newTS
-	if tx.commitTS.Less(newTS) {
-		tx.commitTS = newTS
+	// Ensure CommitTS is strictly greater than observedTS so we never propose a
+	// commit timestamp colliding with an existing committed MVCC version.
+	minCommit := nextMVCCSafeTimestamp(newTS)
+	if tx.commitTS.Less(minCommit) {
+		tx.commitTS = minCommit
 	}
-	// If there were no prior reads, also advance origReadTS since the transaction
-	// hasn't observed any snapshot yet; if reads already happened, keep origReadTS
-	// for first-committer-wins write checks while readTS/refreshedTS advance!
-	if !tx.hasReadValue {
+	// If no writes have been buffered yet, the transaction's entire observed
+	// snapshot has been cleanly refreshed to newTS, so advance origReadTS too.
+	if len(tx.writes) == 0 {
 		tx.origReadTS = newTS
 	}
 	return nil
@@ -838,6 +853,7 @@ func (tx *CoordinatorTx) commitMultiRangeParallel(
 			maxBumpTS    hlc.Timestamp
 			firstFatal   error
 			anchorStaged bool
+			anchorErr    error
 		)
 		for i, sid := range shardOrder {
 			if errs[i] == nil {
@@ -845,6 +861,9 @@ func (tx *CoordinatorTx) commitMultiRangeParallel(
 					anchorStaged = true
 				}
 				continue
+			}
+			if sid == anchorShard {
+				anchorErr = errs[i]
 			}
 			var bumpErr *CommitTSBumpedError
 			if errors.As(errs[i], &bumpErr) {
@@ -865,11 +884,12 @@ func (tx *CoordinatorTx) commitMultiRangeParallel(
 			// Enqueue bounded asynchronous post-commit resolution (STAGING -> COMMITTED + strip intents)
 			// and return COMMIT OK immediately!
 			tx.coord.enqueueAsyncResolve(asyncResolveTask{
-				txnID:     tx.id,
-				anchorKey: bytes.Clone(anchorKey),
-				commitTS:  tx.commitTS,
-				state:     TxnCommitted,
-				keys:      cloneKeys(allKeys),
+				txnID:         tx.id,
+				anchorKey:     bytes.Clone(anchorKey),
+				commitTS:      tx.commitTS,
+				state:         TxnCommitted,
+				expectedEpoch: tx.epoch,
+				keys:          cloneKeys(allKeys),
 			})
 			return nil
 		}
@@ -881,10 +901,12 @@ func (tx *CoordinatorTx) commitMultiRangeParallel(
 			continue
 		}
 
-		// Failure during staging: if anchor may have written STAGING, invoke
-		// RecoverStagingTxn so PreventIntentGuard fences any absent participant
-		// before STAGING -> ABORTED (or rolls forward if all actually landed).
-		if anchorStaged {
+		// Failure during staging: if anchor staged OR returned an ambiguous error
+		// (e.g. network drop/timeout after STAGING may have persisted on anchor,
+		// or a prior bump epoch already wrote STAGING), invoke RecoverStagingTxn
+		// so PreventIntentGuard fences any absent participant before STAGING -> ABORTED
+		// (or rolls forward if all intents actually landed).
+		if anchorStaged || tx.epoch > 1 || !isDefinitiveAnchorReject(anchorErr) {
 			if recFinal, rerr := RecoverStagingTxn(context.WithoutCancel(ctx), tx.coord.rpc, stageRec); rerr == nil && recFinal.State == TxnCommitted {
 				tx.commitTS = recFinal.CommitTS
 				tx.coord.parallelCommits.Add(1)
@@ -978,12 +1000,28 @@ func (tx *CoordinatorTx) refreshAllReadSpans(ctx context.Context, fromTS, toTS h
 	return nil
 }
 
+func isDefinitiveAnchorReject(err error) bool {
+	if err == nil {
+		return false
+	}
+	var bumpErr *CommitTSBumpedError
+	if errors.As(err, &bumpErr) {
+		return true
+	}
+	return errors.Is(err, ErrWriteTooOld) ||
+		errors.Is(err, ErrSerializationFailure) ||
+		errors.Is(err, ErrIntentPrevented) ||
+		errors.Is(err, ErrTxnAborted) ||
+		errors.Is(err, ErrTxnWounded)
+}
+
 func (tx *CoordinatorTx) cleanupAbortedStaging(ctx context.Context, anchorKey []byte, keys [][]byte) {
 	tx.coord.enqueueAsyncResolve(asyncResolveTask{
-		txnID:     tx.id,
-		anchorKey: bytes.Clone(anchorKey),
-		state:     TxnAborted,
-		keys:      cloneKeys(keys),
+		txnID:         tx.id,
+		anchorKey:     bytes.Clone(anchorKey),
+		state:         TxnAborted,
+		expectedEpoch: tx.epoch,
+		keys:          cloneKeys(keys),
 	})
 }
 

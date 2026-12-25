@@ -26,13 +26,14 @@ type NativeTxnOp struct {
 }
 
 type nativePreparedTxn struct {
-	txnID     txn.TxnID
-	anchorKey []byte
-	anchorSID string
-	commitTS  hlc.Timestamp
-	decided   bool
-	decision  nativewire.CoordinatorTxnDecision
-	byGroup   map[string]*preparedShardInfo
+	txnID           txn.TxnID
+	anchorKey       []byte
+	anchorSID       string
+	commitTS        hlc.Timestamp
+	decided         bool
+	decision        nativewire.CoordinatorTxnDecision
+	byGroup         map[string]*preparedShardInfo
+	committedGroups map[string]bool
 }
 
 // NativeTxnHandler implements nativewire.ClusterMultiShardTxnProvider and
@@ -47,9 +48,11 @@ type NativeTxnHandler struct {
 	lsnSeq    atomic.Uint64
 	isolation txn.IsolationLevel
 
-	mu          sync.Mutex
-	active      map[string]*nativePreparedTxn
-	activeOrder []string
+	mu             sync.Mutex
+	active         map[string]*nativePreparedTxn
+	activeOrder    []string
+	completed      map[string]bool
+	completedOrder []string
 }
 
 var (
@@ -73,6 +76,7 @@ func NewNativeTxnHandler(coord *txn.TxnCoordinator, routes map[string]string) (*
 		routes:    cpRoutes,
 		isolation: txn.IsolationSerializable,
 		active:    make(map[string]*nativePreparedTxn),
+		completed: make(map[string]bool),
 	}, nil
 }
 
@@ -192,7 +196,13 @@ func (h *NativeTxnHandler) PrepareShardTransaction(
 	id := hashExternalTxnID(txnID)
 	now := h.coord.Clock().Now()
 
-	readTx := h.coord.Begin(txn.IsolationSnapshot)
+	h.mu.Lock()
+	iso := h.isolation
+	h.mu.Unlock()
+
+	// Use handler's configured isolation level (default SERIALIZABLE/SSI) so
+	// ClusterTxnWriteVerifyRead participates in SSI ReadTSCache & uncertainty checks.
+	readTx := h.coord.Begin(iso)
 	defer func() { _ = readTx.Abort(ctx) }()
 
 	intents := make([]txn.WriteIntent, 0, len(writes))
@@ -244,6 +254,10 @@ func (h *NativeTxnHandler) PrepareShardTransaction(
 	}
 
 	if len(intents) == 0 {
+		h.mu.Lock()
+		st := h.ensureActiveLocked(txnID, id, nil, "")
+		st.byGroup[groupID] = &preparedShardInfo{}
+		h.mu.Unlock()
 		lsn := h.lsnSeq.Add(1)
 		return nativewire.ShardPrepareReceipt{
 			GroupID:     groupID,
@@ -254,24 +268,8 @@ func (h *NativeTxnHandler) PrepareShardTransaction(
 	}
 
 	h.mu.Lock()
-	st := h.active[txnID]
-	if st == nil {
-		for len(h.activeOrder) >= maxActiveMultiTxns {
-			evict := h.activeOrder[0]
-			h.activeOrder = h.activeOrder[1:]
-			delete(h.active, evict)
-		}
-		st = &nativePreparedTxn{
-			txnID:     id,
-			anchorKey: bytes.Clone(keys[0]),
-			anchorSID: shardID,
-			byGroup:   make(map[string]*preparedShardInfo),
-		}
-		h.active[txnID] = st
-		h.activeOrder = append(h.activeOrder, txnID)
-	}
+	st := h.ensureActiveLocked(txnID, id, keys[0], shardID)
 	anchorKey := bytes.Clone(st.anchorKey)
-	iso := h.isolation
 	h.mu.Unlock()
 
 	for i := range intents {
@@ -339,7 +337,7 @@ func (h *NativeTxnHandler) RecordCoordinatorDecision(
 	ctx context.Context,
 	txnID string,
 	decision nativewire.CoordinatorTxnDecision,
-	_ []nativewire.ShardParticipant,
+	participants []nativewire.ShardParticipant,
 ) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
@@ -347,7 +345,11 @@ func (h *NativeTxnHandler) RecordCoordinatorDecision(
 	h.mu.Lock()
 	st := h.active[txnID]
 	if st == nil {
+		alreadyDone := h.completed[txnID]
 		h.mu.Unlock()
+		if decision == nativewire.DecisionCommit && !alreadyDone && len(participants) > 0 {
+			return collections.ErrTxnConflict
+		}
 		return nil
 	}
 	if st.decided && st.decision != decision {
@@ -372,7 +374,7 @@ func (h *NativeTxnHandler) RecordCoordinatorDecision(
 		state = txn.TxnCommitted
 	}
 	if anchorSID != "" && len(anchorKey) > 0 {
-		rec, err := h.coord.RPC().FinalizeStagingRecord(ctx, anchorSID, anchorKey, id, state, commitTS)
+		rec, err := h.coord.RPC().FinalizeStagingRecord(ctx, anchorSID, anchorKey, id, state, commitTS, 0)
 		if err != nil {
 			return mapMongoTxnErr(err)
 		}
@@ -388,25 +390,37 @@ func (h *NativeTxnHandler) CommitShardTransaction(ctx context.Context, txnID, gr
 	h.mu.Lock()
 	st := h.active[txnID]
 	if st == nil {
+		alreadyDone := h.completed[txnID]
 		h.mu.Unlock()
-		return nil
+		if alreadyDone {
+			return nil
+		}
+		return collections.ErrTxnConflict
 	}
-	info := st.byGroup[groupID]
+	info, hasGroup := st.byGroup[groupID]
+	alreadyCommittedGroup := st.committedGroups[groupID]
 	id := st.txnID
 	commitTS := st.commitTS
 	h.mu.Unlock()
 
-	if info == nil || len(info.keys) == 0 {
-		return nil
+	if !hasGroup {
+		if alreadyCommittedGroup {
+			return nil
+		}
+		return collections.ErrTxnConflict
 	}
-	if err := h.coord.RPC().ResolveIntentBatch(ctx, info.shardID, id, txn.TxnCommitted, commitTS, info.keys); err != nil {
-		return mapMongoTxnErr(err)
+	if info != nil && len(info.keys) > 0 {
+		if err := h.coord.RPC().ResolveIntentBatch(ctx, info.shardID, id, txn.TxnCommitted, commitTS, info.keys); err != nil {
+			return mapMongoTxnErr(err)
+		}
 	}
 	h.mu.Lock()
 	if cur := h.active[txnID]; cur != nil {
+		cur.committedGroups[groupID] = true
 		delete(cur.byGroup, groupID)
 		if len(cur.byGroup) == 0 && cur.decided {
 			delete(h.active, txnID)
+			h.recordCompletedLocked(txnID)
 		}
 	}
 	h.mu.Unlock()
@@ -425,11 +439,10 @@ func (h *NativeTxnHandler) AbortShardTransaction(ctx context.Context, txnID, gro
 	id := st.txnID
 	h.mu.Unlock()
 
-	if info == nil || len(info.keys) == 0 {
-		return nil
-	}
-	if err := h.coord.RPC().ResolveIntentBatch(ctx, info.shardID, id, txn.TxnAborted, hlc.Timestamp{}, info.keys); err != nil {
-		return err
+	if info != nil && len(info.keys) > 0 {
+		if err := h.coord.RPC().ResolveIntentBatch(ctx, info.shardID, id, txn.TxnAborted, hlc.Timestamp{}, info.keys); err != nil {
+			return err
+		}
 	}
 	h.mu.Lock()
 	if cur := h.active[txnID]; cur != nil {
@@ -440,4 +453,58 @@ func (h *NativeTxnHandler) AbortShardTransaction(ctx context.Context, txnID, gro
 	}
 	h.mu.Unlock()
 	return nil
+}
+
+func (h *NativeTxnHandler) ensureActiveLocked(txnID string, id txn.TxnID, anchorKey []byte, anchorSID string) *nativePreparedTxn {
+	if st := h.active[txnID]; st != nil {
+		if len(st.anchorKey) == 0 && len(anchorKey) > 0 {
+			st.anchorKey = bytes.Clone(anchorKey)
+			st.anchorSID = anchorSID
+		}
+		return st
+	}
+	for len(h.activeOrder) > 0 {
+		if _, ok := h.active[h.activeOrder[0]]; !ok {
+			h.activeOrder = h.activeOrder[1:]
+		} else {
+			break
+		}
+	}
+	if len(h.activeOrder) > 2*maxActiveMultiTxns {
+		compacted := h.activeOrder[:0]
+		for _, k := range h.activeOrder {
+			if _, ok := h.active[k]; ok {
+				compacted = append(compacted, k)
+			}
+		}
+		h.activeOrder = compacted
+	}
+	for len(h.active) >= maxActiveMultiTxns && len(h.activeOrder) > 0 {
+		evict := h.activeOrder[0]
+		h.activeOrder = h.activeOrder[1:]
+		delete(h.active, evict)
+	}
+	st := &nativePreparedTxn{
+		txnID:           id,
+		anchorKey:       bytes.Clone(anchorKey),
+		anchorSID:       anchorSID,
+		byGroup:         make(map[string]*preparedShardInfo),
+		committedGroups: make(map[string]bool),
+	}
+	h.active[txnID] = st
+	h.activeOrder = append(h.activeOrder, txnID)
+	return st
+}
+
+func (h *NativeTxnHandler) recordCompletedLocked(txnID string) {
+	if h.completed[txnID] {
+		return
+	}
+	for len(h.completedOrder) >= maxActiveMultiTxns {
+		old := h.completedOrder[0]
+		h.completedOrder = h.completedOrder[1:]
+		delete(h.completed, old)
+	}
+	h.completed[txnID] = true
+	h.completedOrder = append(h.completedOrder, txnID)
 }

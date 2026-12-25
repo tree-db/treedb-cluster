@@ -277,6 +277,13 @@ func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, arg
 		return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateUndefinedTable, Message: fmt.Sprintf("relation %q does not exist", sel.table)}
 	}
 
+	if sel.forUpdate && c.activeTx != nil && c.activeTx.readOnly {
+		return nil, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateReadOnlySQLTransaction,
+			Message: "cannot execute SELECT FOR UPDATE in a read-only transaction",
+		}
+	}
+
 	var (
 		tx         *txn.CoordinatorTx
 		autocommit bool

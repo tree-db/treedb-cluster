@@ -27,13 +27,14 @@ type preparedShardInfo struct {
 }
 
 type preparedMultiTxn struct {
-	txnID     txn.TxnID
-	anchorKey []byte
-	anchorSID string
-	commitTS  hlc.Timestamp
-	decided   bool
-	decision  mongogateway.CoordinatorTxnDecision
-	byGroup   map[string]*preparedShardInfo
+	txnID           txn.TxnID
+	anchorKey       []byte
+	anchorSID       string
+	commitTS        hlc.Timestamp
+	decided         bool
+	decision        mongogateway.CoordinatorTxnDecision
+	byGroup         map[string]*preparedShardInfo
+	committedGroups map[string]bool
 }
 
 // MongoMultiShardTxnAdapter implements mongogateway.ClusterMultiShardTxnProvider,
@@ -48,9 +49,11 @@ type MongoMultiShardTxnAdapter struct {
 	lsnSeq    atomic.Uint64
 	isolation txn.IsolationLevel
 
-	mu          sync.Mutex
-	active      map[string]*preparedMultiTxn
-	activeOrder []string
+	mu             sync.Mutex
+	active         map[string]*preparedMultiTxn
+	activeOrder    []string
+	completed      map[string]bool
+	completedOrder []string
 }
 
 var (
@@ -75,6 +78,7 @@ func NewMongoMultiShardTxnAdapter(coord *txn.TxnCoordinator, routes map[string]s
 		routes:    cpRoutes,
 		isolation: txn.IsolationSerializable,
 		active:    make(map[string]*preparedMultiTxn),
+		completed: make(map[string]bool),
 	}, nil
 }
 
@@ -248,6 +252,10 @@ func (a *MongoMultiShardTxnAdapter) PrepareShardTransaction(
 	}
 
 	if len(intents) == 0 {
+		a.mu.Lock()
+		st := a.ensureActiveLocked(txnID, id, nil, "")
+		st.byGroup[groupID] = &preparedShardInfo{}
+		a.mu.Unlock()
 		lsn := a.lsnSeq.Add(1)
 		return mongogateway.ShardPrepareReceipt{
 			GroupID:     groupID,
@@ -259,22 +267,7 @@ func (a *MongoMultiShardTxnAdapter) PrepareShardTransaction(
 
 	// Ensure shared anchor key across participants for this txnID.
 	a.mu.Lock()
-	st := a.active[txnID]
-	if st == nil {
-		for len(a.activeOrder) >= maxActiveMultiTxns {
-			evict := a.activeOrder[0]
-			a.activeOrder = a.activeOrder[1:]
-			delete(a.active, evict)
-		}
-		st = &preparedMultiTxn{
-			txnID:     id,
-			anchorKey: bytes.Clone(keys[0]),
-			anchorSID: shardID,
-			byGroup:   make(map[string]*preparedShardInfo),
-		}
-		a.active[txnID] = st
-		a.activeOrder = append(a.activeOrder, txnID)
-	}
+	st := a.ensureActiveLocked(txnID, id, keys[0], shardID)
 	anchorKey := bytes.Clone(st.anchorKey)
 	iso := a.isolation
 	a.mu.Unlock()
@@ -346,7 +339,7 @@ func (a *MongoMultiShardTxnAdapter) RecordCoordinatorDecision(
 	ctx context.Context,
 	txnID string,
 	decision mongogateway.CoordinatorTxnDecision,
-	_ []mongogateway.ShardParticipant,
+	participants []mongogateway.ShardParticipant,
 ) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
@@ -354,7 +347,11 @@ func (a *MongoMultiShardTxnAdapter) RecordCoordinatorDecision(
 	a.mu.Lock()
 	st := a.active[txnID]
 	if st == nil {
+		alreadyDone := a.completed[txnID]
 		a.mu.Unlock()
+		if decision == mongogateway.DecisionCommit && !alreadyDone && len(participants) > 0 {
+			return collections.ErrTxnConflict
+		}
 		return nil
 	}
 	if st.decided && st.decision != decision {
@@ -379,7 +376,7 @@ func (a *MongoMultiShardTxnAdapter) RecordCoordinatorDecision(
 		state = txn.TxnCommitted
 	}
 	if anchorSID != "" && len(anchorKey) > 0 {
-		rec, err := a.coord.RPC().FinalizeStagingRecord(ctx, anchorSID, anchorKey, id, state, commitTS)
+		rec, err := a.coord.RPC().FinalizeStagingRecord(ctx, anchorSID, anchorKey, id, state, commitTS, 0)
 		if err != nil {
 			return mapMongoTxnErr(err)
 		}
@@ -395,25 +392,37 @@ func (a *MongoMultiShardTxnAdapter) CommitShardTransaction(ctx context.Context, 
 	a.mu.Lock()
 	st := a.active[txnID]
 	if st == nil {
+		alreadyDone := a.completed[txnID]
 		a.mu.Unlock()
-		return nil
+		if alreadyDone {
+			return nil
+		}
+		return collections.ErrTxnConflict
 	}
-	info := st.byGroup[groupID]
+	info, hasGroup := st.byGroup[groupID]
+	alreadyCommittedGroup := st.committedGroups[groupID]
 	id := st.txnID
 	commitTS := st.commitTS
 	a.mu.Unlock()
 
-	if info == nil || len(info.keys) == 0 {
-		return nil
+	if !hasGroup {
+		if alreadyCommittedGroup {
+			return nil
+		}
+		return collections.ErrTxnConflict
 	}
-	if err := a.coord.RPC().ResolveIntentBatch(ctx, info.shardID, id, txn.TxnCommitted, commitTS, info.keys); err != nil {
-		return mapMongoTxnErr(err)
+	if info != nil && len(info.keys) > 0 {
+		if err := a.coord.RPC().ResolveIntentBatch(ctx, info.shardID, id, txn.TxnCommitted, commitTS, info.keys); err != nil {
+			return mapMongoTxnErr(err)
+		}
 	}
 	a.mu.Lock()
 	if cur := a.active[txnID]; cur != nil {
+		cur.committedGroups[groupID] = true
 		delete(cur.byGroup, groupID)
 		if len(cur.byGroup) == 0 && cur.decided {
 			delete(a.active, txnID)
+			a.recordCompletedLocked(txnID)
 		}
 	}
 	a.mu.Unlock()
@@ -432,11 +441,10 @@ func (a *MongoMultiShardTxnAdapter) AbortShardTransaction(ctx context.Context, t
 	id := st.txnID
 	a.mu.Unlock()
 
-	if info == nil || len(info.keys) == 0 {
-		return nil
-	}
-	if err := a.coord.RPC().ResolveIntentBatch(ctx, info.shardID, id, txn.TxnAborted, hlc.Timestamp{}, info.keys); err != nil {
-		return err
+	if info != nil && len(info.keys) > 0 {
+		if err := a.coord.RPC().ResolveIntentBatch(ctx, info.shardID, id, txn.TxnAborted, hlc.Timestamp{}, info.keys); err != nil {
+			return err
+		}
 	}
 	a.mu.Lock()
 	if cur := a.active[txnID]; cur != nil {
@@ -447,6 +455,62 @@ func (a *MongoMultiShardTxnAdapter) AbortShardTransaction(ctx context.Context, t
 	}
 	a.mu.Unlock()
 	return nil
+}
+
+func (a *MongoMultiShardTxnAdapter) ensureActiveLocked(txnID string, id txn.TxnID, anchorKey []byte, anchorSID string) *preparedMultiTxn {
+	if st := a.active[txnID]; st != nil {
+		if len(st.anchorKey) == 0 && len(anchorKey) > 0 {
+			st.anchorKey = bytes.Clone(anchorKey)
+			st.anchorSID = anchorSID
+		}
+		return st
+	}
+	// Prune already-completed IDs from the head of activeOrder before evicting
+	// any live transaction so completed txns never cause premature eviction.
+	for len(a.activeOrder) > 0 {
+		if _, ok := a.active[a.activeOrder[0]]; !ok {
+			a.activeOrder = a.activeOrder[1:]
+		} else {
+			break
+		}
+	}
+	if len(a.activeOrder) > 2*maxActiveMultiTxns {
+		compacted := a.activeOrder[:0]
+		for _, k := range a.activeOrder {
+			if _, ok := a.active[k]; ok {
+				compacted = append(compacted, k)
+			}
+		}
+		a.activeOrder = compacted
+	}
+	for len(a.active) >= maxActiveMultiTxns && len(a.activeOrder) > 0 {
+		evict := a.activeOrder[0]
+		a.activeOrder = a.activeOrder[1:]
+		delete(a.active, evict)
+	}
+	st := &preparedMultiTxn{
+		txnID:           id,
+		anchorKey:       bytes.Clone(anchorKey),
+		anchorSID:       anchorSID,
+		byGroup:         make(map[string]*preparedShardInfo),
+		committedGroups: make(map[string]bool),
+	}
+	a.active[txnID] = st
+	a.activeOrder = append(a.activeOrder, txnID)
+	return st
+}
+
+func (a *MongoMultiShardTxnAdapter) recordCompletedLocked(txnID string) {
+	if a.completed[txnID] {
+		return
+	}
+	for len(a.completedOrder) >= maxActiveMultiTxns {
+		old := a.completedOrder[0]
+		a.completedOrder = a.completedOrder[1:]
+		delete(a.completed, old)
+	}
+	a.completed[txnID] = true
+	a.completedOrder = append(a.completedOrder, txnID)
 }
 
 func mapMongoTxnErr(err error) error {

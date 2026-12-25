@@ -125,6 +125,11 @@ const (
 	// ProbeIntentPrevented confirms the intent was absent and a durable
 	// PreventIntentGuard has been persisted to reject any delayed packet.
 	ProbeIntentPrevented
+	// ProbeIntentNewerEpoch signals that this txn already has an intent on the
+	// key at a strictly higher ProvisionalTS (> probed CommitTS) from an epoch
+	// bump retry, so the recoverer must refresh the anchor record instead of
+	// aborting the stale epoch.
+	ProbeIntentNewerEpoch
 )
 
 // PreventIntentGuard is persisted under \x00sys/prevent/<TxnID><Key> before
@@ -192,7 +197,7 @@ type ShardRPC interface {
 	CommitSingleRange(ctx context.Context, shardID string, txn *TxnRecord, writes []WriteIntent, readKeys [][]byte, readSpans []KeySpan) (hlc.Timestamp, error)
 	ResolveIntentBatch(ctx context.Context, shardID string, txnID TxnID, state TxnState, commitTS hlc.Timestamp, keys [][]byte) error
 	ProbeOrPreventIntent(ctx context.Context, shardID string, txnID TxnID, key []byte, commitTS hlc.Timestamp) (ProbeIntentStatus, error)
-	FinalizeStagingRecord(ctx context.Context, shardID string, anchorKey []byte, txnID TxnID, state TxnState, commitTS hlc.Timestamp) (TxnRecord, error)
+	FinalizeStagingRecord(ctx context.Context, shardID string, anchorKey []byte, txnID TxnID, state TxnState, commitTS hlc.Timestamp, expectedEpoch uint32) (TxnRecord, error)
 	PushTxnRecord(ctx context.Context, shardID string, pusher *TxnRecord, anchorKey []byte, txnID TxnID, now hlc.Timestamp, ttl time.Duration) (TxnRecord, error)
 }
 
@@ -420,8 +425,7 @@ func (s *IntentStore) ProbeOrPreventIntent(ctx context.Context, txnID TxnID, key
 	if txnID.IsZero() || len(key) == 0 {
 		return 0, fmt.Errorf("%w: probe requires txnID and key", ErrInvalidRecord)
 	}
-	commitMVCC, err := commitTS.ToMVCCUint64()
-	if err != nil {
+	if _, err := commitTS.ToMVCCUint64(); err != nil {
 		return 0, err
 	}
 	guard, err := s.latches.AcquirePoint(ctx, EncodeIntentKey(key), true)
@@ -430,25 +434,27 @@ func (s *IntentStore) ProbeOrPreventIntent(ctx context.Context, txnID TxnID, key
 	}
 	defer guard.Release()
 
-	// 1. Check active intent first.
+	// 1. Check active intent. Because executeResolveTask and RecoverStagingTxn
+	// ALWAYS persist the anchor TxnRecord as COMMITTED before deleting any
+	// participant intent, a missing intent while the anchor is still STAGING
+	// proves the intent never landed (never infer ownership from MVCC versions
+	// at commitMVCC, which could belong to an unrelated transaction).
+	// If the anchor was already finalized COMMITTED concurrently, FinalizeStagingRecord
+	// preserves the terminal COMMITTED state regardless of ProbeIntentPrevented.
 	in, found, err := s.getIntentRaw(key)
 	if err != nil {
 		return 0, err
 	}
-	if found && in.TxnID == txnID && in.ProvisionalTS.LessEq(commitTS) {
-		return ProbeIntentPresent, nil
+	if found && in.TxnID == txnID {
+		if in.ProvisionalTS.LessEq(commitTS) {
+			return ProbeIntentPresent, nil
+		}
+		// A strictly newer bump-retry intent is already staged for this txn;
+		// do NOT write a PreventIntentGuard that would poison the newer epoch!
+		return ProbeIntentNewerEpoch, nil
 	}
 
-	// 2. Check if already resolved into MVCC at exact commitTS.
-	mv, err := s.mvcc.GetAt(key, commitMVCC)
-	if err != nil {
-		return 0, err
-	}
-	if mv.State != mvcc.Absent && mv.Timestamp == commitMVCC {
-		return ProbeIntentAlreadyResolved, nil
-	}
-
-	// 3. Intent is absent -> fence late arrival with PreventIntentGuard!
+	// 2. Intent is absent -> fence late arrival with PreventIntentGuard!
 	if err := s.persistPreventGuardLocked(txnID, key); err != nil {
 		return 0, err
 	}
@@ -457,8 +463,11 @@ func (s *IntentStore) ProbeOrPreventIntent(ctx context.Context, txnID TxnID, key
 
 // FinalizeStagingTxnRecord transitions a STAGING (or PENDING) anchor TxnRecord
 // to a terminal state (TxnCommitted or TxnAborted) idempotently without ever
-// downgrading an already-terminal decision.
-func (s *IntentStore) FinalizeStagingTxnRecord(ctx context.Context, anchorKey []byte, txnID TxnID, targetState TxnState, commitTS hlc.Timestamp) (TxnRecord, error) {
+// downgrading an already-terminal decision. When targetState == TxnAborted and
+// expectedEpoch > 0, a stale-epoch abort is rejected if the anchor has already
+// advanced to a strictly higher Epoch or CommitTS (returning the newer STAGING
+// record untouched so RecoverStagingTxn can re-probe at the newer epoch).
+func (s *IntentStore) FinalizeStagingTxnRecord(ctx context.Context, anchorKey []byte, txnID TxnID, targetState TxnState, commitTS hlc.Timestamp, expectedEpoch uint32) (TxnRecord, error) {
 	if txnID.IsZero() || len(anchorKey) == 0 || !targetState.IsTerminal() {
 		return TxnRecord{}, fmt.Errorf("%w: finalize requires anchor, txnID, terminal state", ErrInvalidRecord)
 	}
@@ -485,6 +494,11 @@ func (s *IntentStore) FinalizeStagingTxnRecord(ctx context.Context, anchorKey []
 			rec.CommitTS = s.clock.Now()
 		}
 	} else if rec.State.IsTerminal() {
+		guard.Release()
+		return rec, nil
+	} else if targetState == TxnAborted && expectedEpoch > 0 &&
+		(rec.Epoch > expectedEpoch || (!commitTS.IsZero() && commitTS.Less(rec.CommitTS))) {
+		// Stale-epoch abort rejected: return the newer STAGING record untouched!
 		guard.Release()
 		return rec, nil
 	} else {
@@ -516,8 +530,12 @@ func (s *IntentStore) FinalizeStagingTxnRecord(ctx context.Context, anchorKey []
 //  1. Probes every participant in rec.Participants via ProbeOrPreventIntent.
 //  2. If ALL participants confirm ProbeIntentPresent or ProbeIntentAlreadyResolved,
 //     transitions STAGING -> COMMITTED and resolves all participant intents into mvcc.Store.
-//  3. If ANY participant proves absence (atomically persisting PreventIntentGuard),
-//     transitions STAGING -> ABORTED and strips any staged participant intents.
+//  3. If ANY participant reports ProbeIntentNewerEpoch or FinalizeStagingRecord
+//     rejects a stale-epoch abort (because the coordinator bumped Epoch/CommitTS),
+//     refreshes the newer STAGING record and re-probes at the newer epoch/CommitTS.
+//  4. If ANY participant proves absence (atomically persisting PreventIntentGuard)
+//     at the current authoritative epoch, transitions STAGING -> ABORTED and strips
+//     any staged participant intents.
 func RecoverStagingTxn(ctx context.Context, rpc ShardRPC, rec TxnRecord) (TxnRecord, error) {
 	if rpc == nil || rec.ID.IsZero() {
 		return TxnRecord{}, fmt.Errorf("%w: RecoverStagingTxn requires rpc and non-zero TxnID", ErrInvalidRecord)
@@ -533,56 +551,98 @@ func RecoverStagingTxn(ctx context.Context, rpc ShardRPC, rec TxnRecord) (TxnRec
 		return TxnRecord{}, err
 	}
 
-	// Probe all participants in bounded parallel using dst.World primitives so
-	// both production and go-dst-kit simulations schedule cleanly.
+	cur := rec.Clone()
 	w := dst.FromContext(ctx)
-	n := len(rec.Participants)
-	statuses := make([]ProbeIntentStatus, n)
-	probeErrs := make([]error, n)
-	var wg dst.WaitGroup
-	sem := dst.MakeChan[struct{}](w, min(max(n, 1), MaxAsyncResolveWorkers))
-	for i, key := range rec.Participants {
-		i, key := i, key
-		wg.Add(1)
-		sem.Send(struct{}{})
-		w.Go(func() {
-			defer wg.Done()
-			defer func() { _, _ = sem.Recv() }()
-			sid, rerr := rpc.RouteKey(key)
-			if rerr != nil {
-				probeErrs[i] = rerr
-				return
+	var finalRec TxnRecord
+
+	for iter := 0; iter < defaultMaxCommitBumps+4; iter++ {
+		if cur.State.IsTerminal() {
+			finalRec = cur
+			break
+		}
+		n := len(cur.Participants)
+		statuses := make([]ProbeIntentStatus, n)
+		probeErrs := make([]error, n)
+		var wg dst.WaitGroup
+		sem := dst.MakeChan[struct{}](w, min(max(n, 1), MaxAsyncResolveWorkers))
+		for i, key := range cur.Participants {
+			i, key := i, key
+			wg.Add(1)
+			sem.Send(struct{}{})
+			w.Go(func() {
+				defer wg.Done()
+				defer func() { _, _ = sem.Recv() }()
+				sid, rerr := rpc.RouteKey(key)
+				if rerr != nil {
+					probeErrs[i] = rerr
+					return
+				}
+				st, perr := rpc.ProbeOrPreventIntent(ctx, sid, cur.ID, key, cur.CommitTS)
+				statuses[i] = st
+				probeErrs[i] = perr
+			})
+		}
+		wg.Wait()
+
+		allPresent := n > 0
+		sawNewerEpoch := false
+		for i := 0; i < n; i++ {
+			if probeErrs[i] != nil {
+				return TxnRecord{}, probeErrs[i]
 			}
-			st, perr := rpc.ProbeOrPreventIntent(ctx, sid, rec.ID, key, rec.CommitTS)
-			statuses[i] = st
-			probeErrs[i] = perr
-		})
-	}
-	wg.Wait()
-
-	allPresent := n > 0
-	for i := 0; i < n; i++ {
-		if probeErrs[i] != nil {
-			return TxnRecord{}, probeErrs[i]
+			switch statuses[i] {
+			case ProbeIntentNewerEpoch:
+				sawNewerEpoch = true
+				allPresent = false
+			case ProbeIntentPrevented:
+				allPresent = false
+			}
 		}
-		if statuses[i] == ProbeIntentPrevented {
-			allPresent = false
+
+		if sawNewerEpoch {
+			// Re-fetch authoritative anchor record at its newer epoch/CommitTS.
+			refreshed, perr := rpc.PushTxnRecord(ctx, anchorShard, nil, cur.AnchorKey, cur.ID, hlc.Timestamp{}, DefaultTxnHeartbeatTTL)
+			if perr != nil {
+				return TxnRecord{}, perr
+			}
+			if refreshed.State.IsTerminal() {
+				finalRec = refreshed
+				break
+			}
+			if refreshed.Epoch > cur.Epoch || cur.CommitTS.Less(refreshed.CommitTS) {
+				cur = refreshed
+				continue
+			}
 		}
-	}
 
-	targetState := TxnAborted
-	if allPresent {
-		targetState = TxnCommitted
-	}
+		targetState := TxnAborted
+		if allPresent {
+			targetState = TxnCommitted
+		}
 
-	finalRec, err := rpc.FinalizeStagingRecord(ctx, anchorShard, rec.AnchorKey, rec.ID, targetState, rec.CommitTS)
-	if err != nil {
-		return TxnRecord{}, err
+		candRec, ferr := rpc.FinalizeStagingRecord(ctx, anchorShard, cur.AnchorKey, cur.ID, targetState, cur.CommitTS, cur.Epoch)
+		if ferr != nil {
+			return TxnRecord{}, ferr
+		}
+		if !candRec.State.IsTerminal() {
+			// Stale-epoch abort was rejected because anchor advanced to a higher Epoch/CommitTS!
+			cur = candRec
+			continue
+		}
+		finalRec = candRec
+		break
+	}
+	if !finalRec.State.IsTerminal() {
+		return TxnRecord{}, newSerializationError("STAGING recovery exceeded epoch refresh limit", ErrTxnAborted)
 	}
 
 	// Group participant keys by shard and resolve intents in deterministic shard order.
+	participants := finalRec.Participants
+	if len(participants) == 0 {
+		participants = cur.Participants
+	}
 	byShard := make(map[string][][]byte)
-	for _, k := range rec.Participants {
+	for _, k := range participants {
 		sid, rerr := rpc.RouteKey(k)
 		if rerr != nil {
 			continue
@@ -595,7 +655,7 @@ func RecoverStagingTxn(ctx context.Context, rpc ShardRPC, rec TxnRecord) (TxnRec
 	}
 	sort.Strings(sids)
 	for _, sid := range sids {
-		if rerr := rpc.ResolveIntentBatch(ctx, sid, rec.ID, finalRec.State, finalRec.CommitTS, byShard[sid]); rerr != nil && !errors.Is(rerr, ErrTxnAborted) {
+		if rerr := rpc.ResolveIntentBatch(ctx, sid, cur.ID, finalRec.State, finalRec.CommitTS, byShard[sid]); rerr != nil && !errors.Is(rerr, ErrTxnAborted) {
 			return finalRec, rerr
 		}
 	}
@@ -826,13 +886,26 @@ func (s *IntentStore) commitSingleRangeWithCache(
 	}
 
 	// Build latch set covering write keys (and local point read keys if SSI refresh may run).
-	latchKeys := make([][]byte, 0, len(norm)+len(localReadKeys))
-	for i := range norm {
-		latchKeys = append(latchKeys, EncodeIntentKey(norm[i].Key))
-	}
-	if txn.Isolation == IsolationSerializable {
-		for _, rk := range localReadKeys {
-			latchKeys = append(latchKeys, EncodeIntentKey(rk))
+	// When SSI has localReadSpans, acquire an exclusive span latch covering the
+	// union of all read spans, read keys, and write keys so MaxReadExcluding ->
+	// checkRefreshLocked -> cache.RecordSpan -> mvcc.CommitAt is atomic against
+	// concurrent writers and scanners (preventing single-range G2 write skew / phantoms).
+	useSpanLatch := txn.Isolation == IsolationSerializable && len(localReadSpans) > 0
+	var (
+		latchKeys            [][]byte
+		unionStart, unionEnd []byte
+	)
+	if useSpanLatch {
+		unionStart, unionEnd = computeEncodedIntentUnionSpan(norm, localReadKeys, localReadSpans)
+	} else {
+		latchKeys = make([][]byte, 0, len(norm)+len(localReadKeys))
+		for i := range norm {
+			latchKeys = append(latchKeys, EncodeIntentKey(norm[i].Key))
+		}
+		if txn.Isolation == IsolationSerializable {
+			for _, rk := range localReadKeys {
+				latchKeys = append(latchKeys, EncodeIntentKey(rk))
+			}
 		}
 	}
 
@@ -840,7 +913,15 @@ func (s *IntentStore) commitSingleRangeWithCache(
 		if ctx != nil && ctx.Err() != nil {
 			return hlc.Timestamp{}, ctx.Err()
 		}
-		guard, err := s.latches.AcquirePoints(ctx, latchKeys, true)
+		var (
+			guard LatchGuard
+			err   error
+		)
+		if useSpanLatch {
+			guard, err = s.latches.AcquireSpan(ctx, unionStart, unionEnd, true)
+		} else {
+			guard, err = s.latches.AcquirePoints(ctx, latchKeys, true)
+		}
 		if err != nil {
 			return hlc.Timestamp{}, err
 		}
@@ -1097,13 +1178,29 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 		maxUncMVCC, _ = maxUncTS.ToMVCCUint64()
 	}
 
+	spanStart := EncodeIntentKey(start)
+	var spanEnd []byte
+	if len(end) > 0 {
+		spanEnd = EncodeIntentKey(end)
+	} else {
+		spanEnd = prefixUpperBound([]byte(IntentKeyPrefix))
+	}
+
 	for {
 		if ctx != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		// Resolve any blocking intents in [start, end).
+		// Acquire shared span latch BEFORE listing intents and scanning MVCC so
+		// concurrent writers cannot slip an intent between ListIntentsInRange and
+		// IterateVersions (zero TOCTOU window).
+		guard, err := s.latches.AcquireSpan(ctx, spanStart, spanEnd, false)
+		if err != nil {
+			return nil, err
+		}
+
 		intents, err := s.ListIntentsInRange(start, end)
 		if err != nil {
+			guard.Release()
 			return nil, err
 		}
 		var blocker *WriteIntent
@@ -1136,6 +1233,7 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 			if !wound {
 				wh = s.waitQueue.RegisterWait(blocker.TxnID)
 			}
+			guard.Release()
 			holderRec, herr := s.resolveConflictWithRecoveryUnlocked(ctx, rpc, &eff, *blocker, wound, wh)
 			if herr != nil {
 				return nil, herr
@@ -1146,19 +1244,6 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 				}
 			}
 			continue
-		}
-
-		// Acquire shared span latch while reading MVCC and updating ReadTSCache.
-		spanStart := EncodeIntentKey(start)
-		var spanEnd []byte
-		if len(end) > 0 {
-			spanEnd = EncodeIntentKey(end)
-		} else {
-			spanEnd = prefixUpperBound([]byte(IntentKeyPrefix))
-		}
-		guard, err := s.latches.AcquireSpan(ctx, spanStart, spanEnd, false)
-		if err != nil {
-			return nil, err
 		}
 
 		// Check HLC uncertainty window across span under SSI.
@@ -1676,12 +1761,12 @@ func (r *LocalShardRouter) ProbeOrPreventIntent(ctx context.Context, shardID str
 	return e.store.ProbeOrPreventIntent(ctx, txnID, key, commitTS)
 }
 
-func (r *LocalShardRouter) FinalizeStagingRecord(ctx context.Context, shardID string, anchorKey []byte, txnID TxnID, state TxnState, commitTS hlc.Timestamp) (TxnRecord, error) {
+func (r *LocalShardRouter) FinalizeStagingRecord(ctx context.Context, shardID string, anchorKey []byte, txnID TxnID, state TxnState, commitTS hlc.Timestamp, expectedEpoch uint32) (TxnRecord, error) {
 	e, err := r.lookup(shardID)
 	if err != nil {
 		return TxnRecord{}, err
 	}
-	return e.store.FinalizeStagingTxnRecord(ctx, anchorKey, txnID, state, commitTS)
+	return e.store.FinalizeStagingTxnRecord(ctx, anchorKey, txnID, state, commitTS, expectedEpoch)
 }
 
 func (r *LocalShardRouter) PushTxnRecord(ctx context.Context, shardID string, pusher *TxnRecord, anchorKey []byte, txnID TxnID, now hlc.Timestamp, ttl time.Duration) (TxnRecord, error) {
@@ -1791,6 +1876,65 @@ func (s *IntentStore) resolveIntentBatchExact(ctx context.Context, txnID TxnID, 
 
 	s.waitQueue.NotifyResolved(txnID, TxnResolution{TxnID: txnID, State: state, CommitTS: commitTS})
 	return nil
+}
+
+func computeEncodedIntentUnionSpan(writes []WriteIntent, readKeys [][]byte, readSpans []KeySpan) (start, end []byte) {
+	unboundedStart := false
+	unboundedEnd := false
+	var minStart, maxEnd []byte
+	includeStart := func(k []byte) {
+		if unboundedStart {
+			return
+		}
+		if len(k) == 0 {
+			unboundedStart = true
+			minStart = nil
+			return
+		}
+		if minStart == nil || bytes.Compare(k, minStart) < 0 {
+			minStart = k
+		}
+	}
+	includeEnd := func(k []byte) {
+		if unboundedEnd {
+			return
+		}
+		if len(k) == 0 {
+			unboundedEnd = true
+			maxEnd = nil
+			return
+		}
+		if maxEnd == nil || bytes.Compare(k, maxEnd) > 0 {
+			maxEnd = k
+		}
+	}
+	includePoint := func(k []byte) {
+		includeStart(k)
+		nxt := make([]byte, len(k)+1)
+		copy(nxt, k)
+		includeEnd(nxt)
+	}
+	for i := range writes {
+		includePoint(writes[i].Key)
+	}
+	for _, rk := range readKeys {
+		includePoint(rk)
+	}
+	for _, sp := range readSpans {
+		includeStart(sp.Start)
+		includeEnd(sp.End)
+	}
+	if unboundedStart || minStart == nil {
+		start = []byte(IntentKeyPrefix)
+	} else {
+		start = EncodeIntentKey(minStart)
+	}
+	if unboundedEnd || maxEnd == nil {
+		end = prefixUpperBound([]byte(IntentKeyPrefix))
+	} else {
+		end = EncodeIntentKey(maxEnd)
+	}
+	return start, end
 }
 
 // Keep binary import used cleanly.

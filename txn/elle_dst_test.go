@@ -179,14 +179,14 @@ func (n *simNetworkRPC) ProbeOrPreventIntent(ctx context.Context, shardID string
 	return n.base.ProbeOrPreventIntent(ctx, shardID, txnID, key, commitTS)
 }
 
-func (n *simNetworkRPC) FinalizeStagingRecord(ctx context.Context, shardID string, anchorKey []byte, txnID TxnID, state TxnState, commitTS hlc.Timestamp) (TxnRecord, error) {
+func (n *simNetworkRPC) FinalizeStagingRecord(ctx context.Context, shardID string, anchorKey []byte, txnID TxnID, state TxnState, commitTS hlc.Timestamp, expectedEpoch uint32) (TxnRecord, error) {
 	if err := n.sleepRTT(ctx); err != nil {
 		return TxnRecord{}, err
 	}
 	if n.isPartitioned(shardID) {
 		return TxnRecord{}, errors.New("sim: shard partitioned")
 	}
-	return n.base.FinalizeStagingRecord(ctx, shardID, anchorKey, txnID, state, commitTS)
+	return n.base.FinalizeStagingRecord(ctx, shardID, anchorKey, txnID, state, commitTS, expectedEpoch)
 }
 
 func (n *simNetworkRPC) PushTxnRecord(ctx context.Context, shardID string, pusher *TxnRecord, anchorKey []byte, txnID TxnID, now hlc.Timestamp, ttl time.Duration) (TxnRecord, error) {
@@ -798,8 +798,10 @@ func checkElleHistory(txns []elleTxn, strictSSI bool) []elleAnomaly {
 		}
 	}
 
-	// Check prefix consistency of observed lists per key (detects dirty write / split-order G0)
+	// Check prefix consistency of observed lists per key (detects dirty write / split-order G0),
+	// verify lost-update completeness (every committed elleAppend MUST appear in longest!),
 	// and derive exact version order + rw anti-dependency edges!
+	longestByKey := make(map[string][]int, len(keyObservedLists))
 	for key, lists := range keyObservedLists {
 		// Find longest list for key; every shorter list MUST be a strict prefix!
 		var longest []int
@@ -808,6 +810,7 @@ func checkElleHistory(txns []elleTxn, strictSSI bool) []elleAnomaly {
 				longest = l
 			}
 		}
+		longestByKey[key] = longest
 		for _, l := range lists {
 			for idx := range l {
 				if l[idx] != longest[idx] {
@@ -839,6 +842,30 @@ func checkElleHistory(txns []elleTxn, strictSSI bool) []elleAnomaly {
 							addEdge(i, wNext.txnIdx, edgeRW)
 						}
 					}
+				}
+			}
+		}
+	}
+
+	// Lost-update completeness: every committed elleAppend value MUST appear in
+	// its key's final longest list (catches clobbered committed appends even when
+	// no intermediate reader observed the clobbered version).
+	longestSets := make(map[string]map[int]bool, len(longestByKey))
+	for key, l := range longestByKey {
+		s := make(map[int]bool, len(l))
+		for _, v := range l {
+			s[v] = true
+		}
+		longestSets[key] = s
+	}
+	for i, tx := range txns {
+		if !tx.committed {
+			continue
+		}
+		for _, op := range tx.ops {
+			if op.kind == elleAppend {
+				if !longestSets[op.key][op.val] {
+					anomalies = append(anomalies, elleAnomaly{"G-single", fmt.Sprintf("lost committed append %d from txn %d on %s (missing from final list %v)", op.val, i, op.key, longestByKey[op.key])})
 				}
 			}
 		}
@@ -1359,9 +1386,215 @@ func BenchmarkParallelCommit_WAN40ms_1RTTvs2PC(b *testing.B) {
 			}
 			wg.Wait()
 			// RTT 2: Durable coordinator commit decision on anchor shard before returning COMMIT OK.
-			_, _ = netRPC.FinalizeStagingRecord(ctx, "r0", k1, id, TxnCommitted, ts)
+			_, _ = netRPC.FinalizeStagingRecord(ctx, "r0", k1, id, TxnCommitted, ts, 1)
 		}
 	})
+}
+
+// --- Adversarial Review Regression Tests ---
+
+// TestRegression_StaleEpochRecoverCannotAbortBumpedCommit verifies that a
+// delayed recoverer holding an Epoch=1 STAGING record can NEVER abort a txn
+// whose coordinator already bumped to Epoch=2 (CommitTS=T2 > T1) and staged all
+// participant intents at T2; instead RecoverStagingTxn refreshes Epoch=2 and
+// rolls forward cleanly to TxnCommitted at T2.
+func TestRegression_StaleEpochRecoverCannotAbortBumpedCommit(t *testing.T) {
+	clk, err := hlc.NewClock(hlc.Config{})
+	if err != nil {
+		t.Fatalf("hlc.NewClock: %v", err)
+	}
+	_, _, router := buildMultiRangeTestCluster(t, nil, [][]byte{[]byte("m/"), []byte("z/")}, clk)
+	ctx := context.Background()
+
+	txnID := makeTestTxnID(77001)
+	t1 := clk.Now()
+	recEpoch1 := TxnRecord{
+		ID:            txnID,
+		AnchorKey:     []byte("a/k1"),
+		State:         TxnStaging,
+		Isolation:     IsolationSerializable,
+		Priority:      500,
+		Epoch:         1,
+		ReadTS:        t1,
+		CommitTS:      t1,
+		LastHeartbeat: t1,
+		Participants:  [][]byte{[]byte("a/k1"), []byte("m/k2")},
+	}
+	// Epoch 1: anchor stages a/k1 + STAGING(Epoch=1, T1); m/k2 returned CommitTSBumpedError.
+	if _, err := router.StageIntentBatch(ctx, "r0", &recEpoch1, []WriteIntent{{TxnID: txnID, AnchorKey: recEpoch1.AnchorKey, Key: []byte("a/k1"), Value: []byte("v1"), Op: IntentPut}}, true); err != nil {
+		t.Fatalf("stage epoch1 r0: %v", err)
+	}
+
+	// Coordinator bumps to Epoch 2 at T2 > T1 and stages BOTH r0 and r1 (client gets COMMIT OK!).
+	t2 := nextMVCCSafeTimestamp(t1)
+	recEpoch2 := recEpoch1.Clone()
+	recEpoch2.Epoch = 2
+	recEpoch2.CommitTS = t2
+	if _, err := router.StageIntentBatch(ctx, "r0", &recEpoch2, []WriteIntent{{TxnID: txnID, AnchorKey: recEpoch2.AnchorKey, Key: []byte("a/k1"), Value: []byte("v1"), Op: IntentPut}}, true); err != nil {
+		t.Fatalf("stage epoch2 r0: %v", err)
+	}
+	if _, err := router.StageIntentBatch(ctx, "r1", &recEpoch2, []WriteIntent{{TxnID: txnID, AnchorKey: recEpoch2.AnchorKey, Key: []byte("m/k2"), Value: []byte("v2"), Op: IntentPut}}, false); err != nil {
+		t.Fatalf("stage epoch2 r1: %v", err)
+	}
+
+	// Now a stale recoverer holding recEpoch1 (Epoch=1, CommitTS=T1) invokes RecoverStagingTxn!
+	finalRec, err := RecoverStagingTxn(ctx, router, recEpoch1)
+	if err != nil {
+		t.Fatalf("RecoverStagingTxn(stale epoch1): %v", err)
+	}
+	if finalRec.State != TxnCommitted {
+		t.Fatalf("stale Epoch=1 recoverer MUST roll forward Epoch=2 commit, got state=%s", finalRec.State)
+	}
+	if finalRec.CommitTS != t2 {
+		t.Fatalf("expected CommitTS=%s, got %s", t2, finalRec.CommitTS)
+	}
+
+	// Both keys must be committed and readable!
+	coord, err := NewTxnCoordinator(CoordinatorConfig{RPC: router, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewTxnCoordinator: %v", err)
+	}
+	defer coord.Close()
+	rtx := coord.Begin(IsolationSerializable)
+	for k, want := range map[string]string{"a/k1": "v1", "m/k2": "v2"} {
+		got, ok, gerr := rtx.Get(ctx, []byte(k))
+		if gerr != nil || !ok || string(got) != want {
+			t.Fatalf("post-recovery Get(%q) = (%q,%v,%v), want %q", k, got, ok, gerr, want)
+		}
+	}
+}
+
+// TestRegression_ExecuteResolveTaskRespectsAnchorDecision verifies that if an
+// async cleanup task runs with task.state=TxnAborted while the anchor record
+// has already been committed (TxnCommitted at commitTS), executeResolveTask
+// obeys the authoritative anchor finalRec.State/CommitTS instead of stripping
+// committed intents and causing a torn commit!
+func TestRegression_ExecuteResolveTaskRespectsAnchorDecision(t *testing.T) {
+	clk, err := hlc.NewClock(hlc.Config{})
+	if err != nil {
+		t.Fatalf("hlc.NewClock: %v", err)
+	}
+	_, _, router := buildMultiRangeTestCluster(t, nil, [][]byte{[]byte("m/")}, clk)
+	coord, err := NewTxnCoordinator(CoordinatorConfig{RPC: router, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewTxnCoordinator: %v", err)
+	}
+	defer coord.Close()
+	ctx := context.Background()
+
+	txnID := makeTestTxnID(77002)
+	ts := clk.Now()
+	rec := TxnRecord{
+		ID:            txnID,
+		AnchorKey:     []byte("a/x"),
+		State:         TxnStaging,
+		Isolation:     IsolationSerializable,
+		Epoch:         1,
+		ReadTS:        ts,
+		CommitTS:      ts,
+		LastHeartbeat: ts,
+		Participants:  [][]byte{[]byte("a/x"), []byte("m/y")},
+	}
+	if _, err := router.StageIntentBatch(ctx, "r0", &rec, []WriteIntent{{TxnID: txnID, AnchorKey: rec.AnchorKey, Key: []byte("a/x"), Value: []byte("vx"), Op: IntentPut}}, true); err != nil {
+		t.Fatalf("stage r0: %v", err)
+	}
+	if _, err := router.StageIntentBatch(ctx, "r1", &rec, []WriteIntent{{TxnID: txnID, AnchorKey: rec.AnchorKey, Key: []byte("m/y"), Value: []byte("vy"), Op: IntentPut}}, false); err != nil {
+		t.Fatalf("stage r1: %v", err)
+	}
+	// Anchor is finalized COMMITTED first (e.g., by a concurrent reader/recoverer).
+	if fin, err := router.FinalizeStagingRecord(ctx, "r0", rec.AnchorKey, txnID, TxnCommitted, ts, 1); err != nil || fin.State != TxnCommitted {
+		t.Fatalf("FinalizeStagingRecord(COMMITTED): fin=%+v err=%v", fin, err)
+	}
+
+	// Now a racing cleanup task tries to resolve as TxnAborted!
+	coord.executeResolveTask(ctx, asyncResolveTask{
+		txnID:         txnID,
+		anchorKey:     rec.AnchorKey,
+		state:         TxnAborted,
+		expectedEpoch: 1,
+		keys:          [][]byte{[]byte("a/x"), []byte("m/y")},
+	})
+
+	// BOTH a/x and m/y MUST be committed (zero torn commit)!
+	rtx := coord.Begin(IsolationSerializable)
+	for k, want := range map[string]string{"a/x": "vx", "m/y": "vy"} {
+		got, ok, gerr := rtx.Get(ctx, []byte(k))
+		if gerr != nil || !ok || string(got) != want {
+			t.Fatalf("Get(%q) after racing abort cleanup = (%q,%v,%v), want %q", k, got, ok, gerr, want)
+		}
+	}
+}
+
+// TestRegression_SingleRangeSSI_ConcurrentScanDisjointWriteNoG2 verifies that
+// concurrent single-range SSI transactions performing Scan([doc/, doc0)) +
+// disjoint Put(doc/a) vs Put(doc/b) serialize via AcquireSpan and NEVER both
+// commit over the same scan snapshot (zero single-range G2 write skew).
+func TestRegression_SingleRangeSSI_ConcurrentScanDisjointWriteNoG2(t *testing.T) {
+	clk, err := hlc.NewClock(hlc.Config{})
+	if err != nil {
+		t.Fatalf("hlc.NewClock: %v", err)
+	}
+	// Single range covering ALL keys!
+	_, mvccStore, router := buildMultiRangeTestCluster(t, nil, nil, clk)
+	coord, err := NewTxnCoordinator(CoordinatorConfig{RPC: router, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewTxnCoordinator: %v", err)
+	}
+	defer coord.Close()
+	ctx := context.Background()
+
+	for round := 0; round < 32; round++ {
+		prefix := fmt.Sprintf("r%02d/", round)
+		keyA := []byte(prefix + "doc_a")
+		keyB := []byte(prefix + "doc_b")
+		seedTS, _ := clk.Now().ToMVCCUint64()
+		if err := mvccStore.CommitAt(seedTS, []mvcc.Mutation{
+			{Key: keyA, Value: []byte("on")},
+			{Key: keyB, Value: []byte("on")},
+		}, mvcc.CommitRelaxed); err != nil {
+			t.Fatalf("seed round %d: %v", round, err)
+		}
+
+		txA := coord.Begin(IsolationSerializable)
+		txB := coord.Begin(IsolationSerializable)
+		if entries, err := txA.Scan(ctx, []byte(prefix), []byte(prefix+"\xff")); err != nil || len(entries) != 2 {
+			t.Fatalf("round %d txA Scan: len=%d err=%v", round, len(entries), err)
+		}
+		if entries, err := txB.Scan(ctx, []byte(prefix), []byte(prefix+"\xff")); err != nil || len(entries) != 2 {
+			t.Fatalf("round %d txB Scan: len=%d err=%v", round, len(entries), err)
+		}
+		_ = txA.Put(keyA, []byte("off"))
+		_ = txB.Put(keyB, []byte("off"))
+
+		startCh := make(chan struct{})
+		var (
+			wg         sync.WaitGroup
+			errA, errB error
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			errA = txA.Commit(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			<-startCh
+			errB = txB.Commit(ctx)
+		}()
+		close(startCh)
+		wg.Wait()
+
+		if errA == nil && errB == nil {
+			t.Fatalf("round %d: single-range SSI G2 write skew! BOTH concurrent Scan+disjoint Put transactions committed!", round)
+		}
+		if errA != nil && !errors.Is(errA, ErrSerializationFailure) {
+			t.Fatalf("round %d: unexpected errA=%v", round, errA)
+		}
+		if errB != nil && !errors.Is(errB, ErrSerializationFailure) {
+			t.Fatalf("round %d: unexpected errB=%v", round, errB)
+		}
+	}
 }
 
 func BenchmarkTxn_SIvsSSI_ReadHeavy(b *testing.B) {
