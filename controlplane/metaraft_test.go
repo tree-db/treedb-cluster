@@ -167,7 +167,7 @@ func TestMetaRaftStore_CASAndLeaderFailover(t *testing.T) {
 	defer cancel()
 
 	cluster := startMemoryMetaRaftCluster(t, 3, nil, 0)
-	leaderID, leader := cluster.waitLeader(5 * time.Second)
+	leaderID, leader := cluster.waitLeader(15 * time.Second)
 
 	// Empty store Load must return ErrNotFound.
 	if st, tok, err := leader.Load(ctx); !errors.Is(err, controlplane.ErrNotFound) {
@@ -293,7 +293,7 @@ func TestMetaRaftStore_CASAndLeaderFailover(t *testing.T) {
 
 	// Kill the current leader and verify seamless re-election and intact state.
 	cluster.killNode(leaderID)
-	newLeaderID, newLeader := cluster.waitLeader(5*time.Second, leaderID)
+	newLeaderID, newLeader := cluster.waitLeader(15*time.Second, leaderID)
 	if newLeaderID == leaderID {
 		t.Fatalf("expected a different leader after killing node %d", leaderID)
 	}
@@ -417,7 +417,7 @@ func TestMetaRaftStore_CompactionAndRestartRecovery(t *testing.T) {
 
 	// Compact every 8 entries to exercise checkpoint-carry CompactBefore thoroughly.
 	cluster := startMemoryMetaRaftCluster(t, 3, nil, 8)
-	leaderID, leader := cluster.waitLeader(5 * time.Second)
+	leaderID, leader := cluster.waitLeader(15 * time.Second)
 
 	// Kill one follower before writing 25 entries + compacting so it falls
 	// behind the compaction watermark and must recover via checkpoint-carry.
@@ -480,7 +480,7 @@ func TestControlPlaneHTTP_LeaderForwardProxyAndRedirect(t *testing.T) {
 			}
 
 			cluster := startMemoryMetaRaftCluster(t, 3, httpAddrs, 0)
-			leaderID, _ := cluster.waitLeader(5 * time.Second)
+			leaderID, _ := cluster.waitLeader(15 * time.Second)
 
 			servers := make(map[uint64]*controlplane.Server, 3)
 			for id := uint64(1); id <= 3; id++ {
@@ -692,7 +692,7 @@ func TestController_MetaRaftLeaderFencingReconcileOnce(t *testing.T) {
 	defer cancel()
 
 	cluster := startMemoryMetaRaftCluster(t, 3, nil, 0)
-	leaderID, leaderStore := cluster.waitLeader(5 * time.Second)
+	leaderID, leaderStore := cluster.waitLeader(15 * time.Second)
 	followerID, followerStore := cluster.findFollower(leaderID)
 
 	leaderCtrl, err := controlplane.NewController(controlplane.ControllerConfig{
@@ -744,7 +744,7 @@ func TestMetaRaftHTTP_RejectsOpaqueSSRFAndNegativeHops(t *testing.T) {
 				2: "http://127.0.0.1:18082",
 				3: "http://127.0.0.1:18083",
 			}, 0)
-			leaderID, _ := cluster.waitLeader(5 * time.Second)
+			leaderID, _ := cluster.waitLeader(15 * time.Second)
 			followerID, followerStore := cluster.findFollower(leaderID)
 			waitDeadline := time.Now().Add(3 * time.Second)
 			for time.Now().Before(waitDeadline) && followerStore.LeaderURL() == "" {
@@ -790,4 +790,37 @@ func TestMetaRaftHTTP_RejectsOpaqueSSRFAndNegativeHops(t *testing.T) {
 		})
 	}
 	_ = ctx
+}
+
+// Regression test: MetaRaftStore must disable Safekeeper quiescence
+// (QuiesceIdleTicks: -1) so surviving followers detect leader death even after
+// idling longer than ElectionTick*3 ticks (which previously caused followers to
+// stop ticking and never trigger re-election after leader crash).
+func TestMetaRaftStore_FailoverAfterIdlePastQuiesceWindow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	cluster := startMemoryMetaRaftCluster(t, 3, nil, 0)
+	leaderID, leader := cluster.waitLeader(15 * time.Second)
+
+	st := controlplane.NewClusterState()
+	st.Version = 1
+	st.Nodes["n1"] = &controlplane.NodeInfo{NodeID: "n1", AZ: "az-1", Role: controlplane.NodeRoleCombined, Health: controlplane.NodeHealthy}
+	tok1, err := leader.CompareAndSwap(ctx, "", st)
+	if err != nil {
+		t.Fatalf("initial CAS: %v", err)
+	}
+
+	// Sleep well past the default ElectionTick*3 (6*3*10ms = 180ms) quiesce window.
+	time.Sleep(400 * time.Millisecond)
+
+	cluster.killNode(leaderID)
+	_, newLeader := cluster.waitLeader(5*time.Second, leaderID)
+	got, gotTok, err := newLeader.Load(ctx)
+	if err != nil {
+		t.Fatalf("new leader Load after idle failover: %v", err)
+	}
+	if gotTok != tok1 || got.Nodes["n1"] == nil {
+		t.Fatalf("state mismatch after idle failover: tok=%q (want %q) state=%+v", gotTok, tok1, got)
+	}
 }

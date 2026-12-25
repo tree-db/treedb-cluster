@@ -373,17 +373,18 @@ func NewMetaRaftStore(ctx context.Context, cfg MetaRaftConfig) (*MetaRaftStore, 
 	}
 
 	skCfg := safekeeper.Config{
-		PartitionID:   partID,
-		Epoch:         DefaultMetaRaftEpoch,
-		NodeIDs:       nodeIDs,
-		LocalNodeID:   cfg.LocalNodeID,
-		TickInterval:  cfg.TickInterval,
-		ElectionTick:  cfg.ElectionTick,
-		HeartbeatTick: cfg.HeartbeatTick,
-		Transport:     cfg.Transport,
-		WALFactory:    walFactory,
-		PeerAddrs:     cfg.PeerAddrs,
-		World:         world,
+		PartitionID:      partID,
+		Epoch:            DefaultMetaRaftEpoch,
+		NodeIDs:          nodeIDs,
+		LocalNodeID:      cfg.LocalNodeID,
+		TickInterval:     cfg.TickInterval,
+		ElectionTick:     cfg.ElectionTick,
+		HeartbeatTick:    cfg.HeartbeatTick,
+		QuiesceIdleTicks: -1, // Meta-Raft is a single control-plane group and must never quiesce and miss leader death.
+		Transport:        cfg.Transport,
+		WALFactory:       walFactory,
+		PeerAddrs:        cfg.PeerAddrs,
+		World:            world,
 	}
 	loglet, err := safekeeper.NewClusterLoglet(skCfg)
 	if err != nil {
