@@ -526,8 +526,11 @@ func TestControlPlane_DST_LeaseRenewalAndExpiry(t *testing.T) {
 		ctx := context.Background()
 
 		h.Host("lease", func(w *dst.World) {
-			const leaseTTL = 30 * time.Millisecond
-			const holdFor = 75 * time.Millisecond // > 2 * leaseTTL so renewals must fire
+			// Use leaseTTL well above go-dst-kit's random single-step
+			// "work takes time" stalls (up to 100ms/step) so normal scheduling
+			// jitter cannot starve a healthy renewer past expiryTimer.
+			const leaseTTL = 2 * time.Second
+			const holdFor = 5 * time.Second // > 2 * leaseTTL so renewals must fire
 
 			// Case 1: healthy store -> lease renewals keep ownership alive across >2x TTL.
 			healthyBackend := newFaultingCPStore(0, 0)
