@@ -5,9 +5,10 @@ go 1.26.0
 require (
 	github.com/prince776/go-dst-kit v0.4.0
 	go.etcd.io/raft/v3 v3.7.0
+	go.mongodb.org/mongo-driver/v2 v2.6.0
 	golang.org/x/sys v0.48.0
 	google.golang.org/protobuf v1.36.12
-	treedb.dev v0.1.25-0.20261224001115-2d955826d170
+	treedb.dev v0.1.25-0.20261225060504-6f83dc07606d
 )
 
 require (
@@ -31,6 +32,8 @@ require (
 	github.com/tree-db/go-crc32-asm v0.1.0 // indirect
 	github.com/tree-db/minlz v0.2.0 // indirect
 	github.com/twpayne/go-geom v1.6.1 // indirect
+	github.com/xdg-go/stringprep v1.0.4 // indirect
 	github.com/zeebo/xxh3 v1.2.0 // indirect
-	go.mongodb.org/mongo-driver/v2 v2.6.0 // indirect
+	golang.org/x/crypto v0.39.0 // indirect
+	golang.org/x/text v0.34.0 // indirect
 )

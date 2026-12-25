@@ -255,6 +255,11 @@ func (c *Controller) RegisterNode(ctx context.Context, info NodeInfo) (*NodeInfo
 	if info.CapacityPartitions < 0 {
 		return nil, fmt.Errorf("%w: capacity_partitions must be >= 0", ErrInvalidArgument)
 	}
+	if info.Capacity != nil {
+		if err := info.Capacity.Validate(); err != nil {
+			return nil, err
+		}
+	}
 
 	var saved *NodeInfo
 	err := c.mutateState(ctx, func(st *ClusterState) (bool, error) {
@@ -311,6 +316,10 @@ func (c *Controller) RegisterNode(ctx context.Context, info NodeInfo) (*NodeInfo
 			} else if node.ReportedBaselineActivePartitions == 0 {
 				node.ReportedBaselineActivePartitions = prev.ActivePartitions
 			}
+			if node.Capacity == nil && prev.Capacity != nil {
+				capCopy := prev.Capacity.Clone()
+				node.Capacity = &capCopy
+			}
 		}
 		st.Nodes[node.NodeID] = node
 		recomputeActivePartitions(st)
@@ -331,6 +340,16 @@ func (c *Controller) Heartbeat(ctx context.Context, req HeartbeatRequest) (*Node
 	if err := validateSafeID("node_id", req.NodeID); err != nil {
 		return nil, err
 	}
+	if req.Capacity != nil {
+		if err := req.Capacity.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	for i := range req.RangeTelemetry {
+		if err := req.RangeTelemetry[i].Validate(); err != nil {
+			return nil, err
+		}
+	}
 
 	var saved *NodeInfo
 	err := c.mutateState(ctx, func(st *ClusterState) (bool, error) {
@@ -344,6 +363,14 @@ func (c *Controller) Heartbeat(ctx context.Context, req HeartbeatRequest) (*Node
 		node.DiskUsedBytes = req.DiskUsedBytes
 		if req.DiskCapacityBytes > 0 {
 			node.DiskCapacityBytes = req.DiskCapacityBytes
+		}
+		if req.Capacity != nil {
+			if req.DiskUsedBytes == 0 && req.Capacity.DiskUsedBytes > 0 {
+				node.DiskUsedBytes = req.Capacity.DiskUsedBytes
+			}
+			if req.DiskCapacityBytes == 0 && req.Capacity.DiskTotalBytes > 0 {
+				node.DiskCapacityBytes = req.Capacity.DiskTotalBytes
+			}
 		}
 		if req.ActivePartitions != nil && *req.ActivePartitions >= 0 {
 			node.ReportedActivePartitions = *req.ActivePartitions
@@ -363,6 +390,9 @@ func (c *Controller) Heartbeat(ctx context.Context, req HeartbeatRequest) (*Node
 			if metrics.WriteOpsPerSec >= 0 {
 				part.WriteOpsPerSec = metrics.WriteOpsPerSec
 			}
+		}
+		if req.Capacity != nil || len(req.RangeTelemetry) > 0 {
+			ApplyRangeTelemetryToState(st, req.NodeID, req.Capacity, req.RangeTelemetry, !req.RangeTelemetryDelta)
 		}
 		saved = node.Clone()
 		return true, nil

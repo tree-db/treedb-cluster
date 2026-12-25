@@ -219,21 +219,36 @@ func (t *nodeTLSState) safekeeperHTTPClient() *http.Client {
 	)
 }
 
+func (t *nodeTLSState) protocolServerTLS() *tls.Config {
+	if !t.enabled() {
+		return nil
+	}
+	return t.httpServerTLS()
+}
+
 func (t *nodeTLSState) forwardHTTPClient() *http.Client {
 	if !t.enabled() {
-		return newBoundedHTTPClient(2*time.Second, 30*time.Second)
+		c := newBoundedHTTPClient(2*time.Second, 30*time.Second)
+		c.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		return c
 	}
 	var allowed []tlsconfig.Role
 	if t.requireClientCert || t.hasCA() {
 		allowed = t.nodeClientRoles
 	}
-	return tlsconfig.NewBundleHTTPClient(
+	c := tlsconfig.NewBundleHTTPClient(
 		t.bundle,
 		tlsconfig.ClientOptions{AllowedServerRoles: allowed},
 		2*time.Second,
 		30*time.Second,
 		0,
 	)
+	c.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return c
 }
 
 func (t *nodeTLSState) wrapNodeHTTP(next http.Handler) http.Handler {
@@ -242,16 +257,20 @@ func (t *nodeTLSState) wrapNodeHTTP(next http.Handler) http.Handler {
 	}
 	enforceAdmin := t.requireClientCert || t.hasCA()
 	adminMW := tlsconfig.RequireRoleMiddleware(enforceAdmin, tlsconfig.RoleControlPlane, tlsconfig.RoleNode)
+	nodePeerMW := tlsconfig.RequireRoleMiddleware(enforceAdmin, tlsconfig.RoleNode)
 	dataMW := tlsconfig.RequireRoleMiddleware(t.requireClientCert, tlsconfig.RoleClient, tlsconfig.RoleNode, tlsconfig.RoleControlPlane)
 	healthMW := tlsconfig.RequireRoleMiddleware(t.requireClientCert, tlsconfig.RoleClient, tlsconfig.RoleNode, tlsconfig.RoleSafekeeper, tlsconfig.RoleControlPlane)
 
 	adminHandler := adminMW(next)
+	nodePeerHandler := nodePeerMW(next)
 	dataHandler := dataMW(next)
 	healthHandler := healthMW(next)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := path.Clean(r.URL.Path)
 		switch {
+		case p == "/v1/gateway/submit":
+			nodePeerHandler.ServeHTTP(w, r)
 		case p == "/admin", strings.HasPrefix(p, "/admin/"),
 			p == "/v1/admin", strings.HasPrefix(p, "/v1/admin/"):
 			adminHandler.ServeHTTP(w, r)
