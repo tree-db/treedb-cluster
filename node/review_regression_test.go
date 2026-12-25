@@ -209,18 +209,21 @@ func TestMultiProcess_TierCold_SIGKILLPrimaryFailoverToDifferentNode(t *testing.
 	objDir := filepath.Join(baseDir, "objstore")
 	cpDir := filepath.Join(baseDir, "controlplane")
 
-	cpListen := reserveLoopbackAddr(t)
-	cpURL := "http://" + cpListen
-	cpProc := startProcess(t, "cp-cold-fo", cpBin,
-		"-store=fs",
-		"-data-dir="+cpDir,
-		"-listen="+cpListen,
-		"-reconcile-interval=150ms",
-		"-suspect-after=400ms",
-		"-dead-after=1s",
-		"-move-cooldown=0s",
+	_, cpAddrs := startProcessWithFreshPorts(t, "cp-cold-fo", cpBin, 1, "/v1/health", 20*time.Second,
+		func(addrs []string) (string, []string, func()) {
+			cpListen := addrs[0]
+			return "http://" + cpListen, []string{
+				"-store=fs",
+				"-data-dir=" + cpDir,
+				"-listen=" + cpListen,
+				"-reconcile-interval=150ms",
+				"-suspect-after=400ms",
+				"-dead-after=1s",
+				"-move-cooldown=0s",
+			}, nil
+		},
 	)
-	waitV1Healthy(t, cpURL, cpProc, 20*time.Second)
+	cpURL := "http://" + cpAddrs[0]
 
 	cpClient, err := controlplane.NewClient(cpURL, controlplane.ClientConfig{Timeout: 15 * time.Second})
 	if err != nil {
@@ -232,19 +235,24 @@ func TestMultiProcess_TierCold_SIGKILLPrimaryFailoverToDifferentNode(t *testing.
 	nodeProcs := make(map[string]*managedProcess, 2)
 	nodeURLs := make(map[string]string, 2)
 	for i, id := range nodeIDs {
-		httpAddr := reserveLoopbackAddr(t)
-		nodeURLs[id] = "http://" + httpAddr
-		nodeProcs[id] = startProcess(t, id, nodeBin,
-			"-node-id="+id,
-			"-az="+azs[i],
-			"-controlplane-url="+cpURL,
-			"-data-dir="+filepath.Join(baseDir, id),
-			"-http-listen="+httpAddr,
-			"-advertise-http-addr=http://"+httpAddr,
-			"-s3-fs-dir="+objDir,
-			"-heartbeat-interval=150ms",
+		nodeDir := filepath.Join(baseDir, id)
+		p, addrs := startProcessWithFreshPorts(t, id, nodeBin, 1, "/v1/health", 20*time.Second,
+			func(addrs []string) (string, []string, func()) {
+				httpAddr := addrs[0]
+				return "http://" + httpAddr, []string{
+					"-node-id=" + id,
+					"-az=" + azs[i],
+					"-controlplane-url=" + cpURL,
+					"-data-dir=" + nodeDir,
+					"-http-listen=" + httpAddr,
+					"-advertise-http-addr=http://" + httpAddr,
+					"-s3-fs-dir=" + objDir,
+					"-heartbeat-interval=150ms",
+				}, nil
+			},
 		)
-		waitV1Healthy(t, nodeURLs[id], nodeProcs[id], 20*time.Second)
+		nodeURLs[id] = "http://" + addrs[0]
+		nodeProcs[id] = p
 	}
 	waitControlPlaneNodesHealthy(t, cpClient, nodeIDs, 20*time.Second)
 
@@ -673,18 +681,21 @@ func TestMultiProcess_RestartPrimaryBeforeDeadTimeout_RestoresAssignedPartitions
 	objDir := filepath.Join(baseDir, "objstore")
 	cpDir := filepath.Join(baseDir, "controlplane")
 
-	cpListen := reserveLoopbackAddr(t)
-	cpURL := "http://" + cpListen
-	cpProc := startProcess(t, "cp-fast-restart", cpBin,
-		"-store=fs",
-		"-data-dir="+cpDir,
-		"-listen="+cpListen,
-		"-reconcile-interval=250ms",
-		"-suspect-after=15s",
-		"-dead-after=45s",
-		"-move-cooldown=0s",
+	_, cpAddrs := startProcessWithFreshPorts(t, "cp-fast-restart", cpBin, 1, "/v1/health", 20*time.Second,
+		func(addrs []string) (string, []string, func()) {
+			cpListen := addrs[0]
+			return "http://" + cpListen, []string{
+				"-store=fs",
+				"-data-dir=" + cpDir,
+				"-listen=" + cpListen,
+				"-reconcile-interval=250ms",
+				"-suspect-after=15s",
+				"-dead-after=45s",
+				"-move-cooldown=0s",
+			}, nil
+		},
 	)
-	waitV1Healthy(t, cpURL, cpProc, 20*time.Second)
+	cpURL := "http://" + cpAddrs[0]
 
 	cpClient, err := controlplane.NewClient(cpURL, controlplane.ClientConfig{Timeout: 15 * time.Second})
 	if err != nil {
@@ -694,21 +705,24 @@ func TestMultiProcess_RestartPrimaryBeforeDeadTimeout_RestoresAssignedPartitions
 	azs := []string{"az-1", "az-2", "az-3"}
 	skIDs := []string{"sk-1", "sk-2", "sk-3"}
 	for i := 0; i < 3; i++ {
-		raftAddr := reserveLoopbackAddr(t)
-		adminAddr := reserveLoopbackAddr(t)
-		p := startProcess(t, skIDs[i], skBin,
-			"-node-id="+skIDs[i],
-			"-az="+azs[i],
-			"-controlplane-url="+cpURL,
-			"-data-dir="+filepath.Join(baseDir, skIDs[i]),
-			"-raft-addr="+raftAddr,
-			"-advertise-raft-addr="+raftAddr,
-			"-admin-listen="+adminAddr,
-			"-advertise-admin-addr=http://"+adminAddr,
-			"-heartbeat-interval=150ms",
-			"-disable-wal-sync",
+		skDir := filepath.Join(baseDir, skIDs[i])
+		_, _ = startProcessWithFreshPorts(t, skIDs[i], skBin, 2, "/v1/health", 20*time.Second,
+			func(addrs []string) (string, []string, func()) {
+				raftAddr, adminAddr := addrs[0], addrs[1]
+				return "http://" + adminAddr, []string{
+					"-node-id=" + skIDs[i],
+					"-az=" + azs[i],
+					"-controlplane-url=" + cpURL,
+					"-data-dir=" + skDir,
+					"-raft-addr=" + raftAddr,
+					"-advertise-raft-addr=" + raftAddr,
+					"-admin-listen=" + adminAddr,
+					"-advertise-admin-addr=http://" + adminAddr,
+					"-heartbeat-interval=150ms",
+					"-disable-wal-sync",
+				}, nil
+			},
 		)
-		waitV1Healthy(t, "http://"+adminAddr, p, 20*time.Second)
 	}
 
 	nodeIDs := []string{"node-1", "node-2", "node-3"}
@@ -718,23 +732,27 @@ func TestMultiProcess_RestartPrimaryBeforeDeadTimeout_RestoresAssignedPartitions
 	nodeAZs := make(map[string]string, 3)
 	nodeProcs := make(map[string]*managedProcess, 3)
 	for i, id := range nodeIDs {
-		httpAddr := reserveLoopbackAddr(t)
-		nodeAddrs[id] = httpAddr
-		nodeURLs[id] = "http://" + httpAddr
 		nodeDirs[id] = filepath.Join(baseDir, id)
 		nodeAZs[id] = azs[i]
-		nodeProcs[id] = startProcess(t, id, nodeBin,
-			"-node-id="+id,
-			"-az="+azs[i],
-			"-controlplane-url="+cpURL,
-			"-data-dir="+nodeDirs[id],
-			"-http-listen="+httpAddr,
-			"-advertise-http-addr=http://"+httpAddr,
-			"-s3-fs-dir="+objDir,
-			"-heartbeat-interval=150ms",
-			"-disable-wal-sync",
+		p, addrs := startProcessWithFreshPorts(t, id, nodeBin, 1, "/v1/health", 20*time.Second,
+			func(addrs []string) (string, []string, func()) {
+				httpAddr := addrs[0]
+				return "http://" + httpAddr, []string{
+					"-node-id=" + id,
+					"-az=" + azs[i],
+					"-controlplane-url=" + cpURL,
+					"-data-dir=" + nodeDirs[id],
+					"-http-listen=" + httpAddr,
+					"-advertise-http-addr=http://" + httpAddr,
+					"-s3-fs-dir=" + objDir,
+					"-heartbeat-interval=150ms",
+					"-disable-wal-sync",
+				}, nil
+			},
 		)
-		waitV1Healthy(t, nodeURLs[id], nodeProcs[id], 20*time.Second)
+		nodeAddrs[id] = addrs[0]
+		nodeURLs[id] = "http://" + addrs[0]
+		nodeProcs[id] = p
 	}
 	waitControlPlaneNodesHealthy(t, cpClient, append(append([]string{}, skIDs...), nodeIDs...), 20*time.Second)
 
@@ -1205,41 +1223,48 @@ func TestMultiProcess_CustomObjstorePrefix_RestartRestoresOriginalPrefix(t *test
 	objDir := filepath.Join(baseDir, "objstore")
 	cpDir := filepath.Join(baseDir, "controlplane")
 
-	cpListen := reserveLoopbackAddr(t)
-	cpURL := "http://" + cpListen
-	cpProc := startProcess(t, "cp-custom-pfx", cpBin,
-		"-store=fs",
-		"-data-dir="+cpDir,
-		"-listen="+cpListen,
-		"-objstore-prefix=custom-tenant/cluster1",
-		"-reconcile-interval=250ms",
-		"-suspect-after=15s",
-		"-dead-after=45s",
+	_, cpAddrs := startProcessWithFreshPorts(t, "cp-custom-pfx", cpBin, 1, "/v1/health", 20*time.Second,
+		func(addrs []string) (string, []string, func()) {
+			cpListen := addrs[0]
+			return "http://" + cpListen, []string{
+				"-store=fs",
+				"-data-dir=" + cpDir,
+				"-listen=" + cpListen,
+				"-objstore-prefix=custom-tenant/cluster1",
+				"-reconcile-interval=250ms",
+				"-suspect-after=15s",
+				"-dead-after=45s",
+			}, nil
+		},
 	)
-	waitV1Healthy(t, cpURL, cpProc, 20*time.Second)
+	cpURL := "http://" + cpAddrs[0]
 
 	cpClient, err := controlplane.NewClient(cpURL, controlplane.ClientConfig{Timeout: 15 * time.Second})
 	if err != nil {
 		t.Fatalf("controlplane.NewClient: %v", err)
 	}
 
-	nodeHTTP := reserveLoopbackAddr(t)
-	nodeURL := "http://" + nodeHTTP
 	nodeDir := filepath.Join(baseDir, "node-1")
 	// Note: compute node is NOT passed -s3-prefix; it receives the custom prefix
 	// solely from Control Plane's RemoteClusterExecutor on mount and must persist
 	// it in mount_meta.json across restarts!
-	nodeProc := startProcess(t, "node-1", nodeBin,
-		"-node-id=node-1",
-		"-az=az-1",
-		"-controlplane-url="+cpURL,
-		"-data-dir="+nodeDir,
-		"-http-listen="+nodeHTTP,
-		"-advertise-http-addr="+nodeURL,
-		"-s3-fs-dir="+objDir,
-		"-heartbeat-interval=150ms",
+	nodeProc, nodeAddrs := startProcessWithFreshPorts(t, "node-1", nodeBin, 1, "/v1/health", 20*time.Second,
+		func(addrs []string) (string, []string, func()) {
+			httpAddr := addrs[0]
+			return "http://" + httpAddr, []string{
+				"-node-id=node-1",
+				"-az=az-1",
+				"-controlplane-url=" + cpURL,
+				"-data-dir=" + nodeDir,
+				"-http-listen=" + httpAddr,
+				"-advertise-http-addr=http://" + httpAddr,
+				"-s3-fs-dir=" + objDir,
+				"-heartbeat-interval=150ms",
+			}, nil
+		},
 	)
-	waitV1Healthy(t, nodeURL, nodeProc, 20*time.Second)
+	nodeHTTP := nodeAddrs[0]
+	nodeURL := "http://" + nodeHTTP
 	waitControlPlaneNodesHealthy(t, cpClient, []string{"node-1"}, 20*time.Second)
 
 	const partID = "p-custom-pfx"

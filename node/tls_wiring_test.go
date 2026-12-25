@@ -117,17 +117,6 @@ func writeFileAtomic(t *testing.T, path string, data []byte) {
 	}
 }
 
-func reserveMTLSAddr(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve addr: %v", err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
-}
-
 func TestNodeConfig_TLSValidationAndJSONConfig(t *testing.T) {
 	dir := t.TempDir()
 
@@ -302,46 +291,70 @@ func TestClusterMTLS_EndToEnd_UnauthorizedRejectedAndLiveCertRotation(t *testing
 	cpURL := "https://" + rawCPLn.Addr().String()
 
 	// 2. Start 3-node mTLS 1.3 SafekeeperServer pool registering with Control Plane over mTLS.
-	skRaftAddrs := []string{
-		reserveMTLSAddr(t),
-		reserveMTLSAddr(t),
-		reserveMTLSAddr(t),
-	}
-	skPeers := map[uint64]string{
-		1: skRaftAddrs[0],
-		2: skRaftAddrs[1],
-		3: skRaftAddrs[2],
-	}
-	skServers := make([]*SafekeeperServer, 3)
-	skHTTPURLs := make([]string, 3)
-	for i := 0; i < 3; i++ {
-		skSrv, err := NewSafekeeperServer(SafekeeperServerConfig{
-			NodeID:             uint64(i + 1),
-			ControlPlaneNodeID: skEnts[i].id,
-			ControlPlaneURL:    cpURL,
-			AZ:                 fmt.Sprintf("az-%d", i+1),
-			HTTPAddr:           "127.0.0.1:0",
-			RaftAddr:           skRaftAddrs[i],
-			DataDir:            filepath.Join(dir, fmt.Sprintf("sk-%d", i+1)),
-			Peers:              skPeers,
-			DisableWALSync:     true,
-			HeartbeatInterval:  200 * time.Millisecond,
-			TLS: TLSConfig{
-				CertFile:            skEnts[i].certPath,
-				KeyFile:             skEnts[i].keyPath,
-				CAFile:              caPath,
-				RequireClientCert:   true,
-				ReloadCheckInterval: 20 * time.Millisecond,
-			},
-		})
-		if err != nil {
-			t.Fatalf("NewSafekeeperServer(%d): %v", i+1, err)
+	var (
+		skPeers    map[uint64]string
+		skServers  []*SafekeeperServer
+		skHTTPURLs []string
+	)
+	for attempt := 1; attempt <= maxBindRetryAttempts; attempt++ {
+		skRaftAddrs := reserveLoopbackAddrs(t, 3)
+		skPeers = map[uint64]string{
+			1: skRaftAddrs[0],
+			2: skRaftAddrs[1],
+			3: skRaftAddrs[2],
 		}
-		skServers[i] = skSrv
-		skHTTPURLs[i] = skSrv.HTTPURL()
-		if !strings.HasPrefix(skHTTPURLs[i], "https://") {
-			t.Fatalf("SafekeeperServer %d HTTPURL = %q, want https://", i+1, skHTTPURLs[i])
+		skServers = make([]*SafekeeperServer, 3)
+		skHTTPURLs = make([]string, 3)
+		var startErr error
+		for i := 0; i < 3; i++ {
+			skSrv, err := NewSafekeeperServer(SafekeeperServerConfig{
+				NodeID:             uint64(i + 1),
+				ControlPlaneNodeID: skEnts[i].id,
+				ControlPlaneURL:    cpURL,
+				AZ:                 fmt.Sprintf("az-%d", i+1),
+				HTTPAddr:           "127.0.0.1:0",
+				RaftAddr:           skRaftAddrs[i],
+				DataDir:            filepath.Join(dir, fmt.Sprintf("sk-attempt-%d-%d", attempt, i+1)),
+				Peers:              skPeers,
+				DisableWALSync:     true,
+				HeartbeatInterval:  200 * time.Millisecond,
+				TLS: TLSConfig{
+					CertFile:            skEnts[i].certPath,
+					KeyFile:             skEnts[i].keyPath,
+					CAFile:              caPath,
+					RequireClientCert:   true,
+					ReloadCheckInterval: 20 * time.Millisecond,
+				},
+			})
+			if err != nil {
+				startErr = fmt.Errorf("NewSafekeeperServer(%d): %w", i+1, err)
+				break
+			}
+			skServers[i] = skSrv
+			skHTTPURLs[i] = skSrv.HTTPURL()
+			if !strings.HasPrefix(skHTTPURLs[i], "https://") {
+				for _, s := range skServers {
+					if s != nil {
+						_ = s.Close(context.Background())
+					}
+				}
+				t.Fatalf("SafekeeperServer %d HTTPURL = %q, want https://", i+1, skHTTPURLs[i])
+			}
 		}
+		if startErr == nil {
+			break
+		}
+		for _, s := range skServers {
+			if s != nil {
+				_ = s.Close(context.Background())
+			}
+		}
+		if !isAddrInUseErr(startErr) || attempt == maxBindRetryAttempts {
+			t.Fatal(startErr)
+		}
+		t.Logf("retrying mTLS safekeeper pool startup (attempt %d/%d) after ephemeral port bind conflict: %v", attempt+1, maxBindRetryAttempts, startErr)
+	}
+	for _, skSrv := range skServers {
 		defer func(s *SafekeeperServer) { _ = s.Close(context.Background()) }(skSrv)
 	}
 
