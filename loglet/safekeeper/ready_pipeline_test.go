@@ -422,13 +422,16 @@ func TestSafekeeper_FollowerPersistsBeforeSendingResponses(t *testing.T) {
 			}
 		}
 
-		warmupWM, err := sk.Append(ctx, replication.CommandEnvelope{
+		// Use AppendToNode on the elected leader so initial leadCh updates from
+		// other nodes cannot trigger a duplicate warmup proposal at
+		// warmupWM.Index+1 (which would already be persisted before SetHook).
+		warmupWM, err := sk.AppendToNode(ctx, leader, replication.CommandEnvelope{
 			Watermark:      replication.Watermark{PartitionID: "sk-follower-appresp", Epoch: 1},
 			IdempotencyKey: "warmup",
 			Payload:        []byte("warmup"),
 		})
 		if err != nil {
-			t.Fatalf("warmup Append: %v", err)
+			t.Fatalf("warmup AppendToNode: %v", err)
 		}
 
 		saveEnteredCh := make(chan struct{})
@@ -463,7 +466,7 @@ func TestSafekeeper_FollowerPersistsBeforeSendingResponses(t *testing.T) {
 		postUnblockAppRespCh := make(chan struct{})
 		var postUnblockOnce sync.Once
 		transport.SetObservers(func(msg *raftpb.Message) {
-			if msg.GetFrom() != followerID || msg.GetType() != raftpb.MsgAppResp {
+			if msg.GetFrom() != followerID || msg.GetType() != raftpb.MsgAppResp || msg.GetReject() {
 				return
 			}
 			if msg.GetIndex() <= warmupWM.Index {
@@ -478,7 +481,7 @@ func TestSafekeeper_FollowerPersistsBeforeSendingResponses(t *testing.T) {
 
 		appendErrCh := make(chan error, 1)
 		go func() {
-			_, err := sk.Append(ctx, replication.CommandEnvelope{
+			_, err := sk.AppendToNode(ctx, leader, replication.CommandEnvelope{
 				Watermark:      replication.Watermark{PartitionID: "sk-follower-appresp", Epoch: 1},
 				IdempotencyKey: "follower-check",
 				Payload:        []byte("follower-payload"),
@@ -542,49 +545,79 @@ func TestSafekeeper_FollowerPersistsBeforeSendingResponses(t *testing.T) {
 		if err != nil {
 			t.Fatalf("WaitLeader: %v", err)
 		}
-		var followerID uint64
+		var followerID, otherFollower uint64
 		for _, id := range []uint64{1, 2, 3} {
-			if id != leader {
+			if id == leader {
+				continue
+			}
+			if followerID == 0 {
 				followerID = id
-				break
+			} else {
+				otherFollower = id
 			}
 		}
 
-		// Warm up so election settles.
-		if _, err := sk.Append(ctx, replication.CommandEnvelope{
-			Watermark:      replication.Watermark{PartitionID: "sk-follower-hbr", Epoch: 1},
-			IdempotencyKey: "warmup",
-			Payload:        []byte("warmup"),
-		}); err != nil {
-			t.Fatalf("warmup Append: %v", err)
-		}
-
-		// Drop commit-only empty MsgApp and periodic empty-context MsgHeartbeat
-		// messages to followerID so followerID persists the next entry with
-		// Commit < wmN.Index and learns Commit == wmN.Index exclusively via the
-		// contextual ReadIndex MsgHeartbeat (triggering HardState.Commit save +
-		// MsgHeartbeatResp).
+		// Control message delivery so followerID deterministically persists
+		// wmN.Index with Commit < wmN.Index and learns Commit == wmN.Index
+		// exclusively via the contextual ReadIndex MsgHeartbeat:
+		//  1. Drop MsgAppResp from otherFollower while appending warmup and
+		//     wmN so the leader can only advance Commit after followerID
+		//     itself persists and acks each entry (preventing otherFollower
+		//     from committing wmN.Index early and causing a non-empty MsgApp
+		//     to followerID to already carry Commit == wmN.Index).
+		//  2. After warmup, drop empty commit-only MsgApp messages and all
+		//     periodic MsgHeartbeat messages to followerID (including SafeTime
+		//     "TDST"-tagged periodic probes) until the WAL hook is armed, and
+		//     keep dropping periodic heartbeats so only the ReadIndex
+		//     MsgHeartbeat advances followerID's Commit to wmN.Index.
+		var blockFollowerCommit atomic.Bool
+		var allowReadIndexHB atomic.Bool
 		transport.base.SetDropPredicate(func(m *raftpb.Message) bool {
-			if m.GetTo() != followerID {
+			if m.GetFrom() == otherFollower && m.GetType() == raftpb.MsgAppResp {
+				return true
+			}
+			if !blockFollowerCommit.Load() || m.GetTo() != followerID {
 				return false
 			}
 			if m.GetType() == raftpb.MsgApp && len(m.GetEntries()) == 0 {
 				return true
 			}
-			if m.GetType() == raftpb.MsgHeartbeat && len(m.GetContext()) == 0 {
-				return true
+			if m.GetType() == raftpb.MsgHeartbeat {
+				if !allowReadIndexHB.Load() {
+					return true
+				}
+				// Periodic heartbeats have either an empty context or a
+				// 36-byte SafeTime probe context ("TDST" + 4x uint64).
+				hbCtx := m.GetContext()
+				if len(hbCtx) == 0 || (len(hbCtx) == 36 && string(hbCtx[:4]) == "TDST") {
+					return true
+				}
 			}
 			return false
 		})
 		defer transport.base.SetDropPredicate(nil)
 
-		wmN, err := sk.Append(ctx, replication.CommandEnvelope{
+		// Warm up so election settles and followerID transitions to
+		// StateReplicate (since otherFollower's MsgAppResp is dropped).
+		// Use AppendToNode on leader so leadCh updates during startup cannot
+		// enqueue duplicate proposals at wmN.Index+1.
+		if _, err := sk.AppendToNode(ctx, leader, replication.CommandEnvelope{
+			Watermark:      replication.Watermark{PartitionID: "sk-follower-hbr", Epoch: 1},
+			IdempotencyKey: "warmup",
+			Payload:        []byte("warmup"),
+		}); err != nil {
+			t.Fatalf("warmup AppendToNode: %v", err)
+		}
+
+		blockFollowerCommit.Store(true)
+
+		wmN, err := sk.AppendToNode(ctx, leader, replication.CommandEnvelope{
 			Watermark:      replication.Watermark{PartitionID: "sk-follower-hbr", Epoch: 1},
 			IdempotencyKey: "commit-via-hb",
 			Payload:        []byte("commit-via-hb"),
 		})
 		if err != nil {
-			t.Fatalf("Append commit-via-hb: %v", err)
+			t.Fatalf("AppendToNode commit-via-hb: %v", err)
 		}
 
 		// Wait until followerID has persisted entry wmN.Index in its WAL (with Commit < wmN.Index).
@@ -664,6 +697,8 @@ func TestSafekeeper_FollowerPersistsBeforeSendingResponses(t *testing.T) {
 				}
 			},
 		)
+
+		allowReadIndexHB.Store(true)
 
 		readErrCh := make(chan error, 1)
 		go func() {
