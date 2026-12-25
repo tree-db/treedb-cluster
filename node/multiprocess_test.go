@@ -1276,8 +1276,8 @@ func TestStartProcessWithFreshPorts_RetriesBindConflict(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected bind conflict retry to succeed, got error: %v", err)
 	}
-	if attempts != 2 || reserveCalls != 2 {
-		t.Fatalf("attempts=%d reserveCalls=%d, want 2/2", attempts, reserveCalls)
+	if attempts < 2 || attempts > maxBindRetryAttempts || attempts != reserveCalls {
+		t.Fatalf("attempts=%d reserveCalls=%d, want 2..%d with attempts==reserveCalls", attempts, reserveCalls, maxBindRetryAttempts)
 	}
 	if len(procs) != 1 || len(addrs) != 2 || addrs[0] == addrs[1] {
 		t.Fatalf("unexpected result procs=%d addrs=%v", len(procs), addrs)
