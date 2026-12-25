@@ -3453,16 +3453,12 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 			cmd.propErrCh.Send(fmt.Errorf("%w: %w", virtuallog.ErrInvalidConfig, ErrLastVoter))
 			return
 		}
-		if g.rn.BasicStatus().RaftState == raft.StateLeader {
-			if err := g.loglet.checkPromoteLearnerReady(g, cmd.confChange); err != nil {
-				cmd.propErrCh.Send(err)
-				return
-			}
-		}
-		if addsNewMember(g.confState, cmd.confChange) && g.rn.BasicStatus().RaftState == raft.StateLeader {
-			// Flush pending Ready state first so queued command proposals in
-			// g.rn's unstable log are persisted into g.storage and accounted for
-			// in checkTransferSnapshotBudget. Enforce on the leader even when
+		if g.rn.BasicStatus().RaftState == raft.StateLeader &&
+			(isPromoteConfChange(cmd.confChange) || addsNewMember(g.confState, cmd.confChange)) {
+			// Flush pending Ready state first so queued command proposals and
+			// freshly processed follower/learner MsgAppResp progress updates in
+			// g.rn's Ready state are reflected before checkPromoteLearnerReady
+			// and checkTransferSnapshotBudget. Enforce on the leader even when
 			// g.compactedIndex == 0 so every compacted follower's tail
 			// (max(K, M) .. A] <= (M .. A] <= MaxTransferSnapshotBytes.
 			if g.rn.HasReady() {
@@ -3487,13 +3483,19 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 				cmd.propErrCh.Send(fmt.Errorf("%w: %w", virtuallog.ErrInvalidConfig, ErrLastVoter))
 				return
 			}
-			if addsNewMember(g.confState, cmd.confChange) && g.rn.BasicStatus().RaftState == raft.StateLeader {
-				if g.compactedIndex > 0 {
-					cmd.confChange = stampConfChangeTransferFloor(cmd.confChange, g.compactedIndex)
-				}
-				if err := g.loglet.checkTransferSnapshotBudget(g, cmd.confChange, nil); err != nil {
+			if g.rn.BasicStatus().RaftState == raft.StateLeader {
+				if err := g.loglet.checkPromoteLearnerReady(g, cmd.confChange); err != nil {
 					cmd.propErrCh.Send(err)
 					return
+				}
+				if addsNewMember(g.confState, cmd.confChange) {
+					if g.compactedIndex > 0 {
+						cmd.confChange = stampConfChangeTransferFloor(cmd.confChange, g.compactedIndex)
+					}
+					if err := g.loglet.checkTransferSnapshotBudget(g, cmd.confChange, nil); err != nil {
+						cmd.propErrCh.Send(err)
+						return
+					}
 				}
 			}
 		}

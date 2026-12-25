@@ -1845,6 +1845,29 @@ func (l *Loglet) submitConfChangeToNode(ctx context.Context, node *skNodeBinding
 	return gotErr
 }
 
+func isPromoteConfChange(cc *raftpb.ConfChangeV2) bool {
+	if cc == nil {
+		return false
+	}
+	meta, ok := decodeConfChangeContext(cc.GetContext())
+	return ok && meta.Promote
+}
+
+func targetNodeIDForConfChange(cc *raftpb.ConfChangeV2, meta confChangeContext, hasMeta bool) uint64 {
+	if hasMeta && meta.NodeID != 0 {
+		return meta.NodeID
+	}
+	if cc == nil {
+		return 0
+	}
+	for _, ch := range cc.GetChanges() {
+		if ch.GetNodeId() != 0 {
+			return ch.GetNodeId()
+		}
+	}
+	return 0
+}
+
 func (l *Loglet) applyConfChangeEntry(g *skGroup, idx uint64, cc *raftpb.ConfChangeV2, notify bool, summary *applySummary) {
 	if cc == nil {
 		return
@@ -1888,6 +1911,71 @@ func (l *Loglet) applyConfChangeEntry(g *skGroup, idx uint64, cc *raftpb.ConfCha
 				}
 				return
 			}
+		}
+	}
+
+	// Guard 1: Prevent a delayed/retried AddLearner from demoting an existing
+	// voter back into a non-voting learner. Rewrite to noopConfChangeV2(),
+	// apply only any non-empty meta.Addr update, and record seenConfOps.
+	learnerTargetsExistingVoter := false
+	for _, ch := range cc.GetChanges() {
+		if ch.GetType() == raftpb.ConfChangeAddLearnerNode && ch.GetNodeId() != 0 && isVoter(g.confState, ch.GetNodeId()) {
+			learnerTargetsExistingVoter = true
+			break
+		}
+	}
+	if learnerTargetsExistingVoter {
+		if cs := g.rn.ApplyConfChange(noopConfChangeV2()); cs != nil {
+			g.confState = cs
+		}
+		if hasMeta && meta.OpID != 0 {
+			recordSeenConfOpDeterministic(g.seenConfOps, meta.OpID, idx)
+		}
+		for _, ch := range cc.GetChanges() {
+			nid := ch.GetNodeId()
+			if nid == 0 {
+				continue
+			}
+			addr := ""
+			if hasMeta && (meta.NodeID == 0 || meta.NodeID == nid) {
+				addr = meta.Addr
+			}
+			if addr != "" {
+				g.memberAddrs[nid] = addr
+				summary.confChanged = true
+				if nid != g.nodeID && notify {
+					summary.peerUpdates = append(summary.peerUpdates, peerUpdate{
+						nodeID: nid,
+						addr:   addr,
+						remove: false,
+					})
+				}
+			}
+		}
+		if notify && hasMeta && meta.OpID != 0 {
+			summary.confNotifications = append(summary.confNotifications, confNotification{
+				opID: meta.OpID,
+				err:  nil,
+			})
+		}
+		return
+	}
+
+	// Guard 2: Prevent a delayed/raced PromoteLearner from resurrecting a
+	// member that was already removed before apply time.
+	if hasMeta && meta.Promote {
+		targetID := targetNodeIDForConfChange(cc, meta, hasMeta)
+		if targetID != 0 && !isMemberInConfState(g.confState, targetID) {
+			if cs := g.rn.ApplyConfChange(noopConfChangeV2()); cs != nil {
+				g.confState = cs
+			}
+			if notify && meta.OpID != 0 {
+				summary.confNotifications = append(summary.confNotifications, confNotification{
+					opID: meta.OpID,
+					err:  fmt.Errorf("%w: node %d is not a member of group (%s, epoch %d)", ErrNotFound, targetID, l.partitionID, l.epoch),
+				})
+			}
+			return
 		}
 	}
 
@@ -2002,6 +2090,46 @@ func applyConfChangeToSnapshotState(
 		}
 		if meta.OpID != 0 {
 			if _, dup := seenConfOps[meta.OpID]; dup {
+				return false, 0
+			}
+		}
+	}
+
+	// Mirror applyConfChangeEntry Guard 1: a delayed AddLearner targeting an
+	// existing voter never demotes it; record seenConfOps and apply addr only.
+	learnerTargetsExistingVoter := false
+	for _, ch := range cc.GetChanges() {
+		if ch.GetType() == raftpb.ConfChangeAddLearnerNode && ch.GetNodeId() != 0 {
+			if _, inVoters := voters[ch.GetNodeId()]; inVoters {
+				learnerTargetsExistingVoter = true
+				break
+			}
+		}
+	}
+	if learnerTargetsExistingVoter {
+		if hasMeta && meta.OpID != 0 {
+			recordSeenConfOpDeterministic(seenConfOps, meta.OpID, idx)
+		}
+		for _, ch := range cc.GetChanges() {
+			nid := ch.GetNodeId()
+			if nid == 0 {
+				continue
+			}
+			if hasMeta && (meta.NodeID == 0 || meta.NodeID == nid) && meta.Addr != "" {
+				memberAddrs[nid] = meta.Addr
+			}
+		}
+		return false, 0
+	}
+
+	// Mirror applyConfChangeEntry Guard 2: a delayed PromoteLearner never
+	// resurrects a node absent from both voters and learners.
+	if hasMeta && meta.Promote {
+		targetID := targetNodeIDForConfChange(cc, meta, hasMeta)
+		if targetID != 0 {
+			_, inVoters := voters[targetID]
+			_, inLearners := learners[targetID]
+			if !inVoters && !inLearners {
 				return false, 0
 			}
 		}

@@ -7,7 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"treedb.dev/objstore"
+	"treedb.dev/replication"
+
 	"github.com/tree-db/treedb-distributed/controlplane"
+	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
 // TestPlanner_CountsVotersDistinctFromLearners verifies that Planner excludes
@@ -285,4 +289,252 @@ func TestController_TwoPhaseLearnerExecutor(t *testing.T) {
 			t.Fatalf("phases[%d] = %q, want %q (all=%v)", i, gotPhases[i], wantPhases[i], gotPhases)
 		}
 	}
+}
+
+type reportingLearnerExecutor struct {
+	mockLearnerAwareExecutor
+	learners map[string][]string
+}
+
+func (r *reportingLearnerExecutor) UnpromotedSafekeeperLearners(_ context.Context, _ *controlplane.ClusterState) (map[string][]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[string][]string, len(r.learners))
+	for k, v := range r.learners {
+		out[k] = append([]string(nil), v...)
+	}
+	return out, nil
+}
+
+// TestController_AddOnlyUnderReplicatedSafekeeperAndUnpromotedLearnerRepair
+// verifies Finding #3 end-to-end across Planner -> Controller -> Executor:
+//  1. An under-replicated 2-voter Hot partition (ReplicationFactor=3) triggers
+//     add-only ActionReplaceSafekeeper (OldNodeID == "") and converges cleanly
+//     to 3 voters through Controller + Executor (skipping RemoveSafekeeperVoter).
+//  2. A 3-slot Hot partition where 1 healthy node is reported as an unpromoted
+//     learner via SafekeeperLearnerReporter is accepted by
+//     Controller.validatePlannedActionLocked (never looping as errStaleAction)
+//     and cleanly replaced with a healthy voter in the uncovered AZ.
+func TestController_AddOnlyUnderReplicatedSafekeeperAndUnpromotedLearnerRepair(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	t.Run("AddOnlyUnderReplicatedQuorum", func(t *testing.T) {
+		store := controlplane.NewMemoryStore()
+		exec := &reportingLearnerExecutor{}
+		ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+			Store:    store,
+			Executor: exec,
+			Clock:    clock,
+		})
+		if err != nil {
+			t.Fatalf("NewController: %v", err)
+		}
+		for _, n := range []controlplane.NodeInfo{
+			{NodeID: "n-a1", AZ: "az-a", Role: controlplane.NodeRoleCombined, CapacityPartitions: 10},
+			{NodeID: "n-b1", AZ: "az-b", Role: controlplane.NodeRoleCombined, CapacityPartitions: 10},
+			{NodeID: "n-c1", AZ: "az-c", Role: controlplane.NodeRoleCombined, CapacityPartitions: 10},
+		} {
+			if _, err := ctrl.RegisterNode(ctx, n); err != nil {
+				t.Fatalf("RegisterNode(%s): %v", n.NodeID, err)
+			}
+		}
+		st, tok, err := store.Load(ctx)
+		if err != nil {
+			t.Fatalf("store.Load: %v", err)
+		}
+		st.Partitions["p-under"] = &controlplane.PartitionDescriptor{
+			PartitionID:       "p-under",
+			Tier:              controlplane.TierHot,
+			Epoch:             1,
+			PrimaryNodeID:     "n-a1",
+			ReplicaNodeIDs:    []string{"n-b1", "n-c1"},
+			SafekeeperNodeIDs: []string{"n-a1", "n-b1"}, // only 2 voters < RF=3
+			State:             controlplane.PartitionActive,
+			Version:           1,
+			LastMovedAt:       now,
+			LastWriteAt:       now,
+		}
+		if _, err := store.CompareAndSwap(ctx, tok, st); err != nil {
+			t.Fatalf("store.CAS: %v", err)
+		}
+
+		actions, err := ctrl.ReconcileOnce(ctx)
+		if err != nil {
+			t.Fatalf("ReconcileOnce: %v", err)
+		}
+		if len(actions) != 1 || actions[0].Type != controlplane.ActionReplaceSafekeeper || actions[0].OldNodeID != "" || actions[0].NewNodeID != "n-c1" {
+			t.Fatalf("unexpected actions: %+v", actions)
+		}
+		got, err := ctrl.GetPartition(ctx, "p-under")
+		if err != nil {
+			t.Fatalf("GetPartition: %v", err)
+		}
+		if len(got.SafekeeperNodeIDs) != 3 {
+			t.Fatalf("expected 3 voting safekeepers after add-only repair, got %v", got.SafekeeperNodeIDs)
+		}
+		exec.mu.Lock()
+		gotPhases := append([]string(nil), exec.phases...)
+		exec.mu.Unlock()
+		wantPhases := []string{"add-learner:n-c1", "wait-caught-up:n-c1", "promote-learner:n-c1"}
+		if len(gotPhases) != len(wantPhases) {
+			t.Fatalf("add-only phases = %v, want %v (no remove-voter)", gotPhases, wantPhases)
+		}
+		for i := range wantPhases {
+			if gotPhases[i] != wantPhases[i] {
+				t.Fatalf("phase[%d] = %q, want %q", i, gotPhases[i], wantPhases[i])
+			}
+		}
+	})
+
+	t.Run("UnpromotedHealthyLearnerAcceptedByController", func(t *testing.T) {
+		store := controlplane.NewMemoryStore()
+		exec := &reportingLearnerExecutor{
+			learners: map[string][]string{
+				"p-unprom": {"n-c1"},
+			},
+		}
+		ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+			Store:    store,
+			Executor: exec,
+			Clock:    clock,
+		})
+		if err != nil {
+			t.Fatalf("NewController: %v", err)
+		}
+		for _, n := range []controlplane.NodeInfo{
+			{NodeID: "n-a1", AZ: "az-a", Role: controlplane.NodeRoleCombined, CapacityPartitions: 10},
+			{NodeID: "n-b1", AZ: "az-b", Role: controlplane.NodeRoleCombined, CapacityPartitions: 10},
+			{NodeID: "n-c1", AZ: "az-c", Role: controlplane.NodeRoleCombined, CapacityPartitions: 10},
+			{NodeID: "n-c2", AZ: "az-c", Role: controlplane.NodeRoleSafekeeper, CapacityPartitions: 10},
+		} {
+			if _, err := ctrl.RegisterNode(ctx, n); err != nil {
+				t.Fatalf("RegisterNode(%s): %v", n.NodeID, err)
+			}
+		}
+		st, tok, err := store.Load(ctx)
+		if err != nil {
+			t.Fatalf("store.Load: %v", err)
+		}
+		st.Partitions["p-unprom"] = &controlplane.PartitionDescriptor{
+			PartitionID:       "p-unprom",
+			Tier:              controlplane.TierHot,
+			Epoch:             1,
+			PrimaryNodeID:     "n-a1",
+			ReplicaNodeIDs:    []string{"n-b1", "n-c1"},
+			SafekeeperNodeIDs: []string{"n-a1", "n-b1", "n-c1"}, // n-c1 reported as unpromoted learner
+			State:             controlplane.PartitionActive,
+			Version:           1,
+			LastMovedAt:       now,
+			LastWriteAt:       now,
+		}
+		if _, err := store.CompareAndSwap(ctx, tok, st); err != nil {
+			t.Fatalf("store.CAS: %v", err)
+		}
+
+		actions, err := ctrl.ReconcileOnce(ctx)
+		if err != nil {
+			t.Fatalf("ReconcileOnce: %v", err)
+		}
+		if len(actions) != 1 || actions[0].Type != controlplane.ActionReplaceSafekeeper || actions[0].OldNodeID != "n-c1" || actions[0].NewNodeID != "n-c2" {
+			t.Fatalf("expected unpromoted learner n-c1 replaced with n-c2, got %+v", actions)
+		}
+		got, err := ctrl.GetPartition(ctx, "p-unprom")
+		if err != nil {
+			t.Fatalf("GetPartition: %v", err)
+		}
+		wantSKs := []string{"n-a1", "n-b1", "n-c2"}
+		if len(got.SafekeeperNodeIDs) != len(wantSKs) {
+			t.Fatalf("SafekeeperNodeIDs = %v, want %v", got.SafekeeperNodeIDs, wantSKs)
+		}
+		for i := range wantSKs {
+			if got.SafekeeperNodeIDs[i] != wantSKs[i] {
+				t.Fatalf("SafekeeperNodeIDs[%d] = %q, want %q (all=%v)", i, got.SafekeeperNodeIDs[i], wantSKs[i], got.SafekeeperNodeIDs)
+			}
+		}
+	})
+
+	t.Run("LocalVirtualLogExecutorAddOnlyEmptyOldNodeID", func(t *testing.T) {
+		backend := objstore.NewMemoryBackend()
+		vlog := &voterChangingLoglet{partID: "p-local-add", epoch: 1}
+		exec, err := controlplane.NewLocalVirtualLogExecutor(controlplane.LocalVirtualLogExecutorConfig{
+			BaseDir:     t.TempDir(),
+			Backend:     backend,
+			Prefix:      "local-add-only",
+			ApplyFunc:   kvApplyFunc,
+			ApplierOpts: replication.Options{Sync: true},
+			OpenHotLoglet: func(_ context.Context, _ string, _ uint64, _ []string) (virtuallog.Loglet, error) {
+				return vlog, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewLocalVirtualLogExecutor: %v", err)
+		}
+		defer func() { _ = exec.Close() }()
+
+		store := controlplane.NewMemoryStore()
+		ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+			Store:    store,
+			Executor: exec,
+			Clock:    clock,
+		})
+		if err != nil {
+			t.Fatalf("NewController: %v", err)
+		}
+		for _, n := range []controlplane.NodeInfo{
+			{NodeID: "n-a1", AZ: "az-a", Role: controlplane.NodeRoleCombined, CapacityPartitions: 10},
+			{NodeID: "n-b1", AZ: "az-b", Role: controlplane.NodeRoleCombined, CapacityPartitions: 10},
+			{NodeID: "n-c1", AZ: "az-c", Role: controlplane.NodeRoleCombined, CapacityPartitions: 10},
+		} {
+			if _, err := ctrl.RegisterNode(ctx, n); err != nil {
+				t.Fatalf("RegisterNode(%s): %v", n.NodeID, err)
+			}
+		}
+
+		underDesc := &controlplane.PartitionDescriptor{
+			PartitionID:       "p-local-add",
+			Tier:              controlplane.TierHot,
+			Epoch:             1,
+			PrimaryNodeID:     "n-a1",
+			ReplicaNodeIDs:    []string{"n-b1", "n-c1"},
+			SafekeeperNodeIDs: []string{"n-a1", "n-b1"},
+			State:             controlplane.PartitionActive,
+			Version:           1,
+			LastMovedAt:       now,
+			LastWriteAt:       now,
+		}
+		if _, err := exec.MountPartition(ctx, underDesc); err != nil {
+			t.Fatalf("MountPartition: %v", err)
+		}
+		st, tok, err := store.Load(ctx)
+		if err != nil {
+			t.Fatalf("store.Load: %v", err)
+		}
+		st.Partitions["p-local-add"] = underDesc.Clone()
+		if _, err := store.CompareAndSwap(ctx, tok, st); err != nil {
+			t.Fatalf("store.CAS: %v", err)
+		}
+
+		actions, err := ctrl.ReconcileOnce(ctx)
+		if err != nil {
+			t.Fatalf("ReconcileOnce(local add-only): %v", err)
+		}
+		if len(actions) != 1 || actions[0].Type != controlplane.ActionReplaceSafekeeper || actions[0].OldNodeID != "" || actions[0].NewNodeID != "n-c1" {
+			t.Fatalf("unexpected actions: %+v", actions)
+		}
+		vlog.mu.Lock()
+		ops := append([]string(nil), vlog.ops...)
+		vlog.mu.Unlock()
+		if len(ops) != 1 || ops[0] != "add:n-c1@n-c1" {
+			t.Fatalf("expected exactly 1 AddVoter and 0 RemoveNode calls for add-only repair, got %v", ops)
+		}
+		got, err := ctrl.GetPartition(ctx, "p-local-add")
+		if err != nil {
+			t.Fatalf("GetPartition: %v", err)
+		}
+		if len(got.SafekeeperNodeIDs) != 3 {
+			t.Fatalf("expected 3 safekeepers after local add-only repair, got %v", got.SafekeeperNodeIDs)
+		}
+	})
 }

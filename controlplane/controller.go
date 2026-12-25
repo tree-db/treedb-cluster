@@ -69,6 +69,16 @@ type LearnerAwareExecutor interface {
 	RemoveSafekeeperVoter(ctx context.Context, part *PartitionDescriptor, oldNodeID, newNodeID string) error
 }
 
+// SafekeeperLearnerReporter is an optional interface implemented by
+// ClusterExecutor implementations that can report unpromoted non-voting Raft
+// learner node IDs per partition. When implemented, Controller invokes it
+// strictly outside MetadataStore locks and feeds the result to both
+// Planner.PlanReconcileWithLearners and Controller action revalidation so
+// unpromoted learners are consistently excluded from voting-quorum counts.
+type SafekeeperLearnerReporter interface {
+	UnpromotedSafekeeperLearners(ctx context.Context, state *ClusterState) (map[string][]string, error)
+}
+
 // NoopExecutor is a default ClusterExecutor that succeeds without side effects,
 // useful for metadata-only unit tests and dry-run deployments.
 type NoopExecutor struct{}
@@ -610,7 +620,7 @@ func (c *Controller) migrateTier(ctx context.Context, partID string, targetTier 
 		}
 		now := c.now()
 		if expected != nil {
-			if err := c.validatePlannedActionLocked(st, part, *expected); err != nil {
+			if err := c.validatePlannedActionLocked(st, part, *expected, nil); err != nil {
 				return false, err
 			}
 		}
@@ -763,7 +773,8 @@ func (c *Controller) ReconcileOnce(ctx context.Context) ([]PlanAction, error) {
 		return executed, herr
 	}
 
-	// Step 3: Load latest state and compute deterministic PlanReconcile.
+	// Step 3: Load latest state, collect any unpromoted learner telemetry
+	// strictly outside MetadataStore locks, and compute deterministic PlanReconcile.
 	st, _, err = c.store.Load(ctx)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -772,7 +783,14 @@ func (c *Controller) ReconcileOnce(ctx context.Context) ([]PlanAction, error) {
 		return executed, err
 	}
 
-	actions := c.planner.PlanReconcile(st, now)
+	var learnersByPartition map[string][]string
+	if reporter, ok := c.executor.(SafekeeperLearnerReporter); ok {
+		if reported, rerr := reporter.UnpromotedSafekeeperLearners(ctx, st.Clone()); rerr == nil {
+			learnersByPartition = reported
+		}
+	}
+
+	actions := c.planner.PlanReconcileWithLearners(st, now, learnersByPartition)
 
 	// Step 4: Revalidate and execute each planned action with crash-idempotent CAS.
 	for _, act := range actions {
@@ -784,7 +802,7 @@ func (c *Controller) ReconcileOnce(ctx context.Context) ([]PlanAction, error) {
 			errs = append(errs, ferr)
 			break
 		}
-		if aerr := c.executePlannedAction(ctx, act); aerr != nil {
+		if aerr := c.executePlannedAction(ctx, act, learnersByPartition[act.PartitionID]); aerr != nil {
 			if errors.Is(aerr, errStaleAction) {
 				// Partition or target node changed since planning; skip cleanly.
 				continue
@@ -801,7 +819,7 @@ func (c *Controller) ReconcileOnce(ctx context.Context) ([]PlanAction, error) {
 	return executed, errors.Join(errs...)
 }
 
-func (c *Controller) validatePlannedActionLocked(st *ClusterState, part *PartitionDescriptor, act PlanAction) error {
+func (c *Controller) validatePlannedActionLocked(st *ClusterState, part *PartitionDescriptor, act PlanAction, learnerIDs []string) error {
 	if part == nil {
 		return errStaleAction
 	}
@@ -996,22 +1014,11 @@ func (c *Controller) validatePlannedActionLocked(st *ClusterState, part *Partiti
 		if act.NewNodeID == "" || !isHealthySafekeeper(act.NewNodeID) || containsString(part.SafekeeperNodeIDs, act.NewNodeID) {
 			return errStaleAction
 		}
-		if act.OldNodeID == "" {
-			// Add-only under-replicated safekeeper voting quorum repair.
-			if (part.Tier != TierHot && part.Tier != TierSelfHosted) || len(part.SafekeeperNodeIDs) >= cfg.ReplicationFactor {
-				return errStaleAction
-			}
-			break
-		}
-		if !containsString(part.SafekeeperNodeIDs, act.OldNodeID) {
-			return errStaleAction
-		}
-		oldUnhealthy := !isHealthySafekeeper(act.OldNodeID)
-		healthySKAZs := distinctHealthyAZs(st, false, cfg.MaxDiskUtilization)
-		currentAZCounts := make(map[string]int, len(part.SafekeeperNodeIDs))
-		currentHealthyAZs := make(map[string]bool, len(part.SafekeeperNodeIDs))
-		remainingHealthyAZs := make(map[string]bool, len(part.SafekeeperNodeIDs))
-		for _, id := range part.SafekeeperNodeIDs {
+		votingSKs := VotingSafekeeperIDs(part, learnerIDs)
+		currentAZCounts := make(map[string]int, len(votingSKs))
+		currentHealthyAZs := make(map[string]bool, len(votingSKs))
+		remainingHealthyAZs := make(map[string]bool, len(votingSKs))
+		for _, id := range votingSKs {
 			n := st.Nodes[id]
 			if n == nil || n.AZ == "" {
 				continue
@@ -1024,17 +1031,65 @@ func (c *Controller) validatePlannedActionLocked(st *ClusterState, part *Partiti
 				}
 			}
 		}
-		oldNode := st.Nodes[act.OldNodeID]
-		oldDuplicatesAZ := oldNode != nil && oldNode.AZ != "" && currentAZCounts[oldNode.AZ] > 1
-		if !oldUnhealthy && !oldDuplicatesAZ {
-			return errStaleAction
-		}
 		resultingHealthyAZs := make(map[string]bool, len(remainingHealthyAZs)+1)
 		for az := range remainingHealthyAZs {
 			resultingHealthyAZs[az] = true
 		}
 		if newNode := st.Nodes[act.NewNodeID]; newNode != nil && newNode.AZ != "" {
 			resultingHealthyAZs[newNode.AZ] = true
+		}
+
+		hasEligibleUncoveredSKAZ := func() bool {
+			for id, n := range st.Nodes {
+				if n == nil || n.AZ == "" || remainingHealthyAZs[n.AZ] {
+					continue
+				}
+				if containsString(part.SafekeeperNodeIDs, id) {
+					continue
+				}
+				if isHealthySafekeeper(id) {
+					return true
+				}
+			}
+			return false
+		}
+
+		maxStepAZs := len(remainingHealthyAZs)
+		if hasEligibleUncoveredSKAZ() {
+			maxStepAZs++
+		}
+
+		if act.OldNodeID == "" {
+			// Add-only under-replicated safekeeper voting quorum repair.
+			if (part.Tier != TierHot && part.Tier != TierSelfHosted) || len(votingSKs) >= cfg.ReplicationFactor {
+				return errStaleAction
+			}
+			if len(resultingHealthyAZs) < maxStepAZs {
+				return errStaleAction
+			}
+			break
+		}
+		if !containsString(part.SafekeeperNodeIDs, act.OldNodeID) {
+			return errStaleAction
+		}
+		oldIsUnpromotedLearner := containsString(learnerIDs, act.OldNodeID)
+		if oldIsUnpromotedLearner {
+			// Replacing an unpromoted learner occupying a Safekeeper slot when
+			// voting quorum is below ReplicationFactor.
+			if (part.Tier != TierHot && part.Tier != TierSelfHosted) || len(votingSKs) >= cfg.ReplicationFactor {
+				return errStaleAction
+			}
+			if len(resultingHealthyAZs) < maxStepAZs {
+				return errStaleAction
+			}
+			break
+		}
+
+		oldUnhealthy := !isHealthySafekeeper(act.OldNodeID)
+		oldNode := st.Nodes[act.OldNodeID]
+		oldDuplicatesAZ := oldNode != nil && oldNode.AZ != "" && currentAZCounts[oldNode.AZ] > 1
+		if !oldUnhealthy && !oldDuplicatesAZ {
+			return errStaleAction
 		}
 		if !oldUnhealthy {
 			// Healthy safekeeper replacement is only valid when repairing an AZ
@@ -1046,13 +1101,6 @@ func (c *Controller) validatePlannedActionLocked(st *ClusterState, part *Partiti
 			// Unhealthy safekeeper replacement must preserve/achieve the best
 			// attainable AZ spread in this step (covering an uncovered healthy AZ
 			// whenever one is available).
-			maxStepAZs := len(remainingHealthyAZs)
-			for az := range healthySKAZs {
-				if !remainingHealthyAZs[az] {
-					maxStepAZs++
-					break
-				}
-			}
 			if len(resultingHealthyAZs) < maxStepAZs {
 				return errStaleAction
 			}
@@ -1082,7 +1130,7 @@ func (c *Controller) validatePlannedActionLocked(st *ClusterState, part *Partiti
 	return nil
 }
 
-func (c *Controller) executePlannedAction(ctx context.Context, act PlanAction) error {
+func (c *Controller) executePlannedAction(ctx context.Context, act PlanAction, learnerIDs []string) error {
 	if act.Type == ActionMigrateTier {
 		_, err := c.migrateTier(ctx, act.PartitionID, act.TargetTier, &act)
 		return err
@@ -1095,7 +1143,7 @@ func (c *Controller) executePlannedAction(ctx context.Context, act PlanAction) e
 		if !ok || part == nil {
 			return false, errStaleAction
 		}
-		if verr := c.validatePlannedActionLocked(st, part, act); verr != nil {
+		if verr := c.validatePlannedActionLocked(st, part, act, learnerIDs); verr != nil {
 			return false, verr
 		}
 

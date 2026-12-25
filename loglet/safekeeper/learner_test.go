@@ -381,6 +381,137 @@ func TestSafekeeper_AddLearnerNoQuorumInflationAndPromote(t *testing.T) {
 	}
 }
 
+// TestSafekeeper_FollowerForwardedPromoteLearnerRejections verifies Finding #5:
+// invoking PromoteLearner on a verified non-leader follower propagates
+// ErrLearnerLagging and ErrNotFound promptly from the live Raft leader via
+// MsgReadIndexResp, and succeeds once the learner catches up.
+func TestSafekeeper_FollowerForwardedPromoteLearnerRejections(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	const (
+		partID = "p-follower-promote-fwd"
+		epoch  = uint64(1)
+	)
+	tr := safekeeper.NewMemoryTransport(152)
+	allAddrs := map[uint64]string{
+		1: "127.0.0.1:19601",
+		2: "127.0.0.1:19602",
+		3: "127.0.0.1:19603",
+		4: "127.0.0.1:19604",
+	}
+	openNode := func(id uint64, join bool) *safekeeper.Loglet {
+		cfg := safekeeper.Config{
+			PartitionID:          partID,
+			Epoch:                epoch,
+			LocalNodeID:          id,
+			Join:                 join,
+			TickInterval:         10 * time.Millisecond,
+			ElectionTick:         5,
+			HeartbeatTick:        1,
+			QuiesceIdleTicks:     -1,
+			MaxPromoteLagEntries: 2,
+			Transport:            tr,
+			PeerAddrs:            allAddrs,
+			WALFactory:           func(uint64) safekeeper.WALStore { return safekeeper.NewMemoryWALStore() },
+		}
+		if !join {
+			cfg.NodeIDs = []uint64{1, 2, 3}
+		}
+		lg, err := safekeeper.NewClusterLoglet(cfg)
+		if err != nil {
+			t.Fatalf("NewClusterLoglet(%d): %v", id, err)
+		}
+		return lg
+	}
+
+	nodes := map[uint64]*safekeeper.Loglet{
+		1: openNode(1, false),
+		2: openNode(2, false),
+		3: openNode(3, false),
+	}
+	defer func() {
+		for _, lg := range nodes {
+			if lg != nil {
+				_ = lg.Close()
+			}
+		}
+	}()
+
+	leadID, err := nodes[1].WaitLeader(ctx)
+	if err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+	mustAppendRecords(t, ctx, nodes[leadID], partID, epoch, "seed", 1, 6)
+
+	// Add offline/partitioned learner 4 first.
+	tr.Isolate(4)
+	if err := nodes[leadID].AddLearner(ctx, 4, allAddrs[4]); err != nil {
+		t.Fatalf("AddLearner(4): %v", err)
+	}
+
+	// Explicitly pick a verified non-leader follower (follower.LeaderID() != 0 && != id).
+	var (
+		followerID uint64
+		follower   *safekeeper.Loglet
+	)
+	deadline := time.Now().Add(5 * time.Second)
+	for follower == nil && time.Now().Before(deadline) {
+		for _, id := range []uint64{1, 2, 3} {
+			curLead := nodes[id].LeaderID()
+			if curLead != 0 && curLead != id {
+				followerID = id
+				follower = nodes[id]
+				break
+			}
+		}
+		if follower == nil {
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+	if follower == nil {
+		t.Fatalf("failed to find verified non-leader follower")
+	}
+
+	// 1. Follower-forwarded PromoteLearner on offline learner 4 MUST fail
+	// promptly with ErrLearnerLagging (not context.DeadlineExceeded!).
+	lagStart := time.Now()
+	lagCtx, lagCancel := context.WithTimeout(ctx, 2*time.Second)
+	lagErr := follower.PromoteLearner(lagCtx, 4, allAddrs[4])
+	lagCancel()
+	if !errors.Is(lagErr, safekeeper.ErrLearnerLagging) {
+		t.Fatalf("follower %d (leader=%d) PromoteLearner(4 offline) = %v, want ErrLearnerLagging", followerID, follower.LeaderID(), lagErr)
+	}
+	if elapsed := time.Since(lagStart); elapsed > 1*time.Second {
+		t.Fatalf("follower-forwarded ErrLearnerLagging took too long (%s); expected prompt MsgReadIndexResp rejection", elapsed)
+	}
+
+	// 2. Follower-forwarded PromoteLearner on unknown node 99 MUST return ErrNotFound promptly.
+	nfErr := follower.PromoteLearner(ctx, 99)
+	if !errors.Is(nfErr, safekeeper.ErrNotFound) {
+		t.Fatalf("follower %d PromoteLearner(99) = %v, want ErrNotFound", followerID, nfErr)
+	}
+
+	// 3. Bring learner 4 online, heal, and verify follower-forwarded PromoteLearner succeeds!
+	nodes[4] = openNode(4, true)
+	tr.Heal()
+	waitLearnerPromoted(t, ctx, follower, 4, allAddrs[4])
+
+	members, err := follower.Members(ctx)
+	if err != nil {
+		t.Fatalf("Members after follower-forwarded promote: %v", err)
+	}
+	foundVoter4 := false
+	for _, m := range members {
+		if m.ID == 4 && !m.IsLearner {
+			foundVoter4 = true
+		}
+	}
+	if !foundVoter4 {
+		t.Fatalf("expected node 4 promoted to voter via follower %d, got %+v", followerID, members)
+	}
+}
+
 type throttledJoinTransport struct {
 	base           *safekeeper.MemoryTransport
 	throttledID    uint64

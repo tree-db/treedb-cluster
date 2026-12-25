@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/prince776/go-dst-kit/dst"
 	"github.com/prince776/go-dst-kit/dsttest"
+	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 	"treedb.dev/replication"
@@ -163,7 +165,7 @@ func (r *logHistoryRecorder) record(op logHistoryOp) {
 	r.mu.Unlock()
 }
 
-// verifyLogLinearizability checks exact Wing & Gong / Porcupine linearizability
+// verifyLearnerLogLinearizability checks exact Wing & Gong / Porcupine linearizability
 // over a history of Append and LinearizableWatermark operations:
 //  1. Every committed index is unique (zero duplicate/forked indices).
 //  2. If opA completed strictly before opB started (opA.retTick < opB.callTick):
@@ -173,7 +175,7 @@ func (r *logHistoryRecorder) record(op logHistoryOp) {
 //     - LinearizableRead(A) -> Append(B) implies index(B) > index(A).
 //  3. Every committed Append payload matches the final durable log on all
 //     surviving voters bit-for-bit.
-func verifyLogLinearizability(ops []logHistoryOp, durable map[uint64]clusterAckedRec) error {
+func verifyLearnerLogLinearizability(ops []logHistoryOp, durable map[uint64]clusterAckedRec) error {
 	seenAppendIdx := make(map[uint64]logHistoryOp)
 	var completed []logHistoryOp
 	for _, op := range ops {
@@ -833,7 +835,7 @@ func TestDST_SafekeeperTwoPhaseLearnerReplacement(t *testing.T) {
 			history.mu.Lock()
 			opsCopy := append([]logHistoryOp(nil), history.ops...)
 			history.mu.Unlock()
-			if err := verifyLogLinearizability(opsCopy, durable); err != nil {
+			if err := verifyLearnerLogLinearizability(opsCopy, durable); err != nil {
 				return err
 			}
 			return nil
@@ -842,3 +844,193 @@ func TestDST_SafekeeperTwoPhaseLearnerReplacement(t *testing.T) {
 }
 
 var _ = virtuallog.ErrInvalidConfig
+
+// TestSafekeeper_DelayedAddLearnerNeverDemotesVoterAndPromoteNeverResurrectsRemoved
+// verifies Finding #1 in both applyConfChangeEntry and applyConfChangeToSnapshotState:
+//  1. A delayed/retried ConfChangeAddLearnerNode targeting an already-promoted
+//     voter is rewritten to noopConfChangeV2(), preserving voter membership,
+//     applying only any non-empty meta.Addr update, and recording seenConfOps.
+//  2. A delayed/raced PromoteLearner (ConfChangeAddNode with Promote=true)
+//     arriving after RemoveNode removed the target is rewritten to
+//     noopConfChangeV2(), notifies ErrNotFound, and never resurrects the node.
+//  3. applyConfChangeToSnapshotState mirrors both guards deterministically.
+func TestSafekeeper_DelayedAddLearnerNeverDemotesVoterAndPromoteNeverResurrectsRemoved(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	const (
+		partID = "p-delayed-cc-guards"
+		epoch  = uint64(1)
+	)
+	tr := NewMemoryTransport(151)
+	lg, err := NewClusterLoglet(Config{
+		PartitionID:      partID,
+		Epoch:            epoch,
+		NodeIDs:          []uint64{1, 2},
+		LocalNodeID:      1,
+		TickInterval:     10 * time.Millisecond,
+		ElectionTick:     5,
+		HeartbeatTick:    1,
+		QuiesceIdleTicks: -1,
+		Transport:        tr,
+		PeerAddrs:        map[uint64]string{1: "127.0.0.1:29501", 2: "127.0.0.1:29502"},
+		WALFactory:       func(uint64) WALStore { return NewMemoryWALStore() },
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet: %v", err)
+	}
+	defer func() { _ = lg.Close() }()
+
+	// Construct a deterministic skGroup backed by a live raft.RawNode for direct
+	// verification of applyConfChangeEntry + applyConfChangeToSnapshotState parity.
+	storage := raft.NewMemoryStorage()
+	rn, err := raft.NewRawNode(&raft.Config{
+		ID:              1,
+		ElectionTick:    5,
+		HeartbeatTick:   1,
+		Storage:         storage,
+		MaxSizePerMsg:   1 << 20,
+		MaxInflightMsgs: 256,
+		Logger:          discardRaftLogger{},
+	})
+	if err != nil {
+		t.Fatalf("NewRawNode: %v", err)
+	}
+	if err := rn.Bootstrap([]raft.Peer{{ID: 1}, {ID: 2}}); err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+	rd := rn.Ready()
+	if err := storage.Append(rd.Entries); err != nil {
+		t.Fatalf("storage.Append: %v", err)
+	}
+	for _, e := range rd.CommittedEntries {
+		if e.GetType() == raftpb.EntryConfChange {
+			var cc raftpb.ConfChange
+			if err := proto.Unmarshal(e.GetData(), &cc); err == nil {
+				rn.ApplyConfChange(&cc)
+			}
+		}
+	}
+	rn.Advance(rd)
+
+	g := &skGroup{
+		nodeID:      1,
+		partitionID: partID,
+		epoch:       epoch,
+		loglet:      lg,
+		rn:          rn,
+		storage:     storage,
+		confState:   &raftpb.ConfState{Voters: []uint64{1, 2}},
+		memberAddrs: map[uint64]string{1: "127.0.0.1:29501", 2: "127.0.0.1:29502"},
+		seenConfOps: make(map[uint64]uint64),
+	}
+
+	// Mirror sets for applyConfChangeToSnapshotState parity checks.
+	snapVoters := map[uint64]struct{}{1: {}, 2: {}}
+	snapLearners := map[uint64]struct{}{}
+	snapAddrs := map[uint64]string{1: "127.0.0.1:29501", 2: "127.0.0.1:29502"}
+	snapSeen := map[uint64]uint64{}
+
+	// Step A: Delayed ConfChangeAddLearnerNode targeting existing voter 2 with updated addr.
+	delayedLearnerCtx, err := encodeConfChangeContext(confChangeContext{
+		Version:     confChangeContextVersion,
+		OpID:        7001,
+		NodeID:      2,
+		Addr:        "127.0.0.1:29522",
+		PartitionID: partID,
+		Epoch:       epoch,
+	})
+	if err != nil {
+		t.Fatalf("encode delayedLearnerCtx: %v", err)
+	}
+	delayedLearnerCC := &raftpb.ConfChangeV2{
+		Transition: raftpb.ConfChangeTransitionAuto.Enum(),
+		Changes: []*raftpb.ConfChangeSingle{
+			{Type: raftpb.ConfChangeAddLearnerNode.Enum(), NodeId: proto.Uint64(2)},
+		},
+		Context: delayedLearnerCtx,
+	}
+
+	var sum1 applySummary
+	lg.applyConfChangeEntry(g, 10, delayedLearnerCC, true, &sum1)
+	if !isVoter(g.confState, 2) || isLearner(g.confState, 2) {
+		t.Fatalf("delayed AddLearner demoted existing voter 2: confState=%+v", g.confState)
+	}
+	if g.memberAddrs[2] != "127.0.0.1:29522" {
+		t.Fatalf("expected addr refresh to 127.0.0.1:29522, got %q", g.memberAddrs[2])
+	}
+	if _, recorded := g.seenConfOps[7001]; !recorded {
+		t.Fatalf("expected seenConfOps[7001] recorded")
+	}
+	if len(sum1.confNotifications) != 1 || sum1.confNotifications[0].opID != 7001 || sum1.confNotifications[0].err != nil {
+		t.Fatalf("unexpected confNotifications for delayed AddLearner: %+v", sum1.confNotifications)
+	}
+
+	addedNew, _ := applyConfChangeToSnapshotState(delayedLearnerCC, partID, epoch, false, 0, 10, snapVoters, snapLearners, snapAddrs, snapSeen)
+	if addedNew {
+		t.Fatalf("snapshot state: expected addedNew=false for delayed AddLearner on voter")
+	}
+	if _, ok := snapVoters[2]; !ok {
+		t.Fatalf("snapshot state: voter 2 was removed from snapVoters!")
+	}
+	if _, ok := snapLearners[2]; ok {
+		t.Fatalf("snapshot state: voter 2 was demoted into snapLearners!")
+	}
+	if snapAddrs[2] != "127.0.0.1:29522" {
+		t.Fatalf("snapshot state: snapAddrs[2] = %q, want 127.0.0.1:29522", snapAddrs[2])
+	}
+	if _, ok := snapSeen[7001]; !ok {
+		t.Fatalf("snapshot state: expected snapSeen[7001] recorded")
+	}
+
+	// Step B: Delayed PromoteLearner targeting node 3 that was already removed (absent from confState).
+	delayedPromoteCtx, err := encodeConfChangeContext(confChangeContext{
+		Version:     confChangeContextVersion,
+		OpID:        7002,
+		NodeID:      3,
+		Addr:        "127.0.0.1:29503",
+		PartitionID: partID,
+		Epoch:       epoch,
+		Promote:     true,
+	})
+	if err != nil {
+		t.Fatalf("encode delayedPromoteCtx: %v", err)
+	}
+	delayedPromoteCC := &raftpb.ConfChangeV2{
+		Transition: raftpb.ConfChangeTransitionAuto.Enum(),
+		Changes: []*raftpb.ConfChangeSingle{
+			{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(3)},
+		},
+		Context: delayedPromoteCtx,
+	}
+
+	var sum2 applySummary
+	lg.applyConfChangeEntry(g, 11, delayedPromoteCC, true, &sum2)
+	if isMemberInConfState(g.confState, 3) {
+		t.Fatalf("delayed PromoteLearner resurrected removed node 3: confState=%+v", g.confState)
+	}
+	if len(sum2.confNotifications) != 1 || sum2.confNotifications[0].opID != 7002 || !errors.Is(sum2.confNotifications[0].err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound notification for delayed PromoteLearner on removed node, got %+v", sum2.confNotifications)
+	}
+
+	addedNew2, _ := applyConfChangeToSnapshotState(delayedPromoteCC, partID, epoch, false, 0, 11, snapVoters, snapLearners, snapAddrs, snapSeen)
+	if addedNew2 {
+		t.Fatalf("snapshot state: expected addedNew=false for delayed PromoteLearner on removed node")
+	}
+	if _, ok := snapVoters[3]; ok {
+		t.Fatalf("snapshot state: delayed PromoteLearner resurrected node 3 into snapVoters!")
+	}
+	if _, ok := snapLearners[3]; ok {
+		t.Fatalf("snapshot state: delayed PromoteLearner added node 3 into snapLearners!")
+	}
+
+	// Verify exact ConfState parity between applyConfChangeEntry and applyConfChangeToSnapshotState.
+	snapCS := confStateFromSets(snapVoters, snapLearners)
+	if !slices.Equal(g.confState.GetVoters(), snapCS.GetVoters()) ||
+		!slices.Equal(g.confState.GetLearners(), snapCS.GetLearners()) ||
+		len(g.confState.GetVotersOutgoing()) != 0 ||
+		len(g.confState.GetLearnersNext()) != 0 {
+		t.Fatalf("ConfState divergence: live=%+v vs snapshot=%+v", g.confState, snapCS)
+	}
+	_ = ctx
+}
