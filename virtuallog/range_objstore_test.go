@@ -11,8 +11,11 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -999,5 +1002,418 @@ func TestRangeObjStore_CanceledContextNeverReturnsZeroStream(t *testing.T) {
 	}
 	if got, _ := followerDB.Get([]byte("a/k-000")); len(got) != 0 {
 		t.Fatalf("expected no partial data installed on canceled hydration, got %q", string(got))
+	}
+}
+
+func newTestHTTPMemObjStoreServer(tb testing.TB) (*httptest.Server, *objstore.HTTPBackend) {
+	tb.Helper()
+	mem := objstore.NewMemoryBackend()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		switch r.Method {
+		case http.MethodGet:
+			data, etag, err := mem.GetWithETag(r.Context(), key)
+			if err != nil {
+				if errors.Is(err, objstore.ErrNotFound) {
+					http.NotFound(w, r)
+					return
+				}
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		case http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			var etag string
+			if r.Header.Get("If-None-Match") == "*" {
+				etag, err = mem.PutIfAbsent(r.Context(), key, body, r.Header.Get("Content-Type"))
+			} else if ifMatch := r.Header.Get("If-Match"); ifMatch != "" {
+				etag, err = mem.PutIfMatch(r.Context(), key, body, r.Header.Get("Content-Type"), ifMatch)
+			} else {
+				err = mem.Put(r.Context(), key, body, r.Header.Get("Content-Type"))
+				if err == nil {
+					if meta, serr := mem.Stat(r.Context(), key); serr == nil {
+						etag = meta.ETag
+					}
+				}
+			}
+			if err != nil {
+				if errors.Is(err, objstore.ErrPreconditionFailed) {
+					http.Error(w, err.Error(), http.StatusPreconditionFailed)
+					return
+				}
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			if etag != "" {
+				w.Header().Set("ETag", etag)
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	}))
+	tb.Cleanup(srv.Close)
+	return srv, objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+}
+
+func BenchmarkHydrateRangeFromHTTPBackend(b *testing.B) {
+	ctx := context.Background()
+	const (
+		prefix = "bench-s3"
+		partID = "range-bench-1"
+	)
+	bounds := replication.RangeBounds{StartKey: []byte("a"), EndKey: []byte("m")}
+	loglet := newPrunableMemLoglet(partID, 1)
+
+	leaderDir := filepath.Join(b.TempDir(), "leader")
+	leaderDB, err := treedb.Open(treedb.Options{Dir: leaderDir})
+	if err != nil {
+		b.Fatalf("open leader db: %v", err)
+	}
+	defer func() { _ = leaderDB.Close() }()
+
+	leader, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            partID,
+		OwnerID:                "leader",
+		SharedDB:               leaderDB,
+		RangeBounds:            &bounds,
+		RangeEpoch:             1,
+		Loglet:                 loglet,
+		ApplyFunc:              rangeKVApplyFunc,
+		AllowNoSnapshotBackend: true,
+	})
+	if err != nil {
+		b.Fatalf("open leader: %v", err)
+	}
+	defer func() { _ = leader.Close() }()
+
+	// Seed ~8 MiB across 2048 x 4 KiB records (~32 x 256 KiB chunks).
+	val := bytes.Repeat([]byte("S"), 4096)
+	for i := 0; i < 2048; i++ {
+		k := fmt.Sprintf("a/k-%06d", i)
+		if _, err := leader.Propose(ctx, fmt.Sprintf("b-%d", i), encodeRangeKV([]byte(k), val), nil); err != nil {
+			b.Fatalf("propose %d: %v", i, err)
+		}
+	}
+
+	_, httpBackend := newTestHTTPMemObjStoreServer(b)
+	staged, err := leader.StageRangeSnapshotObjStore(ctx, httpBackend, prefix, virtuallog.StageRangeSnapshotOptions{
+		TargetChunkBytes: 256 << 10,
+	})
+	if err != nil {
+		b.Fatalf("StageRangeSnapshotObjStore: %v", err)
+	}
+
+	followerDir := filepath.Join(b.TempDir(), "follower")
+	followerDB, err := treedb.Open(treedb.Options{Dir: followerDir})
+	if err != nil {
+		b.Fatalf("open follower db: %v", err)
+	}
+	defer func() { _ = followerDB.Close() }()
+
+	emptyLoglet := newPrunableMemLoglet(partID, 1)
+	follower, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            partID,
+		OwnerID:                "follower",
+		SharedDB:               followerDB,
+		RangeBounds:            &bounds,
+		RangeEpoch:             1,
+		Loglet:                 emptyLoglet,
+		ApplyFunc:              rangeKVApplyFunc,
+		AllowNoSnapshotBackend: true,
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	if err != nil {
+		b.Fatalf("open follower: %v", err)
+	}
+	defer func() { _ = follower.Close() }()
+
+	b.ReportAllocs()
+	b.SetBytes(int64(staged.Stats.TotalStreamBytes))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := follower.HydrateRangeFromObjStore(ctx, httpBackend, prefix, virtuallog.HydrateRangeOptions{
+			HydrateConcurrency: 8,
+		}); err != nil {
+			b.Fatalf("HydrateRangeFromObjStore: %v", err)
+		}
+	}
+}
+
+func TestRangeObjStore_HTTPChunkFetchExactBoundsAndTransientRetry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	const (
+		prefix = "http-exact"
+		partID = "range-http-1"
+	)
+	bounds := replication.RangeBounds{StartKey: []byte("a"), EndKey: []byte("m")}
+	loglet := newPrunableMemLoglet(partID, 1)
+
+	leaderDB := openTestSharedDB(t, "http-leader")
+	leader, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            partID,
+		OwnerID:                "leader",
+		SharedDB:               leaderDB,
+		RangeBounds:            &bounds,
+		RangeEpoch:             1,
+		Loglet:                 loglet,
+		ApplyFunc:              rangeKVApplyFunc,
+		AllowNoSnapshotBackend: true,
+	})
+	if err != nil {
+		t.Fatalf("open leader: %v", err)
+	}
+	defer func() { _ = leader.Close() }()
+
+	for i := 0; i < 64; i++ {
+		k := fmt.Sprintf("a/k-%04d", i)
+		v := strings.Repeat("H", 2048)
+		if _, err := leader.Propose(ctx, fmt.Sprintf("h-%d", i), encodeRangeKV([]byte(k), []byte(v)), nil); err != nil {
+			t.Fatalf("propose %d: %v", i, err)
+		}
+	}
+
+	mem := objstore.NewMemoryBackend()
+	var (
+		fail503Once atomic.Bool
+		corruptMode atomic.Int32 // 0=normal, 1=short, 2=oversize, 3=bitflip
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		switch r.Method {
+		case http.MethodGet:
+			if strings.Contains(key, "/objects/") && fail503Once.Swap(false) {
+				http.Error(w, "transient 503", http.StatusServiceUnavailable)
+				return
+			}
+			data, etag, err := mem.GetWithETag(r.Context(), key)
+			if err != nil {
+				if errors.Is(err, objstore.ErrNotFound) {
+					http.NotFound(w, r)
+					return
+				}
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			if strings.Contains(key, "/objects/") {
+				switch corruptMode.Load() {
+				case 1: // short chunk without Content-Length (chunked EOF)
+					w.Header().Set("ETag", etag)
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(data[:len(data)-1])
+					return
+				case 2: // oversize chunk
+					w.Header().Set("ETag", etag)
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(append(append([]byte(nil), data...), 0xaa))
+					return
+				case 3: // bitflip with exact size
+					bad := append([]byte(nil), data...)
+					bad[0] ^= 0xff
+					w.Header().Set("ETag", etag)
+					w.Header().Set("Content-Length", strconv.Itoa(len(bad)))
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(bad)
+					return
+				}
+			}
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		case http.MethodPut:
+			body, _ := io.ReadAll(r.Body)
+			var etag string
+			var err error
+			if r.Header.Get("If-None-Match") == "*" {
+				etag, err = mem.PutIfAbsent(r.Context(), key, body, r.Header.Get("Content-Type"))
+			} else if ifMatch := r.Header.Get("If-Match"); ifMatch != "" {
+				etag, err = mem.PutIfMatch(r.Context(), key, body, r.Header.Get("Content-Type"), ifMatch)
+			} else {
+				err = mem.Put(r.Context(), key, body, r.Header.Get("Content-Type"))
+			}
+			if err != nil {
+				if errors.Is(err, objstore.ErrPreconditionFailed) {
+					http.Error(w, err.Error(), http.StatusPreconditionFailed)
+					return
+				}
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			if etag != "" {
+				w.Header().Set("ETag", etag)
+			}
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	httpBackend := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	if _, err := leader.StageRangeSnapshotObjStore(ctx, httpBackend, prefix, virtuallog.StageRangeSnapshotOptions{
+		TargetChunkBytes: 32 << 10,
+		MinChunkBytes:    8 << 10,
+		MaxChunkBytes:    64 << 10,
+	}); err != nil {
+		t.Fatalf("StageRangeSnapshotObjStore: %v", err)
+	}
+
+	followerDB := openTestSharedDB(t, "http-follower")
+	follower, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            partID,
+		OwnerID:                "follower",
+		SharedDB:               followerDB,
+		RangeBounds:            &bounds,
+		RangeEpoch:             1,
+		Loglet:                 newPrunableMemLoglet(partID, 1),
+		ApplyFunc:              rangeKVApplyFunc,
+		AllowNoSnapshotBackend: true,
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	if err != nil {
+		t.Fatalf("open follower: %v", err)
+	}
+	defer func() { _ = follower.Close() }()
+
+	// 1. Short, oversize, and bit-flipped HTTP chunk responses all fail closed with ErrCorruptEnvelope.
+	for _, tc := range []struct {
+		name string
+		mode int32
+	}{
+		{"short", 1},
+		{"oversize", 2},
+		{"bitflip", 3},
+	} {
+		corruptMode.Store(tc.mode)
+		if _, err := follower.HydrateRangeFromObjStore(ctx, httpBackend, prefix, virtuallog.HydrateRangeOptions{
+			MaxRetries:     1,
+			RetryBaseDelay: time.Millisecond,
+		}); !errors.Is(err, replication.ErrCorruptEnvelope) {
+			t.Fatalf("mode %s: err=%v, want ErrCorruptEnvelope", tc.name, err)
+		}
+	}
+
+	// 2. Transient 503 retries cleanly and hydrates 100% of keys.
+	corruptMode.Store(0)
+	fail503Once.Store(true)
+	if _, err := follower.HydrateRangeFromObjStore(ctx, httpBackend, prefix, virtuallog.HydrateRangeOptions{
+		HydrateConcurrency: 4,
+		MaxRetries:         3,
+		RetryBaseDelay:     time.Millisecond,
+	}); err != nil {
+		t.Fatalf("HydrateRangeFromObjStore after transient 503: %v", err)
+	}
+	if got, err := followerDB.Get([]byte("a/k-0063")); err != nil || len(got) != 2048 {
+		t.Fatalf("hydrated key mismatch: len=%d err=%v", len(got), err)
+	}
+}
+
+type legacyGetOnlyBackend struct {
+	inner objstore.Backend
+}
+
+func (b legacyGetOnlyBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+func (b legacyGetOnlyBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b legacyGetOnlyBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b legacyGetOnlyBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+// BenchmarkObjStoreRangeSnapshotSource_HTTPFetchChunks benchmarks S3/HTTP
+// range chunk hydration through ObjStoreRangeSnapshotSource (excluding TreeDB
+// write/install cost via io.Copy(io.Discard, r)) comparing the pre-sized
+// HTTPBackend path against legacy Backend.Get (io.ReadAll).
+func BenchmarkObjStoreRangeSnapshotSource_HTTPFetchChunks(b *testing.B) {
+	ctx := context.Background()
+	const (
+		prefix = "bench-chunks"
+		partID = "range-chunks-1"
+	)
+	bounds := replication.RangeBounds{StartKey: []byte("a"), EndKey: []byte("m")}
+	loglet := newPrunableMemLoglet(partID, 1)
+
+	leaderDir := filepath.Join(b.TempDir(), "leader")
+	leaderDB, err := treedb.Open(treedb.Options{Dir: leaderDir})
+	if err != nil {
+		b.Fatalf("open leader db: %v", err)
+	}
+	defer func() { _ = leaderDB.Close() }()
+
+	leader, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            partID,
+		OwnerID:                "leader",
+		SharedDB:               leaderDB,
+		RangeBounds:            &bounds,
+		RangeEpoch:             1,
+		Loglet:                 loglet,
+		ApplyFunc:              rangeKVApplyFunc,
+		AllowNoSnapshotBackend: true,
+	})
+	if err != nil {
+		b.Fatalf("open leader: %v", err)
+	}
+	defer func() { _ = leader.Close() }()
+
+	// Seed ~8 MiB across ~32 x 256 KiB chunks.
+	val := bytes.Repeat([]byte("C"), 4096)
+	for i := 0; i < 2048; i++ {
+		k := fmt.Sprintf("a/k-%06d", i)
+		if _, err := leader.Propose(ctx, fmt.Sprintf("c-%d", i), encodeRangeKV([]byte(k), val), nil); err != nil {
+			b.Fatalf("propose %d: %v", i, err)
+		}
+	}
+
+	_, httpBackend := newTestHTTPMemObjStoreServer(b)
+	staged, err := leader.StageRangeSnapshotObjStore(ctx, httpBackend, prefix, virtuallog.StageRangeSnapshotOptions{
+		TargetChunkBytes: 256 << 10,
+	})
+	if err != nil {
+		b.Fatalf("StageRangeSnapshotObjStore: %v", err)
+	}
+
+	req := virtuallog.RangeSnapshotRequest{
+		PartitionID: partID,
+		Bounds:      bounds,
+		RangeEpoch:  1,
+	}
+
+	for _, tc := range []struct {
+		name    string
+		backend objstore.Backend
+	}{
+		{"PreSizedDirectHTTP", httpBackend},
+		{"LegacyHTTPGetReadAll", legacyGetOnlyBackend{inner: httpBackend}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			src := virtuallog.NewObjStoreRangeSnapshotSource(virtuallog.ObjStoreRangeSnapshotSourceConfig{
+				Backend:            tc.backend,
+				Prefix:             prefix,
+				HydrateConcurrency: 8,
+			})
+			b.ReportAllocs()
+			b.SetBytes(int64(staged.Stats.TotalStreamBytes))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := src.StreamRangeSnapshot(ctx, req, func(r io.Reader) error {
+					_, err := io.Copy(io.Discard, r)
+					return err
+				}); err != nil {
+					b.Fatalf("StreamRangeSnapshot: %v", err)
+				}
+			}
+		})
 	}
 }
