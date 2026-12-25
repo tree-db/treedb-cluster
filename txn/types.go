@@ -272,24 +272,49 @@ func DecodeIntentKey(raw []byte) ([]byte, bool) {
 	return bytes.Clone(raw[len(IntentKeyPrefix):]), true
 }
 
+// EncodeTxnRecordKey encodes (anchorKey, id) under \x00sys/txn/<escaped>\x00\x00<id>.
+// Every 0x00 byte inside anchorKey is escaped as 0x00 0x01 and terminated by
+// 0x00 0x00 so raw byte order strictly preserves (anchorKey, id) ordering for
+// arbitrary binary keys.
 func EncodeTxnRecordKey(anchorKey []byte, id TxnID) []byte {
-	out := make([]byte, len(TxnRecordKeyPrefix)+len(anchorKey)+1+len(id))
-	copy(out, TxnRecordKeyPrefix)
-	off := len(TxnRecordKeyPrefix)
-	copy(out[off:], anchorKey)
-	out[off+len(anchorKey)] = 0x00
-	copy(out[off+len(anchorKey)+1:], id[:])
+	zeros := bytes.Count(anchorKey, []byte{0x00})
+	out := make([]byte, 0, len(TxnRecordKeyPrefix)+len(anchorKey)+zeros+2+len(id))
+	out = append(out, TxnRecordKeyPrefix...)
+	for _, b := range anchorKey {
+		if b == 0x00 {
+			out = append(out, 0x00, 0x01)
+		} else {
+			out = append(out, b)
+		}
+	}
+	out = append(out, 0x00, 0x00)
+	out = append(out, id[:]...)
 	return out
 }
 
 func DecodeTxnRecordKey(raw []byte) ([]byte, TxnID, bool) {
-	sep := len(raw) - len(TxnID{}) - 1
-	if sep < len(TxnRecordKeyPrefix) || string(raw[:len(TxnRecordKeyPrefix)]) != TxnRecordKeyPrefix || raw[sep] != 0x00 {
+	termOff := len(raw) - len(TxnID{}) - 2
+	if termOff < len(TxnRecordKeyPrefix) ||
+		string(raw[:len(TxnRecordKeyPrefix)]) != TxnRecordKeyPrefix ||
+		raw[termOff] != 0x00 || raw[termOff+1] != 0x00 {
 		return nil, TxnID{}, false
 	}
+	esc := raw[len(TxnRecordKeyPrefix):termOff]
+	anchor := make([]byte, 0, len(esc))
+	for i := 0; i < len(esc); i++ {
+		if esc[i] == 0x00 {
+			if i+1 >= len(esc) || esc[i+1] != 0x01 {
+				return nil, TxnID{}, false
+			}
+			anchor = append(anchor, 0x00)
+			i++
+		} else {
+			anchor = append(anchor, esc[i])
+		}
+	}
 	var id TxnID
-	copy(id[:], raw[sep+1:])
-	return bytes.Clone(raw[len(TxnRecordKeyPrefix):sep]), id, true
+	copy(id[:], raw[termOff+2:])
+	return anchor, id, true
 }
 
 type binReader struct {

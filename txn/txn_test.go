@@ -89,6 +89,35 @@ func TestTxnTypes_CodecRoundTrip(t *testing.T) {
 		t.Fatalf("DecodeTxnRecordKey = (%q, %v, %v), want (%q, %v, true)", decAnchor, decID, ok, userKey, idA)
 	}
 
+	// Verify strict order preservation of EncodeTxnRecordKey with embedded 0x00 bytes.
+	orderedAnchors := [][]byte{
+		[]byte(""),
+		[]byte("\x00"),
+		[]byte("\x00\x00"),
+		[]byte("a"),
+		[]byte("a\x00"),
+		[]byte("a\x00\x00"),
+		[]byte("a\x00b"),
+		[]byte("a\x01"),
+		[]byte("b"),
+	}
+	var prevEnc []byte
+	for i, ak := range orderedAnchors {
+		encA := EncodeTxnRecordKey(ak, idA)
+		encB := EncodeTxnRecordKey(ak, idB)
+		gotA, gotID, ok := DecodeTxnRecordKey(encA)
+		if !ok || !bytes.Equal(gotA, ak) || gotID != idA {
+			t.Fatalf("anchor[%d] %q decode = (%q, %v, %v)", i, ak, gotA, gotID, ok)
+		}
+		if bytes.Compare(encA, encB) >= 0 {
+			t.Fatalf("same-anchor TxnID ordering violated for %q", ak)
+		}
+		if prevEnc != nil && bytes.Compare(prevEnc, encA) >= 0 {
+			t.Fatalf("EncodeTxnRecordKey ordering violated between %q and %q: %x >= %x", orderedAnchors[i-1], ak, prevEnc, encA)
+		}
+		prevEnc = encB
+	}
+
 	rec := TxnRecord{
 		ID:            idA,
 		AnchorKey:     []byte("wallet/buyer-01"),
@@ -819,6 +848,354 @@ func TestIntentStore_SnapshotVsSerializableRead(t *testing.T) {
 	}
 	if rerr := <-errCh; !errors.Is(rerr, ErrReadRestart) {
 		t.Fatalf("SSI ReadKey after conflicting commit = %v, want ErrReadRestart", rerr)
+	}
+
+	// Aborted transaction must be rejected by ReadKey consistently with WriteIntentBatch.
+	abortedReader := &TxnRecord{
+		ID:        makeTestTxnID(45),
+		State:     TxnAborted,
+		Isolation: IsolationSerializable,
+		ReadTS:    clk.Now(),
+	}
+	if _, _, err := store.ReadKey(ctx, abortedReader, key); !errors.Is(err, ErrTxnAborted) {
+		t.Fatalf("ReadKey on TxnAborted = %v, want ErrTxnAborted", err)
+	}
+
+	// Intent passed with inflated ProvisionalTS > txn.ReadTS must be clamped to txn.ReadTS
+	// so SI readers at txn.ReadTS cannot skip it.
+	key2 := []byte("k/clamp-prov-ts")
+	tClamp := clk.Now()
+	w2ID := makeTestTxnID(46)
+	w2 := &TxnRecord{
+		ID:            w2ID,
+		AnchorKey:     key2,
+		State:         TxnPending,
+		Isolation:     IsolationSerializable,
+		Priority:      500,
+		ReadTS:        tClamp,
+		LastHeartbeat: tClamp,
+	}
+	if err := store.WriteIntentBatch(ctx, w2, []WriteIntent{{
+		TxnID:         w2ID,
+		AnchorKey:     key2,
+		ProvisionalTS: tClamp.AddWall(time.Hour), // inflated future TS must be clamped!
+		Op:            IntentPut,
+		Key:           key2,
+		Value:         []byte("clamped"),
+	}}); err != nil {
+		t.Fatalf("WriteIntentBatch(clamp): %v", err)
+	}
+	intents, err := store.ListIntentsInRange(key2, append(append([]byte(nil), key2...), 0x00))
+	if err != nil || len(intents) != 1 || intents[0].ProvisionalTS != tClamp {
+		t.Fatalf("expected clamped ProvisionalTS=%v, got intents=%+v err=%v", tClamp, intents, err)
+	}
+	if err := store.ResolveIntentBatch(ctx, w2ID, TxnAborted, hlc.Timestamp{}, [][]byte{key2}); err != nil {
+		t.Fatalf("abort clamped intent: %v", err)
+	}
+}
+
+func TestTxn_StagingPreservedByPushTxn(t *testing.T) {
+	db, mvccStore := openTestDB(t)
+	clk, err := hlc.NewClock(hlc.Config{})
+	if err != nil {
+		t.Fatalf("hlc.NewClock: %v", err)
+	}
+	store, err := NewIntentStore(IntentStoreConfig{DB: db, MVCC: mvccStore, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewIntentStore: %v", err)
+	}
+
+	ctx := context.Background()
+	anchor := []byte("staging/k1")
+	id := makeTestTxnID(700)
+	t0 := clk.Now()
+	stagingRec := TxnRecord{
+		ID:            id,
+		AnchorKey:     anchor,
+		State:         TxnStaging,
+		Isolation:     IsolationSerializable,
+		Priority:      10,
+		ReadTS:        t0,
+		LastHeartbeat: t0,
+	}
+	raw, err := stagingRec.MarshalBinary()
+	if err != nil {
+		t.Fatalf("MarshalBinary: %v", err)
+	}
+	if err := db.Set(EncodeTxnRecordKey(anchor, id), raw); err != nil {
+		t.Fatalf("db.Set staging: %v", err)
+	}
+
+	// Higher-priority Wound-Wait push MUST NOT abort TxnStaging.
+	highPusher := &TxnRecord{ID: makeTestTxnID(701), Priority: 999999}
+	got, err := store.PushTxnRecord(ctx, highPusher, anchor, id, t0, DefaultTxnHeartbeatTTL)
+	if err != nil || got.State != TxnStaging {
+		t.Fatalf("PushTxnRecord(wound) on STAGING = (%v, %v), want STAGING", got.State, err)
+	}
+
+	// Heartbeat TTL expiry push MUST NOT abort TxnStaging.
+	expiredNow := t0.AddWall(10 * DefaultTxnHeartbeatTTL)
+	got, err = store.PushTxnRecord(ctx, highPusher, anchor, id, expiredNow, DefaultTxnHeartbeatTTL)
+	if err != nil || got.State != TxnStaging {
+		t.Fatalf("PushTxnRecord(TTL) on STAGING = (%v, %v), want STAGING", got.State, err)
+	}
+
+	// WriteIntentBatch against persisted STAGING record must fail without downgrading to PENDING.
+	staleHandle := stagingRec
+	staleHandle.State = TxnPending
+	if err := store.WriteIntentBatch(ctx, &staleHandle, []WriteIntent{{
+		TxnID: id, AnchorKey: anchor, Op: IntentPut, Key: anchor, Value: []byte("nope"),
+	}}); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("WriteIntentBatch on STAGING = %v, want ErrInvalidRecord", err)
+	}
+	persisted, found, err := store.getTxnRecordRaw(anchor, id)
+	if err != nil || !found || persisted.State != TxnStaging {
+		t.Fatalf("persisted state after rejected write = (%v, found=%v, err=%v), want STAGING", persisted.State, found, err)
+	}
+}
+
+func TestLatchGuard_DoubleReleaseAndDeferRace(t *testing.T) {
+	lm := NewLatchManager(nil)
+	ctx := context.Background()
+	key := []byte("race/shared-latch-key")
+
+	var wg sync.WaitGroup
+	for i := 0; i < 64; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				func() {
+					g, err := lm.AcquirePoint(ctx, key, i%2 == 0)
+					if err != nil {
+						t.Errorf("AcquirePoint: %v", err)
+						return
+					}
+					defer g.Release()
+					g.Release() // early release
+					g.Release() // redundant release before defer
+				}()
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestTxn_MissingAnchorFencedBeforeParticipantStrip(t *testing.T) {
+	db, mvccStore := openTestDB(t)
+	clk, err := hlc.NewClock(hlc.Config{})
+	if err != nil {
+		t.Fatalf("hlc.NewClock: %v", err)
+	}
+
+	var anchorStore, partStore *IntentStore
+	pushRouter := func(ctx context.Context, pusher *TxnRecord, targetAnchor []byte, targetID TxnID, now hlc.Timestamp, ttl time.Duration) (TxnRecord, error) {
+		return anchorStore.PushTxnRecord(ctx, pusher, targetAnchor, targetID, now, ttl)
+	}
+	anchorStore, err = NewIntentStore(IntentStoreConfig{
+		DB: db, MVCC: mvccStore, Clock: clk, PushTxnFunc: pushRouter,
+		OwnsAnchorFunc: func(k []byte) bool { return bytes.HasPrefix(k, []byte("a/")) },
+	})
+	if err != nil {
+		t.Fatalf("anchorStore: %v", err)
+	}
+	partStore, err = NewIntentStore(IntentStoreConfig{
+		DB: db, MVCC: mvccStore, Clock: clk, PushTxnFunc: pushRouter,
+		OwnsAnchorFunc: func(k []byte) bool { return bytes.HasPrefix(k, []byte("b/")) },
+	})
+	if err != nil {
+		t.Fatalf("partStore: %v", err)
+	}
+
+	ctx := context.Background()
+	anchorKey := []byte("a/anchor-1")
+	partKey := []byte("b/part-1")
+	zombieID := makeTestTxnID(800)
+	t0 := clk.Now()
+	zombie := &TxnRecord{
+		ID:            zombieID,
+		AnchorKey:     anchorKey,
+		State:         TxnPending,
+		Isolation:     IsolationSerializable,
+		Priority:      10,
+		ReadTS:        t0,
+		LastHeartbeat: t0,
+	}
+
+	// Zombie writes participant intent on shard B BEFORE writing anchor TxnRecord on shard A.
+	if err := partStore.WriteIntentBatch(ctx, zombie, []WriteIntent{{
+		TxnID: zombieID, AnchorKey: anchorKey, Op: IntentPut, Key: partKey, Value: []byte("zombie-val"),
+	}}); err != nil {
+		t.Fatalf("zombie participant write: %v", err)
+	}
+
+	// Higher-priority contender hits partKey -> must fence missing anchor as ABORTED before stripping.
+	contenderID := makeTestTxnID(801)
+	contender := &TxnRecord{
+		ID:            contenderID,
+		AnchorKey:     partKey,
+		State:         TxnPending,
+		Isolation:     IsolationSerializable,
+		Priority:      500,
+		ReadTS:        clk.Now(),
+		LastHeartbeat: clk.Now(),
+	}
+	if err := partStore.WriteIntentBatch(ctx, contender, []WriteIntent{{
+		TxnID: contenderID, AnchorKey: partKey, Op: IntentPut, Key: partKey, Value: []byte("winner-val"),
+	}}); err != nil {
+		t.Fatalf("contender write: %v", err)
+	}
+
+	// Anchor shard MUST now contain an ABORTED tombstone fencing zombieID!
+	fencedRec, found, err := anchorStore.getTxnRecordRaw(anchorKey, zombieID)
+	if err != nil || !found || fencedRec.State != TxnAborted {
+		t.Fatalf("expected ABORTED tombstone on anchor shard, got (%+v, found=%v, err=%v)", fencedRec, found, err)
+	}
+
+	// Zombie later waking up and trying to write its anchor intent MUST fail closed!
+	if err := anchorStore.WriteIntentBatch(ctx, zombie, []WriteIntent{{
+		TxnID: zombieID, AnchorKey: anchorKey, Op: IntentPut, Key: anchorKey, Value: []byte("late-anchor"),
+	}}); !errors.Is(err, ErrTxnAborted) {
+		t.Fatalf("zombie late anchor write = %v, want ErrTxnAborted", err)
+	}
+}
+
+type fixedClockSource struct {
+	wallNano int64
+}
+
+func (f fixedClockSource) NowUnixNano() (int64, int64, bool) {
+	return f.wallNano, int64(hlc.DefaultMaxOffset), true
+}
+
+func TestTxn_SameTimestampWriteConflictAndLogical255Advance(t *testing.T) {
+	db, mvccStore := openTestDB(t)
+	baseWall := int64(1700000000000000000)
+	clk, err := hlc.NewClock(hlc.Config{
+		Source:    fixedClockSource{wallNano: baseWall},
+		MaxOffset: 100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("hlc.NewClock: %v", err)
+	}
+	store, err := NewIntentStore(IntentStoreConfig{DB: db, MVCC: mvccStore, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewIntentStore: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. Same-timestamp write-write conflict (latest.Timestamp == readMVCC) MUST fail with ErrWriteTooOld.
+	key := []byte("ww/same-ts")
+	ts := clk.Now()
+	tsMVCC, err := ts.ToMVCCUint64()
+	if err != nil {
+		t.Fatalf("ToMVCCUint64: %v", err)
+	}
+	if err := mvccStore.CommitAt(tsMVCC, []mvcc.Mutation{{Key: key, Value: []byte("v1")}}, mvcc.CommitRelaxed); err != nil {
+		t.Fatalf("seed CommitAt: %v", err)
+	}
+	recSame := &TxnRecord{
+		ID:            makeTestTxnID(900),
+		AnchorKey:     key,
+		State:         TxnPending,
+		Isolation:     IsolationSerializable,
+		ReadTS:        ts,
+		LastHeartbeat: ts,
+	}
+	if err := store.WriteIntentBatch(ctx, recSame, []WriteIntent{{
+		TxnID: recSame.ID, AnchorKey: key, Op: IntentPut, Key: key, Value: []byte("v2"),
+	}}); !errors.Is(err, ErrWriteTooOld) {
+		t.Fatalf("same-timestamp WriteIntentBatch = %v, want ErrWriteTooOld", err)
+	}
+
+	// 2. Logical == 255 ReadTS with commitTS == ReadTS (far ahead of local wall so
+	// clock.Update fails with ErrClockSkewExceeded) MUST advance safely to WallTime+100, Logical=0.
+	key2 := []byte("ww/logical-255")
+	futureTS := hlc.Timestamp{WallTime: baseWall + int64(time.Second), Logical: 255}
+	id2 := makeTestTxnID(901)
+	rec2 := &TxnRecord{
+		ID:            id2,
+		AnchorKey:     key2,
+		State:         TxnPending,
+		Isolation:     IsolationSerializable,
+		ReadTS:        futureTS,
+		LastHeartbeat: futureTS,
+	}
+	if err := store.WriteIntentBatch(ctx, rec2, []WriteIntent{{
+		TxnID: id2, AnchorKey: key2, Op: IntentPut, Key: key2, Value: []byte("ok-255"),
+	}}); err != nil {
+		t.Fatalf("WriteIntentBatch(logical 255): %v", err)
+	}
+	if err := store.ResolveIntentBatch(ctx, id2, TxnCommitted, futureTS, [][]byte{key2}); err != nil {
+		t.Fatalf("ResolveIntentBatch(logical 255): %v", err)
+	}
+	committedRec, found, err := store.getTxnRecordRaw(key2, id2)
+	if err != nil || !found || committedRec.State != TxnCommitted {
+		t.Fatalf("committed record = (%+v, found=%v, err=%v)", committedRec, found, err)
+	}
+	wantCommitTS := hlc.Timestamp{WallTime: futureTS.WallTime + 100, Logical: 0}
+	if committedRec.CommitTS != wantCommitTS {
+		t.Fatalf("CommitTS = %v, want %v", committedRec.CommitTS, wantCommitTS)
+	}
+	cMVCC, err := committedRec.CommitTS.ToMVCCUint64()
+	rMVCC, _ := futureTS.ToMVCCUint64()
+	if err != nil || cMVCC <= rMVCC {
+		t.Fatalf("CommitTS MVCC=%d (err=%v) must be > ReadTS MVCC=%d", cMVCC, err, rMVCC)
+	}
+}
+
+func TestTxn_LocalAnchorsNotEvictedWhilePending(t *testing.T) {
+	db, mvccStore := openTestDB(t)
+	clk, err := hlc.NewClock(hlc.Config{})
+	if err != nil {
+		t.Fatalf("hlc.NewClock: %v", err)
+	}
+	store, err := NewIntentStore(IntentStoreConfig{DB: db, MVCC: mvccStore, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewIntentStore: %v", err)
+	}
+	ctx := context.Background()
+
+	// Create 4200 active pending transactions (> 4096) without resolving the first one.
+	const total = 4200
+	firstID := makeTestTxnID(10000)
+	firstAnchor := []byte("anchor/0000")
+	firstPart := []byte("part/0000")
+	t0 := clk.Now()
+	firstRec := &TxnRecord{
+		ID: firstID, AnchorKey: firstAnchor, State: TxnPending,
+		Isolation: IsolationSerializable, ReadTS: t0, LastHeartbeat: t0,
+	}
+	if err := store.WriteIntentBatch(ctx, firstRec, []WriteIntent{
+		{TxnID: firstID, AnchorKey: firstAnchor, Op: IntentPut, Key: firstAnchor, Value: []byte("a0")},
+		{TxnID: firstID, AnchorKey: firstAnchor, Op: IntentPut, Key: firstPart, Value: []byte("p0")},
+	}); err != nil {
+		t.Fatalf("first WriteIntentBatch: %v", err)
+	}
+
+	for i := 1; i < total; i++ {
+		id := makeTestTxnID(uint64(10000 + i))
+		ak := []byte(fmt.Sprintf("anchor/%04d", i))
+		ts := clk.Now()
+		rec := &TxnRecord{
+			ID: id, AnchorKey: ak, State: TxnPending,
+			Isolation: IsolationSerializable, ReadTS: ts, LastHeartbeat: ts,
+		}
+		if err := store.WriteIntentBatch(ctx, rec, []WriteIntent{
+			{TxnID: id, AnchorKey: ak, Op: IntentPut, Key: ak, Value: []byte("v")},
+		}); err != nil {
+			t.Fatalf("WriteIntentBatch[%d]: %v", i, err)
+		}
+	}
+
+	// Resolve firstID passing ONLY firstPart (NOT firstAnchor): localAnchors MUST NOT have evicted it.
+	if err := store.ResolveIntentBatch(ctx, firstID, TxnCommitted, clk.Now(), [][]byte{firstPart}); err != nil {
+		t.Fatalf("ResolveIntentBatch(firstID): %v", err)
+	}
+	gotRec, found, err := store.getTxnRecordRaw(firstAnchor, firstID)
+	if err != nil || !found || gotRec.State != TxnCommitted {
+		t.Fatalf("firstID anchor record after resolve = (%+v, found=%v, err=%v), want COMMITTED", gotRec, found, err)
 	}
 }
 

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"math/bits"
-	"sync"
 	"sync/atomic"
 
 	"github.com/prince776/go-dst-kit/dst"
@@ -28,8 +27,6 @@ type activeSpan struct {
 // strictly stripe[0] < ... < stripe[255] < spanMu.
 type LatchManager struct {
 	world       *dst.World
-	simulated   bool
-	guardPool   sync.Pool
 	activeSpans atomic.Int64
 	_           [56]byte
 	stripes     [numLatchStripes]latchStripe
@@ -41,12 +38,16 @@ type LatchManager struct {
 
 func NewLatchManager(world *dst.World) *LatchManager {
 	w := dst.Or(world)
-	lm := &LatchManager{world: w, simulated: dst.Simulated(w)}
+	lm := &LatchManager{world: w}
 	lm.spanCond = dst.NewCond(&lm.spanMu)
-	lm.guardPool.New = func() any { return &LatchGuard{} }
 	return lm
 }
 
+// LatchGuard is a stack-allocated handle holding acquired point stripes or a
+// span latch until Release(). Returning by value avoids heap allocations and
+// sync.Pool reuse hazards, keeping released strictly monotonic so early
+// g.Release() paired with defer g.Release() is always race-free and idempotent.
+// A LatchGuard must not be copied after acquisition.
 type LatchGuard struct {
 	lm       *LatchManager
 	inline   [4]uint8
@@ -68,30 +69,17 @@ func (g *LatchGuard) Release() {
 	}
 	if g.spanID != 0 {
 		lm.releaseSpan(g.spanID)
-	} else {
-		for i := g.n - 1; i >= 0; i-- {
-			var s uint8
-			if i < len(g.inline) {
-				s = g.inline[i]
-			} else {
-				s = g.extra[i-len(g.inline)]
-			}
-			lm.unlockStripe(s, g.write)
+		return
+	}
+	for i := g.n - 1; i >= 0; i-- {
+		var s uint8
+		if i < len(g.inline) {
+			s = g.inline[i]
+		} else {
+			s = g.extra[i-len(g.inline)]
 		}
+		lm.unlockStripe(s, g.write)
 	}
-	if !lm.simulated && len(g.extra) == 0 {
-		*g = LatchGuard{}
-		lm.guardPool.Put(g)
-	}
-}
-
-func (lm *LatchManager) getGuard() *LatchGuard {
-	if lm.simulated {
-		return &LatchGuard{lm: lm}
-	}
-	g := lm.guardPool.Get().(*LatchGuard)
-	g.lm, g.released = lm, false
-	return g
 }
 
 func (lm *LatchManager) lockStripe(s uint8, write bool) {
@@ -111,41 +99,37 @@ func (lm *LatchManager) unlockStripe(s uint8, write bool) {
 }
 
 // AcquirePoint acquires a shared or exclusive point latch on key's stripe.
-func (lm *LatchManager) AcquirePoint(ctx context.Context, key []byte, write bool) (*LatchGuard, error) {
+func (lm *LatchManager) AcquirePoint(ctx context.Context, key []byte, write bool) (LatchGuard, error) {
 	if ctx != nil && ctx.Done() != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
+		return LatchGuard{}, ctx.Err()
 	}
 	s := hashLatchKey(key)
 	for {
 		lm.lockStripe(s, write)
 		if lm.activeSpans.Load() == 0 {
-			g := lm.getGuard()
-			g.inline[0], g.n, g.write = s, 1, write
-			return g, nil
+			return LatchGuard{lm: lm, inline: [4]uint8{s}, n: 1, write: write}, nil
 		}
 		lm.spanMu.Lock()
 		if !lm.keyConflictsSpanLocked(key, write) {
 			lm.spanMu.Unlock()
-			g := lm.getGuard()
-			g.inline[0], g.n, g.write = s, 1, write
-			return g, nil
+			return LatchGuard{lm: lm, inline: [4]uint8{s}, n: 1, write: write}, nil
 		}
 		lm.unlockStripe(s, write)
 		err := lm.waitSpanCondLocked(ctx, func() bool { return lm.keyConflictsSpanLocked(key, write) })
 		lm.spanMu.Unlock()
 		if err != nil {
-			return nil, err
+			return LatchGuard{}, err
 		}
 	}
 }
 
 // AcquirePoints acquires point latches in canonical ascending stripe order.
-func (lm *LatchManager) AcquirePoints(ctx context.Context, keys [][]byte, write bool) (*LatchGuard, error) {
+func (lm *LatchManager) AcquirePoints(ctx context.Context, keys [][]byte, write bool) (LatchGuard, error) {
 	if ctx != nil && ctx.Done() != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
+		return LatchGuard{}, ctx.Err()
 	}
 	if len(keys) == 0 {
-		return lm.getGuard(), nil
+		return LatchGuard{lm: lm}, nil
 	}
 	if len(keys) == 1 {
 		return lm.AcquirePoint(ctx, keys[0], write)
@@ -189,24 +173,24 @@ func (lm *LatchManager) AcquirePoints(ctx context.Context, keys [][]byte, write 
 		err := lm.waitSpanCondLocked(ctx, conflict)
 		lm.spanMu.Unlock()
 		if err != nil {
-			return nil, err
+			return LatchGuard{}, err
 		}
 	}
 }
 
 // AcquireSpan acquires a shared or exclusive latch covering [start, end).
 // Single-key point spans [k, k\x00) route through the 256-stripe fast path.
-func (lm *LatchManager) AcquireSpan(ctx context.Context, start, end []byte, write bool) (*LatchGuard, error) {
+func (lm *LatchManager) AcquireSpan(ctx context.Context, start, end []byte, write bool) (LatchGuard, error) {
 	if len(start) > 0 && len(end) == len(start)+1 && end[len(start)] == 0x00 && bytes.Equal(start, end[:len(start)]) {
 		return lm.AcquirePoint(ctx, start, write)
 	}
 	if ctx != nil && ctx.Done() != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
+		return LatchGuard{}, ctx.Err()
 	}
 	lm.spanMu.Lock()
 	if err := lm.waitSpanCondLocked(ctx, func() bool { return lm.spanConflictsLocked(start, end, write) }); err != nil {
 		lm.spanMu.Unlock()
-		return nil, err
+		return LatchGuard{}, err
 	}
 	lm.nextSpan++
 	id := lm.nextSpan
@@ -218,14 +202,11 @@ func (lm *LatchManager) AcquireSpan(ctx context.Context, start, end []byte, writ
 		lm.lockStripe(uint8(i), write)
 		lm.unlockStripe(uint8(i), write)
 	}
-	g := lm.getGuard()
-	g.spanID, g.write = id, write
-	return g, nil
+	return LatchGuard{lm: lm, spanID: id, write: write}, nil
 }
 
-func (lm *LatchManager) makeMultiGuard(stripes []uint8, write bool) *LatchGuard {
-	g := lm.getGuard()
-	g.n, g.write = len(stripes), write
+func (lm *LatchManager) makeMultiGuard(stripes []uint8, write bool) LatchGuard {
+	g := LatchGuard{lm: lm, n: len(stripes), write: write}
 	copy(g.inline[:], stripes)
 	if len(stripes) > len(g.inline) {
 		g.extra = append([]uint8(nil), stripes[len(g.inline):]...)

@@ -18,6 +18,23 @@ import (
 // PushTxnFunc routes PushTxnRecord calls for remote AnchorKeys across shards.
 type PushTxnFunc func(ctx context.Context, pusher *TxnRecord, targetAnchor []byte, targetID TxnID, now hlc.Timestamp, ttl time.Duration) (TxnRecord, error)
 
+type ctxKeyFenceMissing struct{}
+
+func withFenceOnMissing(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, ctxKeyFenceMissing{}, true)
+}
+
+func shouldFenceOnMissing(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(ctxKeyFenceMissing{}).(bool)
+	return v
+}
+
 type IntentStoreConfig struct {
 	DB             *treedb.DB
 	MVCC           *mvcc.Store // single shared mvcc.Store per *treedb.DB
@@ -47,8 +64,6 @@ type IntentStore struct {
 
 	anchorMu     dst.Mutex
 	localAnchors map[TxnID][]byte
-	anchorRing   [resolvedCacheSize]TxnID
-	anchorPos    int
 }
 
 func NewIntentStore(cfg IntentStoreConfig) (*IntentStore, error) {
@@ -98,6 +113,9 @@ func (s *IntentStore) WriteIntentBatch(ctx context.Context, txn *TxnRecord, inte
 	if txn.State == TxnAborted {
 		return ErrTxnAborted
 	}
+	if txn.State == TxnStaging || txn.State == TxnCommitted {
+		return fmt.Errorf("%w: cannot write intents in state %s", ErrInvalidRecord, txn.State)
+	}
 	now := s.clock.Now()
 	if txn.ReadTS.IsZero() {
 		txn.ReadTS = now
@@ -140,7 +158,7 @@ func (s *IntentStore) WriteIntentBatch(ctx context.Context, txn *TxnRecord, inte
 			if herr != nil {
 				return herr
 			}
-			if holderRec.State == TxnCommitted && txn.ReadTS.Less(holderRec.CommitTS) {
+			if holderRec.State == TxnCommitted && !holderRec.CommitTS.Less(txn.ReadTS) {
 				return ErrWriteTooOld
 			}
 			continue
@@ -163,6 +181,9 @@ func (s *IntentStore) WriteIntentBatch(ctx context.Context, txn *TxnRecord, inte
 func (s *IntentStore) ReadKey(ctx context.Context, txn *TxnRecord, key []byte) ([]byte, bool, error) {
 	if len(key) == 0 {
 		return nil, false, fmt.Errorf("%w: empty key", ErrInvalidRecord)
+	}
+	if txn != nil && txn.State == TxnAborted {
+		return nil, false, ErrTxnAborted
 	}
 	eff := TxnRecord{Isolation: IsolationSerializable}
 	if txn != nil {
@@ -222,7 +243,9 @@ func (s *IntentStore) ReadKey(ctx context.Context, txn *TxnRecord, key []byte) (
 
 // ResolveIntentBatch atomically commits intents into mvcc.Store (TxnCommitted)
 // or strips them (TxnAborted), updates any local anchor TxnRecord, and notifies
-// IntentWaitQueue waiters.
+// IntentWaitQueue waiters. On commit, TxnRecord(COMMITTED) is persisted BEFORE
+// mvcc.CommitAt and intent deletion so crashes before the commit point abort
+// cleanly and crashes after roll forward idempotently.
 func (s *IntentStore) ResolveIntentBatch(ctx context.Context, txnID TxnID, state TxnState, commitTS hlc.Timestamp, keys [][]byte) error {
 	if txnID.IsZero() || !state.IsTerminal() {
 		return fmt.Errorf("%w: non-zero txnID and terminal state required", ErrInvalidRecord)
@@ -242,6 +265,7 @@ func (s *IntentStore) ResolveIntentBatch(ctx context.Context, txnID TxnID, state
 
 	var rec *TxnRecord
 	wounded := false
+	alreadyCommitted := false
 	if len(anchorKey) > 0 {
 		existing, found, rerr := s.getTxnRecordRaw(anchorKey, txnID)
 		if rerr != nil {
@@ -252,8 +276,11 @@ func (s *IntentStore) ResolveIntentBatch(ctx context.Context, txnID TxnID, state
 			switch {
 			case state == TxnCommitted && existing.State == TxnAborted:
 				state, commitTS, wounded = TxnAborted, hlc.Timestamp{}, true
-			case state == TxnCommitted && existing.State == TxnCommitted && !existing.CommitTS.IsZero():
-				commitTS = existing.CommitTS
+			case state == TxnCommitted && existing.State == TxnCommitted:
+				alreadyCommitted = true
+				if !existing.CommitTS.IsZero() {
+					commitTS = existing.CommitTS
+				}
 			case state == TxnAborted && existing.State == TxnCommitted:
 				guard.Release()
 				return fmt.Errorf("%w: cannot abort committed txn", ErrInvalidRecord)
@@ -261,38 +288,67 @@ func (s *IntentStore) ResolveIntentBatch(ctx context.Context, txnID TxnID, state
 			rec = &existing
 		}
 	}
-	if state == TxnCommitted {
-		if commitTS.IsZero() {
-			commitTS = s.clock.Now()
-		}
-		if rec != nil && commitTS.Less(rec.ReadTS) {
-			if updated, uerr := s.clock.Update(rec.ReadTS); uerr == nil {
-				commitTS = updated
-			} else {
-				commitTS = rec.ReadTS.Next()
-			}
-		}
-	}
 
-	mutations, deleteKeys, err := s.collectIntentsToResolve(txnID, state, keys)
+	mutations, deleteKeys, maxProvTS, err := s.collectIntentsToResolve(txnID, state, keys)
 	if err != nil {
 		guard.Release()
 		return err
 	}
-	if state == TxnCommitted && len(mutations) > 0 {
-		commitMVCC, cerr := commitTS.ToMVCCUint64()
-		if cerr == nil {
-			cerr = s.mvcc.CommitAt(commitMVCC, mutations, s.mvccMode())
+
+	if state == TxnCommitted && !alreadyCommitted {
+		if commitTS.IsZero() {
+			commitTS = s.clock.Now()
 		}
+		floorTS := maxProvTS
+		if rec != nil && floorTS.Less(rec.ReadTS) {
+			floorTS = rec.ReadTS
+		}
+		if !floorTS.IsZero() && !floorTS.Less(commitTS) {
+			if updated, uerr := s.clock.Update(floorTS); uerr == nil {
+				commitTS = updated
+			} else {
+				commitTS = nextMVCCSafeTimestamp(floorTS)
+			}
+		}
+	}
+
+	if state == TxnCommitted {
+		commitMVCC, cerr := commitTS.ToMVCCUint64()
 		if cerr != nil {
 			guard.Release()
 			return cerr
 		}
+		// Persist the authoritative COMMITTED TxnRecord BEFORE committing MVCC
+		// mutations so any crash prior to the commit point leaves zero MVCC writes.
+		if rec != nil && !alreadyCommitted {
+			rec.State = TxnCommitted
+			rec.CommitTS = commitTS
+			rawRec, merr := rec.MarshalBinary()
+			if merr == nil {
+				merr = s.setRaw(EncodeTxnRecordKey(rec.AnchorKey, rec.ID), rawRec)
+			}
+			if merr != nil {
+				guard.Release()
+				return merr
+			}
+		}
+		if len(mutations) > 0 {
+			if cerr := s.commitMVCCIdempotent(commitMVCC, mutations); cerr != nil {
+				guard.Release()
+				return cerr
+			}
+		}
+		if err := s.deleteIntentKeysLocked(deleteKeys); err != nil {
+			guard.Release()
+			return err
+		}
+	} else {
+		if err := s.persistAbortLocked(rec, deleteKeys); err != nil {
+			guard.Release()
+			return err
+		}
 	}
-	if err := s.persistResolutionLocked(rec, state, commitTS, deleteKeys); err != nil {
-		guard.Release()
-		return err
-	}
+
 	if len(anchorKey) > 0 {
 		s.forgetAnchor(txnID)
 	}
@@ -306,8 +362,9 @@ func (s *IntentStore) ResolveIntentBatch(ctx context.Context, txnID TxnID, state
 }
 
 // PushTxnRecord evaluates targetID's anchor TxnRecord for terminal state,
-// Heartbeat TTL expiry, or Wound-Wait abort. Uses a shared read-latch fast path
-// when no mutation is required so concurrent waiters never starve the owner.
+// Heartbeat TTL expiry, or Wound-Wait abort. TxnStaging records are never
+// aborted or downgraded. Uses a shared read-latch fast path when no mutation
+// is required so concurrent waiters never starve the owner.
 func (s *IntentStore) PushTxnRecord(ctx context.Context, pusher *TxnRecord, targetAnchor []byte, targetID TxnID, now hlc.Timestamp, ttl time.Duration) (TxnRecord, error) {
 	if targetID.IsZero() {
 		return TxnRecord{}, fmt.Errorf("%w: zero target txnID", ErrInvalidRecord)
@@ -319,7 +376,11 @@ func (s *IntentStore) PushTxnRecord(ctx context.Context, pusher *TxnRecord, targ
 		now = s.clock.Now()
 	}
 	recKey := EncodeTxnRecordKey(targetAnchor, targetID)
+	fenceMissing := shouldFenceOnMissing(ctx)
 	shouldAbort := func(rec TxnRecord) bool {
+		if rec.State != TxnPending {
+			return false
+		}
 		return now.WallTime-rec.LastHeartbeat.WallTime > int64(ttl) ||
 			(pusher != nil && !pusher.ID.IsZero() && pusher.ID != rec.ID && ShouldWound(pusher.Priority, pusher.ID, rec.Priority, rec.ID))
 	}
@@ -330,10 +391,13 @@ func (s *IntentStore) PushTxnRecord(ctx context.Context, pusher *TxnRecord, targ
 	}
 	rec, found, err := s.getTxnRecordRaw(targetAnchor, targetID)
 	rguard.Release()
-	if err != nil || !found {
-		return TxnRecord{}, orNotFound(err)
+	if err != nil {
+		return TxnRecord{}, err
 	}
-	if rec.State.IsTerminal() || !shouldAbort(rec) {
+	if !found && !fenceMissing {
+		return TxnRecord{}, ErrTxnNotFound
+	}
+	if found && (rec.State != TxnPending || !shouldAbort(rec)) {
 		return rec, nil
 	}
 
@@ -342,14 +406,29 @@ func (s *IntentStore) PushTxnRecord(ctx context.Context, pusher *TxnRecord, targ
 		return TxnRecord{}, err
 	}
 	rec, found, err = s.getTxnRecordRaw(targetAnchor, targetID)
-	if err != nil || !found || rec.State.IsTerminal() || !shouldAbort(rec) {
+	if err != nil {
 		wguard.Release()
-		if err != nil || !found {
-			return TxnRecord{}, orNotFound(err)
-		}
-		return rec, nil
+		return TxnRecord{}, err
 	}
-	rec.State = TxnAborted
+	if !found {
+		if !fenceMissing {
+			wguard.Release()
+			return TxnRecord{}, ErrTxnNotFound
+		}
+		rec = TxnRecord{
+			ID:            targetID,
+			AnchorKey:     bytes.Clone(targetAnchor),
+			State:         TxnAborted,
+			LastHeartbeat: now,
+		}
+	} else {
+		if rec.State != TxnPending || !shouldAbort(rec) {
+			wguard.Release()
+			return rec, nil
+		}
+		rec.State = TxnAborted
+	}
+
 	raw, merr := rec.MarshalBinary()
 	if merr == nil {
 		merr = s.setRaw(recKey, raw)
@@ -362,7 +441,7 @@ func (s *IntentStore) PushTxnRecord(ctx context.Context, pusher *TxnRecord, targ
 	return rec, nil
 }
 
-// HeartbeatTxn refreshes LastHeartbeat on a live TxnRecord.
+// HeartbeatTxn refreshes LastHeartbeat on a live PENDING/STAGING TxnRecord.
 func (s *IntentStore) HeartbeatTxn(ctx context.Context, anchorKey []byte, txnID TxnID, now hlc.Timestamp) (TxnRecord, error) {
 	if txnID.IsZero() {
 		return TxnRecord{}, fmt.Errorf("%w: zero txnID", ErrInvalidRecord)
@@ -429,11 +508,17 @@ func (s *IntentStore) resolveConflictUnlocked(ctx context.Context, pusher *TxnRe
 	holderRec, err := s.pushTxn(ctx, pusher, conflict.AnchorKey, conflict.TxnID, now, s.heartbeatTTL)
 	if errors.Is(err, ErrTxnNotFound) {
 		if now.WallTime-conflict.ProvisionalTS.WallTime > int64(s.heartbeatTTL) || wound {
-			wh.Close()
-			_ = s.resolveSingleIntent(ctx, conflict.TxnID, TxnAborted, hlc.Timestamp{}, conflict.Key)
-			return TxnRecord{ID: conflict.TxnID, State: TxnAborted}, nil
+			// Fence the missing anchor with an ABORTED tombstone before stripping
+			// the participant intent so the holder can never later create & commit it.
+			fenced, ferr := s.pushTxn(withFenceOnMissing(ctx), pusher, conflict.AnchorKey, conflict.TxnID, now, s.heartbeatTTL)
+			if ferr != nil {
+				wh.Close()
+				return TxnRecord{}, ferr
+			}
+			holderRec = fenced
+		} else {
+			holderRec = TxnRecord{ID: conflict.TxnID, State: TxnPending, LastHeartbeat: conflict.ProvisionalTS}
 		}
-		holderRec = TxnRecord{ID: conflict.TxnID, State: TxnPending, LastHeartbeat: conflict.ProvisionalTS}
 	} else if err != nil {
 		wh.Close()
 		return TxnRecord{}, err
@@ -484,12 +569,9 @@ func (s *IntentStore) resolveSingleIntent(ctx context.Context, txnID TxnID, stat
 	if state == TxnCommitted {
 		commitMVCC, cerr := commitTS.ToMVCCUint64()
 		if cerr == nil {
-			var cur mvcc.Result
-			if cur, cerr = s.mvcc.GetAt(existing.Key, commitMVCC); cerr == nil && (cur.State == mvcc.Absent || cur.Timestamp != commitMVCC) {
-				cerr = s.mvcc.CommitAt(commitMVCC, []mvcc.Mutation{{
-					Key: existing.Key, Value: existing.Value, Delete: existing.Op == IntentDelete,
-				}}, s.mvccMode())
-			}
+			cerr = s.commitMVCCIdempotent(commitMVCC, []mvcc.Mutation{{
+				Key: existing.Key, Value: existing.Value, Delete: existing.Op == IntentDelete,
+			}})
 		}
 		if cerr != nil {
 			guard.Release()
@@ -504,6 +586,34 @@ func (s *IntentStore) resolveSingleIntent(ctx context.Context, txnID TxnID, stat
 	return derr
 }
 
+func (s *IntentStore) commitMVCCIdempotent(commitMVCC uint64, mutations []mvcc.Mutation) error {
+	pending := mutations[:0]
+	copied := false
+	for i := range mutations {
+		cur, err := s.mvcc.GetAt(mutations[i].Key, commitMVCC)
+		if err != nil {
+			return err
+		}
+		if cur.State != mvcc.Absent && cur.Timestamp == commitMVCC {
+			if !copied {
+				pending = append([]mvcc.Mutation(nil), mutations[:i]...)
+				copied = true
+			}
+			continue
+		}
+		if copied {
+			pending = append(pending, mutations[i])
+		}
+	}
+	if !copied {
+		pending = mutations
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	return s.mvcc.CommitAt(commitMVCC, pending, s.mvccMode())
+}
+
 func (s *IntentStore) checkWritePreconditionsLocked(txn *TxnRecord, ownsAnchor bool, norm []WriteIntent) (*TxnRecord, *WriteIntent, error) {
 	var existingOwn *TxnRecord
 	if ownsAnchor {
@@ -512,10 +622,12 @@ func (s *IntentStore) checkWritePreconditionsLocked(txn *TxnRecord, ownsAnchor b
 			return nil, nil, err
 		}
 		if found {
-			if rec.State == TxnAborted {
+			switch rec.State {
+			case TxnAborted:
 				return nil, nil, fmt.Errorf("%w: %w", ErrTxnWounded, ErrTxnAborted)
-			}
-			if rec.State == TxnCommitted {
+			case TxnStaging:
+				return nil, nil, fmt.Errorf("%w: cannot write intents to staging txn", ErrInvalidRecord)
+			case TxnCommitted:
 				return nil, nil, fmt.Errorf("%w: txn already committed", ErrInvalidRecord)
 			}
 			existingOwn = &rec
@@ -539,7 +651,7 @@ func (s *IntentStore) checkMVCCWriteConflict(norm []WriteIntent, readMVCC uint64
 		if err != nil {
 			return err
 		}
-		if latest.State != mvcc.Absent && latest.Timestamp > readMVCC {
+		if latest.State != mvcc.Absent && latest.Timestamp >= readMVCC {
 			return ErrWriteTooOld
 		}
 	}
@@ -585,9 +697,10 @@ func (s *IntentStore) persistIntentBatchLocked(txn *TxnRecord, ownsAnchor bool, 
 	return s.writeBatch(batch)
 }
 
-func (s *IntentStore) collectIntentsToResolve(txnID TxnID, state TxnState, keys [][]byte) ([]mvcc.Mutation, [][]byte, error) {
+func (s *IntentStore) collectIntentsToResolve(txnID TxnID, state TxnState, keys [][]byte) ([]mvcc.Mutation, [][]byte, hlc.Timestamp, error) {
 	var mutations []mvcc.Mutation
 	var deleteKeys [][]byte
+	var maxProvTS hlc.Timestamp
 	seen := make(map[string]struct{}, len(keys))
 	for _, k := range keys {
 		if _, dup := seen[string(k)]; dup {
@@ -596,29 +709,43 @@ func (s *IntentStore) collectIntentsToResolve(txnID TxnID, state TxnState, keys 
 		seen[string(k)] = struct{}{}
 		in, found, err := s.getIntentRaw(k)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, hlc.Timestamp{}, err
 		}
 		if !found || in.TxnID != txnID {
 			continue
+		}
+		if maxProvTS.Less(in.ProvisionalTS) {
+			maxProvTS = in.ProvisionalTS
 		}
 		deleteKeys = append(deleteKeys, EncodeIntentKey(k))
 		if state == TxnCommitted {
 			mutations = append(mutations, mvcc.Mutation{Key: in.Key, Value: in.Value, Delete: in.Op == IntentDelete})
 		}
 	}
-	return mutations, deleteKeys, nil
+	return mutations, deleteKeys, maxProvTS, nil
 }
 
-func (s *IntentStore) persistResolutionLocked(rec *TxnRecord, state TxnState, commitTS hlc.Timestamp, deleteKeys [][]byte) error {
+func (s *IntentStore) deleteIntentKeysLocked(deleteKeys [][]byte) error {
+	if len(deleteKeys) == 0 {
+		return nil
+	}
+	batch := s.db.NewBatchWithSize(len(deleteKeys))
+	for _, dk := range deleteKeys {
+		if err := batch.Delete(dk); err != nil {
+			_ = batch.Close()
+			return err
+		}
+	}
+	return s.writeBatch(batch)
+}
+
+func (s *IntentStore) persistAbortLocked(rec *TxnRecord, deleteKeys [][]byte) error {
 	if len(deleteKeys) == 0 && rec == nil {
 		return nil
 	}
 	batch := s.db.NewBatchWithSize(len(deleteKeys) + 1)
 	if rec != nil {
-		rec.State = state
-		if state == TxnCommitted {
-			rec.CommitTS = commitTS
-		}
+		rec.State = TxnAborted
 		raw, err := rec.MarshalBinary()
 		if err == nil {
 			err = batch.Set(EncodeTxnRecordKey(rec.AnchorKey, rec.ID), raw)
@@ -679,7 +806,9 @@ func (s *IntentStore) discoverLocalAnchor(txnID TxnID, keys [][]byte) []byte {
 	for _, k := range keys {
 		if in, ok, err := s.getIntentRaw(k); err == nil && ok && in.TxnID == txnID && len(in.AnchorKey) > 0 {
 			if s.pushTxnFn == nil || (s.ownsAnchorFn != nil && s.ownsAnchorFn(in.AnchorKey)) {
-				return in.AnchorKey
+				if _, recFound, rerr := s.getTxnRecordRaw(in.AnchorKey, txnID); rerr == nil && recFound {
+					return in.AnchorKey
+				}
 			}
 		}
 	}
@@ -688,13 +817,6 @@ func (s *IntentStore) discoverLocalAnchor(txnID TxnID, keys [][]byte) []byte {
 
 func (s *IntentStore) rememberAnchor(id TxnID, anchorKey []byte) {
 	s.anchorMu.Lock()
-	if _, ok := s.localAnchors[id]; !ok {
-		if ev := s.anchorRing[s.anchorPos]; !ev.IsZero() {
-			delete(s.localAnchors, ev)
-		}
-		s.anchorRing[s.anchorPos] = id
-		s.anchorPos = (s.anchorPos + 1) % resolvedCacheSize
-	}
 	s.localAnchors[id] = bytes.Clone(anchorKey)
 	s.anchorMu.Unlock()
 }
@@ -754,6 +876,23 @@ func (s *IntentStore) writeBatch(batch treedb.Batch) error {
 	return errors.Join(err, batch.Close())
 }
 
+// nextMVCCSafeTimestamp returns the smallest quantized HLC timestamp strictly
+// greater than ts while keeping Logical in [0, 255] so ToMVCCUint64 never fails.
+func nextMVCCSafeTimestamp(ts hlc.Timestamp) hlc.Timestamp {
+	const tick = 100
+	if ts.WallTime <= 0 {
+		return hlc.Timestamp{WallTime: tick, Logical: 0}
+	}
+	wall := (ts.WallTime / tick) * tick
+	if ts.WallTime%tick != 0 {
+		return hlc.Timestamp{WallTime: wall + tick, Logical: 0}
+	}
+	if ts.Logical < 255 {
+		return hlc.Timestamp{WallTime: wall, Logical: ts.Logical + 1}
+	}
+	return hlc.Timestamp{WallTime: wall + tick, Logical: 0}
+}
+
 func normalizeIntents(txn *TxnRecord, intents []WriteIntent) ([]WriteIntent, error) {
 	norm := make([]WriteIntent, 0, len(intents))
 	seen := make(map[string]int, len(intents))
@@ -766,9 +905,9 @@ func normalizeIntents(txn *TxnRecord, intents []WriteIntent) ([]WriteIntent, err
 		if len(cp.AnchorKey) == 0 {
 			cp.AnchorKey = bytes.Clone(txn.AnchorKey)
 		}
-		if cp.ProvisionalTS.IsZero() {
-			cp.ProvisionalTS = txn.ReadTS
-		}
+		// Clamp ProvisionalTS to txn.ReadTS so SI readers cannot skip an intent
+		// that later commits <= reader.ReadTS.
+		cp.ProvisionalTS = txn.ReadTS
 		if idx, dup := seen[string(cp.Key)]; dup {
 			norm[idx] = cp
 		} else {
