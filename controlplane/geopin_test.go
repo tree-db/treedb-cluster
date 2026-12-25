@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -538,8 +539,14 @@ func TestRegionalByRow_AutoPrefixSplitGeoPinAndZeroWANLocalWrites(t *testing.T) 
 					return
 				}
 				elapsed := time.Since(start)
-				if elapsed >= 10*time.Millisecond {
-					errCh <- fmt.Errorf("region %q row %d commit took %v, want <10ms (0 WAN hops)", region, i, elapsed)
+				simRTT := time.Duration(reg.Loglet(desc.RangeID).lastCommitRT.Load())
+				if simRTT >= 10*time.Millisecond {
+					errCh <- fmt.Errorf("region %q row %d simulated quorum RTT = %v, want <10ms (0 WAN hops)", region, i, simRTT)
+					return
+				}
+				// Wall-clock sanity bound strictly below 80ms WAN RTT (wide enough to avoid -race CI scheduling flakes).
+				if elapsed >= 50*time.Millisecond {
+					errCh <- fmt.Errorf("region %q row %d wall-clock commit took %v, want <50ms (<80ms WAN RTT)", region, i, elapsed)
 					return
 				}
 			}
@@ -948,6 +955,225 @@ func TestGeoPin_AsyncPrefixSplitBatchAndFailClosedValidation(t *testing.T) {
 	}
 	if got := rangedir.PrefixEnd([]byte{0xff, 0xff}); got != nil {
 		t.Fatalf("PrefixEnd(0xffff) = %x, want nil (+inf)", got)
+	}
+}
+
+func TestReviewRegressions_ConcurrentSplitGeoPinAndFollowWorkload(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// 1. Concurrent AdminSplit racing with EnsureRegionPrefixSplits must retry cleanly
+	//    on ErrInvalidRangeLayout / ErrStaleRangeEpoch rather than failing!
+	st, rtts := buildThreeRegionActiveCluster(t)
+	store := controlplane.NewMemoryStore()
+	if _, err := store.CompareAndSwap(ctx, "", st); err != nil {
+		t.Fatalf("seed store: %v", err)
+	}
+	dir, err := rangedir.NewDirectory(store)
+	if err != nil {
+		t.Fatalf("NewDirectory: %v", err)
+	}
+	reg := newGeoRangeRegistry(t, rtts, time.Millisecond, false)
+	defer reg.CloseAll()
+	initDesc, _, err := dir.BootstrapInitialRange(ctx, rangedir.RangeDescriptor{
+		RangeID: 1, RangeEpoch: 1, ConsensusEpoch: 1,
+		Voters: []uint64{1, 2, 3}, LeaseholderNodeID: 1, Tier: virtuallog.TierHotSafekeeper,
+	})
+	if err != nil {
+		t.Fatalf("BootstrapInitialRange: %v", err)
+	}
+	if _, _, err := reg.mount(ctx, initDesc, "us-east", []string{"us-east", "us-east", "us-east"}); err != nil {
+		t.Fatalf("mount: %v", err)
+	}
+	coord, err := rangedir.NewSplitCoordinator(rangedir.SplitCoordinatorConfig{
+		Directory: dir, Registry: reg,
+	})
+	if err != nil {
+		t.Fatalf("NewSplitCoordinator: %v", err)
+	}
+
+	regions := []string{"us-east", "eu-central", "ap-northeast"}
+	rbrPol := controlplane.PlacementPolicy{
+		Target: "orders", Mode: controlplane.PlacementModeRegionalByRow,
+		SurvivalGoal: controlplane.SurvivalGoalZone, Regions: regions,
+	}
+
+	// Run two concurrent EnsureRegionPrefixSplits calls plus a concurrent mid-table AdminSplit.
+	var wg sync.WaitGroup
+	errs := make(chan error, 3)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, rerr := rangedir.EnsureRegionPrefixSplits(ctx, coord, dir, rangedir.RegionPrefixSplitRequest{
+				TablePrefix: "orders", Regions: regions, Policy: rbrPol,
+			})
+			if rerr != nil {
+				errs <- rerr
+				return
+			}
+			if len(res.RegionRanges) != 3 {
+				errs <- fmt.Errorf("RegionRanges len = %d, want 3", len(res.RegionRanges))
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		// Concurrently attempt an extra interior split inside the keyspace.
+		snap, _, serr := dir.Snapshot(ctx)
+		if serr == nil && len(snap) > 0 {
+			_, _ = coord.AdminSplit(ctx, snap[0].RangeID, []byte("orders/eu-central/mid"))
+		}
+	}()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent EnsureRegionPrefixSplits failed: %v", err)
+	}
+
+	// 2. EnsureRegionPrefixSplits allow-list gap & RangeDescriptor.Validate() + normalized policy equality.
+	restrictedPol := controlplane.PlacementPolicy{
+		Target: "eu_only", Mode: controlplane.PlacementModeRegionalByRow,
+		Regions: []string{"us-east", "eu-central"},
+	}
+	if _, err := rangedir.EnsureRegionPrefixSplits(ctx, coord, dir, rangedir.RegionPrefixSplitRequest{
+		TablePrefix: "eu_only",
+		Regions:     []string{"us-east", "ap-northeast"}, // ap-northeast outside pol.Regions!
+		Policy:      restrictedPol,
+	}); !errors.Is(err, rangedir.ErrInvalidRangeLayout) {
+		t.Fatalf("out-of-allowlist EnsureRegionPrefixSplits err = %v, want ErrInvalidRangeLayout", err)
+	}
+	if err := (rangedir.RangeDescriptor{
+		RangeID: 1, RangeEpoch: 1, HomeRegion: "ap-northeast", PlacementPolicy: &restrictedPol,
+	}).Validate(); !errors.Is(err, rangedir.ErrInvalidRangeLayout) {
+		t.Fatalf("out-of-allowlist HomeRegion Validate() err = %v, want ErrInvalidRangeLayout", err)
+	}
+	unnormA := rangedir.RangeDescriptor{
+		RangeID: 1, StartKey: []byte("a"), EndKey: []byte("b"), RangeEpoch: 1, HomeRegion: "us-east",
+		PlacementPolicy: &controlplane.PlacementPolicy{Target: "t", Mode: controlplane.PlacementModeRegionalByRow},
+	}
+	normB := rangedir.RangeDescriptor{
+		RangeID: 2, StartKey: []byte("b"), EndKey: []byte("c"), RangeEpoch: 1, HomeRegion: "us-east",
+		PlacementPolicy: &controlplane.PlacementPolicy{
+			Target: "t", Mode: controlplane.PlacementModeRegionalByRow,
+			SurvivalGoal: controlplane.SurvivalGoalZone, RegionColumn: "region",
+		},
+	}
+	if !rangedir.SamePlacementAffinity(unnormA, normB) || !rangedir.CanMergeAdjacentPolicies(unnormA, normB) {
+		t.Fatalf("normalized and unnormalized default-equivalent policies must have identical affinity")
+	}
+
+	// 3. PlanGeoPinnedPlacement must honor homeRegion for REGIONAL and GLOBAL (and fail closed on conflict).
+	unpinnedReg := controlplane.PlacementPolicy{
+		Target: "carts", Mode: controlplane.PlacementModeRegional,
+		Regions: []string{"us-east", "eu-central", "ap-northeast"},
+	}
+	regPlan, err := controlplane.PlanGeoPinnedPlacement(st, "carts-ap", unpinnedReg, "ap-northeast", controlplane.GeoPinConfig{RegionRTTs: rtts})
+	if err != nil {
+		t.Fatalf("PlanGeoPinnedPlacement REGIONAL(ap-northeast): %v", err)
+	}
+	if regPlan.HomeRegion != "ap-northeast" || st.Nodes[regPlan.PrimaryNodeID].EffectiveRegion() != "ap-northeast" {
+		t.Fatalf("REGIONAL homeRegion ignored: home=%q primary=%q (%q)", regPlan.HomeRegion, regPlan.PrimaryNodeID, st.Nodes[regPlan.PrimaryNodeID].EffectiveRegion())
+	}
+	pinnedReg := controlplane.PlacementPolicy{Target: "carts", Mode: controlplane.PlacementModeRegional, PrimaryRegion: "us-east"}
+	if _, err := controlplane.PlanGeoPinnedPlacement(st, "carts-conflict", pinnedReg, "ap-northeast", controlplane.GeoPinConfig{}); !errors.Is(err, controlplane.ErrInvalidPlacementPolicy) {
+		t.Fatalf("conflicting REGIONAL PrimaryRegion vs homeRegion err = %v, want ErrInvalidPlacementPolicy", err)
+	}
+	unpinnedGlobal := controlplane.PlacementPolicy{
+		Target: "flags", Mode: controlplane.PlacementModeGlobal,
+		Regions: []string{"us-east", "eu-central", "ap-northeast"},
+	}
+	globPlan, err := controlplane.PlanGeoPinnedPlacement(st, "flags-eu", unpinnedGlobal, "eu-central", controlplane.GeoPinConfig{})
+	if err != nil {
+		t.Fatalf("PlanGeoPinnedPlacement GLOBAL(eu-central): %v", err)
+	}
+	if globPlan.HomeRegion != "eu-central" || st.Nodes[globPlan.PrimaryNodeID].EffectiveRegion() != "eu-central" {
+		t.Fatalf("GLOBAL homeRegion ignored: home=%q primary=%q", globPlan.HomeRegion, globPlan.PrimaryNodeID)
+	}
+
+	// 4. PlanFollowTheWorkload must NEVER violate GLOBAL invariants, NEVER evict
+	//    non-voter followers when colocated, and handle NaN / negative / +Inf overflow safely.
+	now := time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC)
+	fwCfg := controlplane.FollowWorkloadConfig{
+		DominanceRatio: 0.70, SustainedWindow: 10 * time.Minute, MoveCooldown: 2 * time.Minute, AllowVoterShift: true,
+	}
+	fwTracker := controlplane.NewFollowWorkloadTracker(fwCfg)
+	globalPart := &controlplane.PartitionDescriptor{
+		PartitionID: "flags-r1", Tier: controlplane.TierHot, Epoch: 1,
+		PrimaryNodeID: "use-1", ReplicaNodeIDs: []string{"use-2", "use-3", "euc-1", "apn-1"},
+		SafekeeperNodeIDs: []string{"use-1", "use-2", "use-3"}, State: controlplane.PartitionActive,
+		LastMovedAt: now.Add(-1 * time.Hour), Version: 1,
+		RangeLoad: &controlplane.RangeLoadStats{
+			RangeID: 10, PartitionID: "flags-r1", RangeEpoch: 1,
+			OriginRegionQPS: map[string]float64{"eu-central": 900, "us-east": 100},
+		},
+	}
+	for _, dt := range []time.Duration{0, 15 * time.Minute} {
+		if act, err := controlplane.PlanFollowTheWorkload(st, globalPart, &unpinnedGlobal, fwTracker, now.Add(dt), fwCfg); err != nil || act != nil {
+			t.Fatalf("GLOBAL follow-the-workload must return (nil, nil), got (%+v, %v)", act, err)
+		}
+	}
+
+	// Colocated voter shift must evict a voting member (use-2/use-3), NEVER a non-voter follower (apn-1)!
+	colocPart := globalPart.Clone()
+	colocPart.PartitionID = "sessions-coloc"
+	colocPart.RangeLoad.PartitionID = "sessions-coloc"
+	colocPart.ReplicaNodeIDs = []string{"apn-1", "use-2", "use-3"} // apn-1 is lex-smallest but NOT a voter!
+	colocPart.SafekeeperNodeIDs = []string{"use-1", "use-2", "use-3"}
+	_, _ = controlplane.PlanFollowTheWorkload(st, colocPart, &unpinnedReg, fwTracker, now, fwCfg)
+	mvAct, err := controlplane.PlanFollowTheWorkload(st, colocPart, &unpinnedReg, fwTracker, now.Add(11*time.Minute), fwCfg)
+	if err != nil {
+		t.Fatalf("colocated follow move err: %v", err)
+	}
+	if mvAct == nil || mvAct.Type != controlplane.ActionMoveReplica || mvAct.OldNodeID == "apn-1" {
+		t.Fatalf("colocated voter shift evicted non-voter follower or failed: %+v", mvAct)
+	}
+
+	// NaN, negative, zero, and +Inf-overflowing OriginRegionQPS must fail safely (return nil, nil).
+	for name, hist := range map[string]map[string]float64{
+		"nan":      {"eu-central": math.NaN(), "us-east": 0},
+		"negative": {"eu-central": -50, "us-east": 0},
+		"overflow": {"eu-central": math.MaxFloat64, "us-east": math.MaxFloat64},
+	} {
+		badPart := colocPart.Clone()
+		badPart.PartitionID = "bad-" + name
+		badPart.RangeLoad = &controlplane.RangeLoadStats{RangeID: 99, PartitionID: badPart.PartitionID, RangeEpoch: 1, OriginRegionQPS: hist}
+		if act, err := controlplane.PlanFollowTheWorkload(st, badPart, &unpinnedReg, fwTracker, now.Add(20*time.Minute), fwCfg); err != nil || act != nil {
+			t.Fatalf("OriginRegionQPS[%s] got (%+v, %v), want (nil, nil)", name, act, err)
+		}
+	}
+
+	// 5. PlanGeoPinnedReconcile defense-in-depth: never fail over into WitnessRegion or outside pol.Regions!
+	witSt := st.Clone()
+	for _, n := range witSt.Nodes {
+		if n.EffectiveRegion() == "eu-central" {
+			n.Health = controlplane.NodeDead
+		}
+	}
+	mrPol := controlplane.PlacementPolicy{
+		Target: "orders", Mode: controlplane.PlacementModeMultiRegion, SurvivalGoal: controlplane.SurvivalGoalRegion,
+		PrimaryRegion: "eu-central", SecondaryRegion: "us-east", WitnessRegion: "ap-northeast",
+		Regions: []string{"eu-central", "us-east", "ap-northeast"},
+	}
+	witPart := &controlplane.PartitionDescriptor{
+		PartitionID: "orders-wit-guard", Tier: controlplane.TierHot, Epoch: 1,
+		PrimaryNodeID: "euc-1",
+		// Put witness region apn-1 first in ReplicaNodeIDs with lower disk util + faster fake RTT
+		// to prove WitnessRegion is explicitly excluded during failover!
+		ReplicaNodeIDs:    []string{"apn-1", "use-1"},
+		SafekeeperNodeIDs: []string{"euc-1", "euc-2", "use-1", "use-2", "apn-1"},
+		State:             controlplane.PartitionActive, Version: 1,
+	}
+	fakeRTTs := controlplane.RegionRTTMatrix{
+		"eu-central": {"ap-northeast": 5 * time.Millisecond, "us-east": 80 * time.Millisecond},
+	}
+	foAct, err := controlplane.PlanGeoPinnedReconcile(witSt, witPart, mrPol, "eu-central", now, controlplane.GeoPinConfig{RegionRTTs: fakeRTTs})
+	if err != nil {
+		t.Fatalf("PlanGeoPinnedReconcile witness guard err: %v", err)
+	}
+	if foAct == nil || foAct.NewNodeID != "use-1" {
+		t.Fatalf("failover selected %+v, want use-1 (must skip WitnessRegion ap-northeast)", foAct)
 	}
 }
 

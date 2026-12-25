@@ -161,25 +161,31 @@ func placementPoliciesEqual(a, b *controlplane.PlacementPolicy) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	if a.Target != b.Target ||
-		a.Mode != b.Mode ||
-		a.SurvivalGoal != b.SurvivalGoal ||
-		a.PrimaryRegion != b.PrimaryRegion ||
-		a.SecondaryRegion != b.SecondaryRegion ||
-		a.WitnessRegion != b.WitnessRegion ||
-		a.RegionColumn != b.RegionColumn ||
-		a.RowRegionKeyPrefix != b.RowRegionKeyPrefix ||
-		a.ReadConsistency != b.ReadConsistency {
+	pa, pb := *a, *b
+	if na, errA := pa.Normalized(); errA == nil {
+		if nb, errB := pb.Normalized(); errB == nil {
+			pa, pb = na, nb
+		}
+	}
+	if pa.Target != pb.Target ||
+		pa.Mode != pb.Mode ||
+		pa.SurvivalGoal != pb.SurvivalGoal ||
+		pa.PrimaryRegion != pb.PrimaryRegion ||
+		pa.SecondaryRegion != pb.SecondaryRegion ||
+		pa.WitnessRegion != pb.WitnessRegion ||
+		pa.RegionColumn != pb.RegionColumn ||
+		pa.RowRegionKeyPrefix != pb.RowRegionKeyPrefix ||
+		pa.ReadConsistency != pb.ReadConsistency {
 		return false
 	}
-	if len(a.Regions) != len(b.Regions) {
+	if len(pa.Regions) != len(pb.Regions) {
 		return false
 	}
-	if len(a.Regions) == 0 {
+	if len(pa.Regions) == 0 {
 		return true
 	}
-	ar := append([]string(nil), a.Regions...)
-	br := append([]string(nil), b.Regions...)
+	ar := append([]string(nil), pa.Regions...)
+	br := append([]string(nil), pb.Regions...)
 	slices.Sort(ar)
 	slices.Sort(br)
 	return slices.Equal(ar, br)
@@ -229,7 +235,13 @@ func EnsureRegionPrefixSplits(
 	if err != nil {
 		return RegionPrefixSplitResult{}, err
 	}
-	if len(pol.Regions) == 0 {
+	if len(pol.Regions) > 0 {
+		for _, sp := range spans {
+			if !slices.Contains(pol.Regions, sp.Region) {
+				return RegionPrefixSplitResult{}, fmt.Errorf("%w: region %q not in placement policy regions %v", ErrInvalidRangeLayout, sp.Region, pol.Regions)
+			}
+		}
+	} else {
 		pol.Regions = make([]string, len(spans))
 		for i, sp := range spans {
 			pol.Regions[i] = sp.Region
@@ -255,9 +267,13 @@ func EnsureRegionPrefixSplits(
 		addCut(sp.EndKey)
 	}
 
+	const maxSplitRetries = 16
 	splitsApplied := 0
 	for _, cut := range cutKeys {
-		for {
+		for attempt := 0; attempt < maxSplitRetries; attempt++ {
+			if err := ctx.Err(); err != nil {
+				return RegionPrefixSplitResult{}, err
+			}
 			snap, _, err := dir.Snapshot(ctx)
 			if err != nil {
 				return RegionPrefixSplitResult{}, err
@@ -272,8 +288,26 @@ func EnsureRegionPrefixSplits(
 				break
 			}
 			if _, err := coord.AdminSplit(ctx, target.RangeID, cut); err != nil {
-				if errors.Is(err, ErrStaleRangeEpoch) {
-					continue
+				if errors.Is(err, ErrStaleRangeEpoch) || errors.Is(err, ErrInvalidRangeLayout) || errors.Is(err, ErrRangeNotFound) {
+					freshSnap, _, serr := dir.Snapshot(ctx)
+					if serr == nil {
+						if fIdx, fok := findDescriptorIndex(freshSnap, cut); fok {
+							fresh := freshSnap[fIdx]
+							if bytes.Equal(fresh.StartKey, cut) {
+								break
+							}
+							if fresh.RangeID != target.RangeID || fresh.RangeEpoch != target.RangeEpoch ||
+								!bytes.Equal(fresh.StartKey, target.StartKey) || CompareRangeEnd(fresh.EndKey, target.EndKey) != 0 {
+								if attempt == maxSplitRetries-1 {
+									return RegionPrefixSplitResult{}, fmt.Errorf("rangedir: region prefix split at %q exceeded %d retries: %w", cut, maxSplitRetries, err)
+								}
+								continue
+							}
+						}
+					}
+					if errors.Is(err, ErrStaleRangeEpoch) && attempt < maxSplitRetries-1 {
+						continue
+					}
 				}
 				return RegionPrefixSplitResult{}, fmt.Errorf("rangedir: region prefix split at %q: %w", cut, err)
 			}

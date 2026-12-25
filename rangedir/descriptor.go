@@ -159,8 +159,12 @@ func (d RangeDescriptor) Validate() error {
 		}
 	}
 	if d.PlacementPolicy != nil {
-		if err := d.PlacementPolicy.Validate(); err != nil {
+		norm, err := d.PlacementPolicy.Normalized()
+		if err != nil {
 			return fmt.Errorf("%w: range %d invalid placement policy: %v", ErrInvalidRangeLayout, d.RangeID, err)
+		}
+		if d.HomeRegion != "" && len(norm.Regions) > 0 && !slices.Contains(norm.Regions, d.HomeRegion) {
+			return fmt.Errorf("%w: range %d home_region %q not in placement policy regions %v", ErrInvalidRangeLayout, d.RangeID, d.HomeRegion, norm.Regions)
 		}
 	}
 	return nil

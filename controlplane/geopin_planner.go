@@ -126,7 +126,19 @@ func solveGeoPinnedWithSolver(solver *PlacementSolver, req GeoPinRequest, cfg Ge
 	if err != nil {
 		return nil, err
 	}
-	home := strings.TrimSpace(req.HomeRegion)
+	reqHome := strings.TrimSpace(req.HomeRegion)
+	if reqHome != "" {
+		if err := validateLocalityToken("home_region", reqHome); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidPlacementPolicy, err)
+		}
+		if len(pol.Regions) > 0 && !containsString(pol.Regions, reqHome) {
+			return nil, fmt.Errorf("%w: home region %q not in allowed regions %v", ErrInvalidPlacementPolicy, reqHome, pol.Regions)
+		}
+		if pol.Mode != PlacementModeRegionalByRow && pol.PrimaryRegion != "" && pol.PrimaryRegion != reqHome {
+			return nil, fmt.Errorf("%w: home region %q conflicts with pinned primary_region %q", ErrInvalidPlacementPolicy, reqHome, pol.PrimaryRegion)
+		}
+	}
+	home := reqHome
 	if home == "" {
 		home = pol.PrimaryRegion
 	}
@@ -166,9 +178,13 @@ func solveGeoPinnedWithSolver(solver *PlacementSolver, req GeoPinRequest, cfg Ge
 		})
 	}
 
+	resolved := pol
+	if (resolved.Mode == PlacementModeRegional || resolved.Mode == PlacementModeGlobal) && home != "" {
+		resolved.PrimaryRegion = home
+	}
 	return solver.Solve(PlacementRequest{
 		PartitionID: req.PartitionID,
-		Policy:      pol,
+		Policy:      resolved,
 		RowRegion:   home,
 	})
 }
@@ -345,7 +361,7 @@ func PlanGeoPinnedReconcile(
 	//    preferring homeRegion first, then nearest healthy secondary by RTT.
 	if !primHealthy {
 		colocated := primDraining && len(part.SafekeeperNodeIDs) > 0 && containsString(part.SafekeeperNodeIDs, part.PrimaryNodeID)
-		target := pickNearestHealthyGeoCompute(state, part, home, cfg, colocated, primDraining)
+		target := pickNearestHealthyGeoCompute(state, part, pol, home, cfg, colocated, primDraining)
 		if target == "" {
 			return nil, fmt.Errorf("%w: no healthy compute replica available for geo-pinned failover on %q", ErrNoCapacity, part.PartitionID)
 		}
@@ -386,7 +402,7 @@ func PlanGeoPinnedReconcile(
 		caughtUpHomeVoters := 0
 		for _, vid := range part.SafekeeperNodeIDs {
 			n := state.Nodes[vid]
-			if n != nil && n.Health == NodeHealthy && n.EffectiveRegion() == home && cfg.IsReplicaCaughtUp(part.PartitionID, vid) {
+			if n != nil && n.Health == NodeHealthy && n.Role.SupportsSafekeeper() && n.EffectiveRegion() == home && cfg.IsReplicaCaughtUp(part.PartitionID, vid) {
 				caughtUpHomeVoters++
 			}
 		}
@@ -404,7 +420,7 @@ func PlanGeoPinnedReconcile(
 	return &act, nil
 }
 
-func pickNearestHealthyGeoCompute(state *ClusterState, part *PartitionDescriptor, home string, cfg GeoPinConfig, requireVoter, requireCaughtUp bool) string {
+func pickNearestHealthyGeoCompute(state *ClusterState, part *PartitionDescriptor, pol PlacementPolicy, home string, cfg GeoPinConfig, requireVoter, requireCaughtUp bool) string {
 	var best *NodeInfo
 	bestIsHome := false
 	bestRTT := time.Duration(math.MaxInt64)
@@ -415,13 +431,19 @@ func pickNearestHealthyGeoCompute(state *ClusterState, part *PartitionDescriptor
 		if n == nil || n.Health != NodeHealthy || !n.Role.SupportsCompute() || n.DiskUtilization() >= cfg.MaxDiskUtilization {
 			continue
 		}
+		reg := n.EffectiveRegion()
+		if pol.WitnessRegion != "" && reg == pol.WitnessRegion {
+			continue
+		}
+		if len(pol.Regions) > 0 && !containsString(pol.Regions, reg) {
+			continue
+		}
 		if requireVoter && !containsString(part.SafekeeperNodeIDs, id) {
 			continue
 		}
 		if requireCaughtUp && cfg.IsReplicaCaughtUp != nil && !cfg.IsReplicaCaughtUp(part.PartitionID, id) {
 			continue
 		}
-		reg := n.EffectiveRegion()
 		isHome := reg == home
 		rtt, hasRTT := cfg.RegionRTTs.RTT(home, reg)
 		better := best == nil
@@ -587,7 +609,8 @@ func PlanFollowTheWorkload(
 		return nil, nil
 	}
 
-	// Never override static REGIONAL_BY_ROW or explicitly pinned PrimaryRegion.
+	// Never override static REGIONAL_BY_ROW, GLOBAL (which mandates 3 home
+	// voters + 1 learner/follower per remote region), or explicitly pinned PrimaryRegion.
 	var allowedRegions []string
 	policyAllowsVoterShift := true
 	if policy != nil {
@@ -595,7 +618,7 @@ func PlanFollowTheWorkload(
 		if err != nil {
 			return nil, err
 		}
-		if norm.Mode == PlacementModeRegionalByRow || norm.PrimaryRegion != "" {
+		if norm.Mode == PlacementModeRegionalByRow || norm.Mode == PlacementModeGlobal || norm.PrimaryRegion != "" {
 			tracker.Reset(part.PartitionID)
 			return nil, nil
 		}
@@ -724,8 +747,18 @@ func resolvePartitionRangeLoad(state *ClusterState, part *PartitionDescriptor) (
 }
 
 func dominantOriginRegion(originQPS map[string]float64) (region string, ratio float64, total float64) {
+	if len(originQPS) == 0 {
+		return "", 0, 0
+	}
+	keys := make([]string, 0, len(originQPS))
+	for r := range originQPS {
+		keys = append(keys, r)
+	}
+	sort.Strings(keys)
+
 	var bestQPS float64
-	for r, q := range originQPS {
+	for _, r := range keys {
+		q := originQPS[r]
 		if !isFiniteNonNegative(q) || q == 0 {
 			continue
 		}
@@ -737,8 +770,8 @@ func dominantOriginRegion(originQPS map[string]float64) (region string, ratio fl
 			region, bestQPS = r, q
 		}
 	}
-	if total <= 0 || region == "" {
-		return "", 0, total
+	if !isFinite(total) || total <= 0 || region == "" {
+		return "", 0, 0
 	}
 	return region, bestQPS / total, total
 }
@@ -768,9 +801,15 @@ func pickFollowLeaseTarget(state *ClusterState, part *PartitionDescriptor, targe
 }
 
 func pickFollowReplicaMove(state *ClusterState, part *PartitionDescriptor, targetRegion string, maxDisk float64) (oldID, newID string) {
-	// Pick a non-primary replica outside targetRegion to vacate.
+	colocated := len(part.SafekeeperNodeIDs) > 0 && containsString(part.SafekeeperNodeIDs, part.PrimaryNodeID)
+
+	// Pick a non-primary replica outside targetRegion to vacate (restricting to
+	// voting members when voters are colocated so non-voter followers are never evicted).
 	for _, id := range part.ReplicaNodeIDs {
 		if id == part.PrimaryNodeID {
+			continue
+		}
+		if colocated && !containsString(part.SafekeeperNodeIDs, id) {
 			continue
 		}
 		n := state.Nodes[id]
@@ -806,9 +845,15 @@ func pickFollowReplicaMove(state *ClusterState, part *PartitionDescriptor, targe
 		recordMember(id)
 	}
 
-	colocated := len(part.SafekeeperNodeIDs) > 0 && containsString(part.SafekeeperNodeIDs, part.PrimaryNodeID)
+	nodeIDs := make([]string, 0, len(state.Nodes))
+	for id := range state.Nodes {
+		nodeIDs = append(nodeIDs, id)
+	}
+	sort.Strings(nodeIDs)
+
 	var best *NodeInfo
-	for _, n := range state.Nodes {
+	for _, id := range nodeIDs {
+		n := state.Nodes[id]
 		if n == nil || existing[n.NodeID] || n.Health != NodeHealthy || !n.Role.SupportsCompute() {
 			continue
 		}
