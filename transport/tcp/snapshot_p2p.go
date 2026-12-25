@@ -444,6 +444,26 @@ func NewP2PSnapshotClientWithTLS(baseURL string, tlsCfg *tls.Config) (*P2PSnapsh
 	return NewP2PSnapshotClient(baseURL, NewP2PSnapshotHTTPClient(tlsCfg))
 }
 
+// NewP2PSnapshotHTTPClientWithBundle builds a bounded *http.Client backed by
+// bundle.DialTLSContext so every new HTTPS connection verifies DNS+IP SANs
+// natively against hot-reloaded RootCAs with a bounded handshake timeout.
+func NewP2PSnapshotHTTPClientWithBundle(bundle *tlsconfig.DynamicCertBundle, opts tlsconfig.ClientOptions) *http.Client {
+	hc := NewP2PSnapshotHTTPClient(nil)
+	if bundle == nil {
+		return hc
+	}
+	if tr, ok := hc.Transport.(*http.Transport); ok {
+		tr.DialTLSContext = bundle.DialTLSContext(defaultDialTimeoutP2P, opts)
+	}
+	return hc
+}
+
+// NewP2PSnapshotClientWithBundle constructs a P2PSnapshotClient using
+// bundle.DialTLSContext for native DNS+IP SAN verification and CA hot-reload.
+func NewP2PSnapshotClientWithBundle(baseURL string, bundle *tlsconfig.DynamicCertBundle, opts tlsconfig.ClientOptions) (*P2PSnapshotClient, error) {
+	return NewP2PSnapshotClient(baseURL, NewP2PSnapshotHTTPClientWithBundle(bundle, opts))
+}
+
 // NewP2PSnapshotClient constructs a P2PSnapshotClient targeting baseURL.
 func NewP2PSnapshotClient(baseURL string, client *http.Client) (*P2PSnapshotClient, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")

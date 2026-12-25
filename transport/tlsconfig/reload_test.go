@@ -27,6 +27,7 @@ import (
 	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
 	"github.com/tree-db/treedb-distributed/transport/tcp"
 	"github.com/tree-db/treedb-distributed/transport/tlsconfig"
+	"treedb.dev/objstore"
 )
 
 type testPKI struct {
@@ -197,9 +198,11 @@ func TestDynamicCertBundle_HotReloadAndRoleAuth(t *testing.T) {
 			TLSConfig: b.ServerTLSConfig(tlsconfig.ServerOptions{
 				AllowedClientRoles: []tlsconfig.Role{tlsconfig.RoleNode},
 			}),
-			ClientTLSConfig: b.ClientTLSConfig(tlsconfig.ClientOptions{
-				AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleNode},
-			}),
+			GetClientTLSConfig: func(addr string) (*tls.Config, error) {
+				return b.ClientTLSConfigForAddr(addr, tlsconfig.ClientOptions{
+					AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleNode},
+				})
+			},
 			PeerAuthorizer: tcp.RolePeerAuthorizer(tlsconfig.RoleNode),
 		})
 		if err != nil {
@@ -238,18 +241,22 @@ func TestDynamicCertBundle_HotReloadAndRoleAuth(t *testing.T) {
 	}
 
 	// 2. Verify TLS 1.2 client is rejected (strict TLS 1.3 enforcement).
-	tls12Cfg := nodeBundles[1].ClientTLSConfig(tlsconfig.ClientOptions{})
+	tls12Cfg, err := nodeBundles[1].ClientTLSConfigForAddr(transports[2].Addr(), tlsconfig.ClientOptions{})
+	if err != nil {
+		t.Fatalf("ClientTLSConfigForAddr(tls12): %v", err)
+	}
 	tls12Cfg.MinVersion = tls.VersionTLS12
 	tls12Cfg.MaxVersion = tls.VersionTLS12
-	tls12Cfg.ServerName = "127.0.0.1"
 	if conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", transports[2].Addr(), tls12Cfg); err == nil {
 		_ = conn.Close()
 		t.Fatal("expected TLS 1.2 connection to be rejected by TLS 1.3 server")
 	}
 
 	// 3. Verify client-role certificate is rejected from joining Raft TCPTransport!
-	clientDialCfg := clientBundle.ClientTLSConfig(tlsconfig.ClientOptions{})
-	clientDialCfg.ServerName = "127.0.0.1"
+	clientDialCfg, err := clientBundle.ClientTLSConfigForAddr(transports[1].Addr(), tlsconfig.ClientOptions{})
+	if err != nil {
+		t.Fatalf("ClientTLSConfigForAddr(client): %v", err)
+	}
 	if conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", transports[1].Addr(), clientDialCfg); err == nil {
 		// In TLS 1.3, server alert after client cert verification may be observed on first Read.
 		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -275,13 +282,9 @@ func TestDynamicCertBundle_HotReloadAndRoleAuth(t *testing.T) {
 	cpSrv.StartTLS()
 	defer cpSrv.Close()
 
-	clientHTTP := &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig: clientBundle.ClientTLSConfig(tlsconfig.ClientOptions{
-				AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleControlPlane},
-			}),
-		},
-	}
+	clientHTTP := tlsconfig.NewBundleHTTPClient(clientBundle, tlsconfig.ClientOptions{
+		AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleControlPlane},
+	}, 2*time.Second, 5*time.Second, 5*time.Second)
 	resp, err := clientHTTP.Get(cpSrv.URL + "/admin/status")
 	if err != nil {
 		t.Fatalf("client GET /admin/status: %v", err)
@@ -292,13 +295,9 @@ func TestDynamicCertBundle_HotReloadAndRoleAuth(t *testing.T) {
 	}
 
 	// Node-role cert MUST succeed on /admin/status.
-	nodeHTTP := &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig: nodeBundles[1].ClientTLSConfig(tlsconfig.ClientOptions{
-				AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleControlPlane},
-			}),
-		},
-	}
+	nodeHTTP := tlsconfig.NewBundleHTTPClient(nodeBundles[1], tlsconfig.ClientOptions{
+		AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleControlPlane},
+	}, 2*time.Second, 5*time.Second, 5*time.Second)
 	resp2, err := nodeHTTP.Get(cpSrv.URL + "/admin/status")
 	if err != nil {
 		t.Fatalf("node GET /admin/status: %v", err)
@@ -327,10 +326,12 @@ func TestDynamicCertBundle_HotReloadAndRoleAuth(t *testing.T) {
 	}
 
 	// New TLS connection to node-1 MUST observe the rotated certificate serial number!
-	probeCfg := nodeBundles[2].ClientTLSConfig(tlsconfig.ClientOptions{
+	probeCfg, err := nodeBundles[2].ClientTLSConfigForAddr(transports[1].Addr(), tlsconfig.ClientOptions{
 		AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleNode},
 	})
-	probeCfg.ServerName = "127.0.0.1"
+	if err != nil {
+		t.Fatalf("ClientTLSConfigForAddr(probe): %v", err)
+	}
 	probeConn, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", transports[1].Addr(), probeCfg)
 	if err != nil {
 		t.Fatalf("dial node-1 after cert rotation: %v", err)
@@ -447,9 +448,9 @@ func TestDynamicCertBundle_CAHotReloadAndConcurrentHandshakes(t *testing.T) {
 	defer srv.Close()
 
 	// Phase 1: CA1 works.
-	hc := tlsconfig.NewHTTPClient(cliBundle.ClientTLSConfig(tlsconfig.ClientOptions{
+	hc := tlsconfig.NewBundleHTTPClient(cliBundle, tlsconfig.ClientOptions{
 		AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleNode},
-	}), 2*time.Second, 5*time.Second, 5*time.Second)
+	}, 2*time.Second, 5*time.Second, 5*time.Second)
 	if resp, err := hc.Get(srv.URL); err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("initial CA1 request failed: resp=%v err=%v", resp, err)
 	} else {
@@ -492,7 +493,7 @@ func TestDynamicCertBundle_CAHotReloadAndConcurrentHandshakes(t *testing.T) {
 	// Concurrent handshakes + concurrent reloads under -race!
 	freshTr := &http.Transport{
 		DisableKeepAlives: true,
-		TLSClientConfig: cliBundle.ClientTLSConfig(tlsconfig.ClientOptions{
+		DialTLSContext: cliBundle.DialTLSContext(2*time.Second, tlsconfig.ClientOptions{
 			AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleNode},
 		}),
 	}
@@ -548,13 +549,23 @@ func TestParseRoleURIAndDNS(t *testing.T) {
 
 	badURIs := []string{
 		"",
+		" treedb://role/node/a",
+		"treedb://role/node/a ",
 		"treedb://role/admin/a",
 		"treedb://role/node/",
+		"treedb://role/node/.",
+		"treedb://role/node/..",
 		"treedb://role/node/a/b",
 		"treedb://role/node/a?x=1",
+		"treedb://role/node/a?",
+		"treedb://role/%20node/a",
+		"treedb://role/node/%2e%2e",
+		"treedb://role:443/node/a",
 		"treedb://wrong/node/a",
 		"https://role/node/a",
 		"spiffe:///role/node/a",
+		"spiffe://cluster.local:443/role/node/a",
+		"spiffe://cluster.local/role/node/..",
 	}
 	for _, raw := range badURIs {
 		if got, ok := tlsconfig.ParseRoleURI(raw); ok {
@@ -570,12 +581,392 @@ func TestParseRoleURIAndDNS(t *testing.T) {
 		{"node-1.node.treedb", tlsconfig.RoleNode, "node-1"},
 		{"sk-2.safekeeper.treedb.internal", tlsconfig.RoleSafekeeper, "sk-2"},
 		{"cp-1.controlplane.treedb.local", tlsconfig.RoleControlPlane, "cp-1"},
+		{"sub.node-1.node.treedb.", tlsconfig.RoleNode, "sub.node-1"},
 	}
 	for _, tc := range goodDNS {
 		got, ok := tlsconfig.ParseRoleDNS(tc.raw)
 		if !ok || got.Role != tc.role || got.ID != tc.id {
 			t.Fatalf("ParseRoleDNS(%q) = (%+v, %v), want (%s, %s, true)", tc.raw, got, ok, tc.role, tc.id)
 		}
+	}
+
+	badDNS := []string{
+		"",
+		"*.node.treedb",
+		"a.*.node.treedb",
+		"a..b.node.treedb",
+		".node-1.node.treedb",
+		"-bad.node.treedb",
+		"bad-.node.treedb",
+		"bad_char.node.treedb",
+		" node-1.node.treedb",
+		"node-1.node.treedb ",
+		"node-1.node.treedb..",
+	}
+	for _, raw := range badDNS {
+		if got, ok := tlsconfig.ParseRoleDNS(raw); ok {
+			t.Fatalf("ParseRoleDNS(%q) unexpectedly succeeded: %+v", raw, got)
+		}
+	}
+}
+
+func TestAuthorizeCert_URIPrecedenceAndConflictingRoles(t *testing.T) {
+	uClient, _ := url.Parse("treedb://role/client/app-1")
+	uNode, _ := url.Parse("treedb://role/node/node-1")
+
+	// Cert has explicit client URI SAN AND a node DNS SAN fallback:
+	// explicit URI SAN MUST take strict precedence (cannot escalate to node!).
+	certURIOverDNS := &x509.Certificate{
+		URIs:     []*url.URL{uClient},
+		DNSNames: []string{"node-1.node.treedb"},
+	}
+	if _, err := tlsconfig.AuthorizeCert(certURIOverDNS, tlsconfig.RoleNode); !errors.Is(err, tlsconfig.ErrUnauthorizedRole) {
+		t.Fatalf("expected URI SAN to override DNS fallback and reject RoleNode, got %v", err)
+	}
+	if id, err := tlsconfig.AuthorizeCert(certURIOverDNS, tlsconfig.RoleClient); err != nil || id.Role != tlsconfig.RoleClient {
+		t.Fatalf("expected RoleClient to match explicit URI SAN, got (%+v, %v)", id, err)
+	}
+
+	// Conflicting explicit URI SAN roles MUST fail closed.
+	certConflictingURI := &x509.Certificate{
+		URIs: []*url.URL{uClient, uNode},
+	}
+	if _, err := tlsconfig.AuthorizeCert(certConflictingURI, tlsconfig.RoleNode, tlsconfig.RoleClient); !errors.Is(err, tlsconfig.ErrUnauthorizedRole) {
+		t.Fatalf("expected conflicting URI SAN roles to fail closed, got %v", err)
+	}
+
+	// Conflicting DNS SAN roles (when no URI SANs) MUST fail closed.
+	certConflictingDNS := &x509.Certificate{
+		DNSNames: []string{"c1.client.treedb", "n1.node.treedb"},
+	}
+	if _, err := tlsconfig.AuthorizeCert(certConflictingDNS, tlsconfig.RoleNode, tlsconfig.RoleClient); !errors.Is(err, tlsconfig.ErrUnauthorizedRole) {
+		t.Fatalf("expected conflicting DNS SAN roles to fail closed, got %v", err)
+	}
+}
+
+func TestDynamicCertBundle_IPLiteralMissingSANRejected(t *testing.T) {
+	dir := t.TempDir()
+	pki := newTestPKI(t, "ip-san-ca")
+	caFile := filepath.Join(dir, "ca.pem")
+	writeAtomicFile(t, caFile, pki.caPEM)
+
+	// Issue a server cert signed by the trusted CA with RoleNode URI SAN and
+	// DNS SAN "wrong-host.example" — deliberately MISSING the 127.0.0.1 IP SAN!
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("gen key: %v", err)
+	}
+	uNode, _ := url.Parse(tlsconfig.FormatRoleURI(tlsconfig.RoleNode, "no-ip-san"))
+	now := time.Now().Add(-time.Minute)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(9001),
+		Subject:      pkix.Name{CommonName: "no-ip-san"},
+		NotBefore:    now,
+		NotAfter:     now.Add(2 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		DNSNames:     []string{"wrong-host.example"},
+		URIs:         []*url.URL{uNode},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, pki.caCert, pub, pki.caKey)
+	if err != nil {
+		t.Fatalf("create no-ip cert: %v", err)
+	}
+	kDER, _ := x509.MarshalPKCS8PrivateKey(priv)
+	srvCertPath := filepath.Join(dir, "srv-noip.crt")
+	srvKeyPath := filepath.Join(dir, "srv-noip.key")
+	writeAtomicFile(t, srvCertPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	writeAtomicFile(t, srvKeyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kDER}))
+
+	cliCert, cliKey, _ := pki.issueCert(t, tlsconfig.RoleNode, "cli-1", nil)
+	cliCertPath := filepath.Join(dir, "cli.crt")
+	cliKeyPath := filepath.Join(dir, "cli.key")
+	writeAtomicFile(t, cliCertPath, cliCert)
+	writeAtomicFile(t, cliKeyPath, cliKey)
+
+	srvBundle, err := tlsconfig.NewDynamicCertBundle(tlsconfig.Config{
+		CertFile: srvCertPath, KeyFile: srvKeyPath, CAFile: caFile, RequireClientCert: true, ReloadCheckInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("srvBundle: %v", err)
+	}
+	defer func() { _ = srvBundle.Close() }()
+
+	cliBundle, err := tlsconfig.NewDynamicCertBundle(tlsconfig.Config{
+		CertFile: cliCertPath, KeyFile: cliKeyPath, CAFile: caFile, RequireClientCert: true, ReloadCheckInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("cliBundle: %v", err)
+	}
+	defer func() { _ = cliBundle.Close() }()
+
+	// 1. HTTPS server (127.0.0.1) via NewBundleHTTPClient MUST reject missing 127.0.0.1 IP SAN!
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = srvBundle.ServerTLSConfig(tlsconfig.ServerOptions{
+		AllowedClientRoles: []tlsconfig.Role{tlsconfig.RoleNode},
+	})
+	srv.StartTLS()
+	defer srv.Close()
+
+	hc := tlsconfig.NewBundleHTTPClient(cliBundle, tlsconfig.ClientOptions{
+		AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleNode},
+	}, 2*time.Second, 5*time.Second, 5*time.Second)
+	if resp, err := hc.Get(srv.URL); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected NewBundleHTTPClient to reject server cert missing 127.0.0.1 IP SAN")
+	}
+
+	// 2. P2PSnapshotClientWithBundle MUST reject missing 127.0.0.1 IP SAN!
+	p2pSrv, err := tcp.NewP2PSnapshotServer(tcp.P2PSnapshotServerConfig{
+		ListenAddr:         "127.0.0.1:0",
+		Backend:            objstore.NewMemoryBackend(),
+		TLSConfig:          srvBundle.ServerTLSConfig(tlsconfig.ServerOptions{AllowedClientRoles: []tlsconfig.Role{tlsconfig.RoleNode}}),
+		AllowedClientRoles: []tlsconfig.Role{tlsconfig.RoleNode},
+	})
+	if err != nil {
+		t.Fatalf("NewP2PSnapshotServer: %v", err)
+	}
+	defer func() { _ = p2pSrv.Close(context.Background()) }()
+
+	p2pCli, err := tcp.NewP2PSnapshotClientWithBundle(p2pSrv.URL(), cliBundle, tlsconfig.ClientOptions{
+		AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleNode},
+	})
+	if err != nil {
+		t.Fatalf("NewP2PSnapshotClientWithBundle: %v", err)
+	}
+	if _, err := p2pCli.Stat(context.Background(), "p1/manifest.json"); err == nil {
+		t.Fatal("expected P2PSnapshotClientWithBundle to reject server cert missing 127.0.0.1 IP SAN")
+	}
+
+	// 3. Static ClientTLSConfig without ServerName dialing IP literal MUST also fail closed!
+	staticHC := tlsconfig.NewHTTPClient(cliBundle.ClientTLSConfig(tlsconfig.ClientOptions{
+		AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleNode},
+	}), 2*time.Second, 5*time.Second, 5*time.Second)
+	if resp, err := staticHC.Get(srv.URL); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected static ClientTLSConfig to fail closed on IP literal without explicit ServerName")
+	}
+}
+
+func TestDynamicCertBundle_SessionResumptionInvalidatedOnCARotation(t *testing.T) {
+	dir := t.TempDir()
+	ca1 := newTestPKI(t, "resume-ca-1")
+	ca2 := newTestPKI(t, "resume-ca-2")
+
+	// Server starts with CA1 cert + CA1 trust store.
+	srvCAFile := filepath.Join(dir, "srv-ca.pem")
+	writeAtomicFile(t, srvCAFile, ca1.caPEM)
+	srvCert1, srvKey1, _ := ca1.issueCert(t, tlsconfig.RoleNode, "srv-1", nil)
+	srvCertPath := filepath.Join(dir, "srv.crt")
+	srvKeyPath := filepath.Join(dir, "srv.key")
+	writeAtomicFile(t, srvCertPath, srvCert1)
+	writeAtomicFile(t, srvKeyPath, srvKey1)
+
+	// Client 1 stays on CA1 cert and trusts CA1+CA2 so it can still verify the
+	// server after server rotates to CA2, proving rejection is specifically due
+	// to server revoking CA1 and invalidating session tickets!
+	dualCAFile := filepath.Join(dir, "dual-ca.pem")
+	writeAtomicFile(t, dualCAFile, append(append([]byte(nil), ca1.caPEM...), ca2.caPEM...))
+	cli1Cert, cli1Key, _ := ca1.issueCert(t, tlsconfig.RoleNode, "cli-1", nil)
+	cli1CertPath := filepath.Join(dir, "cli1.crt")
+	cli1KeyPath := filepath.Join(dir, "cli1.key")
+	writeAtomicFile(t, cli1CertPath, cli1Cert)
+	writeAtomicFile(t, cli1KeyPath, cli1Key)
+
+	srvBundle, err := tlsconfig.NewDynamicCertBundle(tlsconfig.Config{
+		CertFile: srvCertPath, KeyFile: srvKeyPath, CAFile: srvCAFile, RequireClientCert: true, ReloadCheckInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("srvBundle: %v", err)
+	}
+	defer func() { _ = srvBundle.Close() }()
+
+	cli1Bundle, err := tlsconfig.NewDynamicCertBundle(tlsconfig.Config{
+		CertFile: cli1CertPath, KeyFile: cli1KeyPath, CAFile: dualCAFile, RequireClientCert: true, ReloadCheckInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("cli1Bundle: %v", err)
+	}
+	defer func() { _ = cli1Bundle.Close() }()
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = srvBundle.ServerTLSConfig(tlsconfig.ServerOptions{
+		AllowedClientRoles: []tlsconfig.Role{tlsconfig.RoleNode},
+	})
+	srv.StartTLS()
+	defer srv.Close()
+
+	// Reuse ONE http.Client (with DisableKeepAlives so every GET does a new TLS
+	// handshake exercising TLS 1.3 session ticket resumption!).
+	cli1HTTP := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialTLSContext: cli1Bundle.DialTLSContext(2*time.Second, tlsconfig.ClientOptions{
+				AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleNode},
+			}),
+		},
+	}
+
+	// First request establishes session and receives TLS 1.3 NewSessionTicket.
+	resp, err := cli1HTTP.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("initial CA1 request: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("initial status = %d, want 200", resp.StatusCode)
+	}
+	// Second request confirms steady-state TLS 1.3 session resumption works!
+	resumed := false
+	for i := 0; i < 3; i++ {
+		r2, err := cli1HTTP.Get(srv.URL)
+		if err != nil {
+			t.Fatalf("steady-state reconnect %d: %v", i, err)
+		}
+		if r2.TLS != nil && r2.TLS.DidResume {
+			resumed = true
+		}
+		_ = r2.Body.Close()
+		if resumed {
+			break
+		}
+	}
+	if !resumed {
+		t.Fatal("expected TLS 1.3 session resumption on steady-state reconnect before CA rotation")
+	}
+
+	// Part A (server-side revocation): Server rotates CA trust store to CA2-only!
+	// Even with cli1HTTP holding a valid session ticket from before rotation,
+	// server's rotated session ticket key MUST force full handshake & REJECT CA1 client!
+	writeAtomicFile(t, srvCAFile, ca2.caPEM)
+	if err := srvBundle.Reload(); err != nil {
+		t.Fatalf("srvBundle CA2-only reload: %v", err)
+	}
+	if r3, err := cli1HTTP.Get(srv.URL); err == nil {
+		_ = r3.Body.Close()
+		t.Fatalf("revoked CA1 client unexpectedly bypassed server CA rotation (status=%d didResume=%v)",
+			r3.StatusCode, r3.TLS != nil && r3.TLS.DidResume)
+	}
+
+	// Part B (client-side revocation): Restore server to CA1, establish fresh
+	// resumed session from cli2 (initially trusting CA1+CA2), then rotate cli2's
+	// CA bundle to CA2-only and confirm cli2's existing http.Client REJECTS CA1 server!
+	writeAtomicFile(t, srvCAFile, ca1.caPEM)
+	if err := srvBundle.Reload(); err != nil {
+		t.Fatalf("srvBundle restore CA1: %v", err)
+	}
+	cli2CAFile := filepath.Join(dir, "cli2-ca.pem")
+	writeAtomicFile(t, cli2CAFile, append(append([]byte(nil), ca1.caPEM...), ca2.caPEM...))
+	cli2Bundle, err := tlsconfig.NewDynamicCertBundle(tlsconfig.Config{
+		CertFile: cli1CertPath, KeyFile: cli1KeyPath, CAFile: cli2CAFile, RequireClientCert: true, ReloadCheckInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("cli2Bundle: %v", err)
+	}
+	defer func() { _ = cli2Bundle.Close() }()
+
+	cli2HTTP := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialTLSContext: cli2Bundle.DialTLSContext(2*time.Second, tlsconfig.ClientOptions{
+				AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleNode},
+			}),
+		},
+	}
+	for i := 0; i < 2; i++ {
+		r, err := cli2HTTP.Get(srv.URL)
+		if err != nil {
+			t.Fatalf("cli2 pre-revocation request %d: %v", i, err)
+		}
+		_ = r.Body.Close()
+	}
+
+	// Rotate cli2's CA trust store to CA2-only (revoking CA1).
+	writeAtomicFile(t, cli2CAFile, ca2.caPEM)
+	if err := cli2Bundle.Reload(); err != nil {
+		t.Fatalf("cli2Bundle CA2-only reload: %v", err)
+	}
+	if r, err := cli2HTTP.Get(srv.URL); err == nil {
+		_ = r.Body.Close()
+		t.Fatalf("client with revoked CA1 unexpectedly resumed session with CA1 server (didResume=%v)",
+			r.TLS != nil && r.TLS.DidResume)
+	}
+}
+
+func TestDynamicCertBundle_DialTLSContextHandshakeTimeout(t *testing.T) {
+	dir := t.TempDir()
+	pki := newTestPKI(t, "timeout-ca")
+	caFile := filepath.Join(dir, "ca.pem")
+	writeAtomicFile(t, caFile, pki.caPEM)
+	cPEM, kPEM, _ := pki.issueCert(t, tlsconfig.RoleNode, "cli-timeout", nil)
+	certPath := filepath.Join(dir, "cli.crt")
+	keyPath := filepath.Join(dir, "cli.key")
+	writeAtomicFile(t, certPath, cPEM)
+	writeAtomicFile(t, keyPath, kPEM)
+
+	bundle, err := tlsconfig.NewDynamicCertBundle(tlsconfig.Config{
+		CertFile: certPath, KeyFile: keyPath, CAFile: caFile, RequireClientCert: true, ReloadCheckInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewDynamicCertBundle: %v", err)
+	}
+	defer func() { _ = bundle.Close() }()
+
+	// Raw TCP listener that accepts and stalls forever without speaking TLS.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	accepted := make(chan net.Conn, 2)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+	defer func() {
+		for {
+			select {
+			case c := <-accepted:
+				_ = c.Close()
+			default:
+				return
+			}
+		}
+	}()
+
+	// Intentionally set http.Client.Timeout = 0 (unbounded) and pass
+	// context.Background() to prove DialTLSContext's HandshakeTimeout bounds the hang!
+	hc := tlsconfig.NewBundleHTTPClient(bundle, tlsconfig.ClientOptions{
+		HandshakeTimeout: 150 * time.Millisecond,
+	}, 2*time.Second, 0, 0)
+
+	start := time.Now()
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://"+ln.Addr().String()+"/healthz", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	resp, err := hc.Do(req)
+	elapsed := time.Since(start)
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected stalled TLS handshake to fail with timeout")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("stalled TLS handshake took %v, expected bounded ~150ms", elapsed)
 	}
 }
 

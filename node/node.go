@@ -258,11 +258,11 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		switch normCfg.Mode {
 		case ModeSelfHosted:
 			transport, err := tcp.NewTCPTransport(tcp.TCPConfig{
-				ListenAddr:      normCfg.RaftAddr,
-				Peers:           filterRemotePeers(normCfg.NodeID, normCfg.Peers),
-				TLSConfig:       n.tls.raftServerTLS(),
-				ClientTLSConfig: n.tls.raftClientTLS(),
-				PeerAuthorizer:  n.tls.raftAuthorizer(),
+				ListenAddr:         normCfg.RaftAddr,
+				Peers:              filterRemotePeers(normCfg.NodeID, normCfg.Peers),
+				TLSConfig:          n.tls.raftServerTLS(),
+				GetClientTLSConfig: n.tls.raftClientTLSFactory(),
+				PeerAuthorizer:     n.tls.raftAuthorizer(),
 			})
 			if err != nil {
 				return nil, fmt.Errorf("node: start tcp raft transport: %w", err)

@@ -1794,9 +1794,11 @@ func TestTCPTransport_mTLSReconnectAfterCertRotation(t *testing.T) {
 			TLSConfig: b.ServerTLSConfig(tlsconfig.ServerOptions{
 				AllowedClientRoles: []tlsconfig.Role{tlsconfig.RoleNode},
 			}),
-			ClientTLSConfig: b.ClientTLSConfig(tlsconfig.ClientOptions{
-				AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleNode},
-			}),
+			GetClientTLSConfig: func(addr string) (*tls.Config, error) {
+				return b.ClientTLSConfigForAddr(addr, tlsconfig.ClientOptions{
+					AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleNode},
+				})
+			},
 			PeerAuthorizer: tcp.RolePeerAuthorizer(tlsconfig.RoleNode),
 		})
 		if err != nil {
@@ -1889,10 +1891,12 @@ func TestTCPTransport_mTLSReconnectAfterCertRotation(t *testing.T) {
 
 	// Verify fresh dials to each node present the rotated certificate serial number.
 	for _, id := range nodeIDs {
-		probeCfg := bundles[1].ClientTLSConfig(tlsconfig.ClientOptions{
+		probeCfg, err := bundles[1].ClientTLSConfigForAddr(transports[id].Addr(), tlsconfig.ClientOptions{
 			AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleNode},
 		})
-		probeCfg.ServerName = "127.0.0.1"
+		if err != nil {
+			t.Fatalf("ClientTLSConfigForAddr(%d): %v", id, err)
+		}
 		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", transports[id].Addr(), probeCfg)
 		if err != nil {
 			t.Fatalf("post-rotation dial to node %d: %v", id, err)
@@ -1998,9 +2002,11 @@ func BenchmarkTCPTransport_PlaintextVsMTLS13(b *testing.B) {
 					}
 					dstCfg.TLSConfig = srvTLS
 					dstCfg.PeerAuthorizer = tcp.RolePeerAuthorizer(tlsconfig.RoleNode)
-					srcCfg.ClientTLSConfig = cliBundle.ClientTLSConfig(tlsconfig.ClientOptions{
-						AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleNode},
-					})
+					srcCfg.GetClientTLSConfig = func(addr string) (*tls.Config, error) {
+						return cliBundle.ClientTLSConfigForAddr(addr, tlsconfig.ClientOptions{
+							AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleNode},
+						})
+					}
 				}
 
 				dst, err := tcp.NewTCPTransport(dstCfg)

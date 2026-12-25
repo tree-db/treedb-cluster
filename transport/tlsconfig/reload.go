@@ -25,9 +25,13 @@ import (
 	"time"
 )
 
-// DefaultReloadCheckInterval is the default background polling interval used
-// by DynamicCertBundle to detect rotated certificates/CA bundles on disk.
-const DefaultReloadCheckInterval = 5 * time.Second
+const (
+	// DefaultReloadCheckInterval is the default background polling interval used
+	// by DynamicCertBundle to detect rotated certificates/CA bundles on disk.
+	DefaultReloadCheckInterval = 5 * time.Second
+
+	defaultTLSHandshakeTimeout = 5 * time.Second
+)
 
 // AlertAccessDenied is the RFC 8446 TLS 1.3 access_denied(49) alert code.
 const AlertAccessDenied = tls.AlertError(49)
@@ -84,7 +88,11 @@ func (e *RoleAuthError) Unwrap() []error {
 
 // ParseRole parses a canonical TreeDB TLS role name.
 func ParseRole(raw string) (Role, bool) {
-	switch Role(strings.ToLower(strings.TrimSpace(raw))) {
+	return parseRoleExact(strings.TrimSpace(raw))
+}
+
+func parseRoleExact(raw string) (Role, bool) {
+	switch Role(strings.ToLower(raw)) {
 	case RoleNode:
 		return RoleNode, true
 	case RoleSafekeeper:
@@ -98,6 +106,56 @@ func ParseRole(raw string) (Role, bool) {
 	}
 }
 
+func isValidIDSegment(id string) bool {
+	if id == "" || id == "." || id == ".." {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidSPIFFETrustDomain(host string) bool {
+	if host == "" || len(host) > 255 {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '.' && c != '-' && c != '_' {
+			return false
+		}
+	}
+	if host[0] == '.' || host[len(host)-1] == '.' || strings.Contains(host, "..") {
+		return false
+	}
+	return true
+}
+
+func isValidRFC1123Label(label string) bool {
+	if len(label) == 0 || len(label) > 63 {
+		return false
+	}
+	isAlnum := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+	}
+	if !isAlnum(label[0]) || !isAlnum(label[len(label)-1]) {
+		return false
+	}
+	for i := 1; i < len(label)-1; i++ {
+		c := label[i]
+		if !isAlnum(c) && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 // FormatRoleURI formats the canonical URI SAN identity:
 // treedb://role/{node|safekeeper|controlplane|client}/<id>.
 func FormatRoleURI(role Role, id string) string {
@@ -107,6 +165,9 @@ func FormatRoleURI(role Role, id string) string {
 // ParseRoleURI parses a TreeDB URI SAN (treedb://role/<role>/<id>) or
 // SPIFFE URI SAN (spiffe://<trust-domain>/role/<role>/<id>).
 func ParseRoleURI(raw string) (Identity, bool) {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return Identity{}, false
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return Identity{}, false
@@ -115,13 +176,20 @@ func ParseRoleURI(raw string) (Identity, bool) {
 }
 
 func parseRoleParsedURI(u *url.URL, raw string) (Identity, bool) {
-	if u == nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
+	if u == nil || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return Identity{}, false
+	}
+	// Reject percent-encoded path tricks (e.g. %20, %2f, %2e).
+	if u.RawPath != "" && u.RawPath != u.Path {
 		return Identity{}, false
 	}
 	scheme := strings.ToLower(u.Scheme)
 	switch scheme {
 	case "treedb":
-		if !strings.EqualFold(u.Host, "role") {
+		if !strings.EqualFold(u.Host, "role") || strings.ContainsRune(u.Host, ':') {
+			return Identity{}, false
+		}
+		if !strings.HasPrefix(u.Path, "/") {
 			return Identity{}, false
 		}
 		trimmed := strings.TrimPrefix(u.Path, "/")
@@ -131,10 +199,10 @@ func parseRoleParsedURI(u *url.URL, raw string) (Identity, bool) {
 		}
 		rolePart := trimmed[:slash]
 		idPart := trimmed[slash+1:]
-		if strings.ContainsRune(idPart, '/') || strings.TrimSpace(idPart) != idPart || idPart == "" {
+		if !isValidIDSegment(idPart) {
 			return Identity{}, false
 		}
-		role, ok := ParseRole(rolePart)
+		role, ok := parseRoleExact(rolePart)
 		if !ok {
 			return Identity{}, false
 		}
@@ -144,24 +212,23 @@ func parseRoleParsedURI(u *url.URL, raw string) (Identity, bool) {
 		return Identity{Role: role, ID: idPart, Raw: raw}, true
 
 	case "spiffe":
-		if u.Host == "" {
+		if !isValidSPIFFETrustDomain(u.Host) {
 			return Identity{}, false
 		}
-		trimmed := strings.TrimPrefix(u.Path, "/")
-		if !strings.HasPrefix(trimmed, "role/") {
+		if !strings.HasPrefix(u.Path, "/role/") {
 			return Identity{}, false
 		}
-		rest := strings.TrimPrefix(trimmed, "role/")
+		rest := strings.TrimPrefix(u.Path, "/role/")
 		slash := strings.IndexByte(rest, '/')
 		if slash <= 0 || slash == len(rest)-1 {
 			return Identity{}, false
 		}
 		rolePart := rest[:slash]
 		idPart := rest[slash+1:]
-		if strings.ContainsRune(idPart, '/') || strings.TrimSpace(idPart) != idPart || idPart == "" {
+		if !isValidIDSegment(idPart) {
 			return Identity{}, false
 		}
-		role, ok := ParseRole(rolePart)
+		role, ok := parseRoleExact(rolePart)
 		if !ok {
 			return Identity{}, false
 		}
@@ -175,23 +242,32 @@ func parseRoleParsedURI(u *url.URL, raw string) (Identity, bool) {
 	}
 }
 
-// ParseRoleDNS parses a DNS SAN fallback of the form:
+// ParseRoleDNS parses a strict RFC-1123 DNS SAN fallback of the form:
 //   - <id>.<role>.treedb
 //   - <id>.<role>.treedb.internal
 //   - <id>.<role>.treedb.local
+//
+// Wildcards (*), empty/malformed labels (..), whitespace, and non-RFC-1123
+// characters are rejected.
 func ParseRoleDNS(dns string) (Identity, bool) {
-	trimmed := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(dns), "."))
-	if trimmed == "" {
+	if dns == "" || strings.TrimSpace(dns) != dns {
+		return Identity{}, false
+	}
+	lower := strings.ToLower(dns)
+	if strings.HasSuffix(lower, ".") {
+		lower = strings.TrimSuffix(lower, ".")
+	}
+	if lower == "" || strings.HasPrefix(lower, ".") || strings.HasSuffix(lower, ".") {
 		return Identity{}, false
 	}
 	var prefix string
 	switch {
-	case strings.HasSuffix(trimmed, ".treedb.internal"):
-		prefix = strings.TrimSuffix(trimmed, ".treedb.internal")
-	case strings.HasSuffix(trimmed, ".treedb.local"):
-		prefix = strings.TrimSuffix(trimmed, ".treedb.local")
-	case strings.HasSuffix(trimmed, ".treedb"):
-		prefix = strings.TrimSuffix(trimmed, ".treedb")
+	case strings.HasSuffix(lower, ".treedb.internal"):
+		prefix = strings.TrimSuffix(lower, ".treedb.internal")
+	case strings.HasSuffix(lower, ".treedb.local"):
+		prefix = strings.TrimSuffix(lower, ".treedb.local")
+	case strings.HasSuffix(lower, ".treedb"):
+		prefix = strings.TrimSuffix(lower, ".treedb")
 	default:
 		return Identity{}, false
 	}
@@ -201,12 +277,19 @@ func ParseRoleDNS(dns string) (Identity, bool) {
 	}
 	idPart := prefix[:dot]
 	rolePart := prefix[dot+1:]
-	if idPart == "" || strings.ContainsRune(idPart, ' ') {
-		return Identity{}, false
-	}
-	role, ok := ParseRole(rolePart)
+	role, ok := parseRoleExact(rolePart)
 	if !ok {
 		return Identity{}, false
+	}
+	// Validate every DNS label in idPart strictly under RFC 1123 (rejects '*', '..', etc.).
+	start := 0
+	for i := 0; i <= len(idPart); i++ {
+		if i == len(idPart) || idPart[i] == '.' {
+			if !isValidRFC1123Label(idPart[start:i]) {
+				return Identity{}, false
+			}
+			start = i + 1
+		}
 	}
 	return Identity{Role: role, ID: idPart, Raw: dns}, true
 }
@@ -240,9 +323,11 @@ func roleAllowed(r Role, allowed []Role) bool {
 	return false
 }
 
-// AuthorizeCert verifies that cert carries at least one TreeDB role SAN
-// matching allowedRoles. On the authorized fast path it performs zero heap
-// allocations.
+// AuthorizeCert verifies that cert carries a consistent TreeDB role SAN
+// matching allowedRoles. When explicit treedb:// or spiffe:// URI SANs are
+// present, authorization uses ONLY those explicit URI SANs (ignoring DNS SAN
+// fallbacks). Conflicting role SANs fail closed. On the authorized fast path it
+// performs zero heap allocations.
 func AuthorizeCert(cert *x509.Certificate, allowedRoles ...Role) (Identity, error) {
 	if cert == nil {
 		return Identity{}, &RoleAuthError{Sentinel: ErrMissingIdentity, Detail: "nil peer certificate"}
@@ -250,37 +335,64 @@ func AuthorizeCert(cert *x509.Certificate, allowedRoles ...Role) (Identity, erro
 	if len(allowedRoles) == 0 {
 		return Identity{}, &RoleAuthError{Sentinel: ErrUnauthorizedRole, Detail: "no allowed roles configured"}
 	}
-	foundAny := false
-	var firstRole Role
+
+	// Pass 1: Explicit URI SANs take strict precedence over DNS fallbacks.
+	var (
+		uriFound bool
+		uriIdent Identity
+	)
 	for _, u := range cert.URIs {
 		if id, ok := parseRoleParsedURI(u, ""); ok {
-			if !foundAny {
-				foundAny = true
-				firstRole = id.Role
-			}
-			if roleAllowed(id.Role, allowedRoles) {
-				return id, nil
+			if !uriFound {
+				uriFound = true
+				uriIdent = id
+			} else if id.Role != uriIdent.Role {
+				return Identity{}, &RoleAuthError{
+					Sentinel: ErrUnauthorizedRole,
+					Detail:   fmt.Sprintf("conflicting URI role SANs %q and %q", uriIdent.Role, id.Role),
+				}
 			}
 		}
 	}
+	if uriFound {
+		if roleAllowed(uriIdent.Role, allowedRoles) {
+			return uriIdent, nil
+		}
+		return Identity{}, &RoleAuthError{
+			Sentinel: ErrUnauthorizedRole,
+			Detail:   fmt.Sprintf("role %q not in allowed %v", uriIdent.Role, allowedRoles),
+		}
+	}
+
+	// Pass 2: DNS SAN fallback when no explicit role URI SAN is present.
+	var (
+		dnsFound bool
+		dnsIdent Identity
+	)
 	for _, dns := range cert.DNSNames {
 		if id, ok := ParseRoleDNS(dns); ok {
-			if !foundAny {
-				foundAny = true
-				firstRole = id.Role
-			}
-			if roleAllowed(id.Role, allowedRoles) {
-				return id, nil
+			if !dnsFound {
+				dnsFound = true
+				dnsIdent = id
+			} else if id.Role != dnsIdent.Role {
+				return Identity{}, &RoleAuthError{
+					Sentinel: ErrUnauthorizedRole,
+					Detail:   fmt.Sprintf("conflicting DNS role SANs %q and %q", dnsIdent.Role, id.Role),
+				}
 			}
 		}
 	}
-	if !foundAny {
-		return Identity{}, &RoleAuthError{Sentinel: ErrMissingIdentity, Detail: fmt.Sprintf("subject=%q", cert.Subject.CommonName)}
+	if dnsFound {
+		if roleAllowed(dnsIdent.Role, allowedRoles) {
+			return dnsIdent, nil
+		}
+		return Identity{}, &RoleAuthError{
+			Sentinel: ErrUnauthorizedRole,
+			Detail:   fmt.Sprintf("role %q not in allowed %v", dnsIdent.Role, allowedRoles),
+		}
 	}
-	return Identity{}, &RoleAuthError{
-		Sentinel: ErrUnauthorizedRole,
-		Detail:   fmt.Sprintf("role %q not in allowed %v", firstRole, allowedRoles),
-	}
+
+	return Identity{}, &RoleAuthError{Sentinel: ErrMissingIdentity, Detail: fmt.Sprintf("subject=%q", cert.Subject.CommonName)}
 }
 
 // AuthorizeConnectionState verifies the cryptographically verified leaf
@@ -350,7 +462,8 @@ type ServerOptions struct {
 	NextProtos []string
 }
 
-// ClientOptions customizes a client *tls.Config built by DynamicCertBundle.
+// ClientOptions customizes a client *tls.Config or DialTLSContext built by
+// DynamicCertBundle.
 type ClientOptions struct {
 	// ServerName overrides Config.ServerName when non-empty.
 	ServerName string
@@ -359,15 +472,19 @@ type ClientOptions struct {
 	AllowedServerRoles []Role
 	// NextProtos optionally sets ALPN protocols.
 	NextProtos []string
+	// HandshakeTimeout bounds TLS handshakes inside DialTLSContext (defaults to 5s).
+	HandshakeTimeout time.Duration
 }
 
 type certSnapshot struct {
-	cert       *tls.Certificate
-	leaf       *x509.Certificate
-	caPool     *x509.CertPool
-	digest     [32]byte
-	loadedAt   time.Time
-	generation uint64
+	cert               *tls.Certificate
+	leaf               *x509.Certificate
+	caPool             *x509.CertPool
+	ticketKey          [32]byte
+	clientSessionCache tls.ClientSessionCache
+	digest             [32]byte
+	loadedAt           time.Time
+	generation         uint64
 }
 
 type cachedServerTLS struct {
@@ -375,12 +492,37 @@ type cachedServerTLS struct {
 	cfg *tls.Config
 }
 
+type dynamicSessionCache struct {
+	b *DynamicCertBundle
+}
+
+func (c dynamicSessionCache) Get(sessionKey string) (*tls.ClientSessionState, bool) {
+	if c.b == nil {
+		return nil, false
+	}
+	snap := c.b.snap.Load()
+	if snap == nil || snap.clientSessionCache == nil {
+		return nil, false
+	}
+	return snap.clientSessionCache.Get(sessionKey)
+}
+
+func (c dynamicSessionCache) Put(sessionKey string, cs *tls.ClientSessionState) {
+	if c.b == nil {
+		return
+	}
+	snap := c.b.snap.Load()
+	if snap == nil || snap.clientSessionCache == nil {
+		return
+	}
+	snap.clientSessionCache.Put(sessionKey, cs)
+}
+
 // DynamicCertBundle manages an atomically hot-reloaded X.509 certificate,
 // private key, and optional root CA pool backed by a lock-free atomic.Pointer.
 type DynamicCertBundle struct {
-	cfg        Config
-	snap       atomic.Pointer[certSnapshot]
-	ticketKeys [][32]byte
+	cfg  Config
+	snap atomic.Pointer[certSnapshot]
 
 	reloadMu sync.Mutex
 
@@ -408,17 +550,11 @@ func NewDynamicCertBundle(cfg Config) (*DynamicCertBundle, error) {
 		norm.ReloadCheckInterval = DefaultReloadCheckInterval
 	}
 
-	var ticketKey [32]byte
-	if _, err := rand.Read(ticketKey[:]); err != nil {
-		return nil, fmt.Errorf("tlsconfig: generate session ticket key: %w", err)
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &DynamicCertBundle{
-		cfg:        norm,
-		ticketKeys: [][32]byte{ticketKey},
-		ctx:        ctx,
-		cancel:     cancel,
+		cfg:    norm,
+		ctx:    ctx,
+		cancel: cancel,
 	}
 
 	if err := b.Reload(); err != nil {
@@ -508,8 +644,10 @@ func computeBundleDigest(certPEM, keyPEM, caPEM []byte) [32]byte {
 
 // Reload reads the configured cert, key, and CA files from disk and atomically
 // swaps the active certSnapshot if their contents changed and parse cleanly.
-// Any read, parse, or keypair mismatch error leaves the previous valid
-// snapshot intact.
+// Each reload rotates both the server session ticket key and the client session
+// cache so stale TLS 1.3 resumption tickets can never bypass a revoked CA or
+// rotated certificate. Any read, parse, or keypair mismatch error leaves the
+// previous valid snapshot intact.
 func (b *DynamicCertBundle) Reload() error {
 	if b == nil {
 		return fmt.Errorf("%w: bundle is nil", ErrInvalidConfig)
@@ -576,17 +714,24 @@ func (b *DynamicCertBundle) Reload() error {
 		caPool = pool
 	}
 
+	var ticketKey [32]byte
+	if _, err := rand.Read(ticketKey[:]); err != nil {
+		return fmt.Errorf("tlsconfig: generate session ticket key: %w", err)
+	}
+
 	var nextGen uint64 = 1
 	if cur != nil {
 		nextGen = cur.generation + 1
 	}
 	next := &certSnapshot{
-		cert:       certPtr,
-		leaf:       leaf,
-		caPool:     caPool,
-		digest:     digest,
-		loadedAt:   b.now(),
-		generation: nextGen,
+		cert:               certPtr,
+		leaf:               leaf,
+		caPool:             caPool,
+		ticketKey:          ticketKey,
+		clientSessionCache: tls.NewLRUClientSessionCache(64),
+		digest:             digest,
+		loadedAt:           b.now(),
+		generation:         nextGen,
 	}
 	b.snap.Store(next)
 	return nil
@@ -643,18 +788,15 @@ func (b *DynamicCertBundle) GetClientCertificate(*tls.CertificateRequestInfo) (*
 		return nil, fmt.Errorf("%w: bundle is nil", ErrInvalidConfig)
 	}
 	snap := b.snap.Load()
-	if snap == nil {
-		return &tls.Certificate{}, nil
-	}
-	if snap.cert == nil {
+	if snap == nil || snap.cert == nil {
 		return &tls.Certificate{}, nil
 	}
 	return snap.cert, nil
 }
 
 // ServerTLSConfig returns a TLS 1.3 *tls.Config that atomically serves the
-// latest hot-reloaded server certificate and client CA pool without mutex
-// contention during concurrent handshakes.
+// latest hot-reloaded server certificate, client CA pool, and per-snapshot
+// session ticket key without mutex contention during concurrent handshakes.
 func (b *DynamicCertBundle) ServerTLSConfig(opts ServerOptions) *tls.Config {
 	requireClient := b.cfg.RequireClientCert
 	if opts.RequireClientCert != nil {
@@ -691,9 +833,7 @@ func (b *DynamicCertBundle) ServerTLSConfig(opts ServerOptions) *tls.Config {
 		if b.cfg.Now != nil {
 			cfg.Time = b.cfg.Now
 		}
-		if len(b.ticketKeys) > 0 {
-			cfg.SetSessionTicketKeys(b.ticketKeys)
-		}
+		cfg.SetSessionTicketKeys([][32]byte{snap.ticketKey})
 		if len(allowedRoles) > 0 {
 			cfg.VerifyConnection = func(cs tls.ConnectionState) error {
 				if !requireClient && len(cs.PeerCertificates) == 0 {
@@ -732,9 +872,70 @@ func (b *DynamicCertBundle) ServerTLSConfig(opts ServerOptions) *tls.Config {
 	return outer
 }
 
-// ClientTLSConfig returns a TLS 1.3 *tls.Config that atomically presents the
-// latest hot-reloaded client certificate and verifies server certificates
-// against the latest hot-reloaded CA bundle and optional server SAN roles.
+// ClientTLSConfigForAddr builds a per-dial TLS 1.3 *tls.Config for addr
+// (host:port or bare host/IP) using standard Go crypto/tls certificate, DNS
+// SAN, and IP SAN verification against the latest hot-reloaded CA pool and
+// per-snapshot ClientSessionCache (zero InsecureSkipVerify).
+func (b *DynamicCertBundle) ClientTLSConfigForAddr(addr string, opts ClientOptions) (*tls.Config, error) {
+	if b == nil {
+		return nil, fmt.Errorf("%w: bundle is nil", ErrInvalidConfig)
+	}
+	snap := b.snap.Load()
+	var (
+		roots        *x509.CertPool
+		sessionCache tls.ClientSessionCache
+	)
+	if snap != nil {
+		roots = snap.caPool
+		sessionCache = snap.clientSessionCache
+	}
+	if roots == nil && b.cfg.CAFile != "" {
+		return nil, fmt.Errorf("%w: CA pool not loaded", ErrInvalidConfig)
+	}
+
+	targetHost := strings.TrimSpace(opts.ServerName)
+	if targetHost == "" {
+		targetHost = b.cfg.ServerName
+	}
+	if targetHost == "" {
+		if host, _, herr := net.SplitHostPort(strings.TrimSpace(addr)); herr == nil {
+			targetHost = host
+		} else {
+			targetHost = strings.TrimSpace(addr)
+		}
+	}
+	if targetHost == "" {
+		return nil, fmt.Errorf("%w: missing target host/ServerName for TLS verification", ErrInvalidConfig)
+	}
+
+	allowedRoles := append([]Role(nil), opts.AllowedServerRoles...)
+	nextProtos := append([]string(nil), opts.NextProtos...)
+
+	cfg := &tls.Config{
+		MinVersion:           tls.VersionTLS13,
+		ServerName:           targetHost,
+		RootCAs:              roots,
+		GetClientCertificate: b.GetClientCertificate,
+		ClientSessionCache:   sessionCache,
+		NextProtos:           nextProtos,
+	}
+	if b.cfg.Now != nil {
+		cfg.Time = b.cfg.Now
+	}
+	if len(allowedRoles) > 0 {
+		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			_, err := AuthorizeConnectionState(&cs, allowedRoles...)
+			return err
+		}
+	}
+	return cfg, nil
+}
+
+// ClientTLSConfig returns a reusable TLS 1.3 *tls.Config for callers that need
+// a static *tls.Config (e.g., DNS-named peers or explicit ServerName). For
+// IP-literal peers (where TLS SNI strips the IP from cs.ServerName), callers
+// MUST either set opts.ServerName explicitly or prefer ClientTLSConfigForAddr /
+// DialTLSContext; missing ServerName fails closed.
 func (b *DynamicCertBundle) ClientTLSConfig(opts ClientOptions) *tls.Config {
 	serverName := strings.TrimSpace(opts.ServerName)
 	if serverName == "" {
@@ -747,12 +948,11 @@ func (b *DynamicCertBundle) ClientTLSConfig(opts ClientOptions) *tls.Config {
 		MinVersion:           tls.VersionTLS13,
 		ServerName:           serverName,
 		GetClientCertificate: b.GetClientCertificate,
-		ClientSessionCache:   tls.NewLRUClientSessionCache(64),
+		ClientSessionCache:   dynamicSessionCache{b: b},
 		NextProtos:           nextProtos,
-		// Standard verification is superseded by VerifyConnection below so that
-		// hot-reloaded CA bundles take effect dynamically without rebuilding
-		// client transports. VerifyConnection performs full x509 chain, EKU,
-		// hostname/IP, and optional SAN role verification and fails closed.
+		// Dynamic CA hot-reload on a static *tls.Config requires verifying the
+		// chain against the latest atomic CA pool in VerifyConnection. Empty
+		// dnsName fails closed so IP-literal peers cannot skip SAN checks.
 		InsecureSkipVerify: true,
 		VerifyConnection: func(cs tls.ConnectionState) error {
 			if len(cs.PeerCertificates) == 0 {
@@ -766,13 +966,16 @@ func (b *DynamicCertBundle) ClientTLSConfig(opts ClientOptions) *tls.Config {
 			if roots == nil && b.cfg.CAFile != "" {
 				return fmt.Errorf("%w: CA pool not loaded", ErrInvalidConfig)
 			}
-			intermediates := x509.NewCertPool()
-			for _, cert := range cs.PeerCertificates[1:] {
-				intermediates.AddCert(cert)
-			}
 			dnsName := cs.ServerName
 			if dnsName == "" {
 				dnsName = serverName
+			}
+			if dnsName == "" {
+				return errors.New("tlsconfig: missing ServerName for peer verification (use ClientTLSConfigForAddr or DialTLSContext for IP-literal peers)")
+			}
+			intermediates := x509.NewCertPool()
+			for _, cert := range cs.PeerCertificates[1:] {
+				intermediates.AddCert(cert)
 			}
 			verifyOpts := x509.VerifyOptions{
 				Roots:         roots,
@@ -846,65 +1049,37 @@ func writeForbiddenJSON(w http.ResponseWriter, msg string) {
 }
 
 // DialTLSContext returns a DialTLSContext function suitable for http.Transport
-// that atomically loads the latest hot-reloaded CA pool and client certificate
-// on every new TLS 1.3 handshake using standard Go crypto/tls verification
-// (verifying both DNS SANs and IP SANs against the dialed host) plus optional
-// server SAN role enforcement.
+// that atomically loads the latest hot-reloaded CA pool, client certificate,
+// and per-snapshot ClientSessionCache on every new TLS 1.3 handshake using
+// standard Go crypto/tls DNS+IP SAN verification and a bounded handshake
+// timeout.
 func (b *DynamicCertBundle) DialTLSContext(dialTimeout time.Duration, opts ClientOptions) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	if dialTimeout <= 0 {
 		dialTimeout = 5 * time.Second
+	}
+	hsTimeout := opts.HandshakeTimeout
+	if hsTimeout <= 0 {
+		hsTimeout = defaultTLSHandshakeTimeout
 	}
 	dialer := &net.Dialer{
 		Timeout:   dialTimeout,
 		KeepAlive: 30 * time.Second,
 	}
-	serverNameOverride := strings.TrimSpace(opts.ServerName)
-	if serverNameOverride == "" {
-		serverNameOverride = b.cfg.ServerName
-	}
-	allowedRoles := append([]Role(nil), opts.AllowedServerRoles...)
-	nextProtos := append([]string(nil), opts.NextProtos...)
-	sessionCache := tls.NewLRUClientSessionCache(64)
 
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		raw, err := dialer.DialContext(ctx, network, addr)
 		if err != nil {
 			return nil, err
 		}
-		snap := b.snap.Load()
-		var roots *x509.CertPool
-		if snap != nil {
-			roots = snap.caPool
-		}
-		if roots == nil && b.cfg.CAFile != "" {
+		tlsCfg, err := b.ClientTLSConfigForAddr(addr, opts)
+		if err != nil {
 			_ = raw.Close()
-			return nil, fmt.Errorf("%w: CA pool not loaded", ErrInvalidConfig)
+			return nil, err
 		}
-		targetHost := serverNameOverride
-		if targetHost == "" {
-			if host, _, herr := net.SplitHostPort(addr); herr == nil {
-				targetHost = host
-			}
-		}
-		tlsCfg := &tls.Config{
-			MinVersion:           tls.VersionTLS13,
-			ServerName:           targetHost,
-			RootCAs:              roots,
-			GetClientCertificate: b.GetClientCertificate,
-			ClientSessionCache:   sessionCache,
-			NextProtos:           nextProtos,
-		}
-		if b.cfg.Now != nil {
-			tlsCfg.Time = b.cfg.Now
-		}
-		if len(allowedRoles) > 0 {
-			tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
-				_, err := AuthorizeConnectionState(&cs, allowedRoles...)
-				return err
-			}
-		}
+		hsCtx, cancel := context.WithTimeout(ctx, hsTimeout)
+		defer cancel()
 		tc := tls.Client(raw, tlsCfg)
-		if err := tc.HandshakeContext(ctx); err != nil {
+		if err := tc.HandshakeContext(hsCtx); err != nil {
 			_ = raw.Close()
 			return nil, err
 		}
@@ -931,7 +1106,7 @@ func NewHTTPClient(tlsCfg *tls.Config, dialTimeout, respHeaderTimeout, timeout t
 		Timeout:   dialTimeout,
 		KeepAlive: 30 * time.Second,
 	}).DialContext
-	tr.TLSHandshakeTimeout = 5 * time.Second
+	tr.TLSHandshakeTimeout = defaultTLSHandshakeTimeout
 	tr.ResponseHeaderTimeout = respHeaderTimeout
 	if tlsCfg != nil {
 		tr.TLSClientConfig = tlsCfg.Clone()
@@ -947,36 +1122,15 @@ func NewHTTPClient(tlsCfg *tls.Config, dialTimeout, respHeaderTimeout, timeout t
 
 // NewBundleHTTPClient builds a bounded *http.Client backed by bundle's
 // DialTLSContext so every new HTTPS connection uses standard Go TLS 1.3
-// hostname/IP verification against the latest hot-reloaded CA pool and client
-// certificate.
+// hostname/IP verification against the latest hot-reloaded CA pool, client
+// certificate, and per-snapshot session cache with a bounded handshake timeout.
 func NewBundleHTTPClient(bundle *DynamicCertBundle, opts ClientOptions, dialTimeout, respHeaderTimeout, timeout time.Duration) *http.Client {
+	hc := NewHTTPClient(nil, dialTimeout, respHeaderTimeout, timeout)
 	if bundle == nil {
-		return NewHTTPClient(nil, dialTimeout, respHeaderTimeout, timeout)
+		return hc
 	}
-	if dialTimeout <= 0 {
-		dialTimeout = 5 * time.Second
+	if tr, ok := hc.Transport.(*http.Transport); ok {
+		tr.DialTLSContext = bundle.DialTLSContext(dialTimeout, opts)
 	}
-	if respHeaderTimeout <= 0 {
-		respHeaderTimeout = 15 * time.Second
-	}
-	var tr *http.Transport
-	if base, ok := http.DefaultTransport.(*http.Transport); ok {
-		tr = base.Clone()
-	} else {
-		tr = &http.Transport{}
-	}
-	tr.DialContext = (&net.Dialer{
-		Timeout:   dialTimeout,
-		KeepAlive: 30 * time.Second,
-	}).DialContext
-	tr.DialTLSContext = bundle.DialTLSContext(dialTimeout, opts)
-	tr.TLSHandshakeTimeout = 5 * time.Second
-	tr.ResponseHeaderTimeout = respHeaderTimeout
-	return &http.Client{
-		Transport: tr,
-		Timeout:   timeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	return hc
 }

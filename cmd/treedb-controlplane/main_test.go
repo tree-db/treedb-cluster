@@ -390,12 +390,12 @@ func TestControlPlane_mTLSFlagsAndRoleAuth(t *testing.T) {
 	}
 	defer func() { _ = cliBundle.Close() }()
 
-	cpHTTP := tlsconfig.NewHTTPClient(cpBundle.ClientTLSConfig(tlsconfig.ClientOptions{
+	cpHTTP := tlsconfig.NewBundleHTTPClient(cpBundle, tlsconfig.ClientOptions{
 		AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleControlPlane},
-	}), 2*time.Second, 5*time.Second, 5*time.Second)
-	cliHTTP := tlsconfig.NewHTTPClient(cliBundle.ClientTLSConfig(tlsconfig.ClientOptions{
+	}, 2*time.Second, 5*time.Second, 5*time.Second)
+	cliHTTP := tlsconfig.NewBundleHTTPClient(cliBundle, tlsconfig.ClientOptions{
 		AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleControlPlane},
-	}), 2*time.Second, 5*time.Second, 5*time.Second)
+	}, 2*time.Second, 5*time.Second, 5*time.Second)
 
 	baseURL := "https://" + listenAddr
 	deadline := time.Now().Add(10 * time.Second)
@@ -441,5 +441,245 @@ func TestControlPlane_mTLSFlagsAndRoleAuth(t *testing.T) {
 		NodeID: "n1", AZ: "az-1", Addr: "https://127.0.0.1:8080", Role: controlplane.NodeRoleCompute,
 	}); err != nil {
 		t.Fatalf("RegisterNode over mTLS 1.3: %v", err)
+	}
+}
+
+func TestControlPlane_ThreeProcessMetaRaftMTLSLeaderForwarding(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	dir := t.TempDir()
+	caPub, caPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("gen CA key: %v", err)
+	}
+	now := time.Now().Add(-time.Minute)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "metaraft-mtls-ca"},
+		NotBefore:             now,
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caPub, caPriv)
+	if err != nil {
+		t.Fatalf("create CA: %v", err)
+	}
+	caCert, _ := x509.ParseCertificate(caDER)
+	caPath := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600); err != nil {
+		t.Fatalf("write ca: %v", err)
+	}
+
+	writeRoleCert := func(name string, role tlsconfig.Role, ser int64) (string, string) {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("gen key: %v", err)
+		}
+		u, _ := url.Parse(tlsconfig.FormatRoleURI(role, name))
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(ser),
+			Subject:      pkix.Name{CommonName: name},
+			NotBefore:    now,
+			NotAfter:     now.Add(2 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+			DNSNames:     []string{"localhost"},
+			URIs:         []*url.URL{u},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, pub, caPriv)
+		if err != nil {
+			t.Fatalf("create leaf: %v", err)
+		}
+		kDER, _ := x509.MarshalPKCS8PrivateKey(priv)
+		cp := filepath.Join(dir, name+".crt")
+		kp := filepath.Join(dir, name+".key")
+		_ = os.WriteFile(cp, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
+		_ = os.WriteFile(kp, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kDER}), 0o600)
+		return cp, kp
+	}
+
+	cpCerts := make([]string, 3)
+	cpKeys := make([]string, 3)
+	for i := 0; i < 3; i++ {
+		cpCerts[i], cpKeys[i] = writeRoleCert(fmt.Sprintf("cp-%d", i+1), tlsconfig.RoleControlPlane, int64(100+i))
+	}
+	cliCert, cliKey := writeRoleCert("client-fwd", tlsconfig.RoleClient, 200)
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	httpAddrs := make([]string, 3)
+	raftAddrs := make([]string, 3)
+	raftPeerEntries := make([]string, 3)
+	httpPeerEntries := make([]string, 3)
+	for i := 0; i < 3; i++ {
+		httpAddrs[i] = reserveFreeAddr(t)
+		raftAddrs[i] = reserveFreeAddr(t)
+		raftPeerEntries[i] = fmt.Sprintf("%d=%s", i+1, raftAddrs[i])
+		httpPeerEntries[i] = fmt.Sprintf("%d=https://%s", i+1, httpAddrs[i])
+	}
+	raftPeersFlag := strings.Join(raftPeerEntries, ",")
+	httpPeersFlag := strings.Join(httpPeerEntries, ",")
+
+	procs := make([]*exec.Cmd, 3)
+	outputs := make([]*bytes.Buffer, 3)
+	for i := 0; i < 3; i++ {
+		dataDir := filepath.Join(dir, fmt.Sprintf("cp-mtls-proc-%d", i+1))
+		cmd := exec.Command(exe,
+			"-test.run=^TestMetaRaftHelperProcess$",
+			"--",
+			"-store=metaraft",
+			"-data-dir="+dataDir,
+			"-listen="+httpAddrs[i],
+			"-raft-node-id="+fmt.Sprintf("%d", i+1),
+			"-raft-addr="+raftAddrs[i],
+			"-raft-peers="+raftPeersFlag,
+			"-http-peers="+httpPeersFlag,
+			"-leader-forward=proxy",
+			"-executor=noop",
+			"-reconcile-interval=100ms",
+			"-raft-disable-sync=true",
+			"-tls-cert="+cpCerts[i],
+			"-tls-key="+cpKeys[i],
+			"-tls-ca="+caPath,
+			"-tls-require-client-cert=true",
+			"-tls-reload-interval=100ms",
+		)
+		cmd.Env = append(os.Environ(), "TREEDB_CP_METARAFT_HELPER=1")
+		buf := &bytes.Buffer{}
+		outputs[i] = buf
+		cmd.Stdout = buf
+		cmd.Stderr = buf
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start mTLS controlplane %d: %v", i+1, err)
+		}
+		procs[i] = cmd
+		procIdx := i
+		t.Cleanup(func() {
+			if procs[procIdx] != nil && procs[procIdx].Process != nil {
+				_ = procs[procIdx].Process.Kill()
+				_ = procs[procIdx].Wait()
+			}
+		})
+	}
+
+	cpBundle, err := tlsconfig.NewDynamicCertBundle(tlsconfig.Config{
+		CertFile: cpCerts[0], KeyFile: cpKeys[0], CAFile: caPath, RequireClientCert: true, ReloadCheckInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("cpBundle: %v", err)
+	}
+	defer func() { _ = cpBundle.Close() }()
+
+	cliBundle, err := tlsconfig.NewDynamicCertBundle(tlsconfig.Config{
+		CertFile: cliCert, KeyFile: cliKey, CAFile: caPath, RequireClientCert: true, ReloadCheckInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("cliBundle: %v", err)
+	}
+	defer func() { _ = cliBundle.Close() }()
+
+	cpHTTP := tlsconfig.NewBundleHTTPClient(cpBundle, tlsconfig.ClientOptions{
+		AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleControlPlane},
+	}, 2*time.Second, 5*time.Second, 5*time.Second)
+	cliHTTP := tlsconfig.NewBundleHTTPClient(cliBundle, tlsconfig.ClientOptions{
+		AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleControlPlane},
+	}, 2*time.Second, 5*time.Second, 5*time.Second)
+
+	type healthResp struct {
+		Status    string `json:"status"`
+		IsLeader  *bool  `json:"is_leader"`
+		LeaderURL string `json:"leader_url"`
+	}
+	leaderIdx := -1
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) && leaderIdx < 0 {
+		for i := 0; i < 3; i++ {
+			resp, err := cpHTTP.Get("https://" + httpAddrs[i] + "/v1/health")
+			if err != nil {
+				continue
+			}
+			var hr healthResp
+			_ = json.NewDecoder(resp.Body).Decode(&hr)
+			ver := uint16(0)
+			if resp.TLS != nil {
+				ver = resp.TLS.Version
+			}
+			_ = resp.Body.Close()
+			if ver == tls.VersionTLS13 && hr.Status == "ok" && hr.IsLeader != nil && *hr.IsLeader {
+				leaderIdx = i
+				break
+			}
+		}
+		if leaderIdx < 0 {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	if leaderIdx < 0 {
+		t.Fatalf("timed out waiting for 3-process mTLS MetaRaft leader; outputs:\n[1] %s\n[2] %s\n[3] %s",
+			outputs[0].String(), outputs[1].String(), outputs[2].String())
+	}
+	followerIdx := (leaderIdx + 1) % 3
+	followerURL := "https://" + httpAddrs[followerIdx]
+	leaderURL := "https://" + httpAddrs[leaderIdx]
+
+	// 1. RoleClient sending an admin mutation (POST /v1/partitions) to a FOLLOWER
+	// MUST be rejected with HTTP 403 BEFORE the follower proxies to the leader!
+	deniedResp, err := cliHTTP.Post(followerURL+"/v1/partitions", "application/json", strings.NewReader(`{"partition_id":"p-client-denied","tier":"cold"}`))
+	if err != nil {
+		t.Fatalf("client POST /v1/partitions to follower: %v", err)
+	}
+	_ = deniedResp.Body.Close()
+	if deniedResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("client POST /v1/partitions to follower status = %d, want 403 (must reject before leader proxy)", deniedResp.StatusCode)
+	}
+
+	// 2. RoleControlPlane sending RegisterNode + CreatePartition to the FOLLOWER
+	// MUST transparently forward over mTLS 1.3 proxyHTTPClient to the leader!
+	followerClient, err := controlplane.NewClient(followerURL, controlplane.ClientConfig{HTTPClient: cpHTTP})
+	if err != nil {
+		t.Fatalf("NewClient(follower): %v", err)
+	}
+	for i, az := range []string{"az-1", "az-2", "az-3"} {
+		if _, err := followerClient.RegisterNode(ctx, controlplane.NodeInfo{
+			NodeID:             fmt.Sprintf("n-mtls-%d", i+1),
+			AZ:                 az,
+			Addr:               fmt.Sprintf("https://127.0.0.1:%d", 9100+i),
+			SafekeeperAddr:     fmt.Sprintf("127.0.0.1:%d", 9400+i),
+			Role:               controlplane.NodeRoleCombined,
+			CapacityPartitions: 16,
+		}); err != nil {
+			t.Fatalf("RegisterNode %d via mTLS follower proxy: %v", i+1, err)
+		}
+	}
+	part, err := followerClient.CreatePartition(ctx, "p-mtls-fwd", controlplane.TierHot)
+	if err != nil {
+		t.Fatalf("CreatePartition via mTLS follower proxy: %v", err)
+	}
+	if part.PartitionID != "p-mtls-fwd" || part.Epoch != 1 {
+		t.Fatalf("unexpected forwarded partition: %+v", part)
+	}
+
+	// Verify the created partition is readable directly from the leader over mTLS 1.3
+	// and that the denied client mutation never reached the leader!
+	leaderClient, err := controlplane.NewClient(leaderURL, controlplane.ClientConfig{HTTPClient: cpHTTP})
+	if err != nil {
+		t.Fatalf("NewClient(leader): %v", err)
+	}
+	got, err := leaderClient.GetPartition(ctx, "p-mtls-fwd")
+	if err != nil {
+		t.Fatalf("GetPartition on leader: %v", err)
+	}
+	if got.PartitionID != "p-mtls-fwd" {
+		t.Fatalf("unexpected partition on leader: %+v", got)
+	}
+	if _, err := leaderClient.GetPartition(ctx, "p-client-denied"); err == nil {
+		t.Fatal("denied client partition unexpectedly reached leader!")
 	}
 }

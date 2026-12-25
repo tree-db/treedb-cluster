@@ -170,9 +170,12 @@ func run(args []string) error {
 				RequireClientCert:  &reqClient,
 				AllowedClientRoles: raftRoles,
 			})
-			tcpCfg.ClientTLSConfig = tlsBundle.ClientTLSConfig(tlsconfig.ClientOptions{
+			clientOpts := tlsconfig.ClientOptions{
 				AllowedServerRoles: raftRoles,
-			})
+			}
+			tcpCfg.GetClientTLSConfig = func(addr string) (*tls.Config, error) {
+				return tlsBundle.ClientTLSConfigForAddr(addr, clientOpts)
+			}
 			if reqClient {
 				tcpCfg.PeerAuthorizer = tcp.RolePeerAuthorizer(tlsconfig.RoleControlPlane)
 			}

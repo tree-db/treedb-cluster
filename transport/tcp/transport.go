@@ -62,6 +62,10 @@ type TCPConfig struct {
 	TLSConfig *tls.Config
 	// ClientTLSConfig, when non-nil, wraps outbound peer connections with TLS.
 	ClientTLSConfig *tls.Config
+	// GetClientTLSConfig, when non-nil, is invoked per outbound dial to obtain
+	// a fresh *tls.Config for the dialed peer host:port (enabling hot-reloaded
+	// CA pools and native DNS+IP SAN verification without InsecureSkipVerify).
+	GetClientTLSConfig func(addr string) (*tls.Config, error)
 	// Peers maps remote Raft node IDs to their default (unscoped) TCP host:port
 	// addresses. Group-specific overrides can be registered via AddScopedPeer.
 	Peers map[uint64]string
@@ -166,18 +170,19 @@ func (p *peerSender) closeConn() {
 // connections and supports multiplexing multiple Raft groups (partitions and
 // epochs) over one listener via ScopedTransport(groupKey).
 type TCPTransport struct {
-	world            *dst.World
-	ln               net.Listener
-	addr             string
-	clientTLSConfig  *tls.Config
-	sendQueueSize    int
-	dialTimeout      time.Duration
-	writeTimeout     time.Duration
-	handshakeTimeout time.Duration
-	readTimeout      time.Duration
-	maxFrameBytes    int
-	authorizer       PeerAuthorizer
-	inboundSem       dst.Chan[struct{}]
+	world              *dst.World
+	ln                 net.Listener
+	addr               string
+	clientTLSConfig    *tls.Config
+	getClientTLSConfig func(addr string) (*tls.Config, error)
+	sendQueueSize      int
+	dialTimeout        time.Duration
+	writeTimeout       time.Duration
+	handshakeTimeout   time.Duration
+	readTimeout        time.Duration
+	maxFrameBytes      int
+	authorizer         PeerAuthorizer
+	inboundSem         dst.Chan[struct{}]
 
 	mu       dst.RWMutex
 	handlers map[handlerKey]safekeeper.MessageHandler
@@ -290,24 +295,25 @@ func NewTCPTransport(cfg TCPConfig) (*TCPTransport, error) {
 
 	ctx, cancel := dst.WithCancel(world, context.Background())
 	t := &TCPTransport{
-		world:            world,
-		ln:               ln,
-		addr:             ln.Addr().String(),
-		clientTLSConfig:  clientTLSConfig,
-		sendQueueSize:    sendQueueSize,
-		dialTimeout:      dialTimeout,
-		writeTimeout:     writeTimeout,
-		handshakeTimeout: handshakeTimeout,
-		readTimeout:      readTimeout,
-		maxFrameBytes:    maxFrameBytes,
-		authorizer:       cfg.PeerAuthorizer,
-		inboundSem:       dst.MakeChan[struct{}](world, maxInboundConns),
-		handlers:         make(map[handlerKey]safekeeper.MessageHandler),
-		peers:            make(map[handlerKey]*peerSender),
-		conns:            make(map[net.Conn]struct{}),
-		ctx:              ctx,
-		cancel:           cancel,
-		doneCh:           dst.MakeChan[struct{}](world, 0),
+		world:              world,
+		ln:                 ln,
+		addr:               ln.Addr().String(),
+		clientTLSConfig:    clientTLSConfig,
+		getClientTLSConfig: cfg.GetClientTLSConfig,
+		sendQueueSize:      sendQueueSize,
+		dialTimeout:        dialTimeout,
+		writeTimeout:       writeTimeout,
+		handshakeTimeout:   handshakeTimeout,
+		readTimeout:        readTimeout,
+		maxFrameBytes:      maxFrameBytes,
+		authorizer:         cfg.PeerAuthorizer,
+		inboundSem:         dst.MakeChan[struct{}](world, maxInboundConns),
+		handlers:           make(map[handlerKey]safekeeper.MessageHandler),
+		peers:              make(map[handlerKey]*peerSender),
+		conns:              make(map[net.Conn]struct{}),
+		ctx:                ctx,
+		cancel:             cancel,
+		doneCh:             dst.MakeChan[struct{}](world, 0),
 	}
 
 	peerIDs := make([]uint64, 0, len(cfg.Peers))
@@ -722,8 +728,22 @@ func (t *TCPTransport) dialPeer(ctx context.Context, addr string) (net.Conn, err
 	if err != nil {
 		return nil, err
 	}
-	if t.clientTLSConfig != nil {
-		cfg := t.clientTLSConfig.Clone()
+	var cfg *tls.Config
+	switch {
+	case t.getClientTLSConfig != nil:
+		var cerr error
+		cfg, cerr = t.getClientTLSConfig(addr)
+		if cerr != nil {
+			_ = raw.Close()
+			return nil, cerr
+		}
+		if cfg != nil {
+			cfg = cfg.Clone()
+		}
+	case t.clientTLSConfig != nil:
+		cfg = t.clientTLSConfig.Clone()
+	}
+	if cfg != nil {
 		if dst.Simulated(t.world) && cfg.Time == nil {
 			cfg.Time = t.world.Now
 		}

@@ -256,10 +256,11 @@ func TestClusterMTLS_EndToEnd_UnauthorizedRejectedAndLiveCertRotation(t *testing
 	store := controlplane.NewMemoryStore()
 	remoteExec, err := NewRemoteClusterExecutor(RemoteClusterExecutorConfig{
 		Store: store,
-		HTTPClient: tlsconfig.NewHTTPClient(
-			cpBundle.ClientTLSConfig(tlsconfig.ClientOptions{
+		HTTPClient: tlsconfig.NewBundleHTTPClient(
+			cpBundle,
+			tlsconfig.ClientOptions{
 				AllowedServerRoles: []tlsconfig.Role{tlsconfig.RoleNode, tlsconfig.RoleSafekeeper},
-			}),
+			},
 			3*time.Second, 15*time.Second, 0,
 		),
 	})
@@ -345,7 +346,7 @@ func TestClusterMTLS_EndToEnd_UnauthorizedRejectedAndLiveCertRotation(t *testing
 	}
 
 	// Open group (p-mtls, epoch 1) via ControlPlane-authenticated HTTP client.
-	cpAdminHTTP := tlsconfig.NewHTTPClient(cpBundle.ClientTLSConfig(tlsconfig.ClientOptions{}), 2*time.Second, 10*time.Second, 10*time.Second)
+	cpAdminHTTP := tlsconfig.NewBundleHTTPClient(cpBundle, tlsconfig.ClientOptions{}, 2*time.Second, 10*time.Second, 10*time.Second)
 	joinFalse := false
 	openReqBody, _ := json.Marshal(SafekeeperOpenGroupRequest{
 		PartitionID: "p-mtls",
@@ -455,8 +456,8 @@ func TestClusterMTLS_EndToEnd_UnauthorizedRejectedAndLiveCertRotation(t *testing
 	}
 	defer func() { _ = clientBundle.Close() }()
 
-	clientHTTP := tlsconfig.NewHTTPClient(clientBundle.ClientTLSConfig(tlsconfig.ClientOptions{}), 2*time.Second, 10*time.Second, 10*time.Second)
-	nodeHTTP := tlsconfig.NewHTTPClient(hotNode.TLSBundle().ClientTLSConfig(tlsconfig.ClientOptions{}), 2*time.Second, 10*time.Second, 10*time.Second)
+	clientHTTP := tlsconfig.NewBundleHTTPClient(clientBundle, tlsconfig.ClientOptions{}, 2*time.Second, 10*time.Second, 10*time.Second)
+	nodeHTTP := tlsconfig.NewBundleHTTPClient(hotNode.TLSBundle(), tlsconfig.ClientOptions{}, 2*time.Second, 10*time.Second, 10*time.Second)
 
 	rogueBundle, err := tlsconfig.NewDynamicCertBundle(tlsconfig.Config{
 		CertFile:            rogueCertPath,
@@ -469,7 +470,7 @@ func TestClusterMTLS_EndToEnd_UnauthorizedRejectedAndLiveCertRotation(t *testing
 		t.Fatalf("rogueBundle: %v", err)
 	}
 	defer func() { _ = rogueBundle.Close() }()
-	rogueHTTP := tlsconfig.NewHTTPClient(rogueBundle.ClientTLSConfig(tlsconfig.ClientOptions{}), 2*time.Second, 5*time.Second, 5*time.Second)
+	rogueHTTP := tlsconfig.NewBundleHTTPClient(rogueBundle, tlsconfig.ClientOptions{}, 2*time.Second, 5*time.Second, 5*time.Second)
 
 	// 5. Authorized client-role KV PUT + GET over mTLS 1.3 -> 200 OK.
 	putReq, _ := http.NewRequestWithContext(ctx, http.MethodPut, hotNode.HTTPURL()+"/kv/k1", strings.NewReader("v1-before-rot"))
@@ -549,7 +550,7 @@ func TestClusterMTLS_EndToEnd_UnauthorizedRejectedAndLiveCertRotation(t *testing
 	}
 
 	// 6f. Client-role cert on P2PSnapshotServer -> TLS handshake rejection!
-	p2pClientDenied, err := tcp.NewP2PSnapshotClientWithTLS(selfNode.P2PSnapshotURL(), clientBundle.ClientTLSConfig(tlsconfig.ClientOptions{}))
+	p2pClientDenied, err := tcp.NewP2PSnapshotClientWithBundle(selfNode.P2PSnapshotURL(), clientBundle, tlsconfig.ClientOptions{})
 	if err != nil {
 		t.Fatalf("NewP2PSnapshotClientWithTLS(client): %v", err)
 	}
@@ -602,7 +603,7 @@ func TestClusterMTLS_EndToEnd_UnauthorizedRejectedAndLiveCertRotation(t *testing
 		t.Helper()
 		tr := &http.Transport{
 			DisableKeepAlives: true,
-			TLSClientConfig:   bundle.ClientTLSConfig(tlsconfig.ClientOptions{}),
+			DialTLSContext:    bundle.DialTLSContext(2*time.Second, tlsconfig.ClientOptions{}),
 		}
 		hc := &http.Client{Transport: tr, Timeout: 5 * time.Second}
 		resp, err := hc.Get(targetURL)

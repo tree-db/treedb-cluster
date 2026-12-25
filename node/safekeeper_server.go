@@ -215,11 +215,11 @@ func NewSafekeeperServer(cfg SafekeeperServerConfig) (*SafekeeperServer, error) 
 	}
 
 	transport, err := tcp.NewTCPTransport(tcp.TCPConfig{
-		ListenAddr:      normCfg.RaftAddr,
-		Peers:           filterRemotePeers(normCfg.NodeID, normCfg.Peers),
-		TLSConfig:       tlsState.raftServerTLS(),
-		ClientTLSConfig: tlsState.raftClientTLS(),
-		PeerAuthorizer:  tlsState.raftAuthorizer(),
+		ListenAddr:         normCfg.RaftAddr,
+		Peers:              filterRemotePeers(normCfg.NodeID, normCfg.Peers),
+		TLSConfig:          tlsState.raftServerTLS(),
+		GetClientTLSConfig: tlsState.raftClientTLSFactory(),
+		PeerAuthorizer:     tlsState.raftAuthorizer(),
 	})
 	if err != nil {
 		_ = tlsState.Close()

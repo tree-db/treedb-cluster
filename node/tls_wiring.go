@@ -105,7 +105,7 @@ func (t *nodeTLSState) raftServerTLS() *tls.Config {
 	})
 }
 
-func (t *nodeTLSState) raftClientTLS() *tls.Config {
+func (t *nodeTLSState) raftClientTLSFactory() func(addr string) (*tls.Config, error) {
 	if !t.enabled() {
 		return nil
 	}
@@ -113,9 +113,12 @@ func (t *nodeTLSState) raftClientTLS() *tls.Config {
 	if t.requireClientCert || t.hasCA() {
 		allowed = t.raftRoles
 	}
-	return t.bundle.ClientTLSConfig(tlsconfig.ClientOptions{
+	opts := tlsconfig.ClientOptions{
 		AllowedServerRoles: allowed,
-	})
+	}
+	return func(addr string) (*tls.Config, error) {
+		return t.bundle.ClientTLSConfigForAddr(addr, opts)
+	}
 }
 
 func (t *nodeTLSState) raftAuthorizer() tcp.PeerAuthorizer {
@@ -155,9 +158,9 @@ func (t *nodeTLSState) p2pHTTPClient() *http.Client {
 	if t.requireClientCert || t.hasCA() {
 		allowed = t.p2pRoles
 	}
-	return tcp.NewP2PSnapshotHTTPClient(t.bundle.ClientTLSConfig(tlsconfig.ClientOptions{
+	return tcp.NewP2PSnapshotHTTPClientWithBundle(t.bundle, tlsconfig.ClientOptions{
 		AllowedServerRoles: allowed,
-	}))
+	})
 }
 
 func (t *nodeTLSState) httpServerTLS() *tls.Config {
