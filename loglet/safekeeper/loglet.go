@@ -96,6 +96,13 @@ type Config struct {
 	// stay safely within TCPTransport's 16 MiB frame limit.
 	MaxTransferSnapshotBytes int
 
+	// MaxPromoteLagEntries bounds how many Raft log entries a non-voting
+	// learner may lag behind the leader's CommitIndex before PromoteLearner
+	// permits promotion to a full voter. Defaults to
+	// DefaultMaxPromoteLagEntries (64) when 0; set < 0 to require exact
+	// zero-lag catch-up (Match >= CommitIndex).
+	MaxPromoteLagEntries int
+
 	// PeerAddrs optionally maps initial NodeIDs (or seed peers when Join is
 	// true) to local fallback network addresses for PeerUpdater routing and
 	// Members() reporting before consensus-replicated addresses are established
@@ -784,6 +791,7 @@ type Loglet struct {
 	safeTimeFrontier         atomic.Pointer[virtuallog.SafeTimeFrontier]
 	maxRetainedEntries       uint64
 	maxTransferSnapshotBytes int
+	maxPromoteLagEntries     int
 	transport                Transport
 	cfgTransport             Transport
 	world                    *dst.World
@@ -1057,6 +1065,7 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 		safeTimeCloseWindow:      safeTimeCloseWindow,
 		maxRetainedEntries:       cfg.MaxRetainedEntries,
 		maxTransferSnapshotBytes: maxTransferSnapBytes,
+		maxPromoteLagEntries:     cfg.MaxPromoteLagEntries,
 		transport:                logletTransport,
 		cfgTransport:             cfg.Transport,
 		world:                    w,
@@ -3366,6 +3375,12 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 					case confRejectCodeTransferSnapshotTooLarge:
 						g.loglet.notifyConfWaiter(opID, fmt.Errorf("%w: leader node %d rejected AddVoter because projected transfer snapshot exceeds MaxTransferSnapshotBytes; call CompactBefore before AddVoter",
 							ErrTransferSnapshotTooLarge, cmd.msg.GetFrom()))
+					case confRejectCodeLearnerLagging:
+						g.loglet.notifyConfWaiter(opID, fmt.Errorf("%w: leader node %d rejected PromoteLearner because learner is lagging",
+							ErrLearnerLagging, cmd.msg.GetFrom()))
+					case confRejectCodeMemberNotFound:
+						g.loglet.notifyConfWaiter(opID, fmt.Errorf("%w: leader node %d rejected PromoteLearner because member is not in group",
+							ErrNotFound, cmd.msg.GetFrom()))
 					}
 					return
 				}
@@ -3473,10 +3488,12 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 			cmd.propErrCh.Send(fmt.Errorf("%w: %w", virtuallog.ErrInvalidConfig, ErrLastVoter))
 			return
 		}
-		if addsNewMember(g.confState, cmd.confChange) && g.rn.BasicStatus().RaftState == raft.StateLeader {
-			// Flush pending Ready state first so queued command proposals in
-			// g.rn's unstable log are persisted into g.storage and accounted for
-			// in checkTransferSnapshotBudget. Enforce on the leader even when
+		if g.rn.BasicStatus().RaftState == raft.StateLeader &&
+			(isPromoteConfChange(cmd.confChange) || addsNewMember(g.confState, cmd.confChange)) {
+			// Flush pending Ready state first so queued command proposals and
+			// freshly processed follower/learner MsgAppResp progress updates in
+			// g.rn's Ready state are reflected before checkPromoteLearnerReady
+			// and checkTransferSnapshotBudget. Enforce on the leader even when
 			// g.compactedIndex == 0 so every compacted follower's tail
 			// (max(K, M) .. A] <= (M .. A] <= MaxTransferSnapshotBytes.
 			if g.rn.HasReady() {
@@ -3501,13 +3518,19 @@ func (w *skWorker) handleCmd(cmd skCmd, dirty map[string]*skGroup) {
 				cmd.propErrCh.Send(fmt.Errorf("%w: %w", virtuallog.ErrInvalidConfig, ErrLastVoter))
 				return
 			}
-			if addsNewMember(g.confState, cmd.confChange) && g.rn.BasicStatus().RaftState == raft.StateLeader {
-				if g.compactedIndex > 0 {
-					cmd.confChange = stampConfChangeTransferFloor(cmd.confChange, g.compactedIndex)
-				}
-				if err := g.loglet.checkTransferSnapshotBudget(g, cmd.confChange, nil); err != nil {
+			if g.rn.BasicStatus().RaftState == raft.StateLeader {
+				if err := g.loglet.checkPromoteLearnerReady(g, cmd.confChange); err != nil {
 					cmd.propErrCh.Send(err)
 					return
+				}
+				if addsNewMember(g.confState, cmd.confChange) {
+					if g.compactedIndex > 0 {
+						cmd.confChange = stampConfChangeTransferFloor(cmd.confChange, g.compactedIndex)
+					}
+					if err := g.loglet.checkTransferSnapshotBudget(g, cmd.confChange, nil); err != nil {
+						cmd.propErrCh.Send(err)
+						return
+					}
 				}
 			}
 		}
@@ -4387,6 +4410,25 @@ func (l *Loglet) prepareOrRejectForwardedConfChange(g *skGroup, msg *raftpb.Mess
 			ccV2 = cc.AsV2()
 		default:
 			continue
+		}
+		if err := l.checkPromoteLearnerReady(g, ccV2); err != nil {
+			if meta, ok := decodeConfChangeContext(ccV2.GetContext()); ok && meta.OpID != 0 {
+				l.notifyConfWaiter(meta.OpID, err)
+				code := confRejectCodeLearnerLagging
+				if errors.Is(err, ErrNotFound) {
+					code = confRejectCodeMemberNotFound
+				}
+				if from := msg.GetFrom(); from != 0 && from != g.nodeID && g.binding != nil && g.binding.transport != nil {
+					rejMsg := &raftpb.Message{
+						Type:    raftpb.MsgReadIndexResp.Enum(),
+						From:    proto.Uint64(g.nodeID),
+						To:      proto.Uint64(from),
+						Context: encodeConfRejectContext(meta.OpID, code),
+					}
+					_ = g.binding.transport.Send(context.Background(), rejMsg)
+				}
+			}
+			return nil, true
 		}
 		if !addsNewMember(g.confState, ccV2) {
 			continue
