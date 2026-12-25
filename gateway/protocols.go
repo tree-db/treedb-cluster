@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	stdsql "database/sql"
 	"database/sql/driver"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -12,14 +13,23 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	mongogateway "treedb.dev/protocol/mongo_gateway"
+	"treedb.dev/protocol/mongo_gateway/wire"
 	"treedb.dev/protocol/nativewire"
 	"treedb.dev/protocol/pgwire"
 	tdbsql "treedb.dev/sql"
 
 	"github.com/tree-db/treedb-distributed/virtuallog"
+)
+
+const (
+	pgSSLRequestCode          uint32 = 80877103 // PostgreSQL v3 SSLRequest magic (1234.5679)
+	pgSSLHandshakeTimeout            = 10 * time.Second
+	maxMongoBarrierFrameBytes        = 48 << 20 // 48 MiB MongoDB maxMessageSizeBytes
 )
 
 // ProtocolConfig configures the optional multi-protocol wire listeners mounted
@@ -109,7 +119,7 @@ func StartProtocolServers(ctx context.Context, provider HostProvider, cfg Protoc
 		return nil, fmt.Errorf("%w: protocol servers require non-nil CollectionManager", virtuallog.ErrInvalidConfig)
 	}
 
-	// 1. NativeWire protocol server
+	// 1. NativeWire protocol server (TLS 1.3 when cfg.TLSConfig != nil)
 	if addr := strings.TrimSpace(cfg.NativeAddr); addr != "" {
 		ln, err := listenProtocol(addr, cfg.TLSConfig)
 		if err != nil {
@@ -137,12 +147,20 @@ func StartProtocolServers(ctx context.Context, provider HostProvider, cfg Protoc
 		}()
 	}
 
-	// 2. PostgreSQL wire v3 (pgwire) server over replicated SQL connector
+	// 2. PostgreSQL wire v3 (pgwire) server over replicated SQL connector.
+	//    When cfg.TLSConfig != nil, wraps the TCP listener in PostgreSQL v3
+	//    SSLRequest (80877103) STARTTLS negotiation rather than raw TLS so
+	//    standard pgx/libpq TLS clients negotiate cleanly.
 	if addr := strings.TrimSpace(cfg.PGAddr); addr != "" {
-		ln, err := listenProtocol(addr, cfg.TLSConfig)
+		rawLn, err := net.Listen("tcp", addr)
 		if err != nil {
 			return nil, fmt.Errorf("gateway: listen pgwire %q: %w", addr, err)
 		}
+		var ln net.Listener = rawLn
+		if cfg.TLSConfig != nil {
+			ln = &pgSSLListener{Listener: rawLn, tlsCfg: cfg.TLSConfig}
+		}
+
 		var sqlOpts []tdbsql.Option
 		if cfg.PGDefaultFormat != "" {
 			sqlOpts = append(sqlOpts, tdbsql.WithDefaultFormat(cfg.PGDefaultFormat))
@@ -156,7 +174,10 @@ func StartProtocolServers(ctx context.Context, provider HostProvider, cfg Protoc
 			DefaultFormat: cfg.PGDefaultFormat,
 			DB:            replDB,
 		}
-		srv := pgwire.New(mgr, pgCfg)
+		// Pass nil for mgr so pgwire's direct CollectionManager COPY bypass
+		// fails closed with SQLStateFeatureNotSupported (0A000) instead of
+		// performing un-replicated Follower-local writes.
+		srv := pgwire.New(nil, pgCfg)
 		ps.pgLocalDB = localConn
 		ps.pgReplDB = replDB
 		ps.pgSrv = srv
@@ -169,11 +190,18 @@ func StartProtocolServers(ctx context.Context, provider HostProvider, cfg Protoc
 		}()
 	}
 
-	// 3. MongoDB wire protocol (mongo_gateway) server
+	// 3. MongoDB wire protocol (mongo_gateway) server (TLS 1.3 when
+	//    cfg.TLSConfig != nil) with pre-read PartitionHost.Read barrier on
+	//    read commands so followers immediately reflect committed primary writes.
 	if addr := strings.TrimSpace(cfg.MongoAddr); addr != "" {
 		ln, err := listenProtocol(addr, cfg.TLSConfig)
 		if err != nil {
 			return nil, fmt.Errorf("gateway: listen mongo_gateway %q: %w", addr, err)
+		}
+		barrierLn := &mongoReadBarrierListener{
+			Listener: ln,
+			ctx:      serveCtx,
+			router:   router,
 		}
 		srv := mongogateway.NewServer()
 		srv.Collections = mgr
@@ -183,17 +211,17 @@ func StartProtocolServers(ctx context.Context, provider HostProvider, cfg Protoc
 		// mongo_gateway's preflightClusterFindRoute currently fails closed on
 		// _id finds when ClusterRouteProvider is exposed on ClusterSubmitter.
 		// Wrap router in clusterSubmitterAdapter so all Mongo writes route
-		// through Router.SubmitCommandEntryV1 while local reads remain enabled.
+		// through Router.SubmitCommandEntryV1 while barriered reads remain enabled.
 		srv.ClusterSubmitter = &clusterSubmitterAdapter{router: router}
 		srv.ClusterCatalogVersion = router.CatalogVersion
 
 		ps.mongoSrv = srv
-		ps.mongoLn = ln
-		ps.mongoAddr = ln.Addr().String()
+		ps.mongoLn = barrierLn
+		ps.mongoAddr = barrierLn.Addr().String()
 		ps.wg.Add(1)
 		go func() {
 			defer ps.wg.Done()
-			_ = srv.Serve(serveCtx, ln)
+			_ = srv.Serve(serveCtx, barrierLn)
 		}()
 	}
 
@@ -328,6 +356,228 @@ func (a *clusterSubmitterAdapter) SubmitCommandEntryWithPreCommitV1(ctx context.
 	return a.router.SubmitCommandEntryWithPreCommitV1(ctx, entry, metadata, preCommit)
 }
 
+// --- PostgreSQL v3 SSLRequest (80877103) STARTTLS Listener ---
+
+type pgSSLListener struct {
+	net.Listener
+	tlsCfg *tls.Config
+}
+
+func (l *pgSSLListener) Accept() (net.Conn, error) {
+	raw, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &pgSSLConn{
+		raw:    raw,
+		tlsCfg: l.tlsCfg,
+	}, nil
+}
+
+type pgSSLConn struct {
+	raw        net.Conn
+	tlsCfg     *tls.Config
+	mu         sync.Mutex
+	negotiated bool
+	negErr     error
+	tlsConn    *tls.Conn
+}
+
+func (c *pgSSLConn) ensureTLS() (*tls.Conn, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.negotiated {
+		return c.tlsConn, c.negErr
+	}
+	c.negotiated = true
+
+	_ = c.raw.SetDeadline(time.Now().Add(pgSSLHandshakeTimeout))
+	var hdr [8]byte
+	if _, err := io.ReadFull(c.raw, hdr[:]); err != nil {
+		_ = c.raw.Close()
+		c.negErr = err
+		return nil, err
+	}
+	msgLen := binary.BigEndian.Uint32(hdr[0:4])
+	code := binary.BigEndian.Uint32(hdr[4:8])
+	if msgLen != 8 || code != pgSSLRequestCode {
+		// Fail closed: reject plaintext startup messages when TLS is enabled.
+		_, _ = c.raw.Write([]byte{'N'})
+		_ = c.raw.Close()
+		c.negErr = errors.New("pgwire: TLS is required (expected PostgreSQL SSLRequest 80877103)")
+		return nil, c.negErr
+	}
+	if _, err := c.raw.Write([]byte{'S'}); err != nil {
+		_ = c.raw.Close()
+		c.negErr = err
+		return nil, err
+	}
+	tc := tls.Server(c.raw, c.tlsCfg.Clone())
+	if err := tc.Handshake(); err != nil {
+		_ = tc.Close()
+		c.negErr = err
+		return nil, err
+	}
+	_ = tc.SetDeadline(time.Time{})
+	c.tlsConn = tc
+	return tc, nil
+}
+
+func (c *pgSSLConn) Read(b []byte) (int, error) {
+	tc, err := c.ensureTLS()
+	if err != nil {
+		return 0, err
+	}
+	return tc.Read(b)
+}
+
+func (c *pgSSLConn) Write(b []byte) (int, error) {
+	tc, err := c.ensureTLS()
+	if err != nil {
+		return 0, err
+	}
+	return tc.Write(b)
+}
+
+func (c *pgSSLConn) Close() error {
+	c.mu.Lock()
+	tc := c.tlsConn
+	c.mu.Unlock()
+	if tc != nil {
+		return tc.Close()
+	}
+	return c.raw.Close()
+}
+
+func (c *pgSSLConn) LocalAddr() net.Addr  { return c.raw.LocalAddr() }
+func (c *pgSSLConn) RemoteAddr() net.Addr { return c.raw.RemoteAddr() }
+
+func (c *pgSSLConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	tc := c.tlsConn
+	c.mu.Unlock()
+	if tc != nil {
+		return tc.SetDeadline(t)
+	}
+	return c.raw.SetDeadline(t)
+}
+
+func (c *pgSSLConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	tc := c.tlsConn
+	c.mu.Unlock()
+	if tc != nil {
+		return tc.SetReadDeadline(t)
+	}
+	return c.raw.SetReadDeadline(t)
+}
+
+func (c *pgSSLConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	tc := c.tlsConn
+	c.mu.Unlock()
+	if tc != nil {
+		return tc.SetWriteDeadline(t)
+	}
+	return c.raw.SetWriteDeadline(t)
+}
+
+// --- MongoDB Wire Pre-Read PartitionHost.Read Barrier Listener ---
+
+type mongoReadBarrierListener struct {
+	net.Listener
+	ctx    context.Context
+	router *Router
+}
+
+func (l *mongoReadBarrierListener) Accept() (net.Conn, error) {
+	raw, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &mongoReadBarrierConn{
+		Conn:   raw,
+		ctx:    l.ctx,
+		router: l.router,
+	}, nil
+}
+
+type mongoReadBarrierConn struct {
+	net.Conn
+	ctx     context.Context
+	router  *Router
+	buf     []byte
+	pending []byte
+}
+
+func (c *mongoReadBarrierConn) Read(p []byte) (int, error) {
+	if len(c.pending) == 0 {
+		var hdr [wire.HeaderLen]byte
+		if _, err := io.ReadFull(c.Conn, hdr[:]); err != nil {
+			return 0, err
+		}
+		msgLen := int(int32(binary.LittleEndian.Uint32(hdr[0:4])))
+		opCode := wire.OpCode(int32(binary.LittleEndian.Uint32(hdr[12:16])))
+		if msgLen < wire.HeaderLen || msgLen > maxMongoBarrierFrameBytes {
+			// Deliver raw header untouched so mongo_gateway surfaces its normal
+			// malformed/oversize wire error.
+			c.buf = append(c.buf[:0], hdr[:]...)
+			c.pending = c.buf
+		} else {
+			if cap(c.buf) < msgLen {
+				c.buf = make([]byte, msgLen)
+			} else {
+				c.buf = c.buf[:msgLen]
+			}
+			copy(c.buf[:wire.HeaderLen], hdr[:])
+			if msgLen > wire.HeaderLen {
+				if _, err := io.ReadFull(c.Conn, c.buf[wire.HeaderLen:]); err != nil {
+					return 0, err
+				}
+			}
+			if mongoMessageNeedsReadBarrier(opCode, c.buf[wire.HeaderLen:]) {
+				_ = c.router.CoordinateSQLRead(c.ctx)
+			}
+			c.pending = c.buf
+		}
+	}
+	n := copy(p, c.pending)
+	c.pending = c.pending[n:]
+	return n, nil
+}
+
+func mongoMessageNeedsReadBarrier(opCode wire.OpCode, body []byte) bool {
+	switch opCode {
+	case wire.OpMsg:
+		msg, err := wire.ParseMsg(body)
+		if err != nil || len(msg.Body) < 5 {
+			return false
+		}
+		elem, err := bson.Raw(msg.Body).IndexErr(0)
+		if err != nil {
+			return false
+		}
+		return isMongoReadCommand(elem.Key())
+	case wire.OpCompressed:
+		// Conservatively barrier compressed frames since the inner command is opaque.
+		return true
+	case wire.OpQuery:
+		return true
+	default:
+		return false
+	}
+}
+
+func isMongoReadCommand(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "find", "count", "distinct", "aggregate", "listcollections",
+		"getmore", "collstats", "dbstats", "explain":
+		return true
+	default:
+		return false
+	}
+}
+
 // --- Replicated database/sql/driver for pgwire ---
 
 type replicatedSQLDriver struct{}
@@ -405,11 +655,12 @@ func (c *replicatedSQLConn) BeginTx(ctx context.Context, opts driver.TxOptions) 
 		if btx, ok := c.local.(driver.ConnBeginTx); ok {
 			return btx.BeginTx(ctx, opts)
 		}
+		return nil, fmt.Errorf("read-only transaction: %w", tdbsql.ErrTransactionsUnsupported)
 	}
-	// Write / mixed transactions route each DDL/DML statement deterministically
-	// through PartitionHost.Propose so follower-connected PG clients replicate
-	// cleanly across all nodes.
-	return &replicatedSQLTx{}, nil
+	// Fail closed on read-write explicit transactions until distributed
+	// multi-statement transaction replication lands (M4-3); never accept
+	// BEGIN and silently leave mutations committed on ROLLBACK.
+	return nil, fmt.Errorf("distributed read-write transactions require autocommit or BEGIN READ ONLY: %w", tdbsql.ErrTransactionsUnsupported)
 }
 
 func (c *replicatedSQLConn) Ping(ctx context.Context) error {
@@ -420,11 +671,20 @@ func (c *replicatedSQLConn) Ping(ctx context.Context) error {
 }
 
 func (c *replicatedSQLConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	if !isMutatingSQL(query) {
+	if !IsMutatingSQL(query) {
 		if isReadQuerySQL(query) {
-			if err := c.connector.router.CoordinateSQLRead(ctx); err != nil {
-				return nil, err
-			}
+			var res driver.Result
+			err := c.connector.router.WithSQLReadBarrier(ctx, func() error {
+				execer, ok := c.local.(driver.ExecerContext)
+				if !ok {
+					res = driver.RowsAffected(0)
+					return nil
+				}
+				var eerr error
+				res, eerr = execer.ExecContext(ctx, query, args)
+				return eerr
+			})
+			return res, err
 		}
 		if execer, ok := c.local.(driver.ExecerContext); ok {
 			return execer.ExecContext(ctx, query, args)
@@ -452,7 +712,7 @@ func (c *replicatedSQLConn) ExecContext(ctx context.Context, query string, args 
 }
 
 func (c *replicatedSQLConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	if isMutatingSQL(query) {
+	if IsMutatingSQL(query) {
 		encArgs, err := encodeSQLArgs(args)
 		if err != nil {
 			return nil, err
@@ -473,20 +733,51 @@ func (c *replicatedSQLConn) QueryContext(ctx context.Context, query string, args
 	}
 
 	if isReadQuerySQL(query) {
-		if err := c.connector.router.CoordinateSQLRead(ctx); err != nil {
+		var mat *replicatedSQLRows
+		err := c.connector.router.WithSQLReadBarrier(ctx, func() error {
+			qer, ok := c.local.(driver.QueryerContext)
+			if !ok {
+				return driver.ErrSkip
+			}
+			rows, qerr := qer.QueryContext(ctx, query, args)
+			if qerr != nil {
+				return qerr
+			}
+			defer func() { _ = rows.Close() }()
+			cols := append([]string(nil), rows.Columns()...)
+			var collected [][]sqlEncodedArg
+			dest := make([]driver.Value, len(cols))
+			for {
+				if nerr := rows.Next(dest); nerr != nil {
+					if errors.Is(nerr, io.EOF) {
+						break
+					}
+					return nerr
+				}
+				encRow := make([]sqlEncodedArg, len(cols))
+				for i, v := range dest {
+					ea, _ := encodeSQLValue(v)
+					encRow[i] = ea
+				}
+				collected = append(collected, encRow)
+			}
+			mat = &replicatedSQLRows{
+				cols: cols,
+				rows: collected,
+			}
+			return nil
+		})
+		if err != nil {
 			return nil, err
 		}
+		return mat, nil
 	}
+
 	if qer, ok := c.local.(driver.QueryerContext); ok {
 		return qer.QueryContext(ctx, query, args)
 	}
 	return nil, driver.ErrSkip
 }
-
-type replicatedSQLTx struct{}
-
-func (t *replicatedSQLTx) Commit() error   { return nil }
-func (t *replicatedSQLTx) Rollback() error { return nil }
 
 type replicatedSQLStmt struct {
 	conn  *replicatedSQLConn
@@ -552,67 +843,167 @@ func (r *replicatedSQLRows) Next(dest []driver.Value) error {
 	return nil
 }
 
-// leadingSQLKeyword strips leading whitespace and SQL comments (-- and /* */)
-// and returns the first uppercase identifier token.
-func leadingSQLKeyword(query string) string {
-	s := query
-	for {
-		s = strings.TrimSpace(s)
-		switch {
-		case strings.HasPrefix(s, "--"):
-			if nl := strings.IndexByte(s, '\n'); nl >= 0 {
-				s = s[nl+1:]
-				continue
-			}
-			return ""
-		case strings.HasPrefix(s, "/*"):
-			if end := strings.Index(s[2:], "*/"); end >= 0 {
-				s = s[end+4:]
-				continue
-			}
-			return ""
-		}
-		break
-	}
-	if s == "" {
-		return ""
-	}
-	end := 0
-	for end < len(s) {
-		ch := s[end]
-		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
-			end++
+// tokenizeSQLKeywords lexes unquoted SQL identifier/keyword tokens in uppercase
+// while accurately skipping single-quoted literals ('...'), double-quoted
+// identifiers ("..."), PostgreSQL dollar-quoted strings ($tag$...$tag$),
+// line comments (-- ...), and nested block comments (/* ... */).
+func tokenizeSQLKeywords(query string) []string {
+	var tokens []string
+	n := len(query)
+	i := 0
+	for i < n {
+		ch := query[i]
+		// Skip whitespace.
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v' {
+			i++
 			continue
 		}
-		break
+		// Skip line comment: -- ... \n
+		if ch == '-' && i+1 < n && query[i+1] == '-' {
+			i += 2
+			for i < n && query[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Skip nested block comment: /* ... */
+		if ch == '/' && i+1 < n && query[i+1] == '*' {
+			depth := 1
+			i += 2
+			for i < n && depth > 0 {
+				if query[i] == '/' && i+1 < n && query[i+1] == '*' {
+					depth++
+					i += 2
+				} else if query[i] == '*' && i+1 < n && query[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+			continue
+		}
+		// Skip single-quoted string literal (handling '' escapes).
+		if ch == '\'' {
+			i++
+			for i < n {
+				if query[i] == '\'' {
+					if i+1 < n && query[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		// Skip double-quoted identifier (handling "" escapes).
+		if ch == '"' {
+			i++
+			for i < n {
+				if query[i] == '"' {
+					if i+1 < n && query[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		// Skip dollar-quoted string: $tag$...$tag$
+		if ch == '$' {
+			endTag := i + 1
+			for endTag < n && isSQLIdentPart(query[endTag]) {
+				endTag++
+			}
+			if endTag < n && query[endTag] == '$' {
+				tag := query[i : endTag+1]
+				i = endTag + 1
+				if closeIdx := strings.Index(query[i:], tag); closeIdx >= 0 {
+					i += closeIdx + len(tag)
+				} else {
+					i = n
+				}
+				continue
+			}
+			i++
+			continue
+		}
+		// Scan unquoted identifier/keyword.
+		if isSQLIdentStart(ch) {
+			start := i
+			i++
+			for i < n && isSQLIdentPart(query[i]) {
+				i++
+			}
+			tokens = append(tokens, strings.ToUpper(query[start:i]))
+			continue
+		}
+		i++
 	}
-	return strings.ToUpper(s[:end])
+	return tokens
+}
+
+func isSQLIdentStart(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+}
+
+func isSQLIdentPart(ch byte) bool {
+	return isSQLIdentStart(ch) || (ch >= '0' && ch <= '9')
+}
+
+// IsMutatingSQL classifies query using a proper SQL token lexer. It fails
+// closed (returns true) for any statement containing DML/DDL tokens (including
+// writable CTEs like `WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d`,
+// `WITH x AS (SELECT 1)\nINSERT INTO ...`, `EXPLAIN ANALYZE ...`), or any
+// unknown leading keyword not in the explicit read-only / session-control
+// allowlist.
+func IsMutatingSQL(query string) bool {
+	tokens := tokenizeSQLKeywords(query)
+	if len(tokens) == 0 {
+		return false
+	}
+	lead := tokens[0]
+
+	// Check every unquoted keyword token for any DML, DDL, or side-effecting
+	// operation (e.g. writable CTEs, EXPLAIN ANALYZE, PREPARE ... AS INSERT).
+	for _, tok := range tokens {
+		switch tok {
+		case "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER",
+			"TRUNCATE", "REPLACE", "MERGE", "UPSERT", "COPY",
+			"GRANT", "REVOKE", "VACUUM", "ANALYZE", "REINDEX",
+			"CLUSTER", "COMMENT", "REFRESH", "LOCK", "CALL", "DO", "EXECUTE":
+			return true
+		}
+	}
+
+	// Explicit read-only and session/transaction-control allowlist. Any unknown
+	// leading keyword fails closed as mutating.
+	switch lead {
+	case "SELECT", "SHOW", "EXPLAIN", "VALUES", "TABLE", "WITH",
+		"SET", "RESET", "DEALLOCATE", "DISCARD",
+		"BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT",
+		"SAVEPOINT", "RELEASE", "CLOSE", "LISTEN", "UNLISTEN":
+		return false
+	default:
+		return true
+	}
 }
 
 func isReadQuerySQL(query string) bool {
-	switch leadingSQLKeyword(query) {
+	tokens := tokenizeSQLKeywords(query)
+	if len(tokens) == 0 {
+		return false
+	}
+	switch tokens[0] {
 	case "SELECT", "TABLE", "VALUES", "SHOW", "EXPLAIN", "WITH":
 		return true
 	default:
 		return false
-	}
-}
-
-func isMutatingSQL(query string) bool {
-	kw := leadingSQLKeyword(query)
-	switch kw {
-	case "", "SELECT", "SHOW", "EXPLAIN", "VALUES", "TABLE",
-		"SET", "RESET", "DEALLOCATE", "DISCARD",
-		"BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT",
-		"SAVEPOINT", "RELEASE", "PREPARE", "DECLARE", "FETCH", "CLOSE",
-		"LISTEN", "UNLISTEN":
-		return false
-	case "WITH":
-		upper := strings.ToUpper(query)
-		return strings.Contains(upper, " INSERT ") ||
-			strings.Contains(upper, " UPDATE ") ||
-			strings.Contains(upper, " DELETE ")
-	default:
-		return true
 	}
 }

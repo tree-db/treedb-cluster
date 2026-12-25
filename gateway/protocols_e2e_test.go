@@ -4,13 +4,23 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -27,6 +37,7 @@ import (
 
 	"github.com/tree-db/treedb-distributed/gateway"
 	"github.com/tree-db/treedb-distributed/node"
+	"github.com/tree-db/treedb-distributed/transport/tlsconfig"
 	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
@@ -658,9 +669,6 @@ func TestGateway_AllThreeProtocolsCrossReadAndFailover(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal u4: %v", err)
 	}
-	// Encode Mongo-compatible primary key for nativewire so mongo_gateway find also decodes cleanly.
-	u4Key := append([]byte{0x01, byte(bson.TypeString)}, u4Doc[0:0]...)
-	_ = u4Key
 	// Use standard nativewire string ID in a BSON document; both nativewire and mongo_gateway scan it cleanly.
 	insNWCtx := nativewire.WithIdempotencyKey(ctx, []byte("idem/post-failover-u4"))
 	if _, err := nw1.InsertBatch(insNWCtx, "app.users", collections.DocumentFormatBSON, [][]byte{[]byte("u4")}, [][]byte{u4Doc}, nativewire.AckRaftCommitted); err != nil {
@@ -940,20 +948,35 @@ func TestGateway_RouterContractsAndHopGuard(t *testing.T) {
 		}
 	}
 
-	// 2. Verify forward HTTP endpoint loop guard (X-TreeDB-Gateway-Hop: 2 -> 508).
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n1.HTTPURL()+gateway.ForwardHTTPPath, strings.NewReader(`{}`))
-	if err != nil {
-		t.Fatalf("new hop-guard request: %v", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-TreeDB-Gateway-Hop", "2")
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
-	if err != nil {
-		t.Fatalf("POST hop-guard: %v", err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusLoopDetected {
-		t.Fatalf("hop-guard status=%d, want %d", resp.StatusCode, http.StatusLoopDetected)
+	// 2. Verify forward HTTP endpoint strict hop guard:
+	//    missing header -> 400, hop=0 -> 508, hop=2 -> 508.
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	for _, tc := range []struct {
+		name   string
+		hop    string
+		status int
+	}{
+		{name: "missing", hop: "", status: http.StatusBadRequest},
+		{name: "zero", hop: "0", status: http.StatusLoopDetected},
+		{name: "negative", hop: "-1", status: http.StatusLoopDetected},
+		{name: "multi_hop", hop: "2", status: http.StatusLoopDetected},
+	} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, n1.HTTPURL()+gateway.ForwardHTTPPath, strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatalf("new hop-guard request (%s): %v", tc.name, err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if tc.hop != "" {
+			req.Header.Set("X-TreeDB-Gateway-Hop", tc.hop)
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST hop-guard (%s): %v", tc.name, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.status {
+			t.Fatalf("hop-guard (%s) status=%d, want %d", tc.name, resp.StatusCode, tc.status)
+		}
 	}
 
 	// 3. Verify pgwire DML (INSERT RETURNING, UPDATE, DELETE) on follower n2 replicates to n3.
@@ -1132,5 +1155,696 @@ func BenchmarkGateway_MongoInsertFind(b *testing.B) {
 				b.ReportMetric(float64(b.N)/sec, "ops/s")
 			}
 		})
+	}
+}
+
+// --- Review-Driven Security, Persistence, TLS, and Protocol Regression Tests ---
+
+func TestGateway_CloseReopenAndSnapshotRestorePersistence(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	dataDir := filepath.Join(t.TempDir(), "node-persist")
+	snapDir := filepath.Join(t.TempDir(), "snaps")
+	raftAddr := reserveTCPAddr(t)
+
+	openSingleNode := func(dir, p2pBootstrapURL string) *node.Node {
+		t.Helper()
+		nd, err := node.NewNode(ctx, node.NodeConfig{
+			Mode:           node.ModeSelfHosted,
+			NodeID:         1,
+			OwnerID:        "node-1",
+			PartitionID:    "p-persist",
+			Epoch:          1,
+			Role:           virtuallog.RolePrimary,
+			DataDir:        dir,
+			SnapshotDir:    snapDir,
+			P2PSnapshotURL: p2pBootstrapURL,
+			HTTPAddr:       "127.0.0.1:0",
+			RaftAddr:       raftAddr,
+			P2PAddr:        "127.0.0.1:0",
+			NativeAddr:     "127.0.0.1:0",
+			PGAddr:         "127.0.0.1:0",
+			MongoAddr:      "127.0.0.1:0",
+			PollInterval:   5 * time.Millisecond,
+			TickInterval:   10 * time.Millisecond,
+			ElectionTick:   10,
+			HeartbeatTick:  1,
+			DisableWALSync: true,
+		})
+		if err != nil {
+			t.Fatalf("NewNode(dir=%s): %v", dir, err)
+		}
+		return nd
+	}
+
+	n1 := openSingleNode(dataDir, "")
+
+	// 1. Write via all 3 protocols on n1.
+	pg1 := dialPGTest(t, n1.PGAddr())
+	if res := pg1.SimpleQuery(`CREATE TABLE ledger (id TEXT PRIMARY KEY, val BIGINT)`); res.err != nil {
+		t.Fatalf("pg CREATE TABLE ledger: %v", res.err)
+	}
+	if res := pg1.SimpleQuery(`INSERT INTO ledger (id, val) VALUES ('row-1', 1234)`); res.err != nil {
+		t.Fatalf("pg INSERT ledger: %v", res.err)
+	}
+	_ = pg1.Close()
+
+	mg1 := dialMongoTest(t, n1.MongoAddr())
+	if resp, err := mg1.RunCommand(bson.D{
+		{Key: "insert", Value: "profiles"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "p1"}, {Key: "name", Value: "ada"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}); err != nil || !mongoRespOK(resp) {
+		t.Fatalf("mongo insert profiles: err=%v resp=%s", err, resp.String())
+	}
+	_ = mg1.Close()
+
+	nw1 := dialNativeTest(t, ctx, n1.NativeAddr())
+	if _, err := nw1.CreateCollection(nativewire.WithIdempotencyKey(ctx, []byte("idem/persist-create-kv")), collections.CollectionMeta{
+		Name:    "events",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("nativewire CreateCollection(events): %v", err)
+	}
+	if _, err := nw1.InsertBatch(nativewire.WithIdempotencyKey(ctx, []byte("idem/persist-insert-ev")), "events", collections.DocumentFormatJSON, [][]byte{[]byte("e1")}, [][]byte{[]byte(`{"kind":"boot"}`)}, nativewire.AckRaftCommitted); err != nil {
+		t.Fatalf("nativewire InsertBatch(events): %v", err)
+	}
+	_ = nw1.Close()
+
+	// Verify NO split-brain <DataDir>/collections directory exists!
+	if _, err := os.Stat(filepath.Join(dataDir, "collections")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no split-brain <DataDir>/collections directory, stat err=%v", err)
+	}
+
+	// Export a P2P snapshot cut BEFORE closing n1, and restore it onto a brand-new node!
+	if _, _, _, err := n1.Checkpoint(ctx); err != nil {
+		t.Fatalf("n1.Checkpoint: %v", err)
+	}
+	p2pURL := n1.P2PSnapshotURL()
+	if p2pURL == "" {
+		t.Fatalf("expected non-empty P2PSnapshotURL")
+	}
+
+	// Restore onto a completely fresh data directory using ONLY the P2P snapshot
+	// (empty WAL dir -> proves all 3 protocols' data lives atomically inside PartitionHost.DB()!).
+	restoredDir := filepath.Join(t.TempDir(), "node-restored")
+	nRestored, err := node.NewNode(ctx, node.NodeConfig{
+		Mode:               node.ModeSelfHosted,
+		NodeID:             1,
+		OwnerID:            "node-restored",
+		PartitionID:        "p-persist",
+		Epoch:              1,
+		Role:               virtuallog.RolePrimary,
+		DataDir:            restoredDir,
+		DisableP2PSnapshot: true,
+		P2PSnapshotURL:     p2pURL,
+		HTTPAddr:           "127.0.0.1:0",
+		RaftAddr:           reserveTCPAddr(t),
+		NativeAddr:         "127.0.0.1:0",
+		PGAddr:             "127.0.0.1:0",
+		MongoAddr:          "127.0.0.1:0",
+		PollInterval:       5 * time.Millisecond,
+		TickInterval:       10 * time.Millisecond,
+		ElectionTick:       10,
+		HeartbeatTick:      1,
+		DisableWALSync:     true,
+	})
+	if err != nil {
+		t.Fatalf("NewNode restored from P2P snapshot: %v", err)
+	}
+
+	verifyData := func(label string, nd *node.Node) {
+		t.Helper()
+		pgc := dialPGTest(t, nd.PGAddr())
+		defer func() { _ = pgc.Close() }()
+		qres := pgc.SimpleQuery(`SELECT id, val FROM ledger ORDER BY id`)
+		if qres.err != nil || len(qres.rows) != 1 || qres.rows[0][0] != "row-1" || qres.rows[0][1] != "1234" {
+			t.Fatalf("[%s] pg SELECT ledger: %+v", label, qres)
+		}
+
+		mgc := dialMongoTest(t, nd.MongoAddr())
+		defer func() { _ = mgc.Close() }()
+		docs := mongoFindDocs(t, mgc, "app", "profiles")
+		if len(docs) != 1 || docs[0].Lookup("name").StringValue() != "ada" {
+			t.Fatalf("[%s] mongo find profiles: len=%d", label, len(docs))
+		}
+
+		nwc := dialNativeTest(t, ctx, nd.NativeAddr())
+		defer func() { _ = nwc.Close() }()
+		got, err := nwc.GetManyWithOptions(ctx, "events", [][]byte{[]byte("e1")}, nativewire.ReadOptions{
+			ConsistencyPolicy: nativewire.ConsistencyLinearizable,
+		})
+		if err != nil || len(got.Present) != 1 || !got.Present[0] || string(got.Docs[0]) != `{"kind":"boot"}` {
+			t.Fatalf("[%s] nativewire GetMany(events/e1): err=%v present=%v docs=%q", label, err, got.Present, got.Docs)
+		}
+	}
+
+	verifyData("p2p-snapshot-restored", nRestored)
+	if err := nRestored.Close(ctx); err != nil {
+		t.Fatalf("nRestored.Close: %v", err)
+	}
+
+	// Close and reopen n1 on the SAME dataDir to verify clean restart persistence.
+	if err := n1.Close(ctx); err != nil {
+		t.Fatalf("n1.Close: %v", err)
+	}
+	n1Reopened := openSingleNode(dataDir, "")
+	defer func() { _ = n1Reopened.Close(context.Background()) }()
+	verifyData("close-reopen", n1Reopened)
+}
+
+func TestGateway_PGWireSecurityCopyRollbackAndSQLLexer(t *testing.T) {
+	// 1. Unit tests for SQL token lexer classification (fail-closed toward mutating).
+	lexerCases := []struct {
+		sql      string
+		mutating bool
+	}{
+		{`SELECT 1`, false},
+		{`SELECT 'DELETE FROM t'`, false},
+		{`/* INSERT INTO t VALUES (1) */ SELECT * FROM t`, false},
+		{`-- UPDATE t SET x=1
+		  SELECT * FROM t`, false},
+		{`SELECT $tag$DROP TABLE t$tag$`, false},
+		{`WITH x AS (SELECT 1) SELECT * FROM x`, false},
+		{`EXPLAIN SELECT * FROM t`, false},
+		{`WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d`, true},
+		{"WITH x AS (SELECT 1)\nINSERT INTO t VALUES (1)", true},
+		{`EXPLAIN ANALYZE DELETE FROM t`, true},
+		{`EXPLAIN (ANALYZE true) SELECT * FROM t`, true},
+		{`COPY t FROM STDIN`, true},
+		{`CREATE TABLE t (id INT)`, true},
+		{`UNKNOWN_CUSTOM_MUTATION foo`, true},
+	}
+	for _, tc := range lexerCases {
+		if got := gateway.IsMutatingSQL(tc.sql); got != tc.mutating {
+			t.Fatalf("IsMutatingSQL(%q) = %v, want %v", tc.sql, got, tc.mutating)
+		}
+	}
+
+	// 2. E2E tests on a 3-node cluster targeting Follower Node 2:
+	//    - COPY fails closed with 0A000 (SQLStateFeatureNotSupported)
+	//    - BEGIN; INSERT ...; ROLLBACK; fails closed and leaves 0 committed rows
+	//    - BEGIN READ ONLY; SELECT ...; COMMIT; succeeds
+	cluster := startGateway3NodeCluster(t, "p-pgsec")
+	n1, n2 := cluster.nodes[0], cluster.nodes[1]
+
+	pg2 := dialPGTest(t, n2.PGAddr())
+	defer func() { _ = pg2.Close() }()
+
+	if res := pg2.SimpleQuery(`CREATE TABLE accounts (id TEXT PRIMARY KEY, bal BIGINT)`); res.err != nil {
+		t.Fatalf("CREATE TABLE accounts: %v", res.err)
+	}
+
+	// 2a. COPY must fail closed (0A000), never writing locally on Follower.
+	copyRes := pg2.SimpleQuery(`COPY accounts FROM STDIN`)
+	if copyRes.err == nil || !strings.Contains(copyRes.err.Error(), "0A000") {
+		t.Fatalf("expected COPY on follower to fail closed with 0A000, got: %+v", copyRes)
+	}
+
+	// 2b. Explicit read-write BEGIN must fail closed so BEGIN; INSERT; ROLLBACK
+	//     NEVER leaves phantom committed rows!
+	beginRes := pg2.SimpleQuery(`BEGIN`)
+	if beginRes.err == nil {
+		// Even if a future version supports buffered BEGIN, INSERT + ROLLBACK
+		// MUST still leave 0 rows!
+		_ = pg2.SimpleQuery(`INSERT INTO accounts (id, bal) VALUES ('phantom', 999)`)
+		_ = pg2.SimpleQuery(`ROLLBACK`)
+	}
+	checkPG := dialPGTest(t, n1.PGAddr())
+	defer func() { _ = checkPG.Close() }()
+	qres := checkPG.SimpleQuery(`SELECT id, bal FROM accounts`)
+	if qres.err != nil || len(qres.rows) != 0 {
+		t.Fatalf("expected 0 committed rows after rejected/rolled-back tx, got: %+v", qres)
+	}
+
+	// 2c. Autocommit INSERT on follower succeeds, and BEGIN READ ONLY succeeds.
+	if res := pg2.SimpleQuery(`INSERT INTO accounts (id, bal) VALUES ('a1', 50)`); res.err != nil {
+		t.Fatalf("autocommit INSERT on follower: %v", res.err)
+	}
+	if res := pg2.SimpleQuery(`BEGIN READ ONLY`); res.err != nil {
+		t.Fatalf("BEGIN READ ONLY on follower: %v", res.err)
+	}
+	if res := pg2.SimpleQuery(`SELECT id, bal FROM accounts`); res.err != nil || len(res.rows) != 1 || res.rows[0][0] != "a1" || res.rows[0][1] != "50" {
+		t.Fatalf("SELECT inside BEGIN READ ONLY: %+v", res)
+	}
+	if res := pg2.SimpleQuery(`COMMIT`); res.err != nil {
+		t.Fatalf("COMMIT READ ONLY: %v", res.err)
+	}
+}
+
+type gatewayTestPKI struct {
+	caCert *x509.Certificate
+	caKey  ed25519.PrivateKey
+	caPEM  []byte
+	serial atomic.Int64
+}
+
+func newGatewayTestPKI(t *testing.T) *gatewayTestPKI {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate CA key: %v", err)
+	}
+	now := time.Now().Add(-time.Minute)
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "treedb-gateway-test-ca"},
+		NotBefore:             now,
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parse CA cert: %v", err)
+	}
+	p := &gatewayTestPKI{
+		caCert: caCert,
+		caKey:  priv,
+		caPEM:  pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+	}
+	p.serial.Store(100)
+	return p
+}
+
+func (p *gatewayTestPKI) issue(t *testing.T, role tlsconfig.Role, id string) (certPEM, keyPEM []byte) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate leaf key: %v", err)
+	}
+	u, err := url.Parse(tlsconfig.FormatRoleURI(role, id))
+	if err != nil {
+		t.Fatalf("parse role URI: %v", err)
+	}
+	now := time.Now().Add(-time.Minute)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(p.serial.Add(1)),
+		Subject:      pkix.Name{CommonName: id},
+		NotBefore:    now,
+		NotAfter:     now.Add(2 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost"},
+		URIs:         []*url.URL{u},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, p.caCert, pub, p.caKey)
+	if err != nil {
+		t.Fatalf("create leaf cert: %v", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal leaf key: %v", err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+}
+
+func (p *gatewayTestPKI) writeTLSConfig(t *testing.T, role tlsconfig.Role, id string, requireClient bool) node.TLSConfig {
+	t.Helper()
+	dir := t.TempDir()
+	caPath := filepath.Join(dir, "ca.pem")
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	certPEM, keyPEM := p.issue(t, role, id)
+	if err := os.WriteFile(caPath, p.caPEM, 0o600); err != nil {
+		t.Fatalf("write ca: %v", err)
+	}
+	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	return node.TLSConfig{
+		CertFile:          certPath,
+		KeyFile:           keyPath,
+		CAFile:            caPath,
+		RequireClientCert: requireClient,
+	}
+}
+
+func (p *gatewayTestPKI) clientTLS(t *testing.T, role tlsconfig.Role, id string) *tls.Config {
+	t.Helper()
+	certPEM, keyPEM := p.issue(t, role, id)
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatalf("X509KeyPair: %v", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(p.caPEM)
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{pair},
+		RootCAs:      pool,
+		ServerName:   "localhost",
+	}
+}
+
+func TestGateway_ForwardSecurityMTLSAndSSRFAnd504(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	// 1. mTLS role enforcement on /v1/gateway/submit:
+	//    RoleClient MUST be rejected with 403 Forbidden; RoleNode MUST be admitted.
+	pki := newGatewayTestPKI(t)
+	nd, err := node.NewNode(ctx, node.NodeConfig{
+		Mode:               node.ModeSelfHosted,
+		NodeID:             1,
+		OwnerID:            "node-1",
+		PartitionID:        "p-mtls",
+		Epoch:              1,
+		Role:               virtuallog.RolePrimary,
+		DataDir:            filepath.Join(t.TempDir(), "node-1"),
+		HTTPAddr:           "127.0.0.1:0",
+		RaftAddr:           reserveTCPAddr(t),
+		DisableP2PSnapshot: true,
+		NativeAddr:         "127.0.0.1:0",
+		PGAddr:             "127.0.0.1:0",
+		MongoAddr:          "127.0.0.1:0",
+		TLS:                pki.writeTLSConfig(t, tlsconfig.RoleNode, "node-1", true),
+		DisableWALSync:     true,
+	})
+	if err != nil {
+		t.Fatalf("NewNode mTLS: %v", err)
+	}
+	defer func() { _ = nd.Close(context.Background()) }()
+
+	postSubmit := func(tc *tls.Config) int {
+		client := &http.Client{
+			Timeout:   5 * time.Second,
+			Transport: &http.Transport{TLSClientConfig: tc},
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, nd.HTTPURL()+gateway.ForwardHTTPPath, strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatalf("new req: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-TreeDB-Gateway-Hop", "1")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", gateway.ForwardHTTPPath, err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if status := postSubmit(pki.clientTLS(t, tlsconfig.RoleClient, "client-1")); status != http.StatusForbidden {
+		t.Fatalf("RoleClient on /v1/gateway/submit status=%d, want 403 Forbidden", status)
+	}
+	// RoleNode passes mTLS auth middleware and reaches JSON validation (400 on empty {}).
+	if status := postSubmit(pki.clientTLS(t, tlsconfig.RoleNode, "node-2")); status != http.StatusBadRequest {
+		t.Fatalf("RoleNode on /v1/gateway/submit status=%d, want 400 (passed auth)", status)
+	}
+
+	// 2. SSRF LeaderHint rejection & HTTP 504 failover retry:
+	//    Set up a 3-node cluster where a rogue peer entry returns 504 + an
+	//    unvalidated SSRF LeaderHint pointing at a trap HTTP server. Assert
+	//    the trap server is NEVER dialed and the router retries cleanly to the
+	//    real primary!
+	var trapHits atomic.Int64
+	trapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		trapHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer trapSrv.Close()
+
+	var timeoutHits atomic.Int64
+	timeoutPeer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		timeoutHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusGatewayTimeout) // 504!
+		_, _ = fmt.Fprintf(w, `{"ok":false,"code":"timeout","error":"simulated 504","leader_hint":%q}`, trapSrv.URL+"/evil?ssrf=1")
+	}))
+	defer timeoutPeer.Close()
+
+	cluster := startGateway3NodeCluster(t, "p-ssrf-504")
+	n1, n2 := cluster.nodes[0], cluster.nodes[1]
+	// Inject the 504+SSRF peer at a lower ID (ID 10 -> wait, n1 is ID 1, so put
+	// timeoutPeer at ID 1 and real n1 at ID 4 on Follower n2 so n2 hits 504 first!).
+	n2.SetPeerHTTPAddrs(map[uint64]string{
+		1: timeoutPeer.URL,
+		2: n2.HTTPURL(),
+		4: n1.HTTPURL(),
+	})
+
+	pg2 := dialPGTest(t, n2.PGAddr())
+	defer func() { _ = pg2.Close() }()
+	if res := pg2.SimpleQuery(`CREATE TABLE ssrf_check (id TEXT PRIMARY KEY)`); res.err != nil {
+		t.Fatalf("pg follower CREATE TABLE across 504+SSRF peer: %v", res.err)
+	}
+	if timeoutHits.Load() == 0 {
+		t.Fatalf("expected follower to hit simulated 504 peer before retrying to real primary")
+	}
+	if hits := trapHits.Load(); hits != 0 {
+		t.Fatalf("SSRF trap server received %d requests, want 0", hits)
+	}
+}
+
+func dialPGSSLTest(tb testing.TB, addr string, tlsCfg *tls.Config) *pgTestClient {
+	tb.Helper()
+	raw, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		tb.Fatalf("dial pgwire TLS %s: %v", addr, err)
+	}
+	// Send PostgreSQL v3 SSLRequest: [len=8][code=80877103].
+	var sslReq [8]byte
+	binary.BigEndian.PutUint32(sslReq[0:4], 8)
+	binary.BigEndian.PutUint32(sslReq[4:8], 80877103)
+	if _, err := raw.Write(sslReq[:]); err != nil {
+		_ = raw.Close()
+		tb.Fatalf("write SSLRequest: %v", err)
+	}
+	var reply [1]byte
+	if _, err := io.ReadFull(raw, reply[:]); err != nil {
+		_ = raw.Close()
+		tb.Fatalf("read SSLRequest reply: %v", err)
+	}
+	if reply[0] != 'S' {
+		_ = raw.Close()
+		tb.Fatalf("SSLRequest reply = %q, want 'S'", reply[0])
+	}
+	tc := tls.Client(raw, tlsCfg)
+	if err := tc.Handshake(); err != nil {
+		_ = tc.Close()
+		tb.Fatalf("pgwire TLS handshake: %v", err)
+	}
+	c := &pgTestClient{
+		conn: tc,
+		r:    bufio.NewReaderSize(tc, 32<<10),
+		w:    bufio.NewWriterSize(tc, 32<<10),
+	}
+	// Send PostgreSQL v3.0 StartupMessage over the upgraded TLS conn.
+	var payload bytes.Buffer
+	_ = binary.Write(&payload, binary.BigEndian, uint32(196608))
+	payload.WriteString("user\x00treedb\x00database\x00treedb\x00\x00")
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(4+payload.Len()))
+	if _, err := c.w.Write(hdr[:]); err != nil {
+		_ = tc.Close()
+		tb.Fatalf("pg TLS startup hdr: %v", err)
+	}
+	if _, err := c.w.Write(payload.Bytes()); err != nil {
+		_ = tc.Close()
+		tb.Fatalf("pg TLS startup payload: %v", err)
+	}
+	if err := c.w.Flush(); err != nil {
+		_ = tc.Close()
+		tb.Fatalf("pg TLS startup flush: %v", err)
+	}
+	for {
+		msgType, body, err := c.readMsg()
+		if err != nil {
+			_ = tc.Close()
+			tb.Fatalf("pg TLS startup read: %v", err)
+		}
+		if msgType == 'E' {
+			_ = tc.Close()
+			tb.Fatalf("pg TLS startup error: %s", parsePGError(body))
+		}
+		if msgType == 'Z' {
+			break
+		}
+	}
+	return c
+}
+
+func TestGateway_MongoFollowerReadBarrierAndProtocolTLS(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	// 1. Fresh write on Primary Node 1 -> IMMEDIATELY read via mongo_gateway find
+	//    on Follower Node 3 with ZERO prior nativewire/pgwire calls on Node 3!
+	cluster := startGateway3NodeCluster(t, "p-mg-barrier")
+	n1, n3 := cluster.nodes[0], cluster.nodes[2]
+
+	mg1 := dialMongoTest(t, n1.MongoAddr())
+	defer func() { _ = mg1.Close() }()
+	mg3 := dialMongoTest(t, n3.MongoAddr())
+	defer func() { _ = mg3.Close() }()
+
+	for i := 0; i < 10; i++ {
+		id := fmt.Sprintf("fresh-%d", i)
+		resp, err := mg1.RunCommand(bson.D{
+			{Key: "insert", Value: "items"},
+			{Key: "documents", Value: bson.A{
+				bson.D{{Key: "_id", Value: id}, {Key: "seq", Value: int64(i)}},
+			}},
+			{Key: "$db", Value: "app"},
+		})
+		if err != nil || !mongoRespOK(resp) {
+			t.Fatalf("primary mongo insert %s: err=%v resp=%s", id, err, resp.String())
+		}
+		// Immediately read on Follower Node 3 with zero sleep and zero prior calls on n3!
+		findResp, err := mg3.RunCommand(bson.D{
+			{Key: "find", Value: "items"},
+			{Key: "filter", Value: bson.D{{Key: "_id", Value: id}}},
+			{Key: "$db", Value: "app"},
+		})
+		if err != nil || !mongoRespOK(findResp) {
+			t.Fatalf("follower mongo find %s: err=%v resp=%s", id, err, findResp.String())
+		}
+		cursorDoc, _ := findResp.Lookup("cursor").DocumentOK()
+		batch, _ := cursorDoc.Lookup("firstBatch").ArrayOK()
+		vals, _ := batch.Values()
+		if len(vals) != 1 {
+			t.Fatalf("follower mongo find %s missed fresh primary write (got %d docs, want 1)", id, len(vals))
+		}
+	}
+
+	// 2. TLS 1.3 across all 3 protocol listeners (nativewire TLS, mongo_gateway TLS,
+	//    and pgwire PostgreSQL v3 SSLRequest STARTTLS + plaintext rejection).
+	pki := newGatewayTestPKI(t)
+	tlsNode, err := node.NewNode(ctx, node.NodeConfig{
+		Mode:               node.ModeSelfHosted,
+		NodeID:             1,
+		OwnerID:            "node-tls",
+		PartitionID:        "p-proto-tls",
+		Epoch:              1,
+		Role:               virtuallog.RolePrimary,
+		DataDir:            filepath.Join(t.TempDir(), "node-tls"),
+		HTTPAddr:           "127.0.0.1:0",
+		RaftAddr:           reserveTCPAddr(t),
+		DisableP2PSnapshot: true,
+		NativeAddr:         "127.0.0.1:0",
+		PGAddr:             "127.0.0.1:0",
+		MongoAddr:          "127.0.0.1:0",
+		TLS:                pki.writeTLSConfig(t, tlsconfig.RoleNode, "node-tls", true),
+		DisableWALSync:     true,
+	})
+	if err != nil {
+		t.Fatalf("NewNode TLS: %v", err)
+	}
+	defer func() { _ = tlsNode.Close(context.Background()) }()
+
+	clientTLS := pki.clientTLS(t, tlsconfig.RoleClient, "client-tls")
+
+	// 2a. nativewire over TLS 1.3
+	nwConn, err := tls.Dial("tcp", tlsNode.NativeAddr(), clientTLS)
+	if err != nil {
+		t.Fatalf("tls.Dial nativewire: %v", err)
+	}
+	nwClient := nativewire.NewClient(nwConn)
+	if err := nwClient.Hello(ctx); err != nil {
+		_ = nwClient.Close()
+		t.Fatalf("TLS nativewire Hello: %v", err)
+	}
+	if err := nwClient.Ping(ctx); err != nil {
+		_ = nwClient.Close()
+		t.Fatalf("TLS nativewire Ping: %v", err)
+	}
+	_ = nwClient.Close()
+
+	// 2b. mongo_gateway over TLS 1.3
+	mgConn, err := tls.Dial("tcp", tlsNode.MongoAddr(), clientTLS)
+	if err != nil {
+		t.Fatalf("tls.Dial mongo: %v", err)
+	}
+	mgTLS := &mongoTestClient{conn: mgConn, r: bufio.NewReaderSize(mgConn, 32<<10)}
+	pingResp, err := mgTLS.RunCommand(bson.D{{Key: "ping", Value: int32(1)}, {Key: "$db", Value: "admin"}})
+	_ = mgTLS.Close()
+	if err != nil || !mongoRespOK(pingResp) {
+		t.Fatalf("TLS mongo ping: err=%v resp=%s", err, pingResp.String())
+	}
+
+	// 2c. pgwire over PostgreSQL v3 SSLRequest (80877103 -> 'S' -> TLS 1.3)
+	pgTLS := dialPGSSLTest(t, tlsNode.PGAddr(), clientTLS)
+	if res := pgTLS.SimpleQuery(`SELECT 42`); res.err != nil || len(res.rows) != 1 || res.rows[0][0] != "42" {
+		_ = pgTLS.Close()
+		t.Fatalf("TLS pgwire SELECT 42: %+v", res)
+	}
+	_ = pgTLS.Close()
+
+	// 2d. Plaintext PG client MUST be rejected fail-closed when TLS is enabled!
+	plainConn, err := net.DialTimeout("tcp", tlsNode.PGAddr(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial plaintext pgwire: %v", err)
+	}
+	var startup bytes.Buffer
+	_ = binary.Write(&startup, binary.BigEndian, uint32(196608))
+	startup.WriteString("user\x00treedb\x00\x00")
+	var startupHdr [4]byte
+	binary.BigEndian.PutUint32(startupHdr[:], uint32(4+startup.Len()))
+	_, _ = plainConn.Write(startupHdr[:])
+	_, _ = plainConn.Write(startup.Bytes())
+	_ = plainConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var respBuf [16]byte
+	nRead, rerr := plainConn.Read(respBuf[:])
+	_ = plainConn.Close()
+	if rerr == nil && nRead > 0 && respBuf[0] == 'R' {
+		t.Fatalf("plaintext PG client unexpectedly received AuthenticationOk on TLS-required listener")
+	}
+}
+
+func TestGateway_StructuredErrorPreservation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	cluster := startGateway3NodeCluster(t, "p-errcodes")
+	n1, n2 := cluster.nodes[0], cluster.nodes[1]
+
+	// 1. Insert into a missing collection via Follower Node 2 -> structured
+	//    WireError code MUST match ErrCollectionNotFound (code 7), NOT generic ErrInternal (code 19)!
+	nw2 := dialNativeTest(t, ctx, n2.NativeAddr())
+	defer func() { _ = nw2.Close() }()
+
+	_, err := nw2.InsertBatch(nativewire.WithIdempotencyKey(ctx, []byte("idem/missing-col")), "does_not_exist", collections.DocumentFormatJSON, [][]byte{[]byte("k1")}, [][]byte{[]byte(`{"a":1}`)}, nativewire.AckRaftCommitted)
+	var wireErr *nativewire.WireError
+	if !errors.As(err, &wireErr) {
+		t.Fatalf("missing collection err=%v, want *nativewire.WireError", err)
+	}
+	if wireErr.Code != 7 { // iwire.ErrCollectionNotFound == 7
+		t.Fatalf("missing collection WireError.Code=%d (%v), want 7 (ErrCollectionNotFound)", wireErr.Code, wireErr)
+	}
+
+	// 2. Duplicate document insert via Follower Node 2 -> structured WireError
+	//    code MUST match ErrDocumentExists (code 10), NOT generic ErrInternal (code 19)!
+	nw1 := dialNativeTest(t, ctx, n1.NativeAddr())
+	defer func() { _ = nw1.Close() }()
+	if _, err := nw1.CreateCollection(nativewire.WithIdempotencyKey(ctx, []byte("idem/create-dedup")), collections.CollectionMeta{
+		Name:    "dedup",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection(dedup): %v", err)
+	}
+	if _, err := nw2.InsertBatch(nativewire.WithIdempotencyKey(ctx, []byte("idem/ins-1")), "dedup", collections.DocumentFormatJSON, [][]byte{[]byte("dup-id")}, [][]byte{[]byte(`{"v":1}`)}, nativewire.AckRaftCommitted); err != nil {
+		t.Fatalf("first InsertBatch: %v", err)
+	}
+	_, dupErr := nw2.InsertBatch(nativewire.WithIdempotencyKey(ctx, []byte("idem/ins-2-dup")), "dedup", collections.DocumentFormatJSON, [][]byte{[]byte("dup-id")}, [][]byte{[]byte(`{"v":2}`)}, nativewire.AckRaftCommitted)
+	wireErr = nil
+	if !errors.As(dupErr, &wireErr) {
+		t.Fatalf("duplicate insert err=%v, want *nativewire.WireError", dupErr)
+	}
+	if wireErr.Code != 10 { // iwire.ErrDocumentExists == 10
+		t.Fatalf("duplicate insert WireError.Code=%d (%v), want 10 (ErrDocumentExists)", wireErr.Code, wireErr)
 	}
 }

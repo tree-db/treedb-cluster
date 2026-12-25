@@ -16,7 +16,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,6 +51,25 @@ const (
 	nativeApplyStatusOK  byte = 0
 	nativeApplyStatusErr byte = 1
 
+	// Structured error kind tags carried inside nativeApplyStatusErr payloads
+	// so nativewire and mongo_gateway preserve exact protocol error codes across
+	// Raft apply and follower -> primary forwarding without importing
+	// treedb.dev/internal/nativewire.
+	nativeErrKindGeneric               byte = 0
+	nativeErrKindCollectionNotFound    byte = 1
+	nativeErrKindIndexNotFound         byte = 2
+	nativeErrKindDuplicateDocumentID   byte = 3
+	nativeErrKindDocumentExists        byte = 4
+	nativeErrKindUniqueIndexConflict   byte = 5
+	nativeErrKindConcurrentMutation    byte = 6
+	nativeErrKindResponseTooLarge      byte = 7
+	nativeErrKindDurabilityUnavailable byte = 8
+	nativeErrKindCommitAmbiguous       byte = 9
+	nativeErrKindRecoveryRequired      byte = 10
+	nativeErrKindNotLeader             byte = 11
+	nativeErrKindAdmissionUnavailable  byte = 12
+	nativeErrKindUnsupportedFeature    byte = 13
+
 	defaultMaxStaleness     = 500 * time.Millisecond
 	defaultForwardTimeout   = 10 * time.Second
 	defaultMaxForwardBytes  = 16 << 20 // 16 MiB cap on forwarded RPC bodies/responses
@@ -68,6 +89,7 @@ type HostProvider interface {
 	CollectionBackend() *backenddb.DB
 	LocalSQLDB() *stdsql.DB
 	PrimaryCandidates(ctx context.Context, partitionID string, forceRefresh bool) ([]string, error)
+	ResolveLeaderHint(ctx context.Context, partitionID, hint string) (string, bool)
 	ForwardHTTPClient() *http.Client
 	SelfHTTPURL() string
 	RecordWrite(partitionID string)
@@ -117,11 +139,12 @@ func (c RouterConfig) withDefaults() RouterConfig {
 // onto PartitionHost.Read (including SafeTime bounded-staleness follower reads),
 // and retries idempotently across mid-proposal leader handoffs.
 type Router struct {
-	provider       HostProvider
-	cfg            RouterConfig
-	nonce          string
-	catalogVersion atomic.Uint64
-	sqlSeq         atomic.Uint64
+	provider           HostProvider
+	cfg                RouterConfig
+	nonce              string
+	fallbackHTTPClient *http.Client
+	catalogVersion     atomic.Uint64
+	sqlSeq             atomic.Uint64
 
 	// Lock-free per-partition cached primary HTTP base URL (partID -> *atomic.Pointer[string]).
 	primaryHints sync.Map
@@ -149,6 +172,22 @@ func NewRouter(provider HostProvider, cfg RouterConfig) (*Router, error) {
 		provider: provider,
 		cfg:      cfg.withDefaults(),
 		nonce:    hex.EncodeToString(nonceBuf[:]),
+		fallbackHTTPClient: &http.Client{
+			Transport: &http.Transport{
+				Proxy:                 http.ProxyFromEnvironment,
+				DialContext:           (&net.Dialer{Timeout: 2 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+				ForceAttemptHTTP2:     true,
+				MaxIdleConns:          64,
+				MaxIdleConnsPerHost:   16,
+				IdleConnTimeout:       60 * time.Second,
+				TLSHandshakeTimeout:   5 * time.Second,
+				ResponseHeaderTimeout: 30 * time.Second,
+				ExpectContinueTimeout: 1 * time.Second,
+			},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 	r.catalogVersion.Store(1)
 	return r, nil
@@ -316,6 +355,13 @@ func (r *Router) CoordinateRead(ctx context.Context, req nativewire.ClusterReadR
 // CoordinateSQLRead ensures local CollectionManager state satisfies a
 // linearizable read barrier before executing a SQL SELECT on this node.
 func (r *Router) CoordinateSQLRead(ctx context.Context) error {
+	return r.WithSQLReadBarrier(ctx, nil)
+}
+
+// WithSQLReadBarrier executes fn inside PartitionHost.Read(ReadLinearizable)
+// so local CollectionManager / SQL reads run while PartitionHost holds
+// dbMu.RLock() after verifying the linearizable watermark barrier.
+func (r *Router) WithSQLReadBarrier(ctx context.Context, fn func() error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -325,13 +371,17 @@ func (r *Router) CoordinateSQLRead(ctx context.Context) error {
 	if r == nil || r.provider == nil || r.provider.IsClosed() {
 		return virtuallog.ErrClosed
 	}
-	_, _, err := r.executeReadBarrier(ctx, r.defaultPartitionID(), virtuallog.ReadOptions{
+	_, _, err := r.executeReadBarrierFn(ctx, r.defaultPartitionID(), virtuallog.ReadOptions{
 		Consistency: virtuallog.ReadLinearizable,
-	})
+	}, fn)
 	return err
 }
 
 func (r *Router) executeReadBarrier(ctx context.Context, partID string, opts virtuallog.ReadOptions) (uint64, string, error) {
+	return r.executeReadBarrierFn(ctx, partID, opts, nil)
+}
+
+func (r *Router) executeReadBarrierFn(ctx context.Context, partID string, opts virtuallog.ReadOptions, fn func() error) (uint64, string, error) {
 	var lastErr error
 	for attempt := 0; attempt < defaultMaxReadRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -341,7 +391,12 @@ func (r *Router) executeReadBarrier(ctx context.Context, partID string, opts vir
 		if host == nil {
 			return 0, "", fmt.Errorf("%w: partition %q not mounted locally", virtuallog.ErrNoActiveLoglet, partID)
 		}
+		var cbErr error
 		err := host.Read(ctx, opts, func(_ *treedb.DB) error {
+			if fn != nil {
+				cbErr = fn()
+				return cbErr
+			}
 			return nil
 		})
 		if err == nil {
@@ -354,6 +409,10 @@ func (r *Router) executeReadBarrier(ctx context.Context, partID string, opts vir
 				}
 			}
 			return host.AppliedIndex(), leaderNode, nil
+		}
+		// Never retry application-level callback errors from fn.
+		if cbErr != nil && errors.Is(err, cbErr) {
+			return 0, "", err
 		}
 		lastErr = err
 		// During a brief primary handoff / epoch switch, retry until the new
@@ -506,7 +565,9 @@ func (r *Router) submitReplicated(
 			lastErr = err
 			var nlErr *virtuallog.NotLeaderError
 			if errors.As(err, &nlErr) && strings.TrimSpace(nlErr.LeaderHint) != "" {
-				r.storePrimaryURL(partID, nlErr.LeaderHint)
+				if resolved, ok := r.validateLeaderHint(ctx, partID, nlErr.LeaderHint); ok {
+					r.storePrimaryURL(partID, resolved)
+				}
 			}
 			if !isRetryableTransitionError(err) {
 				return nil, err
@@ -640,13 +701,47 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
+func validateStrictHTTPBaseURL(raw string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	if u.RawQuery != "" || u.Fragment != "" || u.ForceQuery || strings.ContainsAny(trimmed, "?#") {
+		return false
+	}
+	return true
+}
+
+func (r *Router) validateLeaderHint(ctx context.Context, partID, hint string) (string, bool) {
+	resolved, ok := r.provider.ResolveLeaderHint(ctx, partID, hint)
+	if !ok {
+		return "", false
+	}
+	resolved = strings.TrimRight(strings.TrimSpace(resolved), "/")
+	if !validateStrictHTTPBaseURL(resolved) {
+		return "", false
+	}
+	selfURL := strings.TrimRight(strings.TrimSpace(r.provider.SelfHTTPURL()), "/")
+	if resolved == selfURL {
+		return "", false
+	}
+	return resolved, true
+}
+
 func (r *Router) collectForwardCandidates(ctx context.Context, partID string, forceRefresh bool) []string {
 	selfURL := strings.TrimRight(strings.TrimSpace(r.provider.SelfHTTPURL()), "/")
 	seen := make(map[string]struct{}, 8)
 	var out []string
 	add := func(raw string) {
 		u := strings.TrimRight(strings.TrimSpace(raw), "/")
-		if u == "" || u == selfURL {
+		if u == "" || u == selfURL || !validateStrictHTTPBaseURL(u) {
 			return
 		}
 		if _, dup := seen[u]; dup {
@@ -658,11 +753,15 @@ func (r *Router) collectForwardCandidates(ctx context.Context, partID string, fo
 
 	if host := r.provider.LocalHost(partID); host != nil {
 		if hint, _ := host.LeaderHint(); hint != "" {
-			add(hint)
+			if resolved, ok := r.validateLeaderHint(ctx, partID, hint); ok {
+				add(resolved)
+			}
 		}
 	}
 	if cached := r.cachedPrimaryURL(partID); cached != "" {
-		add(cached)
+		if resolved, ok := r.validateLeaderHint(ctx, partID, cached); ok {
+			add(resolved)
+		}
 	}
 	if cands, err := r.provider.PrimaryCandidates(ctx, partID, forceRefresh); err == nil {
 		for _, c := range cands {
@@ -695,7 +794,7 @@ func (r *Router) forwardSubmitToPrimary(
 
 	httpClient := r.provider.ForwardHTTPClient()
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		httpClient = r.fallbackHTTPClient
 	}
 
 	tried := make(map[string]struct{}, len(candidates)+2)
@@ -773,15 +872,18 @@ func (r *Router) forwardSubmitToPrimary(
 			}, nil
 		}
 
-		if hint := strings.TrimRight(strings.TrimSpace(decoded.LeaderHint), "/"); hint != "" && hint != strings.TrimRight(strings.TrimSpace(r.provider.SelfHTTPURL()), "/") {
+		if hint, ok := r.validateLeaderHint(ctx, partID, decoded.LeaderHint); ok {
 			r.storePrimaryURL(partID, hint)
 			if _, done := tried[hint]; !done {
-				// Prioritize the hinted primary immediately.
+				// Prioritize the validated peer primary immediately.
 				queue = append([]string{hint}, queue...)
 			}
 		}
 
-		if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusPreconditionFailed {
+		if resp.StatusCode == http.StatusServiceUnavailable ||
+			resp.StatusCode == http.StatusConflict ||
+			resp.StatusCode == http.StatusPreconditionFailed ||
+			resp.StatusCode == http.StatusGatewayTimeout {
 			lastErr = retryableForwardError{err: fmt.Errorf("gateway: forward target %s rejected (%s): %s", targetBase, decoded.Code, decoded.Error)}
 			continue
 		}
@@ -819,9 +921,17 @@ func (r *Router) HandleGatewayForwardHTTP(w http.ResponseWriter, req *http.Reque
 		return
 	}
 
-	// Enforce hop limit / loop guard: only single-hop follower -> primary RPCs are accepted.
+	// Enforce hop limit / loop guard strictly: only single-hop follower -> primary
+	// RPCs carrying X-TreeDB-Gateway-Hop: 1 are accepted.
 	hop := strings.TrimSpace(req.Header.Get(headerGatewayHop))
-	if hop != "" && hop != "1" {
+	if hop == "" {
+		writeForwardJSON(http.StatusBadRequest, forwardSubmitResponse{
+			Code:  "missing_hop",
+			Error: "missing required X-TreeDB-Gateway-Hop: 1 header",
+		})
+		return
+	}
+	if hop != "1" {
 		writeForwardJSON(http.StatusLoopDetected, forwardSubmitResponse{
 			Code:  "hop_limit_exceeded",
 			Error: fmt.Sprintf("gateway forward hop limit exceeded (%q)", hop),
@@ -983,11 +1093,92 @@ func encodeNativeApplyOK(encodedResult []byte) []byte {
 	return out
 }
 
+func classifyNativeApplyErr(err error) byte {
+	switch {
+	case errors.Is(err, collections.ErrCollectionNotFound):
+		return nativeErrKindCollectionNotFound
+	case errors.Is(err, collections.ErrIndexNotFound):
+		return nativeErrKindIndexNotFound
+	case errors.Is(err, collections.ErrDuplicateDocumentID):
+		return nativeErrKindDuplicateDocumentID
+	case errors.Is(err, collections.ErrDocumentExists):
+		return nativeErrKindDocumentExists
+	case errors.Is(err, collections.ErrUniqueIndexConflict):
+		return nativeErrKindUniqueIndexConflict
+	case errors.Is(err, collections.ErrConcurrentMutation), errors.Is(err, backenddb.ErrConcurrentModification):
+		return nativeErrKindConcurrentMutation
+	case errors.Is(err, collections.ErrResponseTooLarge):
+		return nativeErrKindResponseTooLarge
+	case errors.Is(err, collections.ErrDurabilityUnavailable):
+		return nativeErrKindDurabilityUnavailable
+	case errors.Is(err, collections.ErrCommitAmbiguous), errors.Is(err, nativewire.ErrClusterCommitAmbiguous):
+		return nativeErrKindCommitAmbiguous
+	case errors.Is(err, collections.ErrRecoveryRequired), errors.Is(err, backenddb.ErrRecoveryRequired):
+		return nativeErrKindRecoveryRequired
+	case errors.Is(err, nativewire.ErrClusterNotLeader):
+		return nativeErrKindNotLeader
+	case errors.Is(err, nativewire.ErrClusterAdmissionUnavailable):
+		return nativeErrKindAdmissionUnavailable
+	case errors.Is(err, backenddb.ErrNativeSemanticUnsupported), errors.Is(err, backenddb.ErrCommandWALRejected):
+		return nativeErrKindUnsupportedFeature
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "document already exists"), strings.Contains(msg, "document exists"):
+		return nativeErrKindDocumentExists
+	case strings.Contains(msg, "duplicate document id"):
+		return nativeErrKindDuplicateDocumentID
+	case strings.Contains(msg, "collection not found"):
+		return nativeErrKindCollectionNotFound
+	case strings.Contains(msg, "index not found"):
+		return nativeErrKindIndexNotFound
+	case strings.Contains(msg, "unique index"):
+		return nativeErrKindUniqueIndexConflict
+	default:
+		return nativeErrKindGeneric
+	}
+}
+
+func wrapNativeApplyErr(kind byte, msg string) error {
+	switch kind {
+	case nativeErrKindCollectionNotFound:
+		return fmt.Errorf("%w: %s", collections.ErrCollectionNotFound, msg)
+	case nativeErrKindIndexNotFound:
+		return fmt.Errorf("%w: %s", collections.ErrIndexNotFound, msg)
+	case nativeErrKindDuplicateDocumentID:
+		return fmt.Errorf("%w: %s", collections.ErrDuplicateDocumentID, msg)
+	case nativeErrKindDocumentExists:
+		return fmt.Errorf("%w: %s", collections.ErrDocumentExists, msg)
+	case nativeErrKindUniqueIndexConflict:
+		return fmt.Errorf("%w: %s", collections.ErrUniqueIndexConflict, msg)
+	case nativeErrKindConcurrentMutation:
+		return fmt.Errorf("%w: %s", collections.ErrConcurrentMutation, msg)
+	case nativeErrKindResponseTooLarge:
+		return fmt.Errorf("%w: %s", collections.ErrResponseTooLarge, msg)
+	case nativeErrKindDurabilityUnavailable:
+		return fmt.Errorf("%w: %s", collections.ErrDurabilityUnavailable, msg)
+	case nativeErrKindCommitAmbiguous:
+		return fmt.Errorf("%w: %s", collections.ErrCommitAmbiguous, msg)
+	case nativeErrKindRecoveryRequired:
+		return fmt.Errorf("%w: %s", collections.ErrRecoveryRequired, msg)
+	case nativeErrKindNotLeader:
+		return fmt.Errorf("%w: %s", nativewire.ErrClusterNotLeader, msg)
+	case nativeErrKindAdmissionUnavailable:
+		return fmt.Errorf("%w: %s", nativewire.ErrClusterAdmissionUnavailable, msg)
+	case nativeErrKindUnsupportedFeature:
+		return fmt.Errorf("%w: %s", backenddb.ErrNativeSemanticUnsupported, msg)
+	default:
+		return errors.New(msg)
+	}
+}
+
 func encodeNativeApplyErr(err error) []byte {
+	kind := classifyNativeApplyErr(err)
 	msg := err.Error()
-	out := make([]byte, 1+len(msg))
+	out := make([]byte, 2+len(msg))
 	out[0] = nativeApplyStatusErr
-	copy(out[1:], msg)
+	out[1] = kind
+	copy(out[2:], msg)
 	return out
 }
 
@@ -999,7 +1190,10 @@ func decodeNativeApplyResponse(raw []byte) (nativewire.ClusterSubmitResult, erro
 	case nativeApplyStatusOK:
 		return nativewire.DecodeClusterSubmitResultV1(raw[1:])
 	case nativeApplyStatusErr:
-		return nativewire.ClusterSubmitResult{}, errors.New(string(raw[1:]))
+		if len(raw) < 2 {
+			return nativewire.ClusterSubmitResult{}, errors.New("gateway: truncated native apply error response")
+		}
+		return nativewire.ClusterSubmitResult{}, wrapNativeApplyErr(raw[1], string(raw[2:]))
 	default:
 		return nativewire.ClusterSubmitResult{}, fmt.Errorf("gateway: unknown native apply status byte 0x%02x", raw[0])
 	}

@@ -141,12 +141,9 @@ type Node struct {
 	routeCache          map[string]cachedRoute
 	peerHTTPAddrs       map[uint64]string
 
-	collMu      sync.Mutex
-	collMgr     *collections.CollectionManager
-	collBackend *backenddb.DB
-	collCleanup func() error
-	localSQLDB  *stdsql.DB
-	protocols   *gateway.ProtocolServers
+	collMu     sync.Mutex
+	collStates map[*treedb.DB]*dbCollectionState
+	protocols  *gateway.ProtocolServers
 
 	partsMu    sync.RWMutex
 	partitions map[string]*managedPartition
@@ -233,6 +230,7 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		forwardClient: tlsState.forwardHTTPClient(),
 		routeCache:    make(map[string]cachedRoute),
 		peerHTTPAddrs: peerHTTPInit,
+		collStates:    make(map[*treedb.DB]*dbCollectionState),
 		partitions:    make(map[string]*managedPartition),
 		mounting:      make(map[string]bool),
 		baseCtx:       baseCtx,
@@ -252,10 +250,10 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 			if n.p2pSrv != nil {
 				_ = n.p2pSrv.Close(context.Background())
 			}
+			_ = n.closeAllCollectionStates()
 			if n.host != nil {
 				_ = n.host.Close()
 			}
-			n.closeCollectionManager()
 			if n.raftTransport != nil {
 				_ = n.raftTransport.Close()
 			}
@@ -273,11 +271,7 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		NativeAddr: normCfg.NativeAddr,
 		PGAddr:     normCfg.PGAddr,
 		MongoAddr:  normCfg.MongoAddr,
-	}
-	if protoCfg.Enabled() {
-		if _, _, err := n.ensureCollectionManager(); err != nil {
-			return nil, fmt.Errorf("node: init collection manager: %w", err)
-		}
+		TLSConfig:  n.tls.protocolServerTLS(),
 	}
 
 	if normCfg.isDynamicControlPlane() {
@@ -521,6 +515,7 @@ func (n *Node) closeManagedPartitions() {
 		var closeErr error
 		if mp.host != nil {
 			mp.host.StopTailing()
+			_ = n.closeCollectionStateForDB(mp.host.DB())
 			closeErr = mp.host.Close()
 		}
 		for _, l := range mp.retiredLoglets {
@@ -1282,6 +1277,9 @@ func (n *Node) Close(ctx context.Context) error {
 					closedInitial = true
 				}
 				mp.host.StopTailing()
+				if err := n.closeCollectionStateForDB(mp.host.DB()); err != nil && n.closeErr == nil {
+					n.closeErr = err
+				}
 				closeErr = mp.host.Close()
 				if closeErr != nil && !errors.Is(closeErr, virtuallog.ErrClosed) && n.closeErr == nil {
 					n.closeErr = closeErr
@@ -1306,11 +1304,14 @@ func (n *Node) Close(ctx context.Context) error {
 		}
 
 		if n.host != nil && !closedInitial {
+			if err := n.closeCollectionStateForDB(n.host.DB()); err != nil && n.closeErr == nil {
+				n.closeErr = err
+			}
 			if err := n.host.Close(); err != nil && n.closeErr == nil {
 				n.closeErr = err
 			}
 		}
-		if err := n.closeCollectionManager(); err != nil && n.closeErr == nil {
+		if err := n.closeAllCollectionStates(); err != nil && n.closeErr == nil {
 			n.closeErr = err
 		}
 		for _, l := range retired {
@@ -1386,6 +1387,7 @@ func (n *Node) openHostWithRecovery(
 			Loglet:                 initialLoglet,
 			ApplyFuncFactory:       n.makeNodeApplyFunc,
 			CanBatchApply:          canBatchKVCommand,
+			DBOptions:              n.hostDBOptions(),
 			DefaultDBProfile:       n.dbProfile(),
 			AllowNoSnapshotBackend: allowNoSnap,
 		}
@@ -1421,6 +1423,7 @@ func (n *Node) openHostWithRecovery(
 		Loglet:                 baseLoglet,
 		ApplyFuncFactory:       n.makeNodeApplyFunc,
 		CanBatchApply:          canBatchKVCommand,
+		DBOptions:              n.hostDBOptions(),
 		DefaultDBProfile:       n.dbProfile(),
 		AllowNoSnapshotBackend: allowNoSnap,
 	}
@@ -1993,72 +1996,139 @@ func (n *Node) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, status)
 }
 
-func (n *Node) ensureCollectionManager() (*collections.CollectionManager, *stdsql.DB, error) {
+type dbCollectionState struct {
+	db      *treedb.DB
+	backend *backenddb.DB
+	mgr     *collections.CollectionManager
+	sqlDB   *stdsql.DB
+}
+
+func (n *Node) hostDBOptions() *treedb.Options {
+	return &treedb.Options{
+		MemtableMode: "cow_btree",
+	}
+}
+
+func (n *Node) collectionStateForDB(db *treedb.DB) (*dbCollectionState, error) {
+	if db == nil {
+		return nil, fmt.Errorf("%w: partition DB is nil", virtuallog.ErrClosed)
+	}
 	n.collMu.Lock()
 	defer n.collMu.Unlock()
-	if n.collMgr != nil {
-		return n.collMgr, n.localSQLDB, nil
+	if n.collStates != nil {
+		if st, ok := n.collStates[db]; ok && st != nil {
+			return st, nil
+		}
 	}
 	if n.baseCtx != nil && n.baseCtx.Err() != nil {
-		return nil, nil, virtuallog.ErrClosed
+		return nil, virtuallog.ErrClosed
 	}
-	collDir := filepath.Join(n.cfg.DataDir, "collections")
-	if err := os.MkdirAll(collDir, 0o755); err != nil {
-		return nil, nil, fmt.Errorf("create collections dir %q: %w", collDir, err)
+	backend, err := db.NativeSemanticBackend()
+	if errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+		if cpErr := db.Checkpoint(); cpErr == nil {
+			backend, err = db.NativeSemanticBackend()
+		}
 	}
-	opts := treedb.OptionsForEmbedded(treedb.ProfileFast, collDir)
-	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
 	if err != nil {
-		return nil, nil, fmt.Errorf("open collections backend %q: %w", collDir, err)
+		return nil, fmt.Errorf("node: activate NativeSemanticBackend: %w", err)
 	}
 	mgr := collections.NewCollectionManager(backend)
 	localSQL := tdbsql.OpenDB(mgr)
-	n.collBackend = backend
-	n.collCleanup = cleanup
-	n.collMgr = mgr
-	n.localSQLDB = localSQL
-	return mgr, localSQL, nil
+	st := &dbCollectionState{
+		db:      db,
+		backend: backend,
+		mgr:     mgr,
+		sqlDB:   localSQL,
+	}
+	if n.collStates == nil {
+		n.collStates = make(map[*treedb.DB]*dbCollectionState)
+	}
+	n.collStates[db] = st
+	return st, nil
 }
 
-func (n *Node) closeCollectionManager() error {
+func (n *Node) closeCollectionStateForDB(db *treedb.DB) error {
+	if db == nil {
+		return nil
+	}
 	n.collMu.Lock()
-	localSQL := n.localSQLDB
-	mgr := n.collMgr
-	cleanup := n.collCleanup
-	n.localSQLDB = nil
-	n.collMgr = nil
-	n.collBackend = nil
-	n.collCleanup = nil
+	var st *dbCollectionState
+	if n.collStates != nil {
+		st = n.collStates[db]
+		delete(n.collStates, db)
+	}
 	n.collMu.Unlock()
+	return closeDBCollectionState(st)
+}
 
+func (n *Node) closeAllCollectionStates() error {
+	n.collMu.Lock()
+	states := make([]*dbCollectionState, 0, len(n.collStates))
+	for db, st := range n.collStates {
+		states = append(states, st)
+		delete(n.collStates, db)
+	}
+	n.collMu.Unlock()
 	var firstErr error
-	if localSQL != nil {
-		if err := localSQL.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	if mgr != nil {
-		if err := mgr.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	if cleanup != nil {
-		if err := cleanup(); err != nil && firstErr == nil {
+	for _, st := range states {
+		if err := closeDBCollectionState(st); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	return firstErr
 }
 
+func closeDBCollectionState(st *dbCollectionState) error {
+	if st == nil {
+		return nil
+	}
+	var firstErr error
+	if st.sqlDB != nil {
+		if err := st.sqlDB.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if st.mgr != nil {
+		if err := st.mgr.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	// Never close st.backend directly: NativeSemanticBackend borrows st.db's
+	// lifetime and PartitionHost.Close() closes st.db.
+	return firstErr
+}
+
 func (n *Node) makeNodeApplyFunc(db *treedb.DB) replication.ApplyFunc {
+	// Activate NativeSemanticBackend eagerly on the freshly opened quiescent
+	// *treedb.DB before any raw StateApplier writes occur so both KV/watermark
+	// batches and CollectionManager mutations share the exact same *treedb.DB.
+	var (
+		initState *dbCollectionState
+		initErr   error
+	)
+	if db != nil {
+		initState, initErr = n.collectionStateForDB(db)
+	}
 	kvApply := makeKVApplyFunc(db)
 	return func(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
 		if gateway.IsGatewayPayload(env.Payload) {
-			mgr, localSQL, err := n.ensureCollectionManager()
-			if err != nil {
-				return nil, err
+			st := initState
+			if st == nil {
+				if initErr != nil {
+					var err error
+					st, err = n.collectionStateForDB(db)
+					if err != nil {
+						return nil, err
+					}
+				} else {
+					var err error
+					st, err = n.collectionStateForDB(db)
+					if err != nil {
+						return nil, err
+					}
+				}
 			}
-			return gateway.ApplyPayload(n.baseCtx, mgr, localSQL, env)
+			return gateway.ApplyPayload(n.baseCtx, st.mgr, st.sqlDB, env)
 		}
 		return kvApply(batch, env)
 	}
@@ -2104,28 +2174,119 @@ func (p *nodeGatewayProvider) LocalHost(partitionID string) *virtuallog.Partitio
 	return n.host
 }
 
-func (p *nodeGatewayProvider) CollectionManager() *collections.CollectionManager {
+func (p *nodeGatewayProvider) defaultCollectionState() *dbCollectionState {
 	n := (*Node)(p)
-	n.collMu.Lock()
-	mgr := n.collMgr
-	n.collMu.Unlock()
-	return mgr
+	host := p.LocalHost(p.DefaultPartitionID())
+	if host == nil {
+		return nil
+	}
+	db := host.DB()
+	if db == nil {
+		return nil
+	}
+	st, err := n.collectionStateForDB(db)
+	if err != nil {
+		return nil
+	}
+	return st
+}
+
+func (p *nodeGatewayProvider) CollectionManager() *collections.CollectionManager {
+	if st := p.defaultCollectionState(); st != nil {
+		return st.mgr
+	}
+	return nil
 }
 
 func (p *nodeGatewayProvider) CollectionBackend() *backenddb.DB {
-	n := (*Node)(p)
-	n.collMu.Lock()
-	b := n.collBackend
-	n.collMu.Unlock()
-	return b
+	if st := p.defaultCollectionState(); st != nil {
+		return st.backend
+	}
+	return nil
 }
 
 func (p *nodeGatewayProvider) LocalSQLDB() *stdsql.DB {
+	if st := p.defaultCollectionState(); st != nil {
+		return st.sqlDB
+	}
+	return nil
+}
+
+// ResolveLeaderHint validates hint strictly against known cluster peer HTTP(S)
+// endpoints (never allowing arbitrary unvalidated SSRF redirect targets).
+// Node-ID hints such as "node-2" or "2" are resolved via the node's peer table
+// or Control Plane membership.
+func (p *nodeGatewayProvider) ResolveLeaderHint(ctx context.Context, partitionID, hint string) (string, bool) {
 	n := (*Node)(p)
-	n.collMu.Lock()
-	db := n.localSQLDB
-	n.collMu.Unlock()
-	return db
+	trimmed := strings.TrimRight(strings.TrimSpace(hint), "/")
+	if trimmed == "" {
+		return "", false
+	}
+
+	knownURLs := make(map[string]struct{}, 8)
+	byNodeID := make(map[string]string, 8)
+	byRaftID := make(map[uint64]string, 8)
+	recordPeer := func(nodeID string, raftID uint64, rawAddr string) {
+		u, err := normalizeHTTPURLWithDefaultScheme(rawAddr, n.tls.scheme())
+		if err != nil || u == "" {
+			return
+		}
+		knownURLs[u] = struct{}{}
+		if nodeID != "" {
+			byNodeID[nodeID] = u
+		}
+		if raftID != 0 {
+			byRaftID[raftID] = u
+		}
+	}
+
+	n.routeMu.RLock()
+	for id, u := range n.peerHTTPAddrs {
+		recordPeer(fmt.Sprintf("node-%d", id), id, u)
+		recordPeer(strconv.FormatUint(id, 10), id, u)
+	}
+	n.routeMu.RUnlock()
+
+	if n.cpClient != nil {
+		if partitionID != "" {
+			if route, err := n.lookupRoute(ctx, partitionID, false); err == nil && route != nil {
+				if route.Primary != nil {
+					recordPeer(route.Primary.NodeID, ParseRaftNodeID(route.Primary.NodeID), route.Primary.Addr)
+				}
+				for _, rep := range route.Replicas {
+					recordPeer(rep.NodeID, ParseRaftNodeID(rep.NodeID), rep.Addr)
+				}
+			}
+		}
+		if nodes, err := n.cpClient.ListNodes(ctx); err == nil {
+			for _, nd := range nodes {
+				if nd != nil {
+					recordPeer(nd.NodeID, ParseRaftNodeID(nd.NodeID), nd.Addr)
+				}
+			}
+		}
+	}
+
+	// 1. Direct match against known node ID / Raft ID.
+	if u, ok := byNodeID[trimmed]; ok {
+		return u, true
+	}
+	if !strings.Contains(trimmed, "://") && !strings.ContainsAny(trimmed, "/:?#") {
+		if u, ok := byRaftID[ParseRaftNodeID(trimmed)]; ok {
+			return u, true
+		}
+		return "", false
+	}
+
+	// 2. Strict URL validation (http/https, non-empty host, zero query/fragment)
+	//    AND exact membership check against known cluster peer URLs.
+	if err := validateHTTPBaseURL(trimmed); err != nil {
+		return "", false
+	}
+	if _, ok := knownURLs[trimmed]; ok {
+		return trimmed, true
+	}
+	return "", false
 }
 
 func (p *nodeGatewayProvider) PrimaryCandidates(ctx context.Context, partitionID string, forceRefresh bool) ([]string, error) {
