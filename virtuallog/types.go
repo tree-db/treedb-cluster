@@ -5,6 +5,7 @@ package virtuallog
 import (
 	"context"
 	"errors"
+	"time"
 
 	"treedb.dev/replication"
 )
@@ -54,6 +55,14 @@ const (
 	// read on S3 CAS) and catches local state up to at least that watermark
 	// before executing the read.
 	ReadLinearizable
+
+	// ReadBoundedStaleness serves local follower reads in <1ms with zero leader
+	// ReadIndex RPCs whenever the host's locally applied SafeTime frontier
+	// satisfies SafeTime >= Now - MaxStaleness (and AppliedIndex >=
+	// RequiredApplyIndex). If local SafeTime lags behind the requested freshness
+	// bound, PartitionHost.Read waits briefly for catch-up or falls back to
+	// ReadLinearizable (failing closed instead of serving stale data).
+	ReadBoundedStaleness
 )
 
 // String returns a human-readable name for the ReadConsistency level.
@@ -65,6 +74,8 @@ func (c ReadConsistency) String() string {
 		return "session"
 	case ReadLinearizable:
 		return "linearizable"
+	case ReadBoundedStaleness:
+		return "bounded_staleness"
 	default:
 		return "unknown"
 	}
@@ -75,6 +86,31 @@ type ReadOptions struct {
 	Consistency ReadConsistency
 	MinEpoch    uint64
 	MinIndex    uint64
+	// MaxStaleness bounds maximum staleness for ReadBoundedStaleness.
+	MaxStaleness time.Duration
+	// AsOfUnixNano optionally specifies an explicit historical closed timestamp
+	// target for ReadBoundedStaleness; when > 0, local SafeTime must satisfy
+	// SafeTimeUnixNano >= AsOfUnixNano.
+	AsOfUnixNano int64
+}
+
+// SafeTimeFrontier describes the consensus-closed timestamp frontier reported
+// by a Loglet implementing SafeTimeProvider. It guarantees that no future
+// proposal on the quorum will commit at a wall timestamp <= ClosedTimestampUnixNano
+// and that all mutations with timestamp <= ClosedTimestampUnixNano are contained
+// within log indices <= RequiredApplyIndex.
+type SafeTimeFrontier struct {
+	Epoch                   uint64
+	Term                    uint64
+	ClosedTimestampUnixNano int64
+	RequiredApplyIndex      uint64
+}
+
+// SafeTimeProvider is an optional consensus-agnostic interface implemented by
+// Loglets (such as loglet/safekeeper) that broadcast quorum-acked closed
+// timestamps for lock-free bounded-staleness follower reads.
+type SafeTimeProvider interface {
+	SafeTimeFrontier() SafeTimeFrontier
 }
 
 var (

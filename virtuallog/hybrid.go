@@ -515,6 +515,22 @@ func (h *PartitionHost) recoverStaleHybridRead(ctx context.Context, reqEpoch, re
 }
 
 func maxWatermarkFloor(e1, i1, e2, i2 uint64) (uint64, uint64) {
+	// Wildcard epoch (0) with a non-zero index specifies a minimum log index
+	// floor on the active epoch: preserve max(i1, i2) when merging with a
+	// concrete non-zero epoch so ReadOptions{MinEpoch: 0, MinIndex: N} is never
+	// silently dropped by an epoch-tagged SafeTime or ReadIndex floor.
+	if e1 == 0 && i1 > 0 && e2 > 0 {
+		if i1 > i2 {
+			return e2, i1
+		}
+		return e2, i2
+	}
+	if e2 == 0 && i2 > 0 && e1 > 0 {
+		if i2 > i1 {
+			return e1, i2
+		}
+		return e1, i1
+	}
 	if e2 > e1 || (e2 == e1 && i2 > i1) {
 		return e2, i2
 	}

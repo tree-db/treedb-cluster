@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"github.com/prince776/go-dst-kit/dst"
 	"treedb.dev/replication"
@@ -12,9 +13,11 @@ import (
 // EpochCoordinator enforces strictly monotonic epoch progression and records
 // epoch descriptors across tier promotions and demotions.
 type EpochCoordinator struct {
-	mu      dst.RWMutex
-	current EpochDescriptor
-	history []EpochDescriptor
+	mu          dst.RWMutex
+	current     EpochDescriptor
+	history     []EpochDescriptor
+	epochAtomic atomic.Uint64
+	sealedFlag  atomic.Bool
 }
 
 // NewEpochCoordinator constructs an EpochCoordinator initialized at desc.
@@ -31,9 +34,28 @@ func NewEpochCoordinator(desc EpochDescriptor) (*EpochCoordinator, error) {
 	if desc.StartIndex == 0 {
 		desc.StartIndex = 1
 	}
-	return &EpochCoordinator{
+	c := &EpochCoordinator{
 		current: desc,
-	}, nil
+	}
+	c.epochAtomic.Store(desc.Epoch)
+	c.sealedFlag.Store(desc.Sealed)
+	return c, nil
+}
+
+// IsSealed reports whether the current epoch is sealed via a lock-free atomic load.
+func (c *EpochCoordinator) IsSealed() bool {
+	if c == nil {
+		return false
+	}
+	return c.sealedFlag.Load()
+}
+
+// EpochFast returns the current monotonic epoch via a lock-free atomic load.
+func (c *EpochCoordinator) EpochFast() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.epochAtomic.Load()
 }
 
 // Current returns a copy of the active EpochDescriptor.
@@ -87,6 +109,7 @@ func (c *EpochCoordinator) MarkSealed(epoch, sealedIndex uint64) (EpochDescripto
 	}
 	c.current.Sealed = true
 	c.current.SealedIndex = sealedIndex
+	c.sealedFlag.Store(true)
 	return c.current, nil
 }
 
@@ -117,6 +140,8 @@ func (c *EpochCoordinator) AdvanceEpoch(nextTier Tier, ownerID, manifestETag str
 		OwnerID:      ownerID,
 	}
 	c.current = next
+	c.epochAtomic.Store(next.Epoch)
+	c.sealedFlag.Store(false)
 	return next, nil
 }
 
@@ -186,7 +211,12 @@ func (vl *VirtualLog) Tier() Tier {
 
 // Epoch returns the active monotonic epoch number.
 func (vl *VirtualLog) Epoch() uint64 {
-	return vl.coord.Current().Epoch
+	return vl.coord.EpochFast()
+}
+
+// IsSealed reports whether the active epoch is sealed via a lock-free atomic load.
+func (vl *VirtualLog) IsSealed() bool {
+	return vl.coord.IsSealed()
 }
 
 // ActiveLoglet returns the currently attached Loglet.
