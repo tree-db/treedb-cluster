@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -694,4 +695,386 @@ func TestCloud_Perf_ZeroCopyCloneAndQueryOnlyOffload(t *testing.T) {
 	}
 	t.Logf("PERF RECEIPT: CLONE DATABASE (%d ranges, sharedObjBytes=%d): wall=%s dataBlobBytesUploaded=0 manifestBytesUploaded=%d | 5x query-only GROUP BY scans (%d rows scanned): wall=%s OLTPPrimaryRPCs=%d RaftVotes=%d WALBytesWritten=%d",
 		numRanges, sharedBlobBytes, cloneWall, cloneRes.ManifestBytesUploaded, st.RowsScanned, scanWall, st.OLTPPrimaryRPCs, st.RaftVotes, st.WALBytesWritten)
+}
+
+// failOncePutBackend injects a single failure on a matching PutIfAbsent key.
+type failOncePutBackend struct {
+	*objstore.MemoryBackend
+	failSubstr string
+	failed     atomic.Bool
+}
+
+func (b *failOncePutBackend) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	if b.failSubstr != "" && strings.Contains(key, b.failSubstr) && b.failed.CompareAndSwap(false, true) {
+		return "", errors.New("injected mid-clone put failure")
+	}
+	return b.MemoryBackend.PutIfAbsent(ctx, key, data, contentType)
+}
+
+func TestPITR_ConcurrentPublishAndMultiRootGC(t *testing.T) {
+	ctx := context.Background()
+	backend := objstore.NewMemoryBackend()
+	prefix := "pub-gc-race"
+	mgr, err := controlplane.NewPITRBranchManager(controlplane.PITRBranchConfig{
+		Backend: backend,
+		Prefix:  prefix,
+	})
+	if err != nil {
+		t.Fatalf("NewPITRBranchManager: %v", err)
+	}
+	clk, _ := hlc.NewClock(hlc.Config{})
+
+	var (
+		gcWG  sync.WaitGroup
+		pubWG sync.WaitGroup
+	)
+	stopGC := make(chan struct{})
+	errCh := make(chan error, 16)
+
+	// Aggressive MultiRootGC loop with MinObjectAge=0, PITRRetention=0!
+	gcWG.Add(1)
+	go func() {
+		defer gcWG.Done()
+		for {
+			select {
+			case <-stopGC:
+				return
+			default:
+				if _, gerr := mgr.MultiRootGC(ctx, controlplane.MultiRootGCOptions{
+					PITRRetention:       0,
+					KeepRecentSnapshots: 1,
+					MinObjectAge:        0,
+				}); gerr != nil {
+					errCh <- fmt.Errorf("MultiRootGC: %w", gerr)
+					return
+				}
+			}
+		}
+	}()
+
+	// Concurrently publish snapshots across 4 ranges while GC is sweeping aggressively.
+	for r := 0; r < 4; r++ {
+		r := r
+		pubWG.Add(1)
+		go func() {
+			defer pubWG.Done()
+			dbDir := filepath.Join(t.TempDir(), fmt.Sprintf("r%d", r+1))
+			opts := treedb.OptionsFor(treedb.ProfileDurable, dbDir)
+			opts.ValueLog.PointerThreshold = 64
+			db, oerr := treedb.Open(opts)
+			if oerr != nil {
+				errCh <- oerr
+				return
+			}
+			defer func() { _ = db.Close() }()
+			ms := mvcc.New(db)
+			var prev *objstore.SnapshotManifest
+			for iter := 1; iter <= 3; iter++ {
+				ts := clk.Now()
+				mv, _ := ts.ToMVCCUint64()
+				if cerr := ms.CommitAt(mv, []mvcc.Mutation{{
+					Key:   []byte(fmt.Sprintf("r%d/k-%d", r, iter)),
+					Value: []byte(strings.Repeat(fmt.Sprintf("%d", iter), 256)),
+				}}, mvcc.CommitRelaxed); cerr != nil {
+					errCh <- cerr
+					return
+				}
+				pub, perr := mgr.PublishRangeSnapshot(ctx, controlplane.PublishRangeSnapshotRequest{
+					Database:     "prod",
+					RangeID:      fmt.Sprintf("range-%d", r+1),
+					Epoch:        uint64(iter),
+					DB:           db,
+					LocalDir:     dbDir,
+					PrevManifest: prev,
+					SnapshotHLC:  ts,
+				})
+				if perr != nil {
+					errCh <- perr
+					return
+				}
+				prev = pub.Manifest
+			}
+		}()
+	}
+
+	pubWG.Wait()
+	close(stopGC)
+	gcWG.Wait()
+	close(errCh)
+	for e := range errCh {
+		if e != nil {
+			t.Fatalf("concurrent publish/GC error: %v", e)
+		}
+	}
+
+	// Run one final GC and verify every range's live manifest opens with 0 ErrNotFound!
+	if _, err := mgr.MultiRootGC(ctx, controlplane.MultiRootGCOptions{PITRRetention: 0, KeepRecentSnapshots: 1}); err != nil {
+		t.Fatalf("final MultiRootGC: %v", err)
+	}
+	for r := 0; r < 4; r++ {
+		mKey := path.Join("branches", "prod", "ranges", fmt.Sprintf("range-%d", r+1), objstore.DefaultManifestFileName)
+		h, err := objstore.OpenHybridSnapshot(ctx, filepath.Join(t.TempDir(), fmt.Sprintf("verify-r%d", r+1)), backend, prefix, objstore.OpenOptions{ManifestKey: mKey})
+		if err != nil {
+			t.Fatalf("OpenHybridSnapshot(range-%d) after concurrent publish+GC: %v", r+1, err)
+		}
+		_ = h.Close()
+	}
+}
+
+func TestCloneDatabaseZeroCopy_MidFailureRollbackAndRetry(t *testing.T) {
+	ctx := context.Background()
+	fb := &failOncePutBackend{
+		MemoryBackend: objstore.NewMemoryBackend(),
+		failSubstr:    "branches/clone_retry/ranges/range-2/manifest.json",
+	}
+	mgr, err := controlplane.NewPITRBranchManager(controlplane.PITRBranchConfig{
+		Backend: fb,
+		Prefix:  "clone-rb",
+	})
+	if err != nil {
+		t.Fatalf("NewPITRBranchManager: %v", err)
+	}
+	clk, _ := hlc.NewClock(hlc.Config{})
+	t1 := clk.Now()
+	t1MVCC, _ := t1.ToMVCCUint64()
+
+	for r := 1; r <= 4; r++ {
+		dbDir := filepath.Join(t.TempDir(), fmt.Sprintf("r%d", r))
+		db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileDurable, dbDir))
+		if err != nil {
+			t.Fatalf("open r%d: %v", r, err)
+		}
+		_ = mvcc.New(db).CommitAt(t1MVCC, []mvcc.Mutation{{Key: []byte(fmt.Sprintf("k%d", r)), Value: []byte("v")}}, mvcc.CommitRelaxed)
+		if _, err := mgr.PublishRangeSnapshot(ctx, controlplane.PublishRangeSnapshotRequest{
+			Database: "prod", RangeID: fmt.Sprintf("range-%d", r), Epoch: 1, DB: db, LocalDir: dbDir, SnapshotHLC: t1,
+		}); err != nil {
+			_ = db.Close()
+			t.Fatalf("publish r%d: %v", r, err)
+		}
+		_ = db.Close()
+	}
+
+	// First attempt MUST fail mid-clone and roll back partial manifests!
+	if _, err := mgr.CloneDatabaseZeroCopy(ctx, controlplane.CloneDatabaseRequest{
+		SourceDB: "prod",
+		TargetDB: "clone_retry",
+	}); err == nil {
+		t.Fatalf("expected injected mid-clone failure on range-2")
+	}
+
+	// Retry with the exact same TargetDB MUST succeed cleanly (no ErrPreconditionFailed)!
+	res, err := mgr.CloneDatabaseZeroCopy(ctx, controlplane.CloneDatabaseRequest{
+		SourceDB: "prod",
+		TargetDB: "clone_retry",
+	})
+	if err != nil {
+		t.Fatalf("retry CloneDatabaseZeroCopy after rollback failed: %v", err)
+	}
+	if res.RangesCloned != 4 || res.DataBlobBytesUploaded != 0 {
+		t.Fatalf("retry clone result = %+v, want RangesCloned=4 DataBlobBytesUploaded=0", res)
+	}
+}
+
+func TestPITR_BaseSnapshotFullMVCCHistory_AndWALCommitTSDedup(t *testing.T) {
+	ctx := context.Background()
+	backend := objstore.NewMemoryBackend()
+	mgr, err := controlplane.NewPITRBranchManager(controlplane.PITRBranchConfig{
+		Backend: backend,
+		Prefix:  "pitr-mvcc-hist",
+	})
+	if err != nil {
+		t.Fatalf("NewPITRBranchManager: %v", err)
+	}
+	clk, _ := hlc.NewClock(hlc.Config{})
+	t2 := clk.Now()
+	t25 := clk.Now()
+	t26 := clk.Now()
+	t3Target := clk.Now()
+	t4LateRecord := clk.Now()
+
+	t2MVCC, _ := t2.ToMVCCUint64()
+	t25MVCC, _ := t25.ToMVCCUint64()
+
+	// Txn A (STAGING @ T2) already resolved k1@T2 on range-1, then Txn B overwrote
+	// k1@T2.5 BEFORE base snapshot at T2.6! Meanwhile k2@T2 is still an unresolved
+	// WriteIntent on range-2. copyBaseSnapshotUpTo MUST preserve k1@T2 under k1@T2.5!
+	txA := txn.TxnID{0xaa, 1}
+	txC := txn.TxnID{0xcc, 2}
+
+	r1Dir := filepath.Join(t.TempDir(), "r1")
+	db1, err := treedb.Open(treedb.OptionsFor(treedb.ProfileDurable, r1Dir))
+	if err != nil {
+		t.Fatalf("open r1: %v", err)
+	}
+	ms1 := mvcc.New(db1)
+	if err := ms1.CommitAt(t2MVCC, []mvcc.Mutation{{Key: []byte("a/k1"), Value: []byte("from-txn-A")}}, mvcc.CommitRelaxed); err != nil {
+		t.Fatalf("commit k1@T2: %v", err)
+	}
+	if err := ms1.CommitAt(t25MVCC, []mvcc.Mutation{{Key: []byte("a/k1"), Value: []byte("from-txn-B")}}, mvcc.CommitRelaxed); err != nil {
+		t.Fatalf("commit k1@T2.5: %v", err)
+	}
+	stagingRec := txn.TxnRecord{
+		ID: txA, AnchorKey: []byte("a/k1"), State: txn.TxnStaging, ReadTS: t2, CommitTS: t2,
+		Participants: [][]byte{[]byte("a/k1"), []byte("b/k2")},
+	}
+	rawRec, _ := stagingRec.MarshalBinary()
+	if err := db1.Set(txn.EncodeTxnRecordKey(stagingRec.AnchorKey, stagingRec.ID), rawRec); err != nil {
+		t.Fatalf("set staging record: %v", err)
+	}
+	if _, err := mgr.PublishRangeSnapshot(ctx, controlplane.PublishRangeSnapshotRequest{
+		Database: "prod", RangeID: "range-1", EndKey: []byte("b/"), Epoch: 1, DB: db1, LocalDir: r1Dir, SnapshotHLC: t26,
+	}); err != nil {
+		t.Fatalf("publish r1: %v", err)
+	}
+	_ = db1.Close()
+
+	r2Dir := filepath.Join(t.TempDir(), "r2")
+	db2, err := treedb.Open(treedb.OptionsFor(treedb.ProfileDurable, r2Dir))
+	if err != nil {
+		t.Fatalf("open r2: %v", err)
+	}
+	intent2 := txn.WriteIntent{
+		TxnID: txA, AnchorKey: []byte("a/k1"), ProvisionalTS: t2, Op: txn.IntentPut, Key: []byte("b/k2"), Value: []byte("from-txn-A-shard2"),
+	}
+	rawIn2, _ := intent2.MarshalBinary()
+	if err := db2.Set(txn.EncodeIntentKey(intent2.Key), rawIn2); err != nil {
+		t.Fatalf("set intent2: %v", err)
+	}
+	if _, err := mgr.PublishRangeSnapshot(ctx, controlplane.PublishRangeSnapshotRequest{
+		Database: "prod", RangeID: "range-2", StartKey: []byte("b/"), Epoch: 1, DB: db2, LocalDir: r2Dir, SnapshotHLC: t26,
+	}); err != nil {
+		t.Fatalf("publish r2: %v", err)
+	}
+	_ = db2.Close()
+
+	// Archive overlapping WAL segments testing:
+	// 1. WALEntryTxnRecord(COMMITTED) with CommitTS=t2 <= t3Target < RecordTS=t4LateRecord!
+	// 2. Overlapping duplicate (Epoch=1, Index=5) across two segments!
+	_, err = mgr.ArchiveWALSegment(ctx, controlplane.ArchiveWALSegmentRequest{
+		Database: "prod", RangeID: "range-1", Epoch: 1, FirstIndex: 5, LastIndex: 6,
+		Entries: []controlplane.PITRWALEntry{
+			{
+				Kind: controlplane.WALEntryWriteIntent, Index: 5, RecordTS: t2,
+				Intent: &txn.WriteIntent{TxnID: txC, AnchorKey: []byte("a/late-commit"), ProvisionalTS: t2, Op: txn.IntentPut, Key: []byte("a/late-commit"), Value: []byte("ok-late-recordts")},
+			},
+			{
+				Kind: controlplane.WALEntryTxnRecord, Index: 6, RecordTS: t4LateRecord,
+				TxnRecord: &txn.TxnRecord{ID: txC, AnchorKey: []byte("a/late-commit"), State: txn.TxnCommitted, ReadTS: t2, CommitTS: t2, Participants: [][]byte{[]byte("a/late-commit")}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ArchiveWALSegment 1: %v", err)
+	}
+	// Duplicate overlapping segment re-emitting index 5 + conflicting ABORTED attempt on txC (must be ignored because COMMITTED is immutable!).
+	_, err = mgr.ArchiveWALSegment(ctx, controlplane.ArchiveWALSegmentRequest{
+		Database: "prod", RangeID: "range-1", Epoch: 1, FirstIndex: 5, LastIndex: 7,
+		Entries: []controlplane.PITRWALEntry{
+			{
+				Kind: controlplane.WALEntryWriteIntent, Index: 5, RecordTS: t2,
+				Intent: &txn.WriteIntent{TxnID: txC, AnchorKey: []byte("a/late-commit"), ProvisionalTS: t2, Op: txn.IntentPut, Key: []byte("a/late-commit"), Value: []byte("SHOULD-BE-DEDUPED")},
+			},
+			{
+				Kind: controlplane.WALEntryTxnRecord, Index: 7, RecordTS: t25,
+				TxnRecord: &txn.TxnRecord{ID: txC, AnchorKey: []byte("a/late-commit"), State: txn.TxnAborted, ReadTS: t2},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ArchiveWALSegment 2: %v", err)
+	}
+
+	res, err := mgr.RestoreDatabaseAsOf(ctx, controlplane.RestoreAsOfRequest{
+		Database: "prod", TargetHLC: t3Target, RestoreDir: filepath.Join(t.TempDir(), "restored"),
+	})
+	if err != nil {
+		t.Fatalf("RestoreDatabaseAsOf: %v", err)
+	}
+	t3MVCC, _ := t3Target.ToMVCCUint64()
+
+	// Verify range-2 rolled forward b/k2 (proving k1@T2 was preserved under k1@T2.5!).
+	rd2, err := treedb.Open(treedb.OptionsFor(treedb.ProfileDurable, res.Ranges["range-2"].LocalDir))
+	if err != nil {
+		t.Fatalf("open restored r2: %v", err)
+	}
+	defer func() { _ = rd2.Close() }()
+	got2, err := mvcc.New(rd2).GetAt([]byte("b/k2"), t3MVCC)
+	if err != nil || got2.State != mvcc.Present || string(got2.Value) != "from-txn-A-shard2" {
+		t.Fatalf("restored b/k2 = (%v, %q, %v), want Present 'from-txn-A-shard2'", got2.State, got2.Value, err)
+	}
+
+	// Verify range-1 rolled forward a/late-commit with original (non-deduped) value despite RecordTS > TargetHLC and conflicting ABORTED record!
+	rd1, err := treedb.Open(treedb.OptionsFor(treedb.ProfileDurable, res.Ranges["range-1"].LocalDir))
+	if err != nil {
+		t.Fatalf("open restored r1: %v", err)
+	}
+	defer func() { _ = rd1.Close() }()
+	gotLate, err := mvcc.New(rd1).GetAt([]byte("a/late-commit"), t3MVCC)
+	if err != nil || gotLate.State != mvcc.Present || string(gotLate.Value) != "ok-late-recordts" {
+		t.Fatalf("restored a/late-commit = (%v, %q, %v), want Present 'ok-late-recordts'", gotLate.State, gotLate.Value, err)
+	}
+}
+
+func TestPITR_CatalogResilienceAndGCPruning(t *testing.T) {
+	ctx := context.Background()
+	backend := objstore.NewMemoryBackend()
+	prefix := "cat-resil"
+
+	// 1. Corrupt persisted catalog JSON MUST fail closed in NewPITRBranchManager.
+	if err := backend.Put(ctx, path.Join(prefix, "meta/pitr_branch_catalog.json"), []byte("{not-json"), "application/json"); err != nil {
+		t.Fatalf("put corrupt catalog: %v", err)
+	}
+	if _, err := controlplane.NewPITRBranchManager(controlplane.PITRBranchConfig{Backend: backend, Prefix: prefix}); err == nil {
+		t.Fatalf("NewPITRBranchManager succeeded on corrupt catalog JSON, want fail-closed error")
+	}
+
+	// 2. Clean manager + publish 3 consecutive snapshots + run GC keeping only 1 recent
+	//    -> expired snapshot deleted AND pruned from catalog!
+	backend2 := objstore.NewMemoryBackend()
+	mgr, err := controlplane.NewPITRBranchManager(controlplane.PITRBranchConfig{Backend: backend2, Prefix: prefix})
+	if err != nil {
+		t.Fatalf("NewPITRBranchManager: %v", err)
+	}
+	clk, _ := hlc.NewClock(hlc.Config{})
+	dbDir := filepath.Join(t.TempDir(), "r1")
+	db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileDurable, dbDir))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	ms := mvcc.New(db)
+	var prev *objstore.SnapshotManifest
+	var firstTS hlc.Timestamp
+	for i := 1; i <= 3; i++ {
+		ts := clk.Now()
+		if i == 1 {
+			firstTS = ts
+		}
+		mv, _ := ts.ToMVCCUint64()
+		_ = ms.CommitAt(mv, []mvcc.Mutation{{Key: []byte("k"), Value: []byte(fmt.Sprintf("v-%d", i))}}, mvcc.CommitRelaxed)
+		pub, err := mgr.PublishRangeSnapshot(ctx, controlplane.PublishRangeSnapshotRequest{
+			Database: "prod", RangeID: "range-1", Epoch: uint64(i), DB: db, LocalDir: dbDir, PrevManifest: prev, SnapshotHLC: ts,
+		})
+		if err != nil {
+			t.Fatalf("publish %d: %v", i, err)
+		}
+		prev = pub.Manifest
+	}
+	gcSt, err := mgr.MultiRootGC(ctx, controlplane.MultiRootGCOptions{
+		PITRRetention:       0,
+		KeepRecentSnapshots: 1,
+		Now:                 time.Now().UTC().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("MultiRootGC: %v", err)
+	}
+	if gcSt.ExpiredSnapshotsDeleted == 0 {
+		t.Fatalf("expected expired snapshots deleted, got %+v", gcSt)
+	}
+	// Attempting to clone at the GC'd firstTS MUST NOT pick the deleted snapshot (returns ErrNotFound).
+	if _, err := mgr.CloneDatabaseZeroCopy(ctx, controlplane.CloneDatabaseRequest{
+		SourceDB: "prod", TargetDB: "should_not_pick_gcd", AsOfHLC: firstTS,
+	}); !errors.Is(err, controlplane.ErrNotFound) {
+		t.Fatalf("CloneDatabaseZeroCopy(AsOfHLC=gcd_snap) err = %v, want ErrNotFound", err)
+	}
 }

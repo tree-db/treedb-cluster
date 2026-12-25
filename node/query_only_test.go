@@ -7,8 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"path"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -414,4 +418,210 @@ func TestQueryOnlyWorker_OffloadsAnalyticalGroupBy(t *testing.T) {
 	if routedWriteTarget != 1 || routedWriteAddr != "http://oltp-primary-1:8080" || !bytes.Equal(routedWriteKey, []byte("row/042")) {
 		t.Fatalf("forwarded write = (node=%d addr=%q key=%q), want (1, http://oltp-primary-1:8080, row/042)", routedWriteTarget, routedWriteAddr, routedWriteKey)
 	}
+}
+
+func TestNode_QueryOnlyRole_EndToEnd(t *testing.T) {
+	ctx := context.Background()
+
+	// Spin up an in-process control-plane HTTP server to verify NodeRoleQueryOnly registration.
+	cpStore := controlplane.NewMemoryStore()
+	cpCtrl, err := controlplane.NewController(controlplane.ControllerConfig{Store: cpStore})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	cpSrv, err := controlplane.NewServer(cpCtrl, controlplane.ServerConfig{})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	cpHTTPSrv := httptest.NewServer(cpSrv.Handler())
+	defer cpHTTPSrv.Close()
+
+	s3Dir := t.TempDir()
+	n, err := node.NewNode(ctx, node.NodeConfig{
+		Mode:               node.ModeCloudHot,
+		ControlPlaneURL:    cpHTTPSrv.URL,
+		ControlPlaneNodeID: "qo-node-e2e",
+		AZ:                 "az-1",
+		Role:               node.RoleQueryOnly,
+		DataDir:            t.TempDir(),
+		HTTPAddr:           "127.0.0.1:0",
+		HeartbeatInterval:  50 * time.Millisecond,
+		S3: node.S3Config{
+			FSDir:  s3Dir,
+			Prefix: "e2e-qo",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode(RoleQueryOnly): %v", err)
+	}
+	defer func() { _ = n.Close(context.Background()) }()
+
+	// Verify ZERO Raft transport, ZERO PartitionHost, non-nil QueryOnlyManager.
+	if n.QueryOnlyManager() == nil {
+		t.Fatalf("QueryOnlyManager() = nil, want non-nil")
+	}
+	if n.Host() != nil {
+		t.Fatalf("Host() != nil on RoleQueryOnly node")
+	}
+	if n.RaftAddr() != "" {
+		t.Fatalf("RaftAddr() = %q, want empty on RoleQueryOnly node", n.RaftAddr())
+	}
+	st, err := n.Status()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st.Role != node.RoleQueryOnly {
+		t.Fatalf("Status().Role = %q, want %q", st.Role, node.RoleQueryOnly)
+	}
+	if n.QueryOnlyManager().Stats().RaftVotes != 0 || n.QueryOnlyManager().Stats().WALBytesWritten != 0 {
+		t.Fatalf("unexpected query-only stats: %+v", n.QueryOnlyManager().Stats())
+	}
+
+	// Verify Control Plane registered the node as NodeRoleQueryOnly.
+	cpState, _, err := cpStore.Load(ctx)
+	if err != nil {
+		t.Fatalf("cpStore.Load: %v", err)
+	}
+	regNode, ok := cpState.Nodes["qo-node-e2e"]
+	if !ok {
+		t.Fatalf("query-only node qo-node-e2e not registered in Control Plane")
+	}
+	if regNode.Role != controlplane.NodeRoleQueryOnly {
+		t.Fatalf("registered role = %q, want %q", regNode.Role, controlplane.NodeRoleQueryOnly)
+	}
+	if regNode.Role.SupportsCompute() || regNode.Role.SupportsSafekeeper() {
+		t.Fatalf("registered role %q must not support compute or safekeeper", regNode.Role)
+	}
+
+	// Verify HTTP write endpoints reject writes cleanly with 409 Conflict.
+	client := &http.Client{Timeout: 5 * time.Second}
+	putReq, _ := http.NewRequest(http.MethodPut, n.HTTPURL()+"/kv/test-key", strings.NewReader("val"))
+	putResp, err := client.Do(putReq)
+	if err != nil {
+		t.Fatalf("PUT /kv/test-key: %v", err)
+	}
+	_ = putResp.Body.Close()
+	if putResp.StatusCode != http.StatusConflict {
+		t.Fatalf("PUT /kv/test-key status = %d, want 409 Conflict", putResp.StatusCode)
+	}
+
+	v1Resp, err := client.Post(n.HTTPURL()+"/v1/kv/write", "application/json", strings.NewReader(`{"partition_id":"p0","key":"k","value":"v"}`))
+	if err != nil {
+		t.Fatalf("POST /v1/kv/write: %v", err)
+	}
+	_ = v1Resp.Body.Close()
+	if v1Resp.StatusCode != http.StatusConflict {
+		t.Fatalf("POST /v1/kv/write status = %d, want 409 Conflict", v1Resp.StatusCode)
+	}
+
+	mountResp, err := client.Post(n.HTTPURL()+"/v1/admin/mount", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("POST /v1/admin/mount: %v", err)
+	}
+	_ = mountResp.Body.Close()
+	if mountResp.StatusCode != http.StatusConflict {
+		t.Fatalf("POST /v1/admin/mount status = %d, want 409 Conflict", mountResp.StatusCode)
+	}
+}
+
+func TestQueryOnlyHostManager_ConcurrentScanAndClose_AndMaxStalenessRefresh(t *testing.T) {
+	ctx := context.Background()
+	backend := objstore.NewMemoryBackend()
+	prefix := "qo-refresh"
+
+	meta := controlplane.NewMemoryStore()
+	dir, err := rangedir.NewDirectory(meta)
+	if err != nil {
+		t.Fatalf("NewDirectory: %v", err)
+	}
+	desc := rangedir.RangeDescriptor{RangeID: 1, RangeEpoch: 1, ConsensusEpoch: 1, Voters: []uint64{1}, LeaseholderNodeID: 1, Tier: virtuallog.TierHotSafekeeper}
+	if _, _, err := dir.BootstrapInitialRange(ctx, desc); err != nil {
+		t.Fatalf("BootstrapInitialRange: %v", err)
+	}
+	rc := rangedir.NewRangeCache(dir)
+	if err := rc.Refresh(ctx); err != nil {
+		t.Fatalf("rc.Refresh: %v", err)
+	}
+
+	clk, _ := hlc.NewClock(hlc.Config{})
+	t1 := clk.Now()
+	t1MVCC, _ := t1.ToMVCCUint64()
+
+	oltpDir := filepath.Join(t.TempDir(), "oltp-r1")
+	opts := treedb.OptionsFor(treedb.ProfileDurable, oltpDir)
+	opts.ValueLog.PointerThreshold = 64
+	db, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	ms := mvcc.New(db)
+	if err := ms.CommitAt(t1MVCC, []mvcc.Mutation{{Key: []byte("k/1"), Value: []byte(`{"v":1}`)}}, mvcc.CommitRelaxed); err != nil {
+		t.Fatalf("CommitAt t1: %v", err)
+	}
+	publish := func(snapID string, prev *objstore.SnapshotManifest) *objstore.SnapshotManifest {
+		man, perr := objstore.StageIncrementalSnapshot(ctx, db, oltpDir, backend, prefix, prev, objstore.PublishOptions{
+			SnapshotID:  snapID,
+			PartitionID: desc.PartitionID(),
+		})
+		if perr != nil {
+			t.Fatalf("StageIncrementalSnapshot(%s): %v", snapID, perr)
+		}
+		raw, _ := json.Marshal(man)
+		if err := backend.Put(ctx, path.Join(prefix, "ranges", desc.PartitionID(), objstore.DefaultManifestFileName), raw, "application/json"); err != nil {
+			t.Fatalf("put manifest: %v", err)
+		}
+		return man
+	}
+	man1 := publish("snap-v1", nil)
+
+	// 1. Test MaxStaleness auto-refresh.
+	qo, err := node.NewQueryOnlyHostManager(ctx, node.QueryOnlyConfig{
+		NodeID:       "qo-refresh-worker",
+		Backend:      backend,
+		Prefix:       prefix,
+		RangeCache:   rc,
+		MaxStaleness: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewQueryOnlyHostManager: %v", err)
+	}
+	page1, err := qo.ScanPage(ctx, distexec.ScanPageRequest{Range: desc, ReadTS: t1, AsOfSystemTime: true})
+	if err != nil || len(page1.Rows) != 1 {
+		t.Fatalf("ScanPage v1 = (%d, %v), want 1 row", len(page1.Rows), err)
+	}
+
+	// Publish v2 with a second row and wait past MaxStaleness.
+	t2 := clk.Now()
+	t2MVCC, _ := t2.ToMVCCUint64()
+	if err := ms.CommitAt(t2MVCC, []mvcc.Mutation{{Key: []byte("k/2"), Value: []byte(`{"v":2}`)}}, mvcc.CommitRelaxed); err != nil {
+		t.Fatalf("CommitAt t2: %v", err)
+	}
+	_ = publish("snap-v2", man1)
+
+	time.Sleep(35 * time.Millisecond)
+	page2, err := qo.ScanPage(ctx, distexec.ScanPageRequest{Range: desc, ReadTS: t2, AsOfSystemTime: true})
+	if err != nil || len(page2.Rows) != 2 {
+		t.Fatalf("ScanPage v2 after MaxStaleness = (%d, %v), want 2 rows", len(page2.Rows), err)
+	}
+
+	// 2. Concurrent ScanPage + Close() under -race must exit cleanly with zero races.
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				_, serr := qo.ScanPage(ctx, distexec.ScanPageRequest{Range: desc, ReadTS: t2, AsOfSystemTime: true})
+				if errors.Is(serr, virtuallog.ErrClosed) {
+					return
+				}
+			}
+		}()
+	}
+	time.Sleep(5 * time.Millisecond)
+	if err := qo.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	wg.Wait()
 }

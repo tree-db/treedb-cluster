@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -90,6 +92,7 @@ type mountedQueryRange struct {
 	prefix, manifestKey, snapshotID, mountDir string
 	handle                                    *objstore.RemoteHandle
 	mvccStore                                 *mvcc.Store
+	lastCheckedUnixNano                       atomic.Int64
 	refs                                      atomic.Int64
 	closing                                   atomic.Bool
 	closeOnce                                 sync.Once
@@ -159,6 +162,7 @@ type QueryOnlyHostManager struct {
 	mounts   map[rangedir.RangeID]*mountedQueryRange
 	mountSeq atomic.Uint64
 	closed   bool
+	opWG     sync.WaitGroup
 
 	manifestLoads, pagesScanned, rowsScanned, writesRejected, writesForwarded atomic.Uint64
 }
@@ -256,7 +260,8 @@ func (m *QueryOnlyHostManager) Stats() QueryOnlyStats {
 	}
 }
 
-// Close releases all lazily mounted OpenHybridSnapshot handles and owned caches.
+// Close releases all lazily mounted OpenHybridSnapshot handles, waits for
+// all active readers/mounts to exit cleanly, and closes owned caches/dirs.
 func (m *QueryOnlyHostManager) Close() error {
 	if m == nil {
 		return nil
@@ -267,9 +272,10 @@ func (m *QueryOnlyHostManager) Close() error {
 		return nil
 	}
 	m.closed = true
-	toClose := make([]*mountedQueryRange, 0, len(m.mounts))
-	for _, mr := range m.mounts {
-		toClose = append(toClose, mr)
+	ids := slices.Sorted(maps.Keys(m.mounts))
+	toClose := make([]*mountedQueryRange, 0, len(ids))
+	for _, id := range ids {
+		toClose = append(toClose, m.mounts[id])
 	}
 	m.mounts = make(map[rangedir.RangeID]*mountedQueryRange)
 	m.mu.Unlock()
@@ -277,6 +283,11 @@ func (m *QueryOnlyHostManager) Close() error {
 	for _, mr := range toClose {
 		mr.markClosing()
 	}
+	// Wait for all active acquireMountedRange / ScanPage / MountRange readers
+	// (and any deferred mr.destroy() calls) to finish before closing ColdCache
+	// or removing localCacheDir.
+	m.opWG.Wait()
+
 	var err error
 	if m.ownsColdCache && m.coldCache != nil {
 		err = m.coldCache.Close()
@@ -315,11 +326,11 @@ func joinObjKey(prefix, rel string) string {
 
 // MountRange lazily mounts (or refreshes on new SnapshotID) desc via OpenHybridSnapshot + NodeColdCache.
 func (m *QueryOnlyHostManager) MountRange(ctx context.Context, desc rangedir.RangeDescriptor) (*objstore.SnapshotManifest, error) {
-	mr, err := m.acquireMountedRange(ctx, desc, true)
+	mr, releaseOp, err := m.acquireMountedRange(ctx, desc, true)
 	if err != nil {
 		return nil, err
 	}
-	defer mr.release()
+	defer releaseOp()
 	if mr.handle == nil || mr.handle.Manifest == nil {
 		return nil, nil
 	}
@@ -327,22 +338,33 @@ func (m *QueryOnlyHostManager) MountRange(ctx context.Context, desc rangedir.Ran
 	return &cp, nil
 }
 
-func (m *QueryOnlyHostManager) acquireMountedRange(ctx context.Context, desc rangedir.RangeDescriptor, checkRefresh bool) (*mountedQueryRange, error) {
+func (m *QueryOnlyHostManager) acquireMountedRange(ctx context.Context, desc rangedir.RangeDescriptor, checkRefresh bool) (*mountedQueryRange, func(), error) {
 	if m == nil {
-		return nil, virtuallog.ErrClosed
+		return nil, nil, virtuallog.ErrClosed
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	nowNano := m.world.Now().UnixNano()
 	m.mu.RLock()
 	if m.closed {
 		m.mu.RUnlock()
-		return nil, virtuallog.ErrClosed
+		return nil, nil, virtuallog.ErrClosed
 	}
+	m.opWG.Add(1)
 	existing := m.mounts[desc.RangeID]
-	if existing != nil && !checkRefresh && existing.acquire() {
+	stale := false
+	if existing != nil && !checkRefresh && m.cfg.MaxStaleness > 0 {
+		if nowNano-existing.lastCheckedUnixNano.Load() >= int64(m.cfg.MaxStaleness) {
+			stale = true
+		}
+	}
+	if existing != nil && !checkRefresh && !stale && existing.acquire() {
 		m.mu.RUnlock()
-		return existing, nil
+		return existing, func() {
+			existing.release()
+			m.opWG.Done()
+		}, nil
 	}
 	m.mu.RUnlock()
 
@@ -350,19 +372,25 @@ func (m *QueryOnlyHostManager) acquireMountedRange(ctx context.Context, desc ran
 	fullKey := joinObjKey(prefix, manifestKey)
 	raw, err := m.backend.Get(ctx, fullKey)
 	if err != nil {
-		return nil, fmt.Errorf("query-only: fetch manifest %q for range %d: %w", fullKey, desc.RangeID, err)
+		m.opWG.Done()
+		return nil, nil, fmt.Errorf("query-only: fetch manifest %q for range %d: %w", fullKey, desc.RangeID, err)
 	}
 	var manifest objstore.SnapshotManifest
 	if err := json.Unmarshal(raw, &manifest); err != nil {
-		return nil, fmt.Errorf("query-only: decode manifest %q: %w", fullKey, err)
+		m.opWG.Done()
+		return nil, nil, fmt.Errorf("query-only: decode manifest %q: %w", fullKey, err)
 	}
 	m.manifestLoads.Add(1)
 
 	if existing != nil && existing.prefix == prefix && existing.manifestKey == manifestKey && existing.snapshotID == manifest.SnapshotID {
 		m.mu.RLock()
 		if cur := m.mounts[desc.RangeID]; !m.closed && cur == existing && cur.acquire() {
+			cur.lastCheckedUnixNano.Store(m.world.Now().UnixNano())
 			m.mu.RUnlock()
-			return cur, nil
+			return cur, func() {
+				cur.release()
+				m.opWG.Done()
+			}, nil
 		}
 		m.mu.RUnlock()
 	}
@@ -372,23 +400,30 @@ func (m *QueryOnlyHostManager) acquireMountedRange(ctx context.Context, desc ran
 	handle, err := objstore.OpenHybridSnapshot(ctx, mountDir, m.backend, prefix, openOpts)
 	if err != nil {
 		_ = os.RemoveAll(mountDir)
-		return nil, fmt.Errorf("query-only: open hybrid snapshot %q for range %d: %w", fullKey, desc.RangeID, err)
+		m.opWG.Done()
+		return nil, nil, fmt.Errorf("query-only: open hybrid snapshot %q for range %d: %w", fullKey, desc.RangeID, err)
 	}
 	fresh := &mountedQueryRange{
 		prefix: prefix, manifestKey: manifestKey, snapshotID: handle.Manifest.SnapshotID,
 		mountDir: mountDir, handle: handle, mvccStore: mvcc.New(handle.DB),
 	}
+	fresh.lastCheckedUnixNano.Store(m.world.Now().UnixNano())
 
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		fresh.markClosing()
-		return nil, virtuallog.ErrClosed
+		m.opWG.Done()
+		return nil, nil, virtuallog.ErrClosed
 	}
 	if cur := m.mounts[desc.RangeID]; cur != nil && cur.prefix == prefix && cur.manifestKey == manifestKey && cur.snapshotID == fresh.snapshotID && cur.acquire() {
+		cur.lastCheckedUnixNano.Store(m.world.Now().UnixNano())
 		m.mu.Unlock()
 		fresh.markClosing()
-		return cur, nil
+		return cur, func() {
+			cur.release()
+			m.opWG.Done()
+		}, nil
 	}
 	prev := m.mounts[desc.RangeID]
 	fresh.refs.Store(1)
@@ -401,7 +436,10 @@ func (m *QueryOnlyHostManager) acquireMountedRange(ctx context.Context, desc ran
 	if m.coldCache != nil {
 		_, _ = m.coldCache.EnforceDiskBudget()
 	}
-	return fresh, nil
+	return fresh, func() {
+		fresh.release()
+		m.opWG.Done()
+	}, nil
 }
 
 // ScanPage implements distexec.RangeScanner directly off S3/R2 mounted handles + NodeColdCache.
@@ -421,11 +459,11 @@ func (m *QueryOnlyHostManager) ScanPage(ctx context.Context, req distexec.ScanPa
 	if len(req.EndKey) > 0 && bytes.Compare(effStart, req.EndKey) >= 0 {
 		return distexec.ScanPage{}, nil
 	}
-	mr, err := m.acquireMountedRange(ctx, req.Range, false)
+	mr, releaseOp, err := m.acquireMountedRange(ctx, req.Range, false)
 	if err != nil {
 		return distexec.ScanPage{}, err
 	}
-	defer mr.release()
+	defer releaseOp()
 
 	readMVCC, err := req.ReadTS.ToMVCCUint64()
 	if err != nil {

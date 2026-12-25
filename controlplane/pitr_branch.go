@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -245,12 +247,18 @@ type PITRBranchManager struct {
 	cloneConcurrency int
 	world            *dst.World
 
-	mu      dst.Mutex
-	catalog pitrBranchCatalog
+	mu             dst.Mutex
+	opCond         *dst.Cond
+	activeStageOps int
+	gcActive       bool
+	inFlightPins   map[string]int
+	catalogETag    string
+	catalog        pitrBranchCatalog
 }
 
 // NewPITRBranchManager constructs a PITRBranchManager, failing closed with
-// ErrObjStoreRequired when cfg.Backend is nil.
+// ErrObjStoreRequired when cfg.Backend is nil, and failing closed if a
+// persisted catalog exists but cannot be read or decoded.
 func NewPITRBranchManager(cfg PITRBranchConfig) (*PITRBranchManager, error) {
 	if cfg.Backend == nil {
 		return nil, ErrObjStoreRequired
@@ -264,24 +272,104 @@ func NewPITRBranchManager(cfg PITRBranchConfig) (*PITRBranchManager, error) {
 		prefix:           strings.Trim(strings.ReplaceAll(strings.TrimSpace(cfg.Prefix), "\\", "/"), "/"),
 		cloneConcurrency: conc,
 		world:            dst.Or(cfg.World),
+		inFlightPins:     make(map[string]int),
 		catalog: pitrBranchCatalog{
 			Branches:  make(map[string]*DatabaseBranch),
 			Manifests: make(map[string]*objstore.SnapshotManifest),
 		},
 	}
-	if raw, err := cfg.Backend.Get(context.Background(), m.joinKey(pitrCatalogRelKey)); err == nil && len(raw) > 0 {
-		var loaded pitrBranchCatalog
-		if uerr := json.Unmarshal(raw, &loaded); uerr == nil {
-			if loaded.Branches == nil {
-				loaded.Branches = make(map[string]*DatabaseBranch)
-			}
-			if loaded.Manifests == nil {
-				loaded.Manifests = make(map[string]*objstore.SnapshotManifest)
-			}
-			m.catalog = loaded
+	m.opCond = dst.NewCond(&m.mu)
+
+	catKey := m.joinKey(pitrCatalogRelKey)
+	var (
+		raw  []byte
+		etag string
+		err  error
+	)
+	if gwe, ok := cfg.Backend.(objstore.GetWithETagBackend); ok {
+		raw, etag, err = gwe.GetWithETag(context.Background(), catKey)
+	} else {
+		raw, err = cfg.Backend.Get(context.Background(), catKey)
+	}
+	if err != nil {
+		if !errors.Is(err, objstore.ErrNotFound) {
+			return nil, fmt.Errorf("controlplane: load pitr catalog %q: %w", catKey, err)
+		}
+		return m, nil
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("%w: empty pitr catalog %q", ErrInvalidArgument, catKey)
+	}
+	var loaded pitrBranchCatalog
+	if uerr := json.Unmarshal(raw, &loaded); uerr != nil {
+		return nil, fmt.Errorf("controlplane: decode pitr catalog %q: %w", catKey, uerr)
+	}
+	if loaded.Branches == nil {
+		loaded.Branches = make(map[string]*DatabaseBranch)
+	}
+	if loaded.Manifests == nil {
+		loaded.Manifests = make(map[string]*objstore.SnapshotManifest)
+	}
+	m.catalog = loaded
+	m.catalogETag = strings.TrimSpace(etag)
+	return m, nil
+}
+
+func (m *PITRBranchManager) enterStageOp() {
+	m.mu.Lock()
+	for m.gcActive {
+		m.opCond.Wait()
+	}
+	m.activeStageOps++
+	m.mu.Unlock()
+}
+
+func (m *PITRBranchManager) leaveStageOp() {
+	m.mu.Lock()
+	m.activeStageOps--
+	if m.activeStageOps == 0 {
+		m.opCond.Broadcast()
+	}
+	m.mu.Unlock()
+}
+
+func (m *PITRBranchManager) enterGC() {
+	m.mu.Lock()
+	for m.gcActive || m.activeStageOps > 0 {
+		m.opCond.Wait()
+	}
+	m.gcActive = true
+	m.mu.Unlock()
+}
+
+func (m *PITRBranchManager) leaveGC() {
+	m.mu.Lock()
+	m.gcActive = false
+	m.opCond.Broadcast()
+	m.mu.Unlock()
+}
+
+func (m *PITRBranchManager) pinInFlightLocked(snapIDs []string) {
+	for _, id := range snapIDs {
+		if id != "" {
+			m.inFlightPins[id]++
 		}
 	}
-	return m, nil
+}
+
+func (m *PITRBranchManager) unpinInFlight(snapIDs []string) {
+	m.mu.Lock()
+	for _, id := range snapIDs {
+		if id == "" {
+			continue
+		}
+		if cur := m.inFlightPins[id]; cur <= 1 {
+			delete(m.inFlightPins, id)
+		} else {
+			m.inFlightPins[id] = cur - 1
+		}
+	}
+	m.mu.Unlock()
 }
 
 func (m *PITRBranchManager) joinKey(rel string) string {
@@ -300,12 +388,41 @@ func branchManifestRelKey(dbName, rangeID string) string {
 }
 
 func (m *PITRBranchManager) persistCatalogLocked(ctx context.Context) error {
-	m.catalog.Version++
+	prevVer := m.catalog.Version
+	m.catalog.Version = prevVer + 1
 	raw, err := json.Marshal(&m.catalog)
 	if err != nil {
+		m.catalog.Version = prevVer
 		return fmt.Errorf("controlplane: marshal pitr catalog: %w", err)
 	}
-	return m.backend.Put(ctx, m.joinKey(pitrCatalogRelKey), raw, "application/json")
+	catKey := m.joinKey(pitrCatalogRelKey)
+	cond, okCond := m.backend.(objstore.ConditionalBackend)
+	_, okGWE := m.backend.(objstore.GetWithETagBackend)
+	if okCond && okGWE {
+		var (
+			newETag string
+			perr    error
+		)
+		if m.catalogETag == "" {
+			newETag, perr = cond.PutIfAbsent(ctx, catKey, raw, "application/json")
+		} else {
+			newETag, perr = cond.PutIfMatch(ctx, catKey, raw, "application/json", m.catalogETag)
+		}
+		if perr != nil {
+			m.catalog.Version = prevVer
+			if errors.Is(perr, objstore.ErrPreconditionFailed) {
+				return fmt.Errorf("%w: pitr catalog %q: %w", ErrConflict, catKey, perr)
+			}
+			return fmt.Errorf("controlplane: persist pitr catalog %q: %w", catKey, perr)
+		}
+		m.catalogETag = strings.TrimSpace(newETag)
+		return nil
+	}
+	if err := m.backend.Put(ctx, catKey, raw, "application/json"); err != nil {
+		m.catalog.Version = prevVer
+		return err
+	}
+	return nil
 }
 
 // PublishRangeSnapshot stages an incremental snapshot into shared
@@ -333,6 +450,13 @@ func (m *PITRBranchManager) PublishRangeSnapshot(ctx context.Context, req Publis
 
 	snapID := fmt.Sprintf("snap-%s-%s-e%d-t%d-%d",
 		req.Database, req.RangeID, req.Epoch, req.SnapshotHLC.WallTime, req.SnapshotHLC.Logical)
+
+	// Hold the shared staging barrier across StageIncrementalSnapshot -> catalog
+	// registration so concurrent MultiRootGC (even with MinObjectAge=0) can never
+	// list or sweep freshly uploaded objects before they are registered in catalog.
+	m.enterStageOp()
+	defer m.leaveStageOp()
+
 	manifest, err := objstore.StageIncrementalSnapshot(ctx, req.DB, req.LocalDir, m.backend, m.prefix, req.PrevManifest, objstore.PublishOptions{
 		SnapshotID:     snapID,
 		PartitionID:    req.RangeID,
@@ -403,16 +527,21 @@ func (m *PITRBranchManager) ArchiveWALSegment(ctx context.Context, req ArchiveWA
 	}
 
 	var minHLC, maxHLC hlc.Timestamp
+	hasAnyTS := false
 	for i, e := range req.Entries {
-		ts := entryEffectiveTS(e)
-		if ts.IsZero() {
+		eMin, eMax, ok := entryTimeBounds(e)
+		if !ok {
 			return ArchivedWALSegment{}, fmt.Errorf("%w: entry %d missing HLC timestamp", ErrInvalidArgument, i)
 		}
-		if i == 0 || ts.Less(minHLC) {
-			minHLC = ts
+		if !hasAnyTS {
+			minHLC, maxHLC, hasAnyTS = eMin, eMax, true
+			continue
 		}
-		if i == 0 || maxHLC.Less(ts) {
-			maxHLC = ts
+		if eMin.Less(minHLC) {
+			minHLC = eMin
+		}
+		if maxHLC.Less(eMax) {
+			maxHLC = eMax
 		}
 	}
 
@@ -454,21 +583,36 @@ func (m *PITRBranchManager) ArchiveWALSegment(ctx context.Context, req ArchiveWA
 	return seg, nil
 }
 
-func entryEffectiveTS(e PITRWALEntry) hlc.Timestamp {
-	switch {
-	case !e.RecordTS.IsZero():
-		return e.RecordTS
-	case !e.CommitTS.IsZero():
-		return e.CommitTS
-	case e.Intent != nil && !e.Intent.ProvisionalTS.IsZero():
-		return e.Intent.ProvisionalTS
-	case e.TxnRecord != nil && !e.TxnRecord.CommitTS.IsZero():
-		return e.TxnRecord.CommitTS
-	case e.TxnRecord != nil:
-		return e.TxnRecord.ReadTS
-	default:
-		return hlc.Timestamp{}
+// entryTimeBounds returns the min and max non-zero HLC timestamps present on e
+// (considering RecordTS, CommitTS, Intent.ProvisionalTS, TxnRecord.CommitTS,
+// and TxnRecord.ReadTS) so archived WAL segment MinHLC/MaxHLC coverage never
+// skips a segment whose CommitTS <= TargetHLC < RecordTS.
+func entryTimeBounds(e PITRWALEntry) (minTS, maxTS hlc.Timestamp, ok bool) {
+	observe := func(ts hlc.Timestamp) {
+		if ts.IsZero() {
+			return
+		}
+		if !ok {
+			minTS, maxTS, ok = ts, ts, true
+			return
+		}
+		if ts.Less(minTS) {
+			minTS = ts
+		}
+		if maxTS.Less(ts) {
+			maxTS = ts
+		}
 	}
+	observe(e.RecordTS)
+	observe(e.CommitTS)
+	if e.Intent != nil {
+		observe(e.Intent.ProvisionalTS)
+	}
+	if e.TxnRecord != nil {
+		observe(e.TxnRecord.CommitTS)
+		observe(e.TxnRecord.ReadTS)
+	}
+	return minTS, maxTS, ok
 }
 
 // RestoreAsOf aliases RestoreDatabaseAsOf.
@@ -644,14 +788,32 @@ func (m *PITRBranchManager) replayArchivedWALs(
 		if segs[i].Epoch != segs[j].Epoch {
 			return segs[i].Epoch < segs[j].Epoch
 		}
-		return segs[i].FirstIndex < segs[j].FirstIndex
+		if segs[i].FirstIndex != segs[j].FirstIndex {
+			return segs[i].FirstIndex < segs[j].FirstIndex
+		}
+		if segs[i].LastIndex != segs[j].LastIndex {
+			return segs[i].LastIndex < segs[j].LastIndex
+		}
+		return segs[i].ObjectKey < segs[j].ObjectKey
 	})
+	type walEntryKey struct {
+		epoch uint64
+		index uint64
+	}
+	seenEntries := make(map[walEntryKey]struct{})
 	for _, seg := range segs {
 		payload, err := m.loadAndVerifyWALSegment(ctx, seg)
 		if err != nil {
 			return 0, err
 		}
 		for _, e := range payload.Entries {
+			if e.Index > 0 {
+				ek := walEntryKey{epoch: seg.Epoch, index: e.Index}
+				if _, dup := seenEntries[ek]; dup {
+					continue
+				}
+				seenEntries[ek] = struct{}{}
+			}
 			switch e.Kind {
 			case WALEntryMVCCCommit:
 				if e.CommitTS.IsZero() || targetHLC.Less(e.CommitTS) {
@@ -675,13 +837,16 @@ func (m *PITRBranchManager) replayArchivedWALs(
 				rw.intents[pitrIntentKey{txnID: e.Intent.TxnID, key: string(e.Intent.Key)}] = e.Intent.Clone()
 				rw.entries++
 			case WALEntryTxnRecord:
-				if e.TxnRecord == nil || targetHLC.Less(e.RecordTS) {
+				if e.TxnRecord == nil {
+					continue
+				}
+				if !txnRecordVisibleAtCut(e.TxnRecord, e.RecordTS, targetHLC) {
 					continue
 				}
 				mergeObservedTxnRecord(globalTxnRecs, e.TxnRecord.Clone())
 				rw.entries++
 			case WALEntryResolveIntent:
-				if targetHLC.Less(e.RecordTS) {
+				if targetHLC.Less(e.RecordTS) && (e.CommitTS.IsZero() || targetHLC.Less(e.CommitTS)) {
 					continue
 				}
 				ik := pitrIntentKey{txnID: e.TxnID, key: string(e.Key)}
@@ -696,7 +861,7 @@ func (m *PITRBranchManager) replayArchivedWALs(
 						}
 						delete(rw.intents, ik)
 					}
-				} else if e.State == txn.TxnAborted {
+				} else if e.State == txn.TxnAborted && !targetHLC.Less(e.RecordTS) {
 					delete(rw.intents, ik)
 				}
 				rw.entries++
@@ -704,6 +869,28 @@ func (m *PITRBranchManager) replayArchivedWALs(
 		}
 	}
 	return len(segs), nil
+}
+
+func txnRecordVisibleAtCut(rec *txn.TxnRecord, recordTS, targetHLC hlc.Timestamp) bool {
+	if rec == nil {
+		return false
+	}
+	switch rec.State {
+	case txn.TxnCommitted:
+		// A COMMITTED record is visible at targetHLC iff its CommitTS <= targetHLC
+		// (even if the asynchronous finalization log entry carried RecordTS > targetHLC).
+		if !rec.CommitTS.IsZero() {
+			return rec.CommitTS.LessEq(targetHLC)
+		}
+		return !recordTS.IsZero() && recordTS.LessEq(targetHLC)
+	case txn.TxnStaging:
+		if !rec.CommitTS.IsZero() && rec.CommitTS.LessEq(targetHLC) {
+			return true
+		}
+		return !recordTS.IsZero() && recordTS.LessEq(targetHLC)
+	default:
+		return !recordTS.IsZero() && recordTS.LessEq(targetHLC)
+	}
 }
 
 func resolveGlobalPITRIntents(
@@ -719,7 +906,14 @@ func resolveGlobalPITRIntents(
 	intentsByTxn := make(map[txn.TxnID][]item)
 	for _, rid := range rangeIDs {
 		rw := works[rid]
-		for _, in := range rw.intents {
+		ikList := slices.SortedFunc(maps.Keys(rw.intents), func(a, b pitrIntentKey) int {
+			if cmp := a.txnID.Compare(b.txnID); cmp != 0 {
+				return cmp
+			}
+			return strings.Compare(a.key, b.key)
+		})
+		for _, ik := range ikList {
+			in := rw.intents[ik]
 			intentsByTxn[in.TxnID] = append(intentsByTxn[in.TxnID], item{rw: rw, intent: in})
 		}
 	}
@@ -739,7 +933,11 @@ func resolveGlobalPITRIntents(
 		items    []item
 	}
 	var toCommit []rollForward
-	for txID, items := range intentsByTxn {
+	sortedTxIDs := slices.SortedFunc(maps.Keys(intentsByTxn), func(a, b txn.TxnID) int {
+		return a.Compare(b)
+	})
+	for _, txID := range sortedTxIDs {
+		items := intentsByTxn[txID]
 		rec, ok := globalTxnRecs[txID]
 		committed := false
 		if ok && !rec.CommitTS.IsZero() && rec.CommitTS.LessEq(targetHLC) {
@@ -828,7 +1026,10 @@ func (m *PITRBranchManager) copyBaseSnapshotUpTo(
 
 	byTS := make(map[uint64][]mvcc.Mutation)
 	var tsList []uint64
-	for ; it.Valid(); it.NextKey() {
+	// Use it.Next() (NOT it.NextKey()) so EVERY historical MVCC version <= targetMVCC
+	// is preserved; otherwise an overwrite at T2.5 would hide an earlier committed
+	// version at T2 needed to verify complete 1-RTT STAGING participants!
+	for ; it.Valid(); it.Next() {
 		ev := it.Entry()
 		if ev.State == mvcc.Absent {
 			continue
@@ -850,24 +1051,52 @@ func (m *PITRBranchManager) copyBaseSnapshotUpTo(
 		}
 	}
 	intentEnd := append([]byte(txn.IntentKeyPrefix[:len(txn.IntentKeyPrefix)-1]), txn.IntentKeyPrefix[len(txn.IntentKeyPrefix)-1]+1)
-	if iit, err := handle.DB.Iterator([]byte(txn.IntentKeyPrefix), intentEnd); err == nil {
-		for ; iit.Valid(); iit.Next() {
-			if in, derr := txn.DecodeWriteIntent(iit.Value()); derr == nil && in.ProvisionalTS.LessEq(targetHLC) {
-				dstIntents[pitrIntentKey{txnID: in.TxnID, key: string(in.Key)}] = in
-			}
-		}
-		_ = iit.Close()
+	iit, err := handle.DB.Iterator([]byte(txn.IntentKeyPrefix), intentEnd)
+	if err != nil {
+		return fmt.Errorf("controlplane: open base snapshot intent iterator: %w", err)
 	}
+	for ; iit.Valid(); iit.Next() {
+		in, derr := txn.DecodeWriteIntent(iit.Value())
+		if derr != nil {
+			_ = iit.Close()
+			return fmt.Errorf("controlplane: decode base snapshot intent %x: %w", iit.Key(), derr)
+		}
+		if in.ProvisionalTS.LessEq(targetHLC) {
+			dstIntents[pitrIntentKey{txnID: in.TxnID, key: string(in.Key)}] = in
+		}
+	}
+	if err := iit.Error(); err != nil {
+		_ = iit.Close()
+		return fmt.Errorf("controlplane: iterate base snapshot intents: %w", err)
+	}
+	if err := iit.Close(); err != nil {
+		return err
+	}
+
 	txnEnd := append([]byte(txn.TxnRecordKeyPrefix[:len(txn.TxnRecordKeyPrefix)-1]), txn.TxnRecordKeyPrefix[len(txn.TxnRecordKeyPrefix)-1]+1)
-	if tit, err := handle.DB.Iterator([]byte(txn.TxnRecordKeyPrefix), txnEnd); err == nil {
-		for ; tit.Valid(); tit.Next() {
-			if rec, derr := txn.DecodeTxnRecord(tit.Value()); derr == nil {
+	tit, err := handle.DB.Iterator([]byte(txn.TxnRecordKeyPrefix), txnEnd)
+	if err != nil {
+		return fmt.Errorf("controlplane: open base snapshot txn record iterator: %w", err)
+	}
+	for ; tit.Valid(); tit.Next() {
+		rec, derr := txn.DecodeTxnRecord(tit.Value())
+		if derr != nil {
+			_ = tit.Close()
+			return fmt.Errorf("controlplane: decode base snapshot txn record %x: %w", tit.Key(), derr)
+		}
+		if rec.State == txn.TxnCommitted && !rec.CommitTS.IsZero() {
+			if rec.CommitTS.LessEq(targetHLC) {
 				mergeObservedTxnRecord(dstTxnRecs, rec)
 			}
+		} else if txnRecordVisibleAtCut(&rec, rec.ReadTS, targetHLC) || (rec.ReadTS.IsZero() && rec.CommitTS.IsZero()) {
+			mergeObservedTxnRecord(dstTxnRecs, rec)
 		}
-		_ = tit.Close()
 	}
-	return nil
+	if err := tit.Error(); err != nil {
+		_ = tit.Close()
+		return fmt.Errorf("controlplane: iterate base snapshot txn records: %w", err)
+	}
+	return tit.Close()
 }
 
 func (m *PITRBranchManager) loadAndVerifyWALSegment(ctx context.Context, seg ArchivedWALSegment) (*archivedWALPayload, error) {
@@ -891,8 +1120,31 @@ func (m *PITRBranchManager) loadAndVerifyWALSegment(ctx context.Context, seg Arc
 
 func mergeObservedTxnRecord(recs map[txn.TxnID]txn.TxnRecord, next txn.TxnRecord) {
 	cur, ok := recs[next.ID]
-	if !ok || stateRank(next.State) >= stateRank(cur.State) {
+	if !ok {
 		recs[next.ID] = next
+		return
+	}
+	// Terminal states are immutable: never downgrade a terminal state or flip
+	// COMMITTED <-> ABORTED.
+	if cur.State.IsTerminal() {
+		if next.State == cur.State && cur.CommitTS.IsZero() && !next.CommitTS.IsZero() {
+			recs[next.ID] = next
+		}
+		return
+	}
+	if next.State.IsTerminal() {
+		recs[next.ID] = next
+		return
+	}
+	if stateRank(next.State) > stateRank(cur.State) {
+		recs[next.ID] = next
+		return
+	}
+	if next.State == cur.State {
+		// Never let an older epoch overwrite a newer STAGING/PENDING record.
+		if next.Epoch > cur.Epoch || (next.Epoch == cur.Epoch && !next.CommitTS.Less(cur.CommitTS)) {
+			recs[next.ID] = next
+		}
 	}
 }
 
@@ -948,8 +1200,10 @@ func (m *PITRBranchManager) CloneDatabaseZeroCopy(ctx context.Context, req Clone
 		return nil, fmt.Errorf("%w: source database %q", ErrNotFound, req.SourceDB)
 	}
 	specs := make([]cloneSpec, 0, len(srcBranch.Ranges))
+	pinnedIDs := make([]string, 0, len(srcBranch.Ranges))
 	var effectiveHLC hlc.Timestamp
-	for rid, rd := range srcBranch.Ranges {
+	for _, rid := range slices.Sorted(maps.Keys(srcBranch.Ranges)) {
+		rd := srcBranch.Ranges[rid]
 		var chosen *objstore.SnapshotManifest
 		chosenHLC := rd.SnapshotHLC
 		if req.AsOfHLC.IsZero() {
@@ -972,16 +1226,37 @@ func (m *PITRBranchManager) CloneDatabaseZeroCopy(ctx context.Context, req Clone
 		cp.StartKey, cp.EndKey = bytes.Clone(rd.StartKey), bytes.Clone(rd.EndKey)
 		cp.SnapshotID, cp.SnapshotHLC, cp.ManifestKey = chosen.SnapshotID, chosenHLC, branchManifestRelKey(req.TargetDB, rid)
 		specs = append(specs, cloneSpec{desc: cp, manifest: chosen})
+		pinnedIDs = append(pinnedIDs, chosen.SnapshotID)
 	}
+	// Pin all referenced SnapshotIDs BEFORE unlocking m.mu so concurrent
+	// MultiRootGC can never delete any object referenced by this in-flight clone.
+	m.pinInFlightLocked(pinnedIDs)
 	m.mu.Unlock()
+	defer m.unpinInFlight(pinnedIDs)
 
-	sort.Slice(specs, func(i, j int) bool { return specs[i].desc.RangeID < specs[j].desc.RangeID })
 	sem := dst.MakeChan[struct{}](m.world, m.cloneConcurrency)
 	var (
 		wg            dst.WaitGroup
 		manifestBytes atomic.Int64
 		firstErr      atomic.Pointer[error]
+		upMu          dst.Mutex
+		uploadedKeys  []string
 	)
+	rollbackUploaded := func() {
+		del, okDel := m.backend.(objstore.DeleteBackend)
+		if !okDel {
+			return
+		}
+		upMu.Lock()
+		keys := append([]string(nil), uploadedKeys...)
+		upMu.Unlock()
+		sort.Strings(keys)
+		cleanCtx := context.WithoutCancel(ctx)
+		for _, k := range keys {
+			_ = del.Delete(cleanCtx, k)
+		}
+	}
+
 	for _, sp := range specs {
 		sp := sp
 		sem.Send(struct{}{})
@@ -1010,11 +1285,15 @@ func (m *PITRBranchManager) CloneDatabaseZeroCopy(ctx context.Context, req Clone
 				firstErr.CompareAndSwap(nil, &e)
 				return
 			}
+			upMu.Lock()
+			uploadedKeys = append(uploadedKeys, fullKey)
+			upMu.Unlock()
 			manifestBytes.Add(int64(len(raw)))
 		})
 	}
 	wg.Wait()
 	if ep := firstErr.Load(); ep != nil {
+		rollbackUploaded()
 		return nil, *ep
 	}
 
@@ -1029,8 +1308,10 @@ func (m *PITRBranchManager) CloneDatabaseZeroCopy(ctx context.Context, req Clone
 	m.mu.Lock()
 	if _, dup := m.catalog.Branches[req.TargetDB]; dup {
 		m.mu.Unlock()
+		rollbackUploaded()
 		return nil, fmt.Errorf("%w: target database %q", ErrAlreadyExists, req.TargetDB)
 	}
+	prevSnapLen := len(m.catalog.Snapshots)
 	m.catalog.Branches[req.TargetDB] = &DatabaseBranch{
 		Name: req.TargetDB, ParentDB: req.SourceDB, ClonedAtHLC: effectiveHLC, CreatedAt: now, Ranges: clonedRanges,
 	}
@@ -1041,8 +1322,13 @@ func (m *PITRBranchManager) CloneDatabaseZeroCopy(ctx context.Context, req Clone
 		})
 	}
 	err := m.persistCatalogLocked(ctx)
+	if err != nil {
+		delete(m.catalog.Branches, req.TargetDB)
+		m.catalog.Snapshots = m.catalog.Snapshots[:prevSnapLen]
+	}
 	m.mu.Unlock()
 	if err != nil {
+		rollbackUploaded()
 		return nil, err
 	}
 	return &CloneDatabaseResult{
@@ -1107,6 +1393,12 @@ func (m *PITRBranchManager) MultiRootGC(ctx context.Context, opts MultiRootGCOpt
 		keepRecent = 2
 	}
 
+	// Hold exclusive GC barrier across listing, root union, sweeping, and
+	// catalog pruning so in-flight PublishRangeSnapshot uploads can never be
+	// listed and deleted before catalog registration.
+	m.enterGC()
+	defer m.leaveGC()
+
 	objectsPrefix, snapshotsPrefix, walPrefix := m.joinKey("objects")+"/", m.joinKey("snapshots")+"/", m.joinKey("wal")+"/"
 	objEntries, err := listAllObjStore(ctx, lb, objectsPrefix)
 	if err != nil {
@@ -1124,13 +1416,15 @@ func (m *PITRBranchManager) MultiRootGC(ctx context.Context, opts MultiRootGCOpt
 		LiveBranches: len(m.catalog.Branches), SnapshotsProtected: len(protectedSnaps),
 		ObjectsProtected: len(protectedObjs), ObjectsScanned: len(objEntries) + len(snapEntries),
 	}
+	deletedSnapIDs := make(map[string]struct{})
 	sweep := func(entries []objstore.ObjectEntry, isSnap bool) error {
 		for _, entry := range entries {
 			if strings.HasPrefix(entry.Key, walPrefix) {
 				continue
 			}
+			var sid string
 			if isSnap {
-				sid := extractSnapshotIDFromKey(snapshotsPrefix, entry.Key)
+				sid = extractSnapshotIDFromKey(snapshotsPrefix, entry.Key)
 				if sid == "" {
 					continue
 				}
@@ -1146,6 +1440,9 @@ func (m *PITRBranchManager) MultiRootGC(ctx context.Context, opts MultiRootGCOpt
 			if !opts.DryRun {
 				if derr := db.Delete(ctx, entry.Key); derr != nil && !errors.Is(derr, objstore.ErrNotFound) {
 					return fmt.Errorf("controlplane: MultiRootGC delete %q: %w", entry.Key, derr)
+				}
+				if isSnap && sid != "" {
+					deletedSnapIDs[sid] = struct{}{}
 				}
 			}
 			if isSnap {
@@ -1164,6 +1461,23 @@ func (m *PITRBranchManager) MultiRootGC(ctx context.Context, opts MultiRootGCOpt
 	}
 	if err := sweep(snapEntries, true); err != nil {
 		return stats, err
+	}
+	// Prune deleted snapshots from the catalog so future PITR/clone calls never
+	// select an already-GC'd snapshot.
+	if !opts.DryRun && len(deletedSnapIDs) > 0 {
+		kept := m.catalog.Snapshots[:0]
+		for _, s := range m.catalog.Snapshots {
+			if _, gone := deletedSnapIDs[s.SnapshotID]; !gone {
+				kept = append(kept, s)
+			}
+		}
+		m.catalog.Snapshots = kept
+		for _, sid := range slices.Sorted(maps.Keys(deletedSnapIDs)) {
+			delete(m.catalog.Manifests, sid)
+		}
+		if perr := m.persistCatalogLocked(ctx); perr != nil {
+			return stats, perr
+		}
 	}
 	return stats, nil
 }
@@ -1195,12 +1509,21 @@ func (m *PITRBranchManager) computeProtectedRootsLocked(
 		}
 	}
 
-	for _, br := range m.catalog.Branches {
-		for _, rd := range br.Ranges {
+	for _, dbName := range slices.Sorted(maps.Keys(m.catalog.Branches)) {
+		br := m.catalog.Branches[dbName]
+		for _, rid := range slices.Sorted(maps.Keys(br.Ranges)) {
+			rd := br.Ranges[rid]
 			if rd.SnapshotID != "" {
 				protectedSnaps[rd.SnapshotID] = struct{}{}
 				protectManifest(m.catalog.Manifests[rd.SnapshotID])
 			}
+		}
+	}
+	// Protect all SnapshotIDs pinned by in-flight CloneDatabaseZeroCopy / Publish ops.
+	for _, pin := range slices.Sorted(maps.Keys(m.inFlightPins)) {
+		if m.inFlightPins[pin] > 0 {
+			protectedSnaps[pin] = struct{}{}
+			protectManifest(m.catalog.Manifests[pin])
 		}
 	}
 	for _, pin := range explicitPins {
@@ -1216,7 +1539,14 @@ func (m *PITRBranchManager) computeProtectedRootsLocked(
 		k := dbRangeKey{s.Database, s.RangeID}
 		grouped[k] = append(grouped[k], s)
 	}
-	for _, list := range grouped {
+	groupKeys := slices.SortedFunc(maps.Keys(grouped), func(a, b dbRangeKey) int {
+		if cmp := strings.Compare(a.db, b.db); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.rid, b.rid)
+	})
+	for _, gk := range groupKeys {
+		list := grouped[gk]
 		sort.Slice(list, func(i, j int) bool { return list[i].SnapshotHLC.Less(list[j].SnapshotHLC) })
 		var latestBeforeCutoff *PITRSnapshotRecord
 		for i := range list {
