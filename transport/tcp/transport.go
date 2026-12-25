@@ -97,15 +97,54 @@ type TCPConfig struct {
 	// dst.Or(nil) (standard library in production, active simulated World
 	// under dsttest).
 	World *dst.World
+	// EnableWANLanes enables WAN-multiplexed dual-lane peer pools per remote peer:
+	// an Express TCP/mTLS socket (TCP_NODELAY, ClassControl strictly ahead of
+	// ClassOLTP) and an independent token-bucket-paced Bulk socket (ClassBulk).
+	// False preserves the legacy single-lane FIFO peerSender path.
+	EnableWANLanes bool
+	// MaxBulkBytesPerSec caps aggregate ClassBulk throughput in bytes/sec when
+	// EnableWANLanes is true (<= 0 disables pacing while keeping lane isolation).
+	MaxBulkBytesPerSec int64
+	// BulkPacer optionally supplies an external shared *BulkPacer (e.g. shared
+	// with P2PRangeStreamServer). When nil and EnableWANLanes is true, a pacer
+	// is constructed from MaxBulkBytesPerSec and World.
+	BulkPacer *BulkPacer
+	// ControlQueueSize sets the bounded non-droppable priority ring capacity for
+	// ClassControl per peer when EnableWANLanes is true (defaults to max(SendQueueSize, 2048)).
+	ControlQueueSize int
+	// BulkQueueSize sets the outbound ClassBulk queue capacity per peer when
+	// EnableWANLanes is true (defaults to SendQueueSize).
+	BulkQueueSize int
+	// WANControlBufferBytes overrides the Express socket SO_SNDBUF/SO_RCVBUF
+	// hint when EnableWANLanes is true (0 uses DefaultWANControlBufferBytes; <0 disables).
+	WANControlBufferBytes int
+	// WANBulkBufferBytes overrides the Bulk socket SO_SNDBUF/SO_RCVBUF hint
+	// for high-BDP WAN links when EnableWANLanes is true (0 uses DefaultWANBulkBufferBytes; <0 disables).
+	WANBulkBufferBytes int
+	// WrapOutboundConn optionally wraps each newly dialed lane connection
+	// (used by deterministic fault-injection tests to simulate asymmetric
+	// per-lane gray failures).
+	WrapOutboundConn func(lane TrafficClass, addr string, conn net.Conn) net.Conn
 }
 
 // TCPTransportStats snapshots transport delivery and fault counters.
 type TCPTransportStats struct {
-	Sent         uint64
-	Delivered    uint64
-	Dropped      uint64
-	Reconnects   uint64
-	DecodeErrors uint64
+	Sent                 uint64
+	Delivered            uint64
+	Dropped              uint64
+	Reconnects           uint64
+	DecodeErrors         uint64
+	ControlSent          uint64
+	OLTPSent             uint64
+	BulkSent             uint64
+	ControlDropped       uint64
+	OLTPDropped          uint64
+	BulkDropped          uint64
+	ControlEvicted       uint64
+	ExpressReconnects    uint64
+	BulkReconnects       uint64
+	BulkPacedBytes       uint64
+	BulkCongestionEvents uint64
 }
 
 type handlerKey struct {
@@ -184,6 +223,15 @@ type TCPTransport struct {
 	authorizer         PeerAuthorizer
 	inboundSem         dst.Chan[struct{}]
 
+	enableWANLanes     bool
+	controlQueueSize   int
+	bulkQueueSize      int
+	wanControlBufBytes int
+	wanBulkBufBytes    int
+	wrapOutboundConn   func(lane TrafficClass, addr string, conn net.Conn) net.Conn
+	bulkPacer          *BulkPacer
+	wanPool            *MultiLanePeerPool
+
 	mu       dst.RWMutex
 	handlers map[handlerKey]safekeeper.MessageHandler
 	peers    map[handlerKey]*peerSender
@@ -197,11 +245,20 @@ type TCPTransport struct {
 	closeOnce dst.Once
 	wg        dst.WaitGroup
 
-	sent         atomic.Uint64
-	delivered    atomic.Uint64
-	dropped      atomic.Uint64
-	reconnects   atomic.Uint64
-	decodeErrors atomic.Uint64
+	sent              atomic.Uint64
+	delivered         atomic.Uint64
+	dropped           atomic.Uint64
+	reconnects        atomic.Uint64
+	decodeErrors      atomic.Uint64
+	controlSent       atomic.Uint64
+	oltpSent          atomic.Uint64
+	bulkSent          atomic.Uint64
+	controlDropped    atomic.Uint64
+	oltpDropped       atomic.Uint64
+	bulkDropped       atomic.Uint64
+	controlEvicted    atomic.Uint64
+	expressReconnects atomic.Uint64
+	bulkReconnects    atomic.Uint64
 }
 
 var _ safekeeper.Transport = (*TCPTransport)(nil)
@@ -294,6 +351,33 @@ func NewTCPTransport(cfg TCPConfig) (*TCPTransport, error) {
 	}
 
 	ctx, cancel := dst.WithCancel(world, context.Background())
+	controlQueueSize := cfg.ControlQueueSize
+	if controlQueueSize <= 0 {
+		controlQueueSize = sendQueueSize
+		if controlQueueSize < DefaultControlQueueSize {
+			controlQueueSize = DefaultControlQueueSize
+		}
+	}
+	bulkQueueSize := cfg.BulkQueueSize
+	if bulkQueueSize <= 0 {
+		bulkQueueSize = sendQueueSize
+	}
+	wanControlBufBytes := cfg.WANControlBufferBytes
+	if wanControlBufBytes == 0 {
+		wanControlBufBytes = DefaultWANControlBufferBytes
+	}
+	wanBulkBufBytes := cfg.WANBulkBufferBytes
+	if wanBulkBufBytes == 0 {
+		wanBulkBufBytes = DefaultWANBulkBufferBytes
+	}
+	bulkPacer := cfg.BulkPacer
+	if bulkPacer == nil && (cfg.EnableWANLanes || cfg.MaxBulkBytesPerSec > 0) {
+		bulkPacer = NewBulkPacer(BulkPacerConfig{
+			MaxBytesPerSec: cfg.MaxBulkBytesPerSec,
+			World:          world,
+		})
+	}
+
 	t := &TCPTransport{
 		world:              world,
 		ln:                 ln,
@@ -308,12 +392,22 @@ func NewTCPTransport(cfg TCPConfig) (*TCPTransport, error) {
 		maxFrameBytes:      maxFrameBytes,
 		authorizer:         cfg.PeerAuthorizer,
 		inboundSem:         dst.MakeChan[struct{}](world, maxInboundConns),
+		enableWANLanes:     cfg.EnableWANLanes,
+		controlQueueSize:   controlQueueSize,
+		bulkQueueSize:      bulkQueueSize,
+		wanControlBufBytes: wanControlBufBytes,
+		wanBulkBufBytes:    wanBulkBufBytes,
+		wrapOutboundConn:   cfg.WrapOutboundConn,
+		bulkPacer:          bulkPacer,
 		handlers:           make(map[handlerKey]safekeeper.MessageHandler),
 		peers:              make(map[handlerKey]*peerSender),
 		conns:              make(map[net.Conn]struct{}),
 		ctx:                ctx,
 		cancel:             cancel,
 		doneCh:             dst.MakeChan[struct{}](world, 0),
+	}
+	if cfg.EnableWANLanes {
+		t.wanPool = newMultiLanePeerPool(t)
 	}
 
 	peerIDs := make([]uint64, 0, len(cfg.Peers))
@@ -343,15 +437,45 @@ func (t *TCPTransport) MaxFrameBytes() int {
 	return t.maxFrameBytes
 }
 
+// BulkPacer returns the transport's RTT-aware bulk bandwidth pacer (non-nil
+// when EnableWANLanes or MaxBulkBytesPerSec is configured), allowing callers
+// such as P2PRangeStreamServer to share a single node-wide bulk budget.
+func (t *TCPTransport) BulkPacer() *BulkPacer {
+	return t.bulkPacer
+}
+
+// ObserveControlRTT feeds an external ClassControl RTT measurement into the
+// transport's BulkPacer for dynamic congestion backoff.
+func (t *TCPTransport) ObserveControlRTT(rtt time.Duration) {
+	if t.bulkPacer != nil {
+		t.bulkPacer.ObserveControlRTT(rtt)
+	}
+}
+
 // Stats returns a snapshot of transport counters.
 func (t *TCPTransport) Stats() TCPTransportStats {
-	return TCPTransportStats{
-		Sent:         t.sent.Load(),
-		Delivered:    t.delivered.Load(),
-		Dropped:      t.dropped.Load(),
-		Reconnects:   t.reconnects.Load(),
-		DecodeErrors: t.decodeErrors.Load(),
+	st := TCPTransportStats{
+		Sent:              t.sent.Load(),
+		Delivered:         t.delivered.Load(),
+		Dropped:           t.dropped.Load(),
+		Reconnects:        t.reconnects.Load(),
+		DecodeErrors:      t.decodeErrors.Load(),
+		ControlSent:       t.controlSent.Load(),
+		OLTPSent:          t.oltpSent.Load(),
+		BulkSent:          t.bulkSent.Load(),
+		ControlDropped:    t.controlDropped.Load(),
+		OLTPDropped:       t.oltpDropped.Load(),
+		BulkDropped:       t.bulkDropped.Load(),
+		ControlEvicted:    t.controlEvicted.Load(),
+		ExpressReconnects: t.expressReconnects.Load(),
+		BulkReconnects:    t.bulkReconnects.Load(),
 	}
+	if t.bulkPacer != nil {
+		pst := t.bulkPacer.Stats()
+		st.BulkPacedBytes = pst.BytesPaced
+		st.BulkCongestionEvents = pst.CongestionEvents
+	}
+	return st
 }
 
 // AddPeer registers or replaces the default (unscoped) outbound address for
@@ -379,6 +503,10 @@ func (t *TCPTransport) AddScopedPeer(groupKey string, nodeID uint64, addr string
 	}
 
 	key := handlerKey{groupKey: groupKey, nodeID: nodeID}
+	if t.enableWANLanes && t.wanPool != nil {
+		t.wanPool.Add(key, addr)
+		return
+	}
 	psCtx, psCancel := dst.WithCancel(t.world, t.ctx)
 	ps := &peerSender{
 		key:    key,
@@ -417,6 +545,10 @@ func (t *TCPTransport) RemovePeer(nodeID uint64) {
 // waiting for the writer goroutine to exit before returning.
 func (t *TCPTransport) RemoveScopedPeer(groupKey string, nodeID uint64) {
 	key := handlerKey{groupKey: groupKey, nodeID: nodeID}
+	if t.enableWANLanes && t.wanPool != nil {
+		t.wanPool.Remove(key)
+		return
+	}
 	t.mu.Lock()
 	old := t.peers[key]
 	delete(t.peers, key)
@@ -492,6 +624,10 @@ func (t *TCPTransport) sendScoped(ctx context.Context, groupKey string, msg *raf
 		return nil
 	}
 
+	if t.enableWANLanes && t.wanPool != nil {
+		return t.sendScopedWAN(ctx, groupKey, msg)
+	}
+
 	t.mu.RLock()
 	ps := t.peers[handlerKey{groupKey: groupKey, nodeID: msg.GetTo()}]
 	if ps == nil && groupKey != "" {
@@ -556,6 +692,9 @@ func (t *TCPTransport) Close() error {
 		t.cancel()
 		if t.ln != nil {
 			closeErr = t.ln.Close()
+		}
+		if t.wanPool != nil {
+			t.wanPool.StopAll()
 		}
 		t.mu.Lock()
 		peerKeys := make([]handlerKey, 0, len(t.peers))
@@ -687,6 +826,9 @@ func (t *TCPTransport) handleInboundConn(conn net.Conn) {
 		st := tc.ConnectionState()
 		tlsState = &st
 	}
+	if t.enableWANLanes {
+		tuneLaneSocket(conn, ClassControl, t.wanControlBufBytes, t.wanBulkBufBytes)
+	}
 
 	br := bufio.NewReaderSize(conn, 64*1024)
 	var (
@@ -722,6 +864,8 @@ func (t *TCPTransport) handleInboundConn(conn net.Conn) {
 				return
 			}
 		}
+
+		t.observeHeartbeatRespRTT(groupKey, msg)
 
 		t.mu.RLock()
 		handler := t.handlers[handlerKey{groupKey: groupKey, nodeID: msg.GetTo()}]
