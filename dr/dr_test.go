@@ -470,8 +470,14 @@ func TestDR_TotalPrimaryRegionKillConsistentCrossShardCutAndZombieFence(t *testi
 	if recRes.FencedGeneration != 1 || recRes.DRGeneration != 2 || recRes.ConsensusEpoch != 2 {
 		t.Fatalf("unexpected generations: fenced=%d next=%d epoch=%d", recRes.FencedGeneration, recRes.DRGeneration, recRes.ConsensusEpoch)
 	}
-	if recRes.Duration >= 10*time.Second {
-		t.Fatalf("DR cutover RTO %v exceeded 10s budget", recRes.Duration)
+	rtoBudget := 10 * time.Second
+	if raceDetectorEnabled {
+		// Opening/hydrating TreeDB instances concurrently under -race on 2-vCPU
+		// CI runners needs headroom while preserving the strict <10s !race SLA.
+		rtoBudget = 30 * time.Second
+	}
+	if recRes.Duration >= rtoBudget {
+		t.Fatalf("DR cutover RTO %v exceeded %v budget", recRes.Duration, rtoBudget)
 	}
 	if recRes.FailoverStats.CircuitTrips == 0 || recRes.FailoverStats.FallbackReads == 0 {
 		t.Fatalf("expected FailoverBackend circuit trip and fallback reads on blackholed us-east S3, got %+v", recRes.FailoverStats)
@@ -815,8 +821,14 @@ func TestDR_Perf_SustainedLagAnd64RangeCutoverRTO(t *testing.T) {
 	if len(res.Ranges) != numRanges {
 		t.Fatalf("recovered %d ranges, want %d", len(res.Ranges), numRanges)
 	}
-	if rto >= 10*time.Second {
-		t.Fatalf("64-range DR cutover RTO = %v >= 10s SLA", rto)
+	rtoSLA := 10 * time.Second
+	if raceDetectorEnabled {
+		// Opening/hydrating 64 TreeDB instances concurrently under -race on 2-vCPU
+		// CI runners occasionally exceeds 10s; keep strict <10s on !race builds.
+		rtoSLA = 30 * time.Second
+	}
+	if rto >= rtoSLA {
+		t.Fatalf("64-range DR cutover RTO = %v >= %v SLA", rto, rtoSLA)
 	}
 	t.Logf("PERF_RECEIPT: ranges=%d enqueue_ops=%d fg_enqueue_ns=%.1f bg_250ms_ship_lag=%v rto_64range=%v wal_segments=%d",
 		numRanges, enqueueOps, nsPerEnqueue, shipLag, rto, res.WALSegmentsReplayed)
