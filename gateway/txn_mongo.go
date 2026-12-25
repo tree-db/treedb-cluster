@@ -1,0 +1,460 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"treedb.dev/collections"
+	mongogateway "treedb.dev/protocol/mongo_gateway"
+	"treedb.dev/protocol/nativewire"
+
+	"github.com/tree-db/treedb-distributed/hlc"
+	"github.com/tree-db/treedb-distributed/txn"
+)
+
+const maxActiveMultiTxns = 4096
+
+type preparedShardInfo struct {
+	shardID  string
+	keys     [][]byte
+	commitTS hlc.Timestamp
+}
+
+type preparedMultiTxn struct {
+	txnID     txn.TxnID
+	anchorKey []byte
+	anchorSID string
+	commitTS  hlc.Timestamp
+	decided   bool
+	decision  mongogateway.CoordinatorTxnDecision
+	byGroup   map[string]*preparedShardInfo
+}
+
+// MongoMultiShardTxnAdapter implements mongogateway.ClusterMultiShardTxnProvider,
+// mongogateway.ClusterMultiShardQueryProvider, and nativewire.ClusterSubmitter
+// backed by txn.TxnCoordinator for multi-shard MongoDB session transactions
+// (`lsid`/`txnNumber`/`startTransaction`/`commitTransaction`/`abortTransaction`)
+// with automatic `TransientTransactionError` conflict mapping.
+type MongoMultiShardTxnAdapter struct {
+	coord     *txn.TxnCoordinator
+	routes    map[string]string // collection (or db.collection) -> shard/group ID
+	fallback  nativewire.ClusterSubmitter
+	lsnSeq    atomic.Uint64
+	isolation txn.IsolationLevel
+
+	mu          sync.Mutex
+	active      map[string]*preparedMultiTxn
+	activeOrder []string
+}
+
+var (
+	_ mongogateway.ClusterMultiShardTxnProvider   = (*MongoMultiShardTxnAdapter)(nil)
+	_ mongogateway.ClusterMultiShardQueryProvider = (*MongoMultiShardTxnAdapter)(nil)
+	_ nativewire.ClusterSubmitter                 = (*MongoMultiShardTxnAdapter)(nil)
+	_ nativewire.ClusterAdmissionProvider         = (*MongoMultiShardTxnAdapter)(nil)
+)
+
+// NewMongoMultiShardTxnAdapter constructs a multi-shard MongoDB transaction
+// provider backed by coord and a collection-to-shard route map.
+func NewMongoMultiShardTxnAdapter(coord *txn.TxnCoordinator, routes map[string]string) (*MongoMultiShardTxnAdapter, error) {
+	if coord == nil {
+		return nil, fmt.Errorf("%w: nil TxnCoordinator", txn.ErrInvalidConfig)
+	}
+	cpRoutes := make(map[string]string, len(routes))
+	for k, v := range routes {
+		cpRoutes[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+	return &MongoMultiShardTxnAdapter{
+		coord:     coord,
+		routes:    cpRoutes,
+		isolation: txn.IsolationSerializable,
+		active:    make(map[string]*preparedMultiTxn),
+	}, nil
+}
+
+// SetIsolation configures the default isolation level (IsolationSerializable or
+// IsolationSnapshot for MongoDB "snapshot" readConcern).
+func (a *MongoMultiShardTxnAdapter) SetIsolation(iso txn.IsolationLevel) {
+	a.mu.Lock()
+	a.isolation = iso
+	a.mu.Unlock()
+}
+
+// SetFallbackSubmitter attaches an optional ClusterSubmitter for non-sharded
+// command fallback.
+func (a *MongoMultiShardTxnAdapter) SetFallbackSubmitter(sub nativewire.ClusterSubmitter) {
+	a.mu.Lock()
+	a.fallback = sub
+	a.mu.Unlock()
+}
+
+func (a *MongoMultiShardTxnAdapter) ClusterAdmissionStatus(ctx context.Context) (nativewire.ClusterAdmissionStatus, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nativewire.ClusterAdmissionStatus{}, ctx.Err()
+	}
+	return nativewire.ClusterLeaderAdmission(), nil
+}
+
+func (a *MongoMultiShardTxnAdapter) SubmitCommandEntryV1(ctx context.Context, entry []byte, metadata nativewire.ClusterRequestMetadata) (nativewire.ClusterSubmitResult, error) {
+	a.mu.Lock()
+	fb := a.fallback
+	a.mu.Unlock()
+	if fb != nil {
+		return fb.SubmitCommandEntryV1(ctx, entry, metadata)
+	}
+	return nativewire.ClusterSubmitResult{}, errors.New("gateway: direct SubmitCommandEntryV1 requires fallback ClusterSubmitter")
+}
+
+func mongoDocKey(groupID, collection string, docID []byte) []byte {
+	prefix := "mongo/" + groupID + "/" + collection + "/"
+	out := make([]byte, len(prefix)+len(docID))
+	copy(out, prefix)
+	copy(out[len(prefix):], docID)
+	return out
+}
+
+func mongoCollectionPrefix(groupID, collection string) []byte {
+	return []byte("mongo/" + groupID + "/" + collection + "/")
+}
+
+func hashExternalTxnID(external string) txn.TxnID {
+	sum := sha256.Sum256([]byte(external))
+	var id txn.TxnID
+	copy(id[:], sum[:16])
+	if id.IsZero() {
+		id[15] = 1
+	}
+	return id
+}
+
+// ResolveRouteGroup resolves (dbName, collection) to its owning shard/group ID.
+func (a *MongoMultiShardTxnAdapter) ResolveRouteGroup(ctx context.Context, dbName, collection string) (string, uint64, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return "", 0, ctx.Err()
+	}
+	if g, ok := a.routes[dbName+"."+collection]; ok && g != "" {
+		return g, 1, nil
+	}
+	if g, ok := a.routes[collection]; ok && g != "" {
+		return g, 1, nil
+	}
+	sid, err := a.coord.RPC().RouteKey([]byte("mongo/" + collection + "/"))
+	if err != nil {
+		return "", 0, err
+	}
+	return sid, 1, nil
+}
+
+// GetShardDocument reads a committed document from groupID's MVCC store.
+func (a *MongoMultiShardTxnAdapter) GetShardDocument(ctx context.Context, groupID, collection string, docID []byte) ([]byte, bool, error) {
+	tx := a.coord.Begin(txn.IsolationSnapshot)
+	defer func() { _ = tx.Abort(ctx) }()
+	val, found, err := tx.Get(ctx, mongoDocKey(groupID, collection, docID))
+	if err != nil {
+		return nil, false, mapMongoTxnErr(err)
+	}
+	return val, found, nil
+}
+
+// ScanShardDocuments implements mongogateway.ClusterMultiShardQueryProvider to
+// serve transactional and routed find/count/aggregate scans over a shard.
+func (a *MongoMultiShardTxnAdapter) ScanShardDocuments(ctx context.Context, groupID, collection string, maxDocs int) ([][]byte, bool, error) {
+	tx := a.coord.Begin(txn.IsolationSnapshot)
+	defer func() { _ = tx.Abort(ctx) }()
+	prefix := mongoCollectionPrefix(groupID, collection)
+	entries, err := tx.Scan(ctx, prefix, sqlPrefixUpper(prefix))
+	if err != nil {
+		return nil, false, mapMongoTxnErr(err)
+	}
+	truncated := false
+	if maxDocs > 0 && len(entries) > maxDocs {
+		entries = entries[:maxDocs]
+		truncated = true
+	}
+	docs := make([][]byte, len(entries))
+	for i, e := range entries {
+		docs[i] = e.Value
+	}
+	return docs, truncated, nil
+}
+
+// PrepareShardTransaction validates OCC preconditions and stages provisional
+// MVCC WriteIntents on groupID's shard via TxnCoordinator's ShardRPC.
+func (a *MongoMultiShardTxnAdapter) PrepareShardTransaction(
+	ctx context.Context,
+	txnID, groupID string,
+	expectedTerm uint64,
+	writes []mongogateway.ClusterTxnWrite,
+) (mongogateway.ShardPrepareReceipt, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return mongogateway.ShardPrepareReceipt{}, ctx.Err()
+	}
+	id := hashExternalTxnID(txnID)
+	now := a.coord.Clock().Now()
+
+	// Validate OCC read preconditions & duplicate-key inserts against latest committed MVCC state.
+	readTx := a.coord.Begin(txn.IsolationSnapshot)
+	defer func() { _ = readTx.Abort(ctx) }()
+
+	intents := make([]txn.WriteIntent, 0, len(writes))
+	keys := make([][]byte, 0, len(writes))
+	var shardID string
+
+	for _, w := range writes {
+		key := mongoDocKey(groupID, w.Collection, w.DocumentID)
+		sid, err := a.coord.RPC().RouteKey(key)
+		if err != nil {
+			return mongogateway.ShardPrepareReceipt{}, err
+		}
+		if shardID == "" {
+			shardID = sid
+		}
+
+		if w.HasExpectedPrev || w.Op == mongogateway.ClusterTxnWriteInsert {
+			cur, found, gerr := readTx.Get(ctx, key)
+			if gerr != nil {
+				return mongogateway.ShardPrepareReceipt{}, mapMongoTxnErr(gerr)
+			}
+			if w.Op == mongogateway.ClusterTxnWriteInsert && found {
+				return mongogateway.ShardPrepareReceipt{}, collections.ErrDocumentExists
+			}
+			if w.HasExpectedPrev {
+				if found != w.ExpectedPrevFound || (found && !bytes.Equal(cur, w.ExpectedPrevDocument)) {
+					return mongogateway.ShardPrepareReceipt{}, collections.ErrTxnConflict
+				}
+			}
+		}
+
+		op := txn.IntentPut
+		if w.Op == mongogateway.ClusterTxnWriteDelete {
+			op = txn.IntentDelete
+		}
+		intents = append(intents, txn.WriteIntent{
+			TxnID:     id,
+			AnchorKey: key,
+			Epoch:     1,
+			Priority:  uint64(now.WallTime),
+			Op:        op,
+			Key:       key,
+			Value:     bytes.Clone(w.Document),
+		})
+		keys = append(keys, key)
+	}
+
+	if len(intents) == 0 {
+		lsn := a.lsnSeq.Add(1)
+		return mongogateway.ShardPrepareReceipt{
+			GroupID:     groupID,
+			Term:        max(expectedTerm, 1),
+			PrepareLSN:  lsn,
+			CommitToken: lsn,
+		}, nil
+	}
+
+	// Ensure shared anchor key across participants for this txnID.
+	a.mu.Lock()
+	st := a.active[txnID]
+	if st == nil {
+		for len(a.activeOrder) >= maxActiveMultiTxns {
+			evict := a.activeOrder[0]
+			a.activeOrder = a.activeOrder[1:]
+			delete(a.active, evict)
+		}
+		st = &preparedMultiTxn{
+			txnID:     id,
+			anchorKey: bytes.Clone(keys[0]),
+			anchorSID: shardID,
+			byGroup:   make(map[string]*preparedShardInfo),
+		}
+		a.active[txnID] = st
+		a.activeOrder = append(a.activeOrder, txnID)
+	}
+	anchorKey := bytes.Clone(st.anchorKey)
+	iso := a.isolation
+	a.mu.Unlock()
+
+	for i := range intents {
+		intents[i].AnchorKey = anchorKey
+	}
+
+	// Stage intents on shardID (retrying ReadTSCache commit timestamp bumps cleanly).
+	commitTS := now
+	readTS := now
+	var stagedTS hlc.Timestamp
+	var stageErr error
+	for attempt := 0; attempt < 8; attempt++ {
+		rec := txn.TxnRecord{
+			ID:            id,
+			AnchorKey:     anchorKey,
+			State:         txn.TxnStaging,
+			Isolation:     iso,
+			Priority:      uint64(now.WallTime),
+			Epoch:         uint32(attempt + 1),
+			ReadTS:        readTS,
+			CommitTS:      commitTS,
+			LastHeartbeat: a.coord.Clock().Now(),
+			Participants:  keys,
+		}
+		stagedTS, stageErr = a.coord.RPC().StageIntentBatch(ctx, shardID, &rec, intents, false)
+		if stageErr == nil {
+			break
+		}
+		var bumpErr *txn.CommitTSBumpedError
+		if errors.As(stageErr, &bumpErr) {
+			commitTS = bumpErr.MinCommitTS
+			_, _ = a.coord.Clock().Update(commitTS)
+			continue
+		}
+		return mongogateway.ShardPrepareReceipt{}, mapMongoTxnErr(stageErr)
+	}
+	if stageErr != nil {
+		return mongogateway.ShardPrepareReceipt{}, mapMongoTxnErr(stageErr)
+	}
+
+	a.mu.Lock()
+	st = a.active[txnID]
+	if st != nil {
+		st.byGroup[groupID] = &preparedShardInfo{
+			shardID:  shardID,
+			keys:     keys,
+			commitTS: stagedTS,
+		}
+		if st.commitTS.Less(stagedTS) {
+			st.commitTS = stagedTS
+		}
+	}
+	a.mu.Unlock()
+
+	lsn := a.lsnSeq.Add(1)
+	return mongogateway.ShardPrepareReceipt{
+		GroupID:     groupID,
+		Term:        max(expectedTerm, 1),
+		PrepareLSN:  lsn,
+		CommitToken: lsn,
+	}, nil
+}
+
+// RecordCoordinatorDecision persists the durable COMMITTED/ABORTED anchor
+// TxnRecord for txnID across all prepared participants.
+func (a *MongoMultiShardTxnAdapter) RecordCoordinatorDecision(
+	ctx context.Context,
+	txnID string,
+	decision mongogateway.CoordinatorTxnDecision,
+	_ []mongogateway.ShardParticipant,
+) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	a.mu.Lock()
+	st := a.active[txnID]
+	if st == nil {
+		a.mu.Unlock()
+		return nil
+	}
+	if st.decided && st.decision != decision {
+		a.mu.Unlock()
+		return collections.ErrTxnConflict
+	}
+	st.decided = true
+	st.decision = decision
+	if decision == mongogateway.DecisionCommit {
+		if now := a.coord.Clock().Now(); st.commitTS.Less(now) {
+			st.commitTS = now
+		}
+	}
+	id := st.txnID
+	anchorKey := bytes.Clone(st.anchorKey)
+	anchorSID := st.anchorSID
+	commitTS := st.commitTS
+	a.mu.Unlock()
+
+	state := txn.TxnAborted
+	if decision == mongogateway.DecisionCommit {
+		state = txn.TxnCommitted
+	}
+	if anchorSID != "" && len(anchorKey) > 0 {
+		rec, err := a.coord.RPC().FinalizeStagingRecord(ctx, anchorSID, anchorKey, id, state, commitTS)
+		if err != nil {
+			return mapMongoTxnErr(err)
+		}
+		if rec.State != state {
+			return collections.ErrTxnConflict
+		}
+	}
+	return nil
+}
+
+// CommitShardTransaction resolves groupID's staged intents into mvcc.Store.
+func (a *MongoMultiShardTxnAdapter) CommitShardTransaction(ctx context.Context, txnID, groupID string, _ uint64) error {
+	a.mu.Lock()
+	st := a.active[txnID]
+	if st == nil {
+		a.mu.Unlock()
+		return nil
+	}
+	info := st.byGroup[groupID]
+	id := st.txnID
+	commitTS := st.commitTS
+	a.mu.Unlock()
+
+	if info == nil || len(info.keys) == 0 {
+		return nil
+	}
+	if err := a.coord.RPC().ResolveIntentBatch(ctx, info.shardID, id, txn.TxnCommitted, commitTS, info.keys); err != nil {
+		return mapMongoTxnErr(err)
+	}
+	a.mu.Lock()
+	if cur := a.active[txnID]; cur != nil {
+		delete(cur.byGroup, groupID)
+		if len(cur.byGroup) == 0 && cur.decided {
+			delete(a.active, txnID)
+		}
+	}
+	a.mu.Unlock()
+	return nil
+}
+
+// AbortShardTransaction strips groupID's staged intents cleanly.
+func (a *MongoMultiShardTxnAdapter) AbortShardTransaction(ctx context.Context, txnID, groupID string) error {
+	a.mu.Lock()
+	st := a.active[txnID]
+	if st == nil {
+		a.mu.Unlock()
+		return nil
+	}
+	info := st.byGroup[groupID]
+	id := st.txnID
+	a.mu.Unlock()
+
+	if info == nil || len(info.keys) == 0 {
+		return nil
+	}
+	if err := a.coord.RPC().ResolveIntentBatch(ctx, info.shardID, id, txn.TxnAborted, hlc.Timestamp{}, info.keys); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	if cur := a.active[txnID]; cur != nil {
+		delete(cur.byGroup, groupID)
+		if len(cur.byGroup) == 0 && cur.decided {
+			delete(a.active, txnID)
+		}
+	}
+	a.mu.Unlock()
+	return nil
+}
+
+func mapMongoTxnErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if txn.IsRetryableConflict(err) || errors.Is(err, txn.ErrIntentPrevented) || errors.Is(err, txn.ErrTxnAborted) {
+		return fmt.Errorf("%w: %v", collections.ErrTxnConflict, err)
+	}
+	return err
+}
