@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -107,11 +108,13 @@ type SafekeeperHealthResponse struct {
 
 // SafekeeperOpenGroupRequest is the JSON body for POST /v1/safekeeper/open-group.
 type SafekeeperOpenGroupRequest struct {
-	PartitionID string            `json:"partition_id"`
-	Epoch       uint64            `json:"epoch"`
-	Peers       map[uint64]string `json:"peers,omitempty"`
-	NodeIDs     []uint64          `json:"node_ids,omitempty"`
-	Join        *bool             `json:"join,omitempty"`
+	PartitionID            string            `json:"partition_id"`
+	Epoch                  uint64            `json:"epoch"`
+	Peers                  map[uint64]string `json:"peers,omitempty"`
+	NodeIDs                []uint64          `json:"node_ids,omitempty"`
+	Join                   *bool             `json:"join,omitempty"`
+	InitialCampaignNodeID  uint64            `json:"initial_campaign_node_id,omitempty"`
+	DisableInitialCampaign bool              `json:"disable_initial_campaign,omitempty"`
 }
 
 // SafekeeperAddVoterRequest is the JSON body for POST /v1/safekeeper/add-voter.
@@ -599,6 +602,11 @@ func (s *SafekeeperServer) getOrCreateLoglet(partition string, epoch uint64) (*s
 	return s.openOrGetLoglet(partition, epoch, nil, true)
 }
 
+type openGroupOptions struct {
+	initialCampaignNodeID  uint64
+	disableInitialCampaign bool
+}
+
 // OpenGroup dynamically opens or attaches a (partition, epoch) Raft group on
 // this SafekeeperServer (supporting both bootstrap peers and join: true).
 func (s *SafekeeperServer) OpenGroup(req SafekeeperOpenGroupRequest) (*safekeeper.Loglet, error) {
@@ -637,13 +645,20 @@ func (s *SafekeeperServer) OpenGroup(req SafekeeperOpenGroupRequest) (*safekeepe
 		if err != nil {
 			return nil, err
 		}
+		if req.InitialCampaignNodeID != 0 && !slices.Contains(nodeIDs, req.InitialCampaignNodeID) {
+			return nil, fmt.Errorf("%w: initial_campaign_node_id %d not in node_ids %v",
+				virtuallog.ErrInvalidConfig, req.InitialCampaignNodeID, nodeIDs)
+		}
 	}
 	meta := &persistedGroupMeta{
 		NodeIDs: nodeIDs,
 		Peers:   mergedPeers,
 		Join:    join,
 	}
-	return s.openOrGetLoglet(req.PartitionID, req.Epoch, meta, false)
+	return s.openOrGetLogletWithOpts(req.PartitionID, req.Epoch, meta, false, openGroupOptions{
+		initialCampaignNodeID:  req.InitialCampaignNodeID,
+		disableInitialCampaign: req.DisableInitialCampaign,
+	})
 }
 
 func (s *SafekeeperServer) getExistingLoglet(partition string, epoch uint64) (*safekeeper.Loglet, error) {
@@ -672,6 +687,10 @@ func (s *SafekeeperServer) getExistingLoglet(partition string, epoch uint64) (*s
 }
 
 func (s *SafekeeperServer) openOrGetLoglet(partition string, epoch uint64, explicitMeta *persistedGroupMeta, guardUnopenedJoin bool) (*safekeeper.Loglet, error) {
+	return s.openOrGetLogletWithOpts(partition, epoch, explicitMeta, guardUnopenedJoin, openGroupOptions{})
+}
+
+func (s *SafekeeperServer) openOrGetLogletWithOpts(partition string, epoch uint64, explicitMeta *persistedGroupMeta, guardUnopenedJoin bool, opts openGroupOptions) (*safekeeper.Loglet, error) {
 	if err := ValidatePartitionID(partition); err != nil {
 		return nil, err
 	}
@@ -708,13 +727,16 @@ func (s *SafekeeperServer) openOrGetLoglet(partition string, epoch uint64, expli
 					s.transport.AddScopedPeer(groupKey, id, addr)
 				}
 			}
+			if !opts.disableInitialCampaign && opts.initialCampaignNodeID == s.cfg.NodeID && existing.loglet != nil {
+				existing.loglet.NudgeCampaign()
+			}
 			return existing.loglet, nil
 		}
 		entry := &logletEntry{ready: make(chan struct{})}
 		s.entries[key] = entry
 		s.mu.Unlock()
 
-		loglet, err := s.openLoglet(partition, epoch, explicitMeta, guardUnopenedJoin)
+		loglet, err := s.openLoglet(partition, epoch, explicitMeta, guardUnopenedJoin, opts)
 
 		s.mu.Lock()
 		if err != nil {
@@ -743,7 +765,7 @@ func (s *SafekeeperServer) openOrGetLoglet(partition string, epoch uint64, expli
 	}
 }
 
-func (s *SafekeeperServer) openLoglet(partition string, epoch uint64, explicitMeta *persistedGroupMeta, guardUnopenedJoin bool) (*safekeeper.Loglet, error) {
+func (s *SafekeeperServer) openLoglet(partition string, epoch uint64, explicitMeta *persistedGroupMeta, guardUnopenedJoin bool, opts openGroupOptions) (*safekeeper.Loglet, error) {
 	walDir, err := s.walDirFor(partition, epoch)
 	if err != nil {
 		return nil, err
@@ -803,17 +825,19 @@ func (s *SafekeeperServer) openLoglet(partition string, epoch uint64, explicitMe
 	}
 
 	sk, err := safekeeper.NewClusterLoglet(safekeeper.Config{
-		PartitionID:   partition,
-		Epoch:         epoch,
-		NodeIDs:       meta.NodeIDs,
-		LocalNodeID:   s.cfg.NodeID,
-		PeerAddrs:     peerAddrs,
-		PeerUpdater:   &scopedTCPPeerUpdater{tr: s.transport, groupKey: groupKey},
-		Join:          meta.Join,
-		TickInterval:  s.cfg.TickInterval,
-		ElectionTick:  s.cfg.ElectionTick,
-		HeartbeatTick: s.cfg.HeartbeatTick,
-		Transport:     s.transport.ScopedTransport(groupKey),
+		PartitionID:            partition,
+		Epoch:                  epoch,
+		NodeIDs:                meta.NodeIDs,
+		LocalNodeID:            s.cfg.NodeID,
+		PeerAddrs:              peerAddrs,
+		PeerUpdater:            &scopedTCPPeerUpdater{tr: s.transport, groupKey: groupKey},
+		Join:                   meta.Join,
+		TickInterval:           s.cfg.TickInterval,
+		ElectionTick:           s.cfg.ElectionTick,
+		HeartbeatTick:          s.cfg.HeartbeatTick,
+		InitialCampaignNodeID:  opts.initialCampaignNodeID,
+		DisableInitialCampaign: opts.disableInitialCampaign,
+		Transport:              s.transport.ScopedTransport(groupKey),
 		WALFactory: func(uint64) safekeeper.WALStore {
 			return diskWAL
 		},
@@ -1301,6 +1325,9 @@ func (s *SafekeeperServer) handleSafekeeper(w http.ResponseWriter, r *http.Reque
 			w.Header().Set("Allow", http.MethodGet)
 			writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
 			return
+		}
+		if r.URL.Query().Get("campaign") == "1" {
+			sk.NudgeCampaign()
 		}
 		writeJSON(w, http.StatusOK, SafekeeperStatus{
 			NodeID:      s.cfg.NodeID,

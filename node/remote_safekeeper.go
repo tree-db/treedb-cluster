@@ -322,7 +322,12 @@ func (r *RemoteSafekeeperLoglet) ensurePeers(ctx context.Context) {
 	defer cancel()
 
 	addrs := r.snapshotAddrs()
-	var wg sync.WaitGroup
+	var (
+		wg           sync.WaitGroup
+		hasLeader    atomic.Bool
+		campaignMu   sync.Mutex
+		campaignAddr string
+	)
 	for _, baseURL := range addrs {
 		wg.Add(1)
 		go func(addr string) {
@@ -335,11 +340,37 @@ func (r *RemoteSafekeeperLoglet) ensurePeers(ctx context.Context) {
 			if err != nil {
 				return
 			}
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				var st SafekeeperStatus
+				if json.Unmarshal(raw, &st) == nil && st.LeaderID != 0 {
+					hasLeader.Store(true)
+				}
+				campaignMu.Lock()
+				if campaignAddr == "" {
+					campaignAddr = addr
+				}
+				campaignMu.Unlock()
+			}
 		}(baseURL)
 	}
 	wg.Wait()
+
+	// All reachable safekeeper peers have now opened the group and registered
+	// their TCPTransport handlers. If no leader has been elected yet (for
+	// example because node 1's startup campaign arrived before peers finished
+	// opening), nudge one responsive peer to campaign immediately rather than
+	// waiting a full cold ElectionTick timeout.
+	if !hasLeader.Load() && campaignAddr != "" {
+		req, err := http.NewRequestWithContext(ensureCtx, http.MethodGet, r.endpointURL(campaignAddr, "status", "campaign=1"), nil)
+		if err == nil {
+			if resp, derr := r.client.Do(req); derr == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+			}
+		}
+	}
 }
 
 func (r *RemoteSafekeeperLoglet) doWithFailover(
