@@ -241,6 +241,48 @@ func (p *Planner) SelectPromotionPlacement(state *ClusterState, part *PartitionD
 	return safekeepers, replicas, nil
 }
 
+// VotingSafekeeperIDs returns the partition's voting Safekeeper node IDs,
+// excluding any unpromoted non-voting learners listed in learnerIDs.
+func VotingSafekeeperIDs(part *PartitionDescriptor, learnerIDs []string) []string {
+	if part == nil || len(part.SafekeeperNodeIDs) == 0 {
+		return nil
+	}
+	if len(learnerIDs) == 0 {
+		return append([]string(nil), part.SafekeeperNodeIDs...)
+	}
+	learners := make(map[string]struct{}, len(learnerIDs))
+	for _, id := range learnerIDs {
+		if id != "" {
+			learners[id] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(part.SafekeeperNodeIDs))
+	for _, id := range part.SafekeeperNodeIDs {
+		if _, isLearner := learners[id]; isLearner {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
+// CountHealthyVotingSafekeepers counts healthy, non-overloaded voting
+// Safekeepers for part, strictly excluding unpromoted learners in learnerIDs.
+func (p *Planner) CountHealthyVotingSafekeepers(state *ClusterState, part *PartitionDescriptor, learnerIDs []string) int {
+	if state == nil || part == nil {
+		return 0
+	}
+	voters := VotingSafekeeperIDs(part, learnerIDs)
+	count := 0
+	for _, id := range voters {
+		n := state.Nodes[id]
+		if n != nil && n.Health == NodeHealthy && n.Role.SupportsSafekeeper() && n.DiskUtilization() < p.cfg.MaxDiskUtilization {
+			count++
+		}
+	}
+	return count
+}
+
 // PlanReconcile evaluates ClusterState at timestamp now and emits a
 // deterministic, priority-ordered list of actions:
 //
@@ -252,6 +294,14 @@ func (p *Planner) SelectPromotionPlacement(state *ClusterState, part *PartitionD
 //  3. Priority 3 (Efficiency — strictly subject to MinImbalanceDelta,
 //     MoveCooldown, and MaxMovesPerCycle): primary load rebalancing.
 func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction {
+	return p.PlanReconcileWithLearners(state, now, nil)
+}
+
+// PlanReconcileWithLearners behaves identically to PlanReconcile while
+// excluding unpromoted non-voting Raft learners (keyed by partition ID) from
+// voting-quorum satisfaction counts, health checks, and AZ anti-affinity
+// coverage during Priority-1 safety evaluation.
+func (p *Planner) PlanReconcileWithLearners(state *ClusterState, now time.Time, learnersByPartition map[string][]string) []PlanAction {
 	if state == nil || len(state.Partitions) == 0 || len(state.Nodes) == 0 {
 		return nil
 	}
@@ -302,10 +352,14 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 			}
 		}
 
-		// 1b. Dead or missing safekeeper (Hot / SelfHosted).
+		// 1b. Dead, missing, or under-replicated voting safekeeper quorum
+		// (Hot / SelfHosted). Unpromoted learners are excluded from voting
+		// quorum counts and AZ coverage.
 		if part.Tier == TierHot || part.Tier == TierSelfHosted {
-			if deadSK, ok := findDeadNode(state, part.SafekeeperNodeIDs); ok {
-				if newSK, found := p.pickReplacementSafekeeper(state, part.SafekeeperNodeIDs, deadSK, skLoad); found {
+			learnerIDs := learnersByPartition[part.PartitionID]
+			votingSKs := VotingSafekeeperIDs(part, learnerIDs)
+			if deadSK, ok := findDeadNode(state, votingSKs); ok {
+				if newSK, found := p.pickReplacementSafekeeperWithVoters(state, part.SafekeeperNodeIDs, votingSKs, deadSK, skLoad); found {
 					actions = append(actions, PlanAction{
 						Type:             ActionReplaceSafekeeper,
 						Priority:         1,
@@ -318,6 +372,40 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 						OldNodeID:        deadSK,
 						NewNodeID:        newSK,
 						Reason:           "safekeeper node is dead or missing",
+					})
+					plannedPart[part.PartitionID] = true
+					skLoad[newSK]++
+					continue
+				}
+			}
+
+			if len(votingSKs) < p.cfg.ReplicationFactor {
+				var unpromotedInList string
+				if len(learnerIDs) > 0 {
+					learnerSet := make(map[string]struct{}, len(learnerIDs))
+					for _, lid := range learnerIDs {
+						learnerSet[lid] = struct{}{}
+					}
+					for _, id := range part.SafekeeperNodeIDs {
+						if _, ok := learnerSet[id]; ok {
+							unpromotedInList = id
+							break
+						}
+					}
+				}
+				if newSK, found := p.pickReplacementSafekeeperWithVoters(state, part.SafekeeperNodeIDs, votingSKs, unpromotedInList, skLoad); found {
+					actions = append(actions, PlanAction{
+						Type:             ActionReplaceSafekeeper,
+						Priority:         1,
+						PartitionID:      part.PartitionID,
+						PartitionVersion: part.Version,
+						Epoch:            part.Epoch,
+						SourcePrimary:    part.PrimaryNodeID,
+						SourceNodeID:     unpromotedInList,
+						SourceTier:       part.Tier,
+						OldNodeID:        unpromotedInList,
+						NewNodeID:        newSK,
+						Reason:           "voting safekeeper count below replication factor",
 					})
 					plannedPart[part.PartitionID] = true
 					skLoad[newSK]++
@@ -402,8 +490,9 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 		}
 
 		if part.Tier == TierHot || part.Tier == TierSelfHosted {
-			if overloadedSK, ok := findOverloadedNode(state, part.SafekeeperNodeIDs, p.cfg.MaxDiskUtilization); ok {
-				if newSK, found := p.pickReplacementSafekeeper(state, part.SafekeeperNodeIDs, overloadedSK, skLoad); found {
+			votingSKs := VotingSafekeeperIDs(part, learnersByPartition[part.PartitionID])
+			if overloadedSK, ok := findOverloadedNode(state, votingSKs, p.cfg.MaxDiskUtilization); ok {
+				if newSK, found := p.pickReplacementSafekeeperWithVoters(state, part.SafekeeperNodeIDs, votingSKs, overloadedSK, skLoad); found {
 					skNode := state.Nodes[overloadedSK]
 					actions = append(actions, PlanAction{
 						Type:             ActionReplaceSafekeeper,
@@ -479,8 +568,9 @@ func (p *Planner) PlanReconcile(state *ClusterState, now time.Time) []PlanAction
 				}
 			}
 
-			if len(healthySKAZs) >= 2 && len(part.SafekeeperNodeIDs) >= 2 {
-				if oldSK, newSK, ok := p.findSafekeeperAZRepair(state, part, healthySKAZs, skLoad); ok {
+			votingSKs := VotingSafekeeperIDs(part, learnersByPartition[part.PartitionID])
+			if len(healthySKAZs) >= 2 && len(votingSKs) >= 2 {
+				if oldSK, newSK, ok := p.findSafekeeperAZRepair(state, part, votingSKs, healthySKAZs, skLoad); ok {
 					actions = append(actions, PlanAction{
 						Type:             ActionReplaceSafekeeper,
 						Priority:         1,
@@ -811,10 +901,16 @@ func (p *Planner) pickFailoverPrimary(state *ClusterState, part *PartitionDescri
 }
 
 func (p *Planner) pickReplacementSafekeeper(state *ClusterState, current []string, replacingID string, skLoad map[string]int) (string, bool) {
-	exclude := make(map[string]bool, len(current)+1)
-	seedAZs := make(map[string]int)
-	for _, id := range current {
+	return p.pickReplacementSafekeeperWithVoters(state, current, current, replacingID, skLoad)
+}
+
+func (p *Planner) pickReplacementSafekeeperWithVoters(state *ClusterState, currentAll []string, votingSKs []string, replacingID string, skLoad map[string]int) (string, bool) {
+	exclude := make(map[string]bool, len(currentAll)+1)
+	for _, id := range currentAll {
 		exclude[id] = true
+	}
+	seedAZs := make(map[string]int)
+	for _, id := range votingSKs {
 		if id == replacingID {
 			continue
 		}
@@ -936,6 +1032,7 @@ func (p *Planner) findComputeAZRepair(
 func (p *Planner) findSafekeeperAZRepair(
 	state *ClusterState,
 	part *PartitionDescriptor,
+	votingSKs []string,
 	healthySKAZs map[string]bool,
 	skLoad map[string]int,
 ) (oldSKID, newSKID string, ok bool) {
@@ -943,11 +1040,13 @@ func (p *Planner) findSafekeeperAZRepair(
 		return n != nil && n.Health == NodeHealthy && n.Role.SupportsSafekeeper() && n.DiskUtilization() < p.cfg.MaxDiskUtilization
 	}
 
-	azCount := make(map[string]int, len(part.SafekeeperNodeIDs))
-	currentHealthyAZs := make(map[string]bool, len(part.SafekeeperNodeIDs))
+	azCount := make(map[string]int, len(votingSKs))
+	currentHealthyAZs := make(map[string]bool, len(votingSKs))
 	exclude := make(map[string]bool, len(part.SafekeeperNodeIDs))
 	for _, skID := range part.SafekeeperNodeIDs {
 		exclude[skID] = true
+	}
+	for _, skID := range votingSKs {
 		n := state.Nodes[skID]
 		if n == nil || n.AZ == "" {
 			continue
@@ -958,7 +1057,7 @@ func (p *Planner) findSafekeeperAZRepair(
 		}
 	}
 
-	desiredAZs := minInt(len(healthySKAZs), len(part.SafekeeperNodeIDs))
+	desiredAZs := minInt(len(healthySKAZs), len(votingSKs))
 	if len(currentHealthyAZs) >= desiredAZs {
 		return "", "", false
 	}
@@ -968,13 +1067,13 @@ func (p *Planner) findSafekeeperAZRepair(
 		return "", "", false
 	}
 
-	for _, skID := range part.SafekeeperNodeIDs {
+	for _, skID := range votingSKs {
 		n := state.Nodes[skID]
 		if n == nil || n.AZ == "" || azCount[n.AZ] <= 1 {
 			continue
 		}
-		remainingHealthyAZs := make(map[string]bool, len(part.SafekeeperNodeIDs))
-		for _, id := range part.SafekeeperNodeIDs {
+		remainingHealthyAZs := make(map[string]bool, len(votingSKs))
+		for _, id := range votingSKs {
 			if id == skID {
 				continue
 			}

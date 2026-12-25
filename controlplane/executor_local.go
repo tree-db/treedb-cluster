@@ -1347,8 +1347,12 @@ func (e *LocalVirtualLogExecutor) ReplaceSafekeeper(ctx context.Context, part *P
 	if err := validateSafeID("partition_id", part.PartitionID); err != nil {
 		return err
 	}
-	if err := validateSafeID("node_id", oldNodeID); err != nil {
-		return err
+	if oldNodeID != "" {
+		if err := validateSafeID("node_id", oldNodeID); err != nil {
+			return err
+		}
+	} else if part.Tier != TierHot && part.Tier != TierSelfHosted {
+		return fmt.Errorf("%w: empty old_node_id requires hot or self-hosted partition", ErrInvalidArgument)
 	}
 	if err := validateSafeID("node_id", newNodeID); err != nil {
 		return err
@@ -1371,7 +1375,8 @@ func (e *LocalVirtualLogExecutor) ReplaceSafekeeper(ctx context.Context, part *P
 	// completed locally, return nil immediately without re-invoking AddVoter /
 	// RemoveNode.
 	if (part.MigrationID != "" && rt.completedSafekeeperMigrations != nil && rt.completedSafekeeperMigrations[part.MigrationID]) ||
-		(containsString(rt.safekeeperIDs, newNodeID) && !containsString(rt.safekeeperIDs, oldNodeID)) {
+		(oldNodeID == "" && containsString(rt.safekeeperIDs, newNodeID)) ||
+		(oldNodeID != "" && containsString(rt.safekeeperIDs, newNodeID) && !containsString(rt.safekeeperIDs, oldNodeID)) {
 		e.mu.Unlock()
 		return nil
 	}
@@ -1413,8 +1418,10 @@ func (e *LocalVirtualLogExecutor) ReplaceSafekeeper(ctx context.Context, part *P
 			}
 			e.mu.Unlock()
 		}
-		if err := vc.RemoveNode(ctx, oldNodeID); err != nil {
-			return WrapIrreversible(fmt.Errorf("controlplane: remove safekeeper node %q: %w", oldNodeID, err))
+		if oldNodeID != "" {
+			if err := vc.RemoveNode(ctx, oldNodeID); err != nil {
+				return WrapIrreversible(fmt.Errorf("controlplane: remove safekeeper node %q: %w", oldNodeID, err))
+			}
 		}
 	default:
 		return fmt.Errorf("%w: active loglet for partition %q does not support live safekeeper membership changes", ErrUnsupportedOperation, part.PartitionID)
@@ -1442,11 +1449,13 @@ func (e *LocalVirtualLogExecutor) ReplaceSafekeeper(ctx context.Context, part *P
 		cur.completedSafekeeperMigrations[part.MigrationID] = true
 	}
 	replaced := false
-	for i, id := range cur.safekeeperIDs {
-		if id == oldNodeID {
-			cur.safekeeperIDs[i] = newNodeID
-			replaced = true
-			break
+	if oldNodeID != "" {
+		for i, id := range cur.safekeeperIDs {
+			if id == oldNodeID {
+				cur.safekeeperIDs[i] = newNodeID
+				replaced = true
+				break
+			}
 		}
 	}
 	if !replaced {
