@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -215,6 +216,28 @@ func TestControlPlane_ThreeProcessMetaRaftSIGKILLFailover(t *testing.T) {
 
 	leaderIdx := findLeaderProc(-1, 15*time.Second)
 	followerIdx := (leaderIdx + 1) % 3
+	// Ensure the chosen follower process has bound its HTTP listener AND learned
+	// the active Meta-Raft leader URL before forwarding writes through it (2/3
+	// quorum can elect a leader while the 3rd OS process is still initializing).
+	followerReady := false
+	followerReadyDeadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(followerReadyDeadline) {
+		resp, err := httpClient.Get("http://" + httpAddrs[followerIdx] + "/v1/health")
+		if err == nil {
+			var hr healthResp
+			_ = json.NewDecoder(resp.Body).Decode(&hr)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && hr.Status == "ok" && hr.LeaderURL != "" && (hr.IsLeader == nil || !*hr.IsLeader) {
+				followerReady = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !followerReady {
+		t.Fatalf("timed out waiting for follower process %d (%s) readiness and leader discovery", followerIdx+1, httpAddrs[followerIdx])
+	}
 
 	// Send writes through a FOLLOWER HTTP endpoint to verify transparent leader
 	// forwarding across real OS processes.
@@ -628,6 +651,28 @@ func TestControlPlane_ThreeProcessMetaRaftMTLSLeaderForwarding(t *testing.T) {
 	followerIdx := (leaderIdx + 1) % 3
 	followerURL := "https://" + httpAddrs[followerIdx]
 	leaderURL := "https://" + httpAddrs[leaderIdx]
+	// Wait until the chosen follower process has bound its HTTPS listener AND
+	// observed the active leader URL as a non-leader follower.
+	followerReady := false
+	followerReadyDeadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(followerReadyDeadline) {
+		resp, err := cliHTTP.Get(followerURL + "/v1/health")
+		if err == nil {
+			var hr healthResp
+			_ = json.NewDecoder(resp.Body).Decode(&hr)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && hr.Status == "ok" && hr.LeaderURL != "" && hr.IsLeader != nil && !*hr.IsLeader {
+				followerReady = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !followerReady {
+		t.Fatalf("timed out waiting for mTLS follower process %d (%s) readiness and leader discovery; output:\n%s",
+			followerIdx+1, followerURL, outputs[followerIdx].String())
+	}
 
 	// 1. RoleClient sending an admin mutation (POST /v1/partitions) to a FOLLOWER
 	// MUST be rejected with HTTP 403 BEFORE the follower proxies to the leader!
