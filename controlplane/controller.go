@@ -1670,6 +1670,7 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 		addedReplicas            []string
 		droppedReplicas          []string
 		mountedOldPrimaryReplica bool
+		usedLeaseTransfer        bool
 	)
 
 	switch prepared.PendingAction {
@@ -1756,16 +1757,37 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 	case ActionTransferLease:
 		if lte, ok := c.executor.(LeaseTransferExecutor); ok {
 			execErr = lte.TransferLease(execCtx, prepared.Clone(), prepared.PendingNewNodeID, prepared.PendingEpoch)
-		} else if rap, ok := c.executor.(ReplicaAwarePromoter); ok {
-			res, perr := rap.PromoteReplicaWithReport(execCtx, prepared.Clone(), prepared.PendingNewNodeID, prepared.PendingEpoch)
-			execErr = perr
-			droppedReplicas = res.DroppedReplicaIDs
+			if execErr == nil {
+				usedLeaseTransfer = true
+			}
 		} else {
-			execErr = c.executor.PromoteReplica(execCtx, prepared.Clone(), prepared.PendingNewNodeID, prepared.PendingEpoch)
+			if rap, ok := c.executor.(ReplicaAwarePromoter); ok {
+				res, perr := rap.PromoteReplicaWithReport(execCtx, prepared.Clone(), prepared.PendingNewNodeID, prepared.PendingEpoch)
+				execErr = perr
+				droppedReplicas = res.DroppedReplicaIDs
+			} else {
+				execErr = c.executor.PromoteReplica(execCtx, prepared.Clone(), prepared.PendingNewNodeID, prepared.PendingEpoch)
+			}
+			// Fallback PromoteReplica closes & removes the former primary; match
+			// ActionRebalancePrimary by explicitly mounting it as a warm standby
+			// on nextEpoch before advertising it in ReplicaNodeIDs.
+			if execErr == nil &&
+				(prepared.Tier == TierHot || prepared.Tier == TierSelfHosted) &&
+				prepared.PrimaryNodeID != "" && prepared.PrimaryNodeID != prepared.PendingNewNodeID {
+				if c.shouldMountFormerPrimaryAsReplica(execCtx, prepared, droppedReplicas) {
+					rebalancedSnap := prepared.Clone()
+					rebalancedSnap.PrimaryNodeID = prepared.PendingNewNodeID
+					rebalancedSnap.Epoch = prepared.PendingEpoch
+					rebalancedSnap.ReplicaNodeIDs = removeStrings(removeString(rebalancedSnap.ReplicaNodeIDs, prepared.PendingNewNodeID), droppedReplicas)
+					if rerr := c.executor.AddReplica(execCtx, rebalancedSnap, prepared.PrimaryNodeID); rerr == nil {
+						mountedOldPrimaryReplica = true
+					}
+				}
+			}
 		}
 
 	case ActionMoveReplica:
-		execErr = c.executeMoveReplica(execCtx, prepared)
+		droppedReplicas, execErr = c.executeMoveReplica(execCtx, prepared)
 
 	case ActionReplaceSafekeeper:
 		execErr = c.executeReplaceSafekeeper(execCtx, prepared)
@@ -1871,7 +1893,7 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 			oldPrimary := part.PrimaryNodeID
 			part.PrimaryNodeID = prepared.PendingNewNodeID
 			part.ReplicaNodeIDs = removeStrings(removeString(part.ReplicaNodeIDs, prepared.PendingNewNodeID), droppedReplicas)
-			if oldPrimary != "" && oldPrimary != prepared.PendingNewNodeID {
+			if (usedLeaseTransfer || mountedOldPrimaryReplica) && oldPrimary != "" && oldPrimary != prepared.PendingNewNodeID {
 				part.ReplicaNodeIDs = appendUniqueString(part.ReplicaNodeIDs, oldPrimary)
 			}
 			part.Epoch = prepared.PendingEpoch
@@ -1888,6 +1910,7 @@ func (c *Controller) completePreparedMigration(ctx context.Context, prepared *Pa
 					part.ReplicaNodeIDs = appendUniqueString(part.ReplicaNodeIDs, prepared.PendingNewNodeID)
 				}
 			}
+			part.ReplicaNodeIDs = removeStrings(part.ReplicaNodeIDs, droppedReplicas)
 			if prepared.PendingOldNodeID != "" && prepared.PendingNewNodeID != "" &&
 				containsString(part.SafekeeperNodeIDs, prepared.PendingOldNodeID) &&
 				!containsString(part.SafekeeperNodeIDs, prepared.PendingNewNodeID) {
@@ -1970,94 +1993,127 @@ func (c *Controller) nodeSupportsSafekeeper(ctx context.Context, nodeID string) 
 	return n != nil && n.Role.SupportsSafekeeper()
 }
 
-func (c *Controller) executeMoveReplica(ctx context.Context, prepared *PartitionDescriptor) error {
+func (c *Controller) executeMoveReplica(ctx context.Context, prepared *PartitionDescriptor) ([]string, error) {
 	snap := prepared.Clone()
+	var droppedReplicas []string
+
+	transferPrimary := func(curSnap *PartitionDescriptor) error {
+		if lte, hasTransfer := c.executor.(LeaseTransferExecutor); hasTransfer {
+			return lte.TransferLease(ctx, curSnap, prepared.PendingNewNodeID, prepared.PendingEpoch)
+		}
+		if rap, hasReport := c.executor.(ReplicaAwarePromoter); hasReport {
+			res, err := rap.PromoteReplicaWithReport(ctx, curSnap, prepared.PendingNewNodeID, prepared.PendingEpoch)
+			droppedReplicas = res.DroppedReplicaIDs
+			return err
+		}
+		return c.executor.PromoteReplica(ctx, curSnap, prepared.PendingNewNodeID, prepared.PendingEpoch)
+	}
+
 	if mover, ok := c.executor.(ReplicaLearnerMover); ok {
 		if !prepared.MigrationIrreversible {
 			if err := mover.AddReplicaLearner(ctx, snap, prepared.PendingNewNodeID); err != nil {
-				return fmt.Errorf("%w: %w", errPrePromoteAbort, err)
+				return nil, fmt.Errorf("%w: %w", errPrePromoteAbort, err)
 			}
 			if err := mover.WaitReplicaLearnerHydrated(ctx, snap, prepared.PendingNewNodeID); err != nil {
-				if aborter, hasAbort := c.executor.(ReplicaLearnerAborter); hasAbort {
-					abortCtx, cancelAbort := dst.WithTimeout(c.world, context.WithoutCancel(ctx), defaultCleanupTimeout)
-					_ = aborter.AbortReplicaLearner(abortCtx, snap, prepared.PendingNewNodeID)
-					cancelAbort()
+				// Only abort the unpromoted learner while our lease/context is
+				// still active; if ctx was canceled (e.g., lease lost), do NOT
+				// interfere with a successor controller's learner.
+				if ctx.Err() == nil {
+					if aborter, hasAbort := c.executor.(ReplicaLearnerAborter); hasAbort {
+						abortCtx, cancelAbort := dst.WithTimeout(c.world, context.WithoutCancel(ctx), defaultCleanupTimeout)
+						_ = aborter.AbortReplicaLearner(abortCtx, snap, prepared.PendingNewNodeID)
+						cancelAbort()
+					}
 				}
-				return fmt.Errorf("%w: %w", errPrePromoteAbort, err)
+				return nil, fmt.Errorf("%w: %w", errPrePromoteAbort, err)
 			}
 			// Atomically fence MigrationIrreversible=true in MetadataStore BEFORE
 			// crossing the voting-promotion boundary so a crash after promotion
 			// can NEVER roll back metadata to PartitionActive.
 			if err := c.markMigrationIrreversible(ctx, prepared); err != nil {
-				if aborter, hasAbort := c.executor.(ReplicaLearnerAborter); hasAbort {
-					abortCtx, cancelAbort := dst.WithTimeout(c.world, context.WithoutCancel(ctx), defaultCleanupTimeout)
-					_ = aborter.AbortReplicaLearner(abortCtx, snap, prepared.PendingNewNodeID)
-					cancelAbort()
-				}
+				// Never abort the learner if our claim was lost (ErrConflict) or
+				// context was canceled (lease expired): a successor controller may
+				// already own the migration!
 				if errors.Is(err, ErrConflict) {
-					return err
+					return nil, err
 				}
-				return fmt.Errorf("%w: %w", errPrePromoteAbort, err)
+				if ctx.Err() == nil {
+					if aborter, hasAbort := c.executor.(ReplicaLearnerAborter); hasAbort {
+						abortCtx, cancelAbort := dst.WithTimeout(c.world, context.WithoutCancel(ctx), defaultCleanupTimeout)
+						_ = aborter.AbortReplicaLearner(abortCtx, snap, prepared.PendingNewNodeID)
+						cancelAbort()
+					}
+				}
+				return nil, fmt.Errorf("%w: %w", errPrePromoteAbort, err)
 			}
 			snap.MigrationIrreversible = true
 		}
 		if err := mover.PromoteReplicaLearner(ctx, snap, prepared.PendingNewNodeID); err != nil {
-			return WrapIrreversible(err)
+			return nil, WrapIrreversible(err)
 		}
 		if snap.PrimaryNodeID == prepared.PendingOldNodeID {
-			var transferErr error
-			if lte, hasTransfer := c.executor.(LeaseTransferExecutor); hasTransfer {
-				transferErr = lte.TransferLease(ctx, snap, prepared.PendingNewNodeID, prepared.PendingEpoch)
-			} else {
-				transferErr = c.executor.PromoteReplica(ctx, snap, prepared.PendingNewNodeID, prepared.PendingEpoch)
-			}
-			if transferErr != nil {
-				return WrapIrreversible(transferErr)
+			if err := transferPrimary(snap); err != nil {
+				return droppedReplicas, WrapIrreversible(err)
 			}
 		}
 		if prepared.PendingOldNodeID != "" {
 			if err := mover.RemoveReplicaVoter(ctx, snap, prepared.PendingOldNodeID); err != nil {
-				return WrapIrreversible(err)
+				return droppedReplicas, WrapIrreversible(err)
 			}
 			if err := mover.PurgeRangeKeys(ctx, snap, prepared.PendingOldNodeID); err != nil {
-				return WrapIrreversible(err)
+				return droppedReplicas, WrapIrreversible(err)
 			}
 		}
-		return nil
+		return droppedReplicas, nil
 	}
 
 	// Fallback path for plain ClusterExecutor implementations.
 	if !prepared.MigrationIrreversible {
 		if err := c.executor.AddReplica(ctx, snap, prepared.PendingNewNodeID); err != nil {
-			return err
+			return nil, err
 		}
 		if err := c.markMigrationIrreversible(ctx, prepared); err != nil {
-			return err
+			if errors.Is(err, ErrConflict) {
+				return nil, err
+			}
+			// AddReplica already mounted a replica on PendingNewNodeID: never roll
+			// back to PartitionActive on a transient store error.
+			return nil, WrapIrreversible(err)
 		}
 		snap.MigrationIrreversible = true
 	}
-	if prepared.PendingOldNodeID != "" && containsString(snap.SafekeeperNodeIDs, prepared.PendingOldNodeID) && c.nodeSupportsSafekeeper(ctx, prepared.PendingNewNodeID) {
+	if prepared.PendingOldNodeID != "" && prepared.PendingNewNodeID != "" &&
+		containsString(snap.SafekeeperNodeIDs, prepared.PendingOldNodeID) &&
+		!containsString(snap.SafekeeperNodeIDs, prepared.PendingNewNodeID) &&
+		c.nodeSupportsSafekeeper(ctx, prepared.PendingNewNodeID) {
 		if err := c.executeReplaceSafekeeper(ctx, prepared); err != nil {
-			return WrapIrreversible(err)
+			return nil, WrapIrreversible(err)
+		}
+		// Update snap.SafekeeperNodeIDs in-place BEFORE PromoteReplica so
+		// nextEpoch opens on the replacement Safekeeper quorum (matching Step 3).
+		replaced := false
+		for i, id := range snap.SafekeeperNodeIDs {
+			if id == prepared.PendingOldNodeID {
+				snap.SafekeeperNodeIDs[i] = prepared.PendingNewNodeID
+				replaced = true
+				break
+			}
+		}
+		if !replaced && prepared.PendingNewNodeID != "" {
+			snap.SafekeeperNodeIDs = appendUniqueString(snap.SafekeeperNodeIDs, prepared.PendingNewNodeID)
 		}
 	}
 	if snap.PrimaryNodeID == prepared.PendingOldNodeID {
-		var transferErr error
-		if lte, hasTransfer := c.executor.(LeaseTransferExecutor); hasTransfer {
-			transferErr = lte.TransferLease(ctx, snap, prepared.PendingNewNodeID, prepared.PendingEpoch)
-		} else {
-			transferErr = c.executor.PromoteReplica(ctx, snap, prepared.PendingNewNodeID, prepared.PendingEpoch)
-		}
-		if transferErr != nil {
-			return WrapIrreversible(transferErr)
+		if err := transferPrimary(snap); err != nil {
+			return droppedReplicas, WrapIrreversible(err)
 		}
 	}
 	if prepared.PendingOldNodeID != "" {
 		if err := c.executor.RemoveReplica(ctx, snap, prepared.PendingOldNodeID); err != nil {
-			return WrapIrreversible(err)
+			return droppedReplicas, WrapIrreversible(err)
 		}
 	}
-	return nil
+	return droppedReplicas, nil
 }
 
 func (c *Controller) executeReplaceSafekeeper(ctx context.Context, prepared *PartitionDescriptor) error {

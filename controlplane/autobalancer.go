@@ -478,13 +478,43 @@ func effectiveNodeDiskStats(st *ClusterState, nodeID string) (usedBytes, capByte
 			capBytes = n.Capacity.DiskTotalBytes
 		}
 	}
+	var statsByPart map[string]RangeLoadStats
+	if len(st.RangeStats) > 0 {
+		rangeIDs := make([]uint64, 0, len(st.RangeStats))
+		for id := range st.RangeStats {
+			rangeIDs = append(rangeIDs, id)
+		}
+		slices.Sort(rangeIDs)
+		statsByPart = make(map[string]RangeLoadStats, len(rangeIDs))
+		for _, id := range rangeIDs {
+			rs := st.RangeStats[id]
+			if rs.PartitionID == "" {
+				continue
+			}
+			if prev, ok := statsByPart[rs.PartitionID]; ok {
+				merged, _ := MergeRangeLoadStats(prev, rs)
+				statsByPart[rs.PartitionID] = merged
+			} else {
+				statsByPart[rs.PartitionID] = rs
+			}
+		}
+	}
 	var hostedBytes uint64
 	for _, p := range st.Partitions {
-		if p == nil || p.RangeLoad == nil || p.RangeLoad.ApproxSizeBytes == 0 {
+		if p == nil {
+			continue
+		}
+		var sz uint64
+		if p.RangeLoad != nil {
+			sz = p.RangeLoad.ApproxSizeBytes
+		} else if statsByPart != nil {
+			sz = statsByPart[p.PartitionID].ApproxSizeBytes
+		}
+		if sz == 0 {
 			continue
 		}
 		if p.PrimaryNodeID == nodeID || containsString(p.ReplicaNodeIDs, nodeID) {
-			hostedBytes += p.RangeLoad.ApproxSizeBytes
+			hostedBytes += sz
 		}
 	}
 	if hostedBytes > usedBytes {
@@ -582,6 +612,10 @@ func planFastLeaseBalanceOnSnapshot(snap *abSnapshot, now time.Time, cfg AutoBal
 
 	// Priority 1: Draining node lease evacuation (0 byte copy, bypasses inertia).
 	if priorityFilter == 0 || priorityFilter == 1 {
+		assignedLeases := make([]int, len(snap.nodes))
+		for i := range snap.nodes {
+			assignedLeases[i] = len(snap.nodes[i].primaryRanges)
+		}
 		for srcIdx := range snap.nodes {
 			src := &snap.nodes[srcIdx]
 			if !src.draining || len(src.primaryRanges) == 0 {
@@ -597,7 +631,7 @@ func planFastLeaseBalanceOnSnapshot(snap *abSnapshot, now time.Time, cfg AutoBal
 				}
 				colocated := len(r.part.SafekeeperNodeIDs) > 0 && containsString(r.part.SafekeeperNodeIDs, r.part.PrimaryNodeID)
 				learnerIDs := learnersByPartition[r.part.PartitionID]
-				bestDst, bestScore := -1, math.MaxFloat64
+				bestDst, bestScore, bestQPS := -1, math.MaxFloat64, math.MaxFloat64
 				for i := 0; i < r.replicaCount; i++ {
 					dstIdx := r.replicaAt(i)
 					dst := &snap.nodes[dstIdx]
@@ -605,12 +639,24 @@ func planFastLeaseBalanceOnSnapshot(snap *abSnapshot, now time.Time, cfg AutoBal
 						continue
 					}
 					sc := fastScore(dst.leaseWriteQPS+r.fastWriteQPS, dst.leaseReadQPS+r.fastReadQPS)
-					if bestDst < 0 || sc < bestScore || (sc == bestScore && dst.nodeID < snap.nodes[bestDst].nodeID) {
-						bestDst, bestScore = dstIdx, sc
+					qpsAfter := dst.fastQPS() + r.fastTotalQPS()
+					better := bestDst < 0 || sc < bestScore
+					if !better && sc == bestScore {
+						if qpsAfter != bestQPS {
+							better = qpsAfter < bestQPS
+						} else if assignedLeases[dstIdx] != assignedLeases[bestDst] {
+							better = assignedLeases[dstIdx] < assignedLeases[bestDst]
+						} else {
+							better = dst.nodeID < snap.nodes[bestDst].nodeID
+						}
+					}
+					if better {
+						bestDst, bestScore, bestQPS = dstIdx, sc, qpsAfter
 					}
 				}
 				if bestDst >= 0 {
 					recordTransfer(r, src, &snap.nodes[bestDst], 1, "evacuate leaseholder from draining node")
+					assignedLeases[bestDst]++
 				}
 			}
 		}

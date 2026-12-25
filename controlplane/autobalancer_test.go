@@ -1013,8 +1013,8 @@ func TestAutoBalancer_ConcurrentHydrationSlotSaturation(t *testing.T) {
 	}
 	wg.Wait()
 
-	if peak := exec.maxConcurrent.Load(); peak > 1 {
-		t.Fatalf("concurrent hydrations targeting n4 exceeded MaxConcurrentHydrationsPerNode=1: peak=%d", peak)
+	if peak := exec.maxConcurrent.Load(); peak != 1 {
+		t.Fatalf("concurrent hydrations targeting n4 expected peak=1 (at least 1 ran and cap=1 enforced), got peak=%d", peak)
 	}
 }
 
@@ -1114,6 +1114,362 @@ func TestAutoBalancer_StrictPriorityOrderingAndSharedBudget(t *testing.T) {
 				t.Fatalf("shared P1->P3B hydration budget violated (cap=1): %+v (all=%+v)", a, actions)
 			}
 		}
+	}
+}
+
+type fallbackPromoterExecutor struct {
+	controlplane.NoopExecutor
+	mu                 sync.Mutex
+	failAddReplica     bool
+	droppedReplicas    []string
+	addReplicaNodes    []string
+	promoteSafekeepers []string
+	promotePrimary     string
+}
+
+func (f *fallbackPromoterExecutor) PromoteReplicaWithReport(_ context.Context, part *controlplane.PartitionDescriptor, newPrimary string, _ uint64) (controlplane.PromoteReplicaResult, error) {
+	f.mu.Lock()
+	f.promoteSafekeepers = append([]string(nil), part.SafekeeperNodeIDs...)
+	f.promotePrimary = newPrimary
+	dropped := append([]string(nil), f.droppedReplicas...)
+	f.mu.Unlock()
+	return controlplane.PromoteReplicaResult{DroppedReplicaIDs: dropped}, nil
+}
+
+func (f *fallbackPromoterExecutor) AddReplica(_ context.Context, _ *controlplane.PartitionDescriptor, nodeID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.addReplicaNodes = append(f.addReplicaNodes, nodeID)
+	if f.failAddReplica {
+		return errors.New("injected AddReplica failure")
+	}
+	return nil
+}
+
+func TestAutoBalancer_ActionTransferLeaseFallbackNoPhantomReplica(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 19, 0, 0, 0, time.UTC)
+
+	runCase := func(t *testing.T, failAdd bool, drainOld bool, wantOldInReplicas bool) {
+		t.Helper()
+		store := controlplane.NewMemoryStore()
+		exec := &fallbackPromoterExecutor{failAddReplica: failAdd}
+		abCfg := controlplane.DefaultAutoBalancerConfig()
+		pCfg := controlplane.DefaultPlannerConfig()
+		pCfg.AutoBalancer = &abCfg
+		ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+			Store: store, Executor: exec, PlannerConfig: pCfg,
+			Clock: func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewController: %v", err)
+		}
+		for i, spec := range []struct{ id, az string }{
+			{"n1", "az-1"}, {"n2", "az-2"}, {"n3", "az-3"},
+		} {
+			if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+				NodeID: spec.id, AZ: spec.az, Addr: fmt.Sprintf("10.0.%d.1:7000", i+1),
+				Role: controlplane.NodeRoleCombined, CapacityPartitions: 100, DiskCapacityBytes: 100 << 30,
+			}); err != nil {
+				t.Fatalf("RegisterNode %s: %v", spec.id, err)
+			}
+		}
+		st, tok, _ := store.Load(ctx)
+		for i, pid := range []string{"p1", "p2"} {
+			st.Partitions[pid] = &controlplane.PartitionDescriptor{
+				PartitionID: pid, Tier: controlplane.TierHot, Epoch: 1,
+				PrimaryNodeID: "n1", ReplicaNodeIDs: []string{"n2", "n3"}, SafekeeperNodeIDs: []string{"n1", "n2", "n3"},
+				State: controlplane.PartitionActive, LastMovedAt: now.Add(-10 * time.Minute), LastWriteAt: now,
+				RangeLoad: &controlplane.RangeLoadStats{
+					RangeID: uint64(i + 1), PartitionID: pid, RangeEpoch: 1,
+					ApproxSizeBytes: 16 << 20, ReadQPS10s: 1000, WriteQPS10s: 500,
+				},
+				Version: 1,
+			}
+		}
+		if drainOld {
+			st.Nodes["n1"].Health = controlplane.NodeDraining
+		}
+		st.Version++
+		if _, err := store.CompareAndSwap(ctx, tok, st); err != nil {
+			t.Fatalf("seed CAS: %v", err)
+		}
+
+		if _, err := ctrl.ReconcileOnce(ctx); err != nil {
+			t.Fatalf("ReconcileOnce: %v", err)
+		}
+		got, err := ctrl.GetPartition(ctx, "p1")
+		if err != nil {
+			t.Fatalf("GetPartition: %v", err)
+		}
+		if got.PrimaryNodeID == "n1" {
+			t.Fatalf("expected lease transfer off n1, still on n1")
+		}
+		hasOld := false
+		for _, id := range got.ReplicaNodeIDs {
+			if id == "n1" {
+				hasOld = true
+			}
+		}
+		if hasOld != wantOldInReplicas {
+			t.Fatalf("oldPrimary n1 in ReplicaNodeIDs=%v, want %v (replicas=%v)", hasOld, wantOldInReplicas, got.ReplicaNodeIDs)
+		}
+	}
+
+	t.Run("RemountSuccessRetainsOldPrimary", func(t *testing.T) {
+		runCase(t, false, false, true)
+	})
+	t.Run("RemountFailureDoesNotAdvertisePhantomReplica", func(t *testing.T) {
+		runCase(t, true, false, false)
+	})
+	t.Run("DrainingOldPrimaryNotRemountedAsPhantom", func(t *testing.T) {
+		runCase(t, false, true, false)
+	})
+}
+
+type failOnIrreversibleMarkStore struct {
+	controlplane.MetadataStore
+	mu              sync.Mutex
+	failIrrev       bool
+	supercedeClaim  bool
+	supercedePartID string
+}
+
+func (s *failOnIrreversibleMarkStore) CompareAndSwap(ctx context.Context, expectedToken string, next *controlplane.ClusterState) (string, error) {
+	s.mu.Lock()
+	failIrrev := s.failIrrev
+	supercede := s.supercedeClaim
+	pid := s.supercedePartID
+	s.mu.Unlock()
+
+	if next != nil {
+		for _, p := range next.Partitions {
+			if p != nil && p.State == controlplane.PartitionMigrating && p.MigrationIrreversible {
+				if supercede && p.PartitionID == pid {
+					// Simulate a successor controller having reclaimed this migration
+					// in the store right before markMigrationIrreversible runs!
+					cur, tok, err := s.MetadataStore.Load(ctx)
+					if err == nil && cur != nil {
+						if cp := cur.Partitions[pid]; cp != nil {
+							cp.MigrationOwner = "ctrl-successor"
+							cp.MigrationAttempt++
+							cp.Version++
+							cur.Version++
+							_, _ = s.MetadataStore.CompareAndSwap(ctx, tok, cur)
+						}
+					}
+					s.mu.Lock()
+					s.supercedeClaim = false
+					s.mu.Unlock()
+					return "", controlplane.ErrConflict
+				}
+				if failIrrev {
+					s.mu.Lock()
+					s.failIrrev = false
+					s.mu.Unlock()
+					return "", errors.New("injected transient store failure during markMigrationIrreversible")
+				}
+			}
+		}
+	}
+	return s.MetadataStore.CompareAndSwap(ctx, expectedToken, next)
+}
+
+func TestAutoBalancer_MoveReplicaFallbackQuorumSyncDroppedReplicasAndIrreversibleMark(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 20, 0, 0, 0, time.UTC)
+
+	t.Run("UpdatesSafekeeperQuorumBeforePromoteAndStripsDroppedReplicas", func(t *testing.T) {
+		store := controlplane.NewMemoryStore()
+		exec := &fallbackPromoterExecutor{droppedReplicas: []string{"n2"}}
+		abCfg := controlplane.DefaultAutoBalancerConfig()
+		pCfg := controlplane.DefaultPlannerConfig()
+		pCfg.AutoBalancer = &abCfg
+		ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+			Store: store, Executor: exec, PlannerConfig: pCfg,
+			Clock: func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewController: %v", err)
+		}
+		for _, spec := range []struct{ id, az string }{
+			{"n1", "az-1"}, {"n2", "az-2"}, {"n3", "az-3"}, {"n4", "az-4"},
+		} {
+			if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+				NodeID: spec.id, AZ: spec.az, Role: controlplane.NodeRoleCombined,
+				CapacityPartitions: 100, DiskCapacityBytes: 1000 << 20,
+			}); err != nil {
+				t.Fatalf("RegisterNode %s: %v", spec.id, err)
+			}
+		}
+		// Place p-prim-move as primary on n1 (overloaded at 90% disk), with n2 as replica and n3 as safekeeper;
+		// give n3 some baseline disk usage so empty n4 (az-4) is deterministically selected as the target!
+		st, tok, _ := store.Load(ctx)
+		st.Nodes["n1"].DiskUsedBytes = 900 << 20
+		st.Nodes["n3"].DiskUsedBytes = 200 << 20
+		st.Partitions["p-prim-move"] = &controlplane.PartitionDescriptor{
+			PartitionID: "p-prim-move", Tier: controlplane.TierHot, Epoch: 1,
+			PrimaryNodeID: "n1", ReplicaNodeIDs: []string{"n2"}, SafekeeperNodeIDs: []string{"n1", "n2", "n3"},
+			State: controlplane.PartitionActive, LastMovedAt: now, LastWriteAt: now,
+			RangeLoad: &controlplane.RangeLoadStats{RangeID: 1, PartitionID: "p-prim-move", RangeEpoch: 1, ApproxSizeBytes: 100 << 20},
+			Version:   1,
+		}
+		// Keep n3 overloaded or draining? No, p-prim-move has only 1 replica n2 -> Priority-0 would add a replica unless WarmStandbyCount=1!
+		st.Version++
+		_, _ = store.CompareAndSwap(ctx, tok, st)
+
+		pCfg.WarmStandbyCount = 1
+		ctrl, _ = controlplane.NewController(controlplane.ControllerConfig{
+			Store: store, Executor: exec, PlannerConfig: pCfg,
+			Clock: func() time.Time { return now },
+		})
+
+		if _, err := ctrl.ReconcileOnce(ctx); err != nil {
+			t.Fatalf("ReconcileOnce: %v", err)
+		}
+		exec.mu.Lock()
+		gotSKs := append([]string(nil), exec.promoteSafekeepers...)
+		exec.mu.Unlock()
+		foundNewSK := false
+		for _, id := range gotSKs {
+			if id == "n4" {
+				foundNewSK = true
+			}
+			if id == "n1" {
+				t.Fatalf("PromoteReplica received stale SafekeeperNodeIDs still containing n1: %v", gotSKs)
+			}
+		}
+		if !foundNewSK {
+			t.Fatalf("PromoteReplica did not receive updated SafekeeperNodeIDs with n4: %v", gotSKs)
+		}
+		got, err := ctrl.GetPartition(ctx, "p-prim-move")
+		if err != nil {
+			t.Fatalf("GetPartition: %v", err)
+		}
+		for _, rep := range got.ReplicaNodeIDs {
+			if rep == "n2" {
+				t.Fatalf("dropped replica n2 was not stripped from ReplicaNodeIDs: %v", got.ReplicaNodeIDs)
+			}
+		}
+	})
+
+	t.Run("FallbackAddReplicaPlusTransientMarkFailureStaysIrreversible", func(t *testing.T) {
+		inner := controlplane.NewMemoryStore()
+		store := &failOnIrreversibleMarkStore{MetadataStore: inner, failIrrev: true}
+		exec := &fallbackPromoterExecutor{}
+		abCfg := controlplane.DefaultAutoBalancerConfig()
+		pCfg := controlplane.DefaultPlannerConfig()
+		pCfg.AutoBalancer = &abCfg
+		ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+			Store: store, Executor: exec, PlannerConfig: pCfg,
+			Clock: func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewController: %v", err)
+		}
+		for _, spec := range []struct{ id, az string }{
+			{"n1", "az-1"}, {"n2", "az-2"}, {"n3", "az-3"}, {"n4", "az-4"},
+		} {
+			_, _ = ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+				NodeID: spec.id, AZ: spec.az, Role: controlplane.NodeRoleCombined,
+				CapacityPartitions: 100, DiskCapacityBytes: 100 << 30,
+			})
+		}
+		st, tok, _ := inner.Load(ctx)
+		st.Nodes["n2"].Health = controlplane.NodeDraining
+		st.Partitions["p-leak"] = &controlplane.PartitionDescriptor{
+			PartitionID: "p-leak", Tier: controlplane.TierHot, Epoch: 1,
+			PrimaryNodeID: "n1", ReplicaNodeIDs: []string{"n2", "n3"}, SafekeeperNodeIDs: []string{"n1", "n2", "n3"},
+			State: controlplane.PartitionActive, LastMovedAt: now.Add(-10 * time.Minute), LastWriteAt: now,
+			RangeLoad: &controlplane.RangeLoadStats{RangeID: 1, PartitionID: "p-leak", RangeEpoch: 1, ApproxSizeBytes: 16 << 20},
+			Version:   1,
+		}
+		st.Version++
+		_, _ = inner.CompareAndSwap(ctx, tok, st)
+
+		if _, err := ctrl.ReconcileOnce(ctx); err == nil {
+			t.Fatalf("expected error from injected markMigrationIrreversible failure")
+		}
+		mid, err := ctrl.GetPartition(ctx, "p-leak")
+		if err != nil {
+			t.Fatalf("GetPartition: %v", err)
+		}
+		if mid.State != controlplane.PartitionMigrating || !mid.MigrationIrreversible {
+			t.Fatalf("fallback AddReplica + markMigrationIrreversible failure MUST NOT roll back with orphaned replica, got %+v", mid)
+		}
+	})
+}
+
+func TestAutoBalancer_ErrConflictSkipsAbortReplicaLearner(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 21, 0, 0, 0, time.UTC)
+
+	inner := controlplane.NewMemoryStore()
+	store := &failOnIrreversibleMarkStore{
+		MetadataStore:   inner,
+		supercedeClaim:  true,
+		supercedePartID: "p-fenced",
+	}
+	exec := &mockAutoBalanceExecutor{}
+	abCfg := controlplane.DefaultAutoBalancerConfig()
+	pCfg := controlplane.DefaultPlannerConfig()
+	pCfg.AutoBalancer = &abCfg
+
+	ctrl, err := controlplane.NewController(controlplane.ControllerConfig{
+		Store: store, Executor: exec, PlannerConfig: pCfg,
+		Clock: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	for _, spec := range []struct{ id, az string }{
+		{"n1", "az-1"}, {"n2", "az-2"}, {"n3", "az-3"}, {"n4", "az-4"},
+	} {
+		_, _ = ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+			NodeID: spec.id, AZ: spec.az, Role: controlplane.NodeRoleCombined,
+			CapacityPartitions: 100, DiskCapacityBytes: 100 << 30,
+		})
+	}
+	st, tok, _ := inner.Load(ctx)
+	st.Nodes["n2"].Health = controlplane.NodeDraining
+	st.Partitions["p-fenced"] = &controlplane.PartitionDescriptor{
+		PartitionID: "p-fenced", Tier: controlplane.TierHot, Epoch: 1,
+		PrimaryNodeID: "n1", ReplicaNodeIDs: []string{"n2", "n3"}, SafekeeperNodeIDs: []string{"n1", "n2", "n3"},
+		State: controlplane.PartitionActive, LastMovedAt: now.Add(-10 * time.Minute), LastWriteAt: now,
+		RangeLoad: &controlplane.RangeLoadStats{RangeID: 1, PartitionID: "p-fenced", RangeEpoch: 1, ApproxSizeBytes: 16 << 20},
+		Version:   1,
+	}
+	st.Version++
+	_, _ = inner.CompareAndSwap(ctx, tok, st)
+
+	if _, err := ctrl.ReconcileOnce(ctx); err == nil {
+		t.Fatalf("expected ErrConflict when migration claim was superseded")
+	}
+	exec.mu.Lock()
+	aborts := append([]string(nil), exec.abortedLearner...)
+	exec.mu.Unlock()
+	if len(aborts) != 0 {
+		t.Fatalf("fenced controller MUST NOT call AbortReplicaLearner on ErrConflict, got %v", aborts)
+	}
+}
+
+func TestAutoBalancer_DrainingLeaseEvacuationSpreadsEvenlyWhenHealthyMeansZero(t *testing.T) {
+	now := time.Date(2026, 12, 25, 22, 0, 0, 0, time.UTC)
+	st := makeAutoBalancer3NodeCluster(now, 10, 16<<20)
+	// All 10 leases are on draining n1 -> healthy nodes n2 & n3 both start at 0 QPS
+	// (means.WriteQPS == 0 && means.ReadQPS == 0). Drained leases MUST spread evenly!
+	st.Nodes["n1"].Health = controlplane.NodeDraining
+
+	acts := controlplane.PlanFastLeaseBalance(st, now, controlplane.DefaultAutoBalancerConfig())
+	if len(acts) != 10 {
+		t.Fatalf("expected 10 draining lease evacuations, got %d", len(acts))
+	}
+	counts := map[string]int{}
+	for _, a := range acts {
+		counts[a.NewNodeID]++
+	}
+	if counts["n2"] == 0 || counts["n3"] == 0 {
+		t.Fatalf("draining leases piled onto one node instead of spreading across healthy replicas: %v", counts)
 	}
 }
 
