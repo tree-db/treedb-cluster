@@ -77,6 +77,17 @@ type PartitionHostConfig struct {
 	// closing or swapping SharedDB.
 	RangeSnapshotSource RangeSnapshotSource
 
+	// ExtractRoutingKey optionally extracts a deterministic logical routing key
+	// from a command payload so RangeBounds-enabled hosts can deterministically
+	// fence out-of-range proposals (including non-batch CollectionManager / SQL
+	// commands) on every replica after an online SplitBarrier or MergeBarrier.
+	ExtractRoutingKey func(payload []byte) ([]byte, bool)
+
+	// RequireMetaPublishOnBarrier, when true, fences new writes at RangeEpoch+1
+	// with ErrPendingBarrierUnpublished until MarkSplitPublished or
+	// MarkMergePublished confirms _meta Directory publication after a barrier.
+	RequireMetaPublishOnBarrier bool
+
 	// ApplyFunc applies committed command envelopes during cold-mount tail
 	// replay, catch-up before applying a newer index, and as the default when
 	// Propose is called with a nil applyFn.
@@ -192,32 +203,41 @@ type PartitionHost struct {
 	applyDrainerActive bool
 	recentEpoch        uint64
 	recentResults      map[uint64]AppendResult
+	recentErrors       map[uint64]error
 	appliedWM          replication.Watermark
 	hasAppliedWM       bool
 	appliedWMFast      atomic.Pointer[appliedWMCompact]
 	safeTimeState      atomic.Pointer[safeTimeSnapshot]
 	closedFlag         atomic.Bool
 
-	partitionID          string
-	ownerID              string
-	dbDir                string
-	backend              objstore.Backend
-	prefix               string
-	keyPrefix            string
-	applyFn              replication.ApplyFunc
-	applyFuncFactory     func(db *treedb.DB) replication.ApplyFunc
-	canBatchApply        func(env replication.CommandEnvelope) bool
-	batchApplierOverride replication.BatchApplier
-	applierOpts          replication.Options
-	dbOpts               *treedb.Options
-	hybridMount          bool
-	hybridOpenOpts       objstore.OpenOptions
-	ownsDB               bool
-	rangeBoundsEnabled   bool
-	rangeBounds          replication.RangeBounds
-	rangeEpoch           atomic.Uint64
-	rangeSnapshotSource  RangeSnapshotSource
-	rangeInstallMu       dst.Mutex
+	partitionID                 string
+	ownerID                     string
+	dbDir                       string
+	backend                     objstore.Backend
+	prefix                      string
+	keyPrefix                   string
+	applyFn                     replication.ApplyFunc
+	applyFuncFactory            func(db *treedb.DB) replication.ApplyFunc
+	canBatchApply               func(env replication.CommandEnvelope) bool
+	batchApplierOverride        replication.BatchApplier
+	applierOpts                 replication.Options
+	dbOpts                      *treedb.Options
+	hybridMount                 bool
+	hybridOpenOpts              objstore.OpenOptions
+	ownsDB                      bool
+	rangeBoundsEnabled          bool
+	rangeBounds                 replication.RangeBounds
+	rangeBoundsPtr              atomic.Pointer[replication.RangeBounds]
+	rangeEpoch                  atomic.Uint64
+	rangeRetired                atomic.Bool
+	rangeTransitionHint         atomic.Pointer[rangeTransitionHint]
+	pendingBarrier              atomic.Pointer[pendingBarrierState]
+	extractRoutingKey           func(payload []byte) ([]byte, bool)
+	requireMetaPublishOnBarrier bool
+	onSplitApplied              func(left, right RangeBoundsDescriptor)
+	onMergeApplied              func(merged RangeBoundsDescriptor, retiredRightPartID string)
+	rangeSnapshotSource         RangeSnapshotSource
+	rangeInstallMu              dst.Mutex
 
 	db                *treedb.DB
 	remoteHandle      *objstore.RemoteHandle
@@ -494,6 +514,21 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		}
 	}
 
+	initialRangeEpoch := cfg.RangeEpoch
+	var restoredMeta *LocalRangeMeta
+	if rangeBoundsEnabled && db != nil {
+		if meta, found, merr := ReadLocalRangeMeta(db, cfg.PartitionID); merr == nil && found {
+			if meta.RangeEpoch > initialRangeEpoch ||
+				(meta.RangeEpoch == initialRangeEpoch && (meta.Retired || meta.PendingSplit != nil || meta.PendingMerge != nil || meta.LastSplit != nil || meta.LastMerge != nil)) {
+				restoredMeta = &meta
+				initialRangeEpoch = meta.RangeEpoch
+				rangeBounds = meta.Bounds.Clone()
+				boundsPtr := rangeBounds.Clone()
+				applierOpts.Bounds = &boundsPtr
+			}
+		}
+	}
+
 	if applier == nil {
 		var err error
 		applier, err = replication.NewStateApplier(db, applierOpts)
@@ -534,42 +569,52 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 
 	world := dst.Or(cfg.World)
 	host := &PartitionHost{
-		world:               world,
-		partitionID:         cfg.PartitionID,
-		ownerID:             cfg.OwnerID,
-		dbDir:               cleanDir,
-		backend:             cfg.Backend,
-		prefix:              cfg.Prefix,
-		keyPrefix:           applierOpts.KeyPrefix,
-		applyFn:             applyFn,
-		applyFuncFactory:    cfg.ApplyFuncFactory,
-		canBatchApply:       cfg.CanBatchApply,
-		applierOpts:         applierOpts,
-		dbOpts:              dbOptsCopy,
-		hybridMount:         cfg.HybridMount,
-		hybridOpenOpts:      hybridOpenOptsCopy,
-		ownsDB:              ownsDB,
-		rangeBoundsEnabled:  rangeBoundsEnabled,
-		rangeBounds:         rangeBounds,
-		rangeSnapshotSource: cfg.RangeSnapshotSource,
-		db:                  db,
-		remoteHandle:        remoteHandle,
-		lastManifest:        lastManifest,
-		hybridManifestKey:   hybridManifestKey,
-		hybridManifestRaw:   hybridManifestRaw,
-		applier:             applier,
-		vlog:                vlog,
-		expectedETag:        expectedETag,
-		role:                role,
-		closeDone:           dst.MakeChan[struct{}](world, 0),
-		tailInterval:        defaultReplicaPollInterval,
-		activeAppends:       make(map[uint64]uint64),
-		readyApplies:        make(map[uint64]*proposeApplyReq),
-		recentResults:       make(map[uint64]AppendResult),
+		world:                       world,
+		partitionID:                 cfg.PartitionID,
+		ownerID:                     cfg.OwnerID,
+		dbDir:                       cleanDir,
+		backend:                     cfg.Backend,
+		prefix:                      cfg.Prefix,
+		keyPrefix:                   applierOpts.KeyPrefix,
+		applyFn:                     applyFn,
+		applyFuncFactory:            cfg.ApplyFuncFactory,
+		canBatchApply:               cfg.CanBatchApply,
+		applierOpts:                 applierOpts,
+		dbOpts:                      dbOptsCopy,
+		hybridMount:                 cfg.HybridMount,
+		hybridOpenOpts:              hybridOpenOptsCopy,
+		ownsDB:                      ownsDB,
+		rangeBoundsEnabled:          rangeBoundsEnabled,
+		rangeBounds:                 rangeBounds,
+		extractRoutingKey:           cfg.ExtractRoutingKey,
+		requireMetaPublishOnBarrier: cfg.RequireMetaPublishOnBarrier,
+		rangeSnapshotSource:         cfg.RangeSnapshotSource,
+		db:                          db,
+		remoteHandle:                remoteHandle,
+		lastManifest:                lastManifest,
+		hybridManifestKey:           hybridManifestKey,
+		hybridManifestRaw:           hybridManifestRaw,
+		applier:                     applier,
+		vlog:                        vlog,
+		expectedETag:                expectedETag,
+		role:                        role,
+		closeDone:                   dst.MakeChan[struct{}](world, 0),
+		tailInterval:                defaultReplicaPollInterval,
+		activeAppends:               make(map[uint64]uint64),
+		readyApplies:                make(map[uint64]*proposeApplyReq),
+		recentResults:               make(map[uint64]AppendResult),
+		recentErrors:                make(map[uint64]error),
 	}
 	host.vlogPtr.Store(vlog)
 	host.roleCode.Store(roleToCode(role))
-	host.rangeEpoch.Store(cfg.RangeEpoch)
+	host.rangeEpoch.Store(initialRangeEpoch)
+	if rangeBoundsEnabled {
+		rbCopy := rangeBounds.Clone()
+		host.rangeBoundsPtr.Store(&rbCopy)
+	}
+	if restoredMeta != nil {
+		host.applyRestoredLocalRangeMeta(restoredMeta)
+	}
 	etagCopy := expectedETag
 	host.etagPtr.Store(&etagCopy)
 	if lastManifest != nil {
@@ -976,6 +1021,11 @@ func (h *PartitionHost) proposeSerialized(
 
 	res, err := h.applyEnvelopeUnderApplyMu(ctx, env, applyFn)
 	if err != nil {
+		if errors.Is(err, ErrRangeEpochMismatch) && res.Watermark.Index > 0 {
+			h.opMu.Lock()
+			h.advanceAppliedWMLocked(res.Watermark)
+			h.opMu.Unlock()
+		}
 		return AppendResult{}, err
 	}
 	h.opMu.Lock()
@@ -1010,6 +1060,13 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 		return AppendResult{}, fmt.Errorf("%w: DB applied epoch %d > committed epoch %d", ErrStaleEpoch, h.appliedWM.Epoch, epoch)
 	}
 	if h.appliedWM.Epoch == epoch && idx <= h.appliedWM.Index {
+		if cachedErr, ok := h.consumeRecentErrorLocked(epoch, idx); ok {
+			if h.inFlightAppends == 0 && !h.applyDrainerActive {
+				h.pokeLowestReadyApplyLocked()
+			}
+			h.opMu.Unlock()
+			return AppendResult{}, cachedErr
+		}
 		if cached, ok := h.consumeRecentResultLocked(epoch, idx); ok {
 			if h.inFlightAppends == 0 && !h.applyDrainerActive {
 				h.pokeLowestReadyApplyLocked()
@@ -1269,6 +1326,13 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 			if cur, ok := h.readyApplies[idx]; ok && cur == req {
 				delete(h.readyApplies, idx)
 			}
+			if cachedErr, ok := h.consumeRecentErrorLocked(epoch, idx); ok {
+				if !h.applyDrainerActive && len(h.readyApplies) > 0 {
+					h.pokeLowestReadyApplyLocked()
+				}
+				h.opMu.Unlock()
+				return AppendResult{}, cachedErr
+			}
 			if cached, ok := h.consumeRecentResultLocked(epoch, idx); ok {
 				if !h.applyDrainerActive && len(h.readyApplies) > 0 {
 					h.pokeLowestReadyApplyLocked()
@@ -1408,6 +1472,14 @@ func (h *PartitionHost) drainReadyAppliesUnderApplyMu(
 						continue
 					}
 					if curEpoch == h.appliedWM.Epoch && w.env.Watermark.Index <= h.appliedWM.Index {
+						if cachedErr, ok := h.consumeRecentErrorLocked(curEpoch, idx); ok {
+							delete(h.readyApplies, idx)
+							w.done.TrySend(readyApplyOutcome{err: cachedErr})
+							if w == selfReq {
+								selfDone = true
+							}
+							continue
+						}
 						if cached, ok := h.consumeRecentResultLocked(curEpoch, idx); ok {
 							delete(h.readyApplies, idx)
 							w.done.TrySend(readyApplyOutcome{res: cached})
@@ -1506,7 +1578,7 @@ func (h *PartitionHost) drainReadyAppliesUnderApplyMu(
 
 			ba := h.activeBatchApplierLocked()
 			var waiters []*proposeApplyReq
-			if h.canBatchApply != nil && ba != nil && h.canBatchApply(req.env) {
+			if h.canBatchApply != nil && ba != nil && !IsBarrierPayload(req.env.Payload) && h.canBatchApply(req.env) {
 				waiters = append(waiters, req)
 				peekIdx := startIdx + 1
 				for len(waiters) < maxApplyBatch {
@@ -1520,7 +1592,7 @@ func (h *PartitionHost) drainReadyAppliesUnderApplyMu(
 					if nextReq.ctx != nil && nextReq.ctx.Err() != nil {
 						break
 					}
-					if !h.canBatchApply(nextReq.env) {
+					if IsBarrierPayload(nextReq.env.Payload) || !h.canBatchApply(nextReq.env) {
 						break
 					}
 					waiters = append(waiters, nextReq)
@@ -1542,6 +1614,9 @@ func (h *PartitionHost) drainReadyAppliesUnderApplyMu(
 				h.opMu.Lock()
 				w.claimed = false
 				if err != nil {
+					if errors.Is(err, ErrRangeEpochMismatch) && res.Watermark.Index > 0 {
+						h.advanceAppliedWMLocked(res.Watermark)
+					}
 					w.done.TrySend(readyApplyOutcome{err: err})
 					if errors.Is(err, ErrClosed) {
 						h.abortReadyAppliesLocked(ErrClosed)
@@ -1608,6 +1683,9 @@ func (h *PartitionHost) drainReadyAppliesUnderApplyMu(
 				if wErr != nil {
 					h.opMu.Lock()
 					w.claimed = false
+					if errors.Is(wErr, ErrRangeEpochMismatch) && wRes.Watermark.Index > 0 {
+						h.advanceAppliedWMLocked(wRes.Watermark)
+					}
 					w.done.TrySend(readyApplyOutcome{err: wErr})
 					if w == selfReq {
 						selfDone = true
@@ -1800,6 +1878,7 @@ func (h *PartitionHost) recordRecentResultLocked(epoch, idx uint64, res AppendRe
 	}
 	if len(h.activeAppends) == 0 {
 		clear(h.recentResults)
+		clear(h.recentErrors)
 		return
 	}
 	minFloor, hasActive := h.minActiveAppendFloorLocked()
@@ -1811,6 +1890,7 @@ func (h *PartitionHost) recordRecentResultLocked(epoch, idx uint64, res AppendRe
 	}
 	if h.recentEpoch != epoch {
 		clear(h.recentResults)
+		clear(h.recentErrors)
 		h.recentEpoch = epoch
 	}
 	cp := res
@@ -1852,18 +1932,59 @@ func (h *PartitionHost) minActiveAppendFloorLocked() (uint64, bool) {
 	return minFloor, true
 }
 
+func (h *PartitionHost) recordRecentErrorLocked(epoch, idx uint64, err error) {
+	if epoch == 0 || idx == 0 || err == nil {
+		return
+	}
+	if len(h.activeAppends) == 0 {
+		clear(h.recentErrors)
+		return
+	}
+	minFloor, hasActive := h.minActiveAppendFloorLocked()
+	if !hasActive || idx <= minFloor {
+		return
+	}
+	if h.recentErrors == nil {
+		h.recentErrors = make(map[uint64]error)
+	}
+	if h.recentEpoch != epoch {
+		clear(h.recentResults)
+		clear(h.recentErrors)
+		h.recentEpoch = epoch
+	}
+	h.recentErrors[idx] = err
+}
+
+func (h *PartitionHost) consumeRecentErrorLocked(epoch, idx uint64) (error, bool) {
+	if h.recentEpoch != epoch || h.recentErrors == nil {
+		return nil, false
+	}
+	err, ok := h.recentErrors[idx]
+	if !ok {
+		return nil, false
+	}
+	delete(h.recentErrors, idx)
+	return err, true
+}
+
 func (h *PartitionHost) pruneRecentResultsLocked() {
-	if len(h.recentResults) == 0 {
+	if len(h.recentResults) == 0 && len(h.recentErrors) == 0 {
 		return
 	}
 	minFloor, hasActive := h.minActiveAppendFloorLocked()
 	if !hasActive {
 		clear(h.recentResults)
+		clear(h.recentErrors)
 		return
 	}
 	for idx := range h.recentResults {
 		if idx <= minFloor {
 			delete(h.recentResults, idx)
+		}
+	}
+	for idx := range h.recentErrors {
+		if idx <= minFloor {
+			delete(h.recentErrors, idx)
 		}
 	}
 }
@@ -1876,12 +1997,51 @@ func (h *PartitionHost) applyEnvelopeUnderApplyMu(
 	env replication.CommandEnvelope,
 	fn replication.ApplyFunc,
 ) (replication.ApplyResult, error) {
+	if IsBarrierPayload(env.Payload) {
+		return h.applyBarrierEnvelopeUnderApplyMu(ctx, env)
+	}
 	h.dbMu.Lock()
 	defer h.dbMu.Unlock()
 	if h.dbClosed || h.db == nil {
 		return replication.ApplyResult{}, ErrClosed
 	}
-	return h.applier.Apply(ctx, env, fn)
+	if h.rangeBoundsEnabled {
+		if h.rangeRetired.Load() {
+			wm, werr := h.advanceWatermarkNoopUnderDBMu(env)
+			if werr != nil {
+				return replication.ApplyResult{}, werr
+			}
+			var key []byte
+			if h.extractRoutingKey != nil {
+				key, _ = h.extractRoutingKey(env.Payload)
+			}
+			return replication.ApplyResult{Applied: false, Watermark: wm}, h.buildRangeEpochMismatchError(0, key)
+		}
+		if h.extractRoutingKey != nil {
+			if key, ok := h.extractRoutingKey(env.Payload); ok {
+				if !h.currentRangeBounds().ContainsKey(key) {
+					wm, werr := h.advanceWatermarkNoopUnderDBMu(env)
+					if werr != nil {
+						return replication.ApplyResult{}, werr
+					}
+					return replication.ApplyResult{Applied: false, Watermark: wm}, h.buildRangeEpochMismatchError(0, key)
+				}
+			}
+		}
+	}
+	res, err := h.applier.Apply(ctx, env, fn)
+	if err != nil && h.rangeBoundsEnabled && errors.Is(err, replication.ErrOutOfRangeBounds) {
+		wm, werr := h.advanceWatermarkNoopUnderDBMu(env)
+		if werr != nil {
+			return replication.ApplyResult{}, werr
+		}
+		var key []byte
+		if h.extractRoutingKey != nil {
+			key, _ = h.extractRoutingKey(env.Payload)
+		}
+		return replication.ApplyResult{Applied: false, Watermark: wm}, h.buildRangeEpochMismatchError(0, key)
+	}
+	return res, err
 }
 
 func (h *PartitionHost) activeBatchApplierLocked() replication.BatchApplier {
@@ -1918,6 +2078,19 @@ func (h *PartitionHost) applyBatchEnvelopesUnderApplyMu(
 	if ba == nil {
 		return nil, errors.ErrUnsupported
 	}
+	if h.rangeBoundsEnabled {
+		if h.rangeRetired.Load() {
+			return nil, replication.ErrOutOfRangeBounds
+		}
+		if h.extractRoutingKey != nil {
+			curBounds := h.currentRangeBounds()
+			for _, env := range envs {
+				if key, ok := h.extractRoutingKey(env.Payload); ok && !curBounds.ContainsKey(key) {
+					return nil, replication.ErrOutOfRangeBounds
+				}
+			}
+		}
+	}
 	results, err := ba.ApplyBatch(ctx, envs, fn)
 	if err != nil {
 		return nil, err
@@ -1940,12 +2113,33 @@ func (h *PartitionHost) applyReplayRunUnderApplyMu(
 	fn replication.ApplyFunc,
 	onBatch func(envs []replication.CommandEnvelope, results []replication.ApplyResult),
 ) error {
+	return h.applyReplayRunWithMismatchUnderApplyMu(ctx, ba, envs, fn, onBatch, func(env replication.CommandEnvelope, res replication.ApplyResult, _ error) {
+		if onBatch != nil {
+			onBatch([]replication.CommandEnvelope{env}, []replication.ApplyResult{res})
+		}
+	})
+}
+
+func (h *PartitionHost) applyReplayRunWithMismatchUnderApplyMu(
+	ctx context.Context,
+	ba replication.BatchApplier,
+	envs []replication.CommandEnvelope,
+	fn replication.ApplyFunc,
+	onBatch func(envs []replication.CommandEnvelope, results []replication.ApplyResult),
+	onMismatch func(env replication.CommandEnvelope, res replication.ApplyResult, err error),
+) error {
 	if len(envs) == 0 {
 		return nil
 	}
 	if len(envs) == 1 {
 		res, err := h.applyEnvelopeUnderApplyMu(ctx, envs[0], fn)
 		if err != nil {
+			if errors.Is(err, ErrRangeEpochMismatch) && res.Watermark.Index > 0 {
+				if onMismatch != nil {
+					onMismatch(envs[0], res, err)
+				}
+				return nil
+			}
 			return fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", envs[0].Watermark.Epoch, envs[0].Watermark.Index, err)
 		}
 		if onBatch != nil {
@@ -1963,6 +2157,12 @@ func (h *PartitionHost) applyReplayRunUnderApplyMu(
 	for _, env := range envs {
 		res, applyErr := h.applyEnvelopeUnderApplyMu(ctx, env, fn)
 		if applyErr != nil {
+			if errors.Is(applyErr, ErrRangeEpochMismatch) && res.Watermark.Index > 0 {
+				if onMismatch != nil {
+					onMismatch(env, res, applyErr)
+				}
+				continue
+			}
 			return fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, applyErr)
 		}
 		if onBatch != nil {
@@ -2507,11 +2707,22 @@ func (h *PartitionHost) replayFromLoglet(ctx context.Context, loglet Loglet, max
 			}
 			progressed = true
 		}
+		onMismatch := func(env replication.CommandEnvelope, res replication.ApplyResult, mismatchErr error) {
+			if !opMuHeld {
+				h.opMu.Lock()
+			}
+			h.recordRecentErrorLocked(env.Watermark.Epoch, env.Watermark.Index, mismatchErr)
+			h.advanceAppliedWMLocked(res.Watermark)
+			if !opMuHeld {
+				h.opMu.Unlock()
+			}
+			progressed = true
+		}
 		flushPending := func() error {
 			if len(pending) == 0 {
 				return nil
 			}
-			ferr := h.applyReplayRunUnderApplyMu(ctx, ba, pending, applyFn, onBatch)
+			ferr := h.applyReplayRunWithMismatchUnderApplyMu(ctx, ba, pending, applyFn, onBatch, onMismatch)
 			pending = pending[:0]
 			return ferr
 		}
@@ -2545,7 +2756,7 @@ func (h *PartitionHost) replayFromLoglet(ctx context.Context, loglet Loglet, max
 				return err
 			}
 
-			if canBatchApply != nil && ba != nil && canBatchApply(env) {
+			if canBatchApply != nil && ba != nil && !IsBarrierPayload(env.Payload) && canBatchApply(env) {
 				pending = append(pending, env)
 				fromIndex = rec.Watermark.Index + 1
 				if len(pending) >= maxApplyBatch {
@@ -2561,6 +2772,19 @@ func (h *PartitionHost) replayFromLoglet(ctx context.Context, loglet Loglet, max
 			}
 			res, err := h.applyEnvelopeUnderApplyMu(ctx, env, applyFn)
 			if err != nil {
+				if errors.Is(err, ErrRangeEpochMismatch) && res.Watermark.Index > 0 {
+					if !opMuHeld {
+						h.opMu.Lock()
+					}
+					h.recordRecentErrorLocked(env.Watermark.Epoch, env.Watermark.Index, err)
+					h.advanceAppliedWMLocked(res.Watermark)
+					if !opMuHeld {
+						h.opMu.Unlock()
+					}
+					progressed = true
+					fromIndex = rec.Watermark.Index + 1
+					continue
+				}
 				return fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, err)
 			}
 			onBatch([]replication.CommandEnvelope{env}, []replication.ApplyResult{res})

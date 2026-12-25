@@ -1463,7 +1463,7 @@ func (h *PartitionHost) applyPreFetchedEnvelopes(ctx context.Context, envs []rep
 			}
 			return appliedAny, fmt.Errorf("%w: cannot replay record at index %d without ApplyFunc", ErrInvalidConfig, env.Watermark.Index)
 		}
-		if canBatchApply != nil && ba != nil && canBatchApply(env) {
+		if canBatchApply != nil && ba != nil && !IsBarrierPayload(env.Payload) && canBatchApply(env) {
 			pending = append(pending, env)
 			if len(pending) >= maxApplyBatch {
 				if ferr := flushPending(); ferr != nil {
@@ -1477,6 +1477,10 @@ func (h *PartitionHost) applyPreFetchedEnvelopes(ctx context.Context, envs []rep
 		}
 		res, applyErr := h.applyEnvelopeUnderApplyMu(ctx, env, applyFn)
 		if applyErr != nil {
+			if errors.Is(applyErr, ErrRangeEpochMismatch) && res.Watermark.Index > 0 {
+				onBatch([]replication.CommandEnvelope{env}, []replication.ApplyResult{res})
+				continue
+			}
 			return appliedAny, fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, applyErr)
 		}
 		onBatch([]replication.CommandEnvelope{env}, []replication.ApplyResult{res})
@@ -1691,7 +1695,7 @@ func (h *PartitionHost) drainLogletUnlocked(
 				h.applyMu.Unlock()
 				return curWM, valErr
 			}
-			if canBatchApply != nil && ba != nil && canBatchApply(env) {
+			if canBatchApply != nil && ba != nil && !IsBarrierPayload(env.Payload) && canBatchApply(env) {
 				pending = append(pending, env)
 				fromIndex = rec.Watermark.Index + 1
 				if len(pending) >= maxApplyBatch {
@@ -1708,6 +1712,11 @@ func (h *PartitionHost) drainLogletUnlocked(
 			}
 			res, applyErr := h.applyEnvelopeUnderApplyMu(ctx, env, applyFn)
 			if applyErr != nil {
+				if errors.Is(applyErr, ErrRangeEpochMismatch) && res.Watermark.Index > 0 {
+					onBatch([]replication.CommandEnvelope{env}, []replication.ApplyResult{res})
+					fromIndex = rec.Watermark.Index + 1
+					continue
+				}
 				h.applyMu.Unlock()
 				return curWM, fmt.Errorf("virtuallog: replay apply epoch %d index %d: %w", env.Watermark.Epoch, env.Watermark.Index, applyErr)
 			}

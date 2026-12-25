@@ -69,6 +69,15 @@ func isWALPrunedErr(err error) bool {
 	return strings.Contains(err.Error(), "log entries compacted")
 }
 
+// currentRangeBounds returns a lock-free defensive copy of the host's active
+// RangeBounds (safe under concurrent SplitBarrier/MergeBarrier updates).
+func (h *PartitionHost) currentRangeBounds() replication.RangeBounds {
+	if p := h.rangeBoundsPtr.Load(); p != nil {
+		return p.Clone()
+	}
+	return h.rangeBounds.Clone()
+}
+
 // RangeBounds returns a defensive copy of the host's configured logical
 // [StartKey, EndKey) range bounds and whether unified-keyspace range mode is
 // enabled.
@@ -76,7 +85,7 @@ func (h *PartitionHost) RangeBounds() (replication.RangeBounds, bool) {
 	if !h.rangeBoundsEnabled {
 		return replication.RangeBounds{}, false
 	}
-	return h.rangeBounds.Clone(), true
+	return h.currentRangeBounds(), true
 }
 
 // RangeEpoch returns the current monotonic structural RangeEpoch tracked by
@@ -153,7 +162,7 @@ func (h *PartitionHost) ExportRangeToWriter(ctx context.Context, w io.Writer) (r
 	applier := h.applier
 	h.dbMu.RUnlock()
 
-	bounds := h.rangeBounds.Clone()
+	bounds := h.currentRangeBounds()
 	opts := replication.RangeSnapshotCutOptions{
 		Bounds:                  bounds,
 		UseSystemRangeNamespace: applier.UsesSystemRangeNamespace(),
@@ -432,9 +441,10 @@ func (h *PartitionHost) installRangeFromReaderUnderInstallMu(
 		return replication.RangeSnapshotStats{}, fmt.Errorf("%w: range snapshot metadata namespace mismatch (stream sys=%v, host sys=%v)",
 			replication.ErrCorruptEnvelope, hdrSysNS, wantSysNS)
 	}
-	if !bytes.Equal(hdrBounds.StartKey, h.rangeBounds.StartKey) || !bytes.Equal(hdrBounds.EndKey, h.rangeBounds.EndKey) {
+	curBounds := h.currentRangeBounds()
+	if !bytes.Equal(hdrBounds.StartKey, curBounds.StartKey) || !bytes.Equal(hdrBounds.EndKey, curBounds.EndKey) {
 		return replication.RangeSnapshotStats{}, fmt.Errorf("%w: range snapshot bounds [%x,%x) != host [%x,%x)",
-			replication.ErrOutOfRangeBounds, hdrBounds.StartKey, hdrBounds.EndKey, h.rangeBounds.StartKey, h.rangeBounds.EndKey)
+			replication.ErrOutOfRangeBounds, hdrBounds.StartKey, hdrBounds.EndKey, curBounds.StartKey, curBounds.EndKey)
 	}
 	if hdrWM.Index == 0 {
 		return replication.RangeSnapshotStats{}, fmt.Errorf("%w: range snapshot watermark index must be >= 1", replication.ErrInvalidWatermark)
@@ -507,7 +517,7 @@ func (h *PartitionHost) installRangeFromReaderUnderInstallMu(
 		return replication.RangeSnapshotStats{}, ErrClosed
 	}
 	opts := replication.RangeSnapshotCutOptions{
-		Bounds:                  h.rangeBounds.Clone(),
+		Bounds:                  h.currentRangeBounds(),
 		UseSystemRangeNamespace: h.applier.UsesSystemRangeNamespace(),
 		KeyPrefix:               h.keyPrefix,
 		Applier:                 h.applier,
@@ -583,7 +593,7 @@ func (h *PartitionHost) catchUpRangeFromSnapshot(
 
 	req := RangeSnapshotRequest{
 		PartitionID:  h.partitionID,
-		Bounds:       h.rangeBounds.Clone(),
+		Bounds:       h.currentRangeBounds(),
 		RangeEpoch:   expectedRangeEpoch,
 		MinWatermark: minCurrentWM,
 		MaxEpoch:     maxEpoch,
