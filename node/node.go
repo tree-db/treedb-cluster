@@ -311,6 +311,9 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	}
 
 	if normCfg.Role == RoleQueryOnly {
+		if strings.TrimSpace(normCfg.QueryDatabase) != "" && normCfg.QueryPerRangePrefix {
+			return nil, fmt.Errorf("%w: query_database cannot be combined with query_per_range_prefix", virtuallog.ErrInvalidConfig)
+		}
 		// Stateless --role=query-only worker: mounts S3/R2 manifests lazily via
 		// QueryOnlyHostManager + NodeColdCache with ZERO Raft transport, ZERO
 		// PartitionHost, and ZERO local WAL writes.

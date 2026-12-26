@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +28,12 @@ import (
 	"github.com/tree-db/treedb-distributed/transport/tlsconfig"
 	"github.com/tree-db/treedb-distributed/virtuallog"
 )
+
+type fixedQueryClockSource int64
+
+func (f fixedQueryClockSource) NowUnixNano() (int64, int64, bool) {
+	return int64(f), int64(10 * time.Millisecond), true
+}
 
 type queryOnlyHTTPTestDoc struct {
 	ID       string    `json:"id"`
@@ -572,6 +579,70 @@ func TestNode_QueryOnlyHTTP_PlanAndHybrid(t *testing.T) {
 			t.Fatalf("negative QueryMaxStaleness err = %v, want ErrInvalidConfig", err)
 		}
 
+		// 3b. Combining QueryDatabase + QueryPerRangePrefix fails closed with virtuallog.ErrInvalidConfig.
+		_, err = NewNode(ctx, NodeConfig{
+			Mode:                ModeCloudCold,
+			PartitionID:         "bad-combo",
+			Role:                RoleQueryOnly,
+			DataDir:             t.TempDir(),
+			QueryDatabase:       "pr_preview_7",
+			QueryPerRangePrefix: true,
+			S3: S3Config{
+				FSDir:  s3Dir,
+				Prefix: prefix,
+			},
+		})
+		if !errors.Is(err, virtuallog.ErrInvalidConfig) {
+			t.Fatalf("QueryDatabase+QueryPerRangePrefix err = %v, want ErrInvalidConfig", err)
+		}
+
+		// 3c. Lossless base64 binary key bounds + controlled node HLC implicit read_ts.
+		binStart := []byte("row/")
+		binEnd := []byte("row/\xff")
+		binResp, binBody := doJSONPost(t, client, nBranch.HTTPURL()+"/v1/query/plan", QueryPlanHTTPRequest{
+			StartKeyB64: base64.StdEncoding.EncodeToString(binStart),
+			EndKeyB64:   base64.StdEncoding.EncodeToString(binEnd),
+			Projections: []string{"id"},
+		})
+		if binResp.StatusCode != http.StatusOK {
+			t.Fatalf("b64 plan status=%d body=%s", binResp.StatusCode, string(binBody))
+		}
+		var binPlanOut QueryPlanHTTPResponse
+		if err := json.Unmarshal(binBody, &binPlanOut); err != nil {
+			t.Fatalf("unmarshal b64 plan: %v", err)
+		}
+		if len(binPlanOut.Rows) != 1 || binPlanOut.Rows[0]["id"] != "row/branch-1" {
+			t.Fatalf("b64 plan rows = %+v, want row/branch-1", binPlanOut.Rows)
+		}
+		hybBinResp, hybBinBody := doJSONPost(t, client, nBranch.HTTPURL()+"/v1/query/hybrid", QueryHybridHTTPRequest{
+			StartKeyB64: base64.StdEncoding.EncodeToString(binStart),
+			EndKeyB64:   base64.StdEncoding.EncodeToString(binEnd),
+			QueryText:   "branch preview",
+			TextField:   "text",
+			TopK:        1,
+		})
+		if hybBinResp.StatusCode != http.StatusOK {
+			t.Fatalf("b64 hybrid status=%d body=%s", hybBinResp.StatusCode, string(hybBinBody))
+		}
+		var hybBinOut QueryHybridHTTPResponse
+		if err := json.Unmarshal(hybBinBody, &hybBinOut); err != nil {
+			t.Fatalf("unmarshal b64 hybrid: %v", err)
+		}
+		if len(hybBinOut.Hits) != 1 || hybBinOut.Hits[0].IDB64 != base64.StdEncoding.EncodeToString([]byte("row/branch-1")) {
+			t.Fatalf("b64 hybrid hits = %+v, want id_b64=%q", hybBinOut.Hits, base64.StdEncoding.EncodeToString([]byte("row/branch-1")))
+		}
+		// Verify resolveQueryReadTS uses the node's configured HLC when read_ts is omitted.
+		ctrlClk, err := hlc.NewClock(hlc.Config{
+			Source: fixedQueryClockSource(time.Unix(1_800_000_000, 0).UTC().UnixNano()),
+		})
+		if err != nil {
+			t.Fatalf("NewClock: %v", err)
+		}
+		gotTS := resolveQueryReadTS(ctrlClk, nil)
+		if gotTS.WallTime != time.Unix(1_800_000_000, 0).UTC().UnixNano() {
+			t.Fatalf("resolveQueryReadTS(ctrlClk, nil) = %v, want 1800000000s", gotTS)
+		}
+
 		// 4. JSON config loading preserves QueryDatabase, QueryMaxStaleness, QueryPerRangePrefix.
 		cfgPath := filepath.Join(t.TempDir(), "qo.json")
 		rawCfg := `{
@@ -687,6 +758,7 @@ func TestNode_QueryOnlyHTTP_MTLSAndErrorPaths(t *testing.T) {
 			status int
 		}{
 			{"plan_empty_body", "/v1/query/plan", "", http.StatusBadRequest},
+			{"plan_null_body", "/v1/query/plan", "null", http.StatusBadRequest},
 			{"plan_malformed_json", "/v1/query/plan", "{not-json", http.StatusBadRequest},
 			{"plan_unknown_field", "/v1/query/plan", `{"unknown_field": true}`, http.StatusBadRequest},
 			{"plan_trailing_garbage", "/v1/query/plan", `{"limit": 1} {"extra": 2}`, http.StatusBadRequest},
@@ -694,15 +766,22 @@ func TestNode_QueryOnlyHTTP_MTLSAndErrorPaths(t *testing.T) {
 			{"plan_empty_order_by_field", "/v1/query/plan", `{"order_by":[{"field":""}]}`, http.StatusBadRequest},
 			{"plan_limit_plus_offset_overflow_ordered", "/v1/query/plan", fmt.Sprintf(`{"limit":%d,"offset":1,"order_by":[{"field":"amount"}]}`, math.MaxInt), http.StatusBadRequest},
 			{"plan_limit_plus_offset_overflow_plain", "/v1/query/plan", fmt.Sprintf(`{"limit":%d,"offset":1}`, math.MaxInt), http.StatusBadRequest},
+			{"plan_page_size_ceiling", "/v1/query/plan", `{"page_size":100000}`, http.StatusBadRequest},
+			{"plan_concurrency_ceiling", "/v1/query/plan", `{"max_concurrency":500}`, http.StatusBadRequest},
+			{"plan_memory_ceiling", "/v1/query/plan", `{"max_query_memory_bytes":1073741824}`, http.StatusBadRequest},
+			{"plan_conflicting_key_encodings", "/v1/query/plan", `{"start_key":"a","start_key_b64":"YQ=="}`, http.StatusBadRequest},
 			{"plan_bad_ranges_override", "/v1/query/plan", `{"ranges":[{"range_id":0,"range_epoch":1}]}`, http.StatusBadRequest},
 			{"plan_non_contiguous_ranges", "/v1/query/plan", `{"ranges":[{"range_id":1,"range_epoch":1,"end_key":"a"},{"range_id":2,"range_epoch":1,"start_key":"b"}]}`, http.StatusBadRequest},
 			{"plan_oversized_body", "/v1/query/plan", `{"start_key":"` + strings.Repeat("a", 600) + `"}`, http.StatusRequestEntityTooLarge},
 			{"hybrid_empty_body", "/v1/query/hybrid", "", http.StatusBadRequest},
+			{"hybrid_null_body", "/v1/query/hybrid", "null", http.StatusBadRequest},
 			{"hybrid_unknown_field", "/v1/query/hybrid", `{"bogus_param": 42, "top_k": 1}`, http.StatusBadRequest},
 			{"hybrid_trailing_garbage", "/v1/query/hybrid", `{"query_text":"a","top_k":1} trailing`, http.StatusBadRequest},
 			{"hybrid_invalid_vector_metric", "/v1/query/hybrid", `{"query_vector":[1,0,0],"vector_metric":"manhattan","top_k":1}`, http.StatusBadRequest},
 			{"hybrid_missing_query", "/v1/query/hybrid", `{"top_k":3}`, http.StatusBadRequest},
 			{"hybrid_zero_topk", "/v1/query/hybrid", `{"query_text":"quantum","top_k":0}`, http.StatusBadRequest},
+			{"hybrid_topk_ceiling", "/v1/query/hybrid", `{"query_text":"quantum","top_k":5000}`, http.StatusBadRequest},
+			{"hybrid_candidate_limit_ceiling", "/v1/query/hybrid", `{"query_text":"quantum","top_k":1,"candidate_limit":50000}`, http.StatusBadRequest},
 			{"hybrid_oversized_body", "/v1/query/hybrid", `{"query_text":"` + strings.Repeat("z", 600) + `","top_k":1}`, http.StatusRequestEntityTooLarge},
 		}
 		for _, tc := range badCases {

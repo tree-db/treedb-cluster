@@ -348,6 +348,9 @@ func parseNodeConfig(args []string) (node.NodeConfig, error) {
 	if setFlags["tls-reload-interval"] {
 		cfg.TLS.ReloadCheckInterval = *tlsReloadInterval
 	}
+	if strings.TrimSpace(cfg.QueryDatabase) != "" && cfg.QueryPerRangePrefix {
+		return node.NodeConfig{}, fmt.Errorf("%w: -query-database cannot be combined with -query-per-range-prefix", virtuallog.ErrInvalidConfig)
+	}
 
 	return cfg, nil
 }

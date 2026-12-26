@@ -1,6 +1,8 @@
 package node
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,15 +21,25 @@ import (
 	"github.com/tree-db/treedb-distributed/txn"
 )
 
+const (
+	maxQueryPageSize        = 4096
+	maxQueryConcurrency     = 64
+	maxQueryMemoryBytes     = 128 << 20 // 128 MiB server-side query cap
+	maxHybridTopK           = 1000
+	maxHybridCandidateLimit = 10000
+)
+
 // QueryRangeDescriptorWire specifies one contiguous logical key span
 // [start_key, end_key) for optional per-request range scoping on
 // POST /v1/query/plan and POST /v1/query/hybrid without mutating
-// Node.QueryRangeCache().
+// Node.QueryRangeCache(). Use start_key_b64 / end_key_b64 for non-UTF-8 binary keys.
 type QueryRangeDescriptorWire struct {
-	RangeID    uint64 `json:"range_id"`
-	RangeEpoch uint64 `json:"range_epoch"`
-	StartKey   string `json:"start_key,omitempty"`
-	EndKey     string `json:"end_key,omitempty"`
+	RangeID     uint64 `json:"range_id"`
+	RangeEpoch  uint64 `json:"range_epoch"`
+	StartKey    string `json:"start_key,omitempty"`
+	EndKey      string `json:"end_key,omitempty"`
+	StartKeyB64 string `json:"start_key_b64,omitempty"`
+	EndKeyB64   string `json:"end_key_b64,omitempty"`
 }
 
 // QueryAggregateWire is the strict snake_case JSON representation of
@@ -58,9 +70,12 @@ type QueryOnlyStatsWire struct {
 }
 
 // QueryPlanHTTPRequest is the strict snake_case JSON payload for POST /v1/query/plan.
+// Use start_key_b64 / end_key_b64 for arbitrary non-UTF-8 binary key bounds.
 type QueryPlanHTTPRequest struct {
 	StartKey            string                     `json:"start_key,omitempty"`
 	EndKey              string                     `json:"end_key,omitempty"`
+	StartKeyB64         string                     `json:"start_key_b64,omitempty"`
+	EndKeyB64           string                     `json:"end_key_b64,omitempty"`
 	ReadTS              *hlc.Timestamp             `json:"read_ts,omitempty"`
 	Projections         []string                   `json:"projections,omitempty"`
 	GroupBy             []string                   `json:"group_by,omitempty"`
@@ -83,6 +98,7 @@ type QueryPlanHTTPResponse struct {
 }
 
 // QueryHybridHTTPRequest is the strict snake_case JSON payload for POST /v1/query/hybrid.
+// Use start_key_b64 / end_key_b64 for arbitrary non-UTF-8 binary key bounds.
 type QueryHybridHTTPRequest struct {
 	QueryText      string                     `json:"query_text,omitempty"`
 	TextField      string                     `json:"text_field,omitempty"`
@@ -93,6 +109,8 @@ type QueryHybridHTTPRequest struct {
 	CandidateLimit int                        `json:"candidate_limit,omitempty"`
 	StartKey       string                     `json:"start_key,omitempty"`
 	EndKey         string                     `json:"end_key,omitempty"`
+	StartKeyB64    string                     `json:"start_key_b64,omitempty"`
+	EndKeyB64      string                     `json:"end_key_b64,omitempty"`
 	ReadTS         *hlc.Timestamp             `json:"read_ts,omitempty"`
 	RRFK           int                        `json:"rrf_k,omitempty"`
 	TextWeight     float64                    `json:"text_weight,omitempty"`
@@ -101,8 +119,10 @@ type QueryHybridHTTPRequest struct {
 }
 
 // QueryHybridHitWire is one RRF-fused search hit returned by POST /v1/query/hybrid.
+// IDB64 carries the lossless base64 encoding of the raw hit key bytes.
 type QueryHybridHitWire struct {
 	ID         string                                 `json:"id"`
+	IDB64      string                                 `json:"id_b64,omitempty"`
 	Rank       int                                    `json:"rank"`
 	FusedScore float64                                `json:"fused_score"`
 	Sources    []collections.HybridSourceContribution `json:"sources,omitempty"`
@@ -131,7 +151,7 @@ func (n *Node) handleV1QueryPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	plan, overrideCache, err := buildDistributedPlanFromWire(req)
+	plan, overrideCache, err := buildDistributedPlanFromWire(req, n.Clock())
 	if err != nil {
 		writeQueryOnlyError(w, err)
 		return
@@ -179,7 +199,7 @@ func (n *Node) handleV1QueryHybrid(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfg, err := buildHybridSearchConfigFromWire(req)
+	cfg, err := buildHybridSearchConfigFromWire(req, n.Clock())
 	if err != nil {
 		writeQueryOnlyError(w, err)
 		return
@@ -195,6 +215,7 @@ func (n *Node) handleV1QueryHybrid(w http.ResponseWriter, r *http.Request) {
 	for i, item := range out.Results {
 		hits[i] = QueryHybridHitWire{
 			ID:         string(item.ID),
+			IDB64:      base64.StdEncoding.EncodeToString(item.ID),
 			Rank:       item.Rank,
 			FusedScore: item.FusedScore,
 			Sources:    item.Sources,
@@ -212,7 +233,18 @@ func decodeStrictJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64
 		return errors.New("empty request body")
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
-	dec := json.NewDecoder(r.Body)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return err
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return errors.New("empty request body")
+	}
+	if trimmed[0] != '{' {
+		return errors.New("request body must be a JSON object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return err
@@ -227,7 +259,7 @@ func decodeStrictJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64
 	return nil
 }
 
-func buildDistributedPlanFromWire(req QueryPlanHTTPRequest) (*distexec.DistributedPlan, *rangedir.RangeCache, error) {
+func buildDistributedPlanFromWire(req QueryPlanHTTPRequest, clk *hlc.Clock) (*distexec.DistributedPlan, *rangedir.RangeCache, error) {
 	if req.Limit < 0 || req.Offset < 0 {
 		return nil, nil, fmt.Errorf("%w: limit and offset must be >= 0", distexec.ErrInvalidPlan)
 	}
@@ -237,7 +269,24 @@ func buildDistributedPlanFromWire(req QueryPlanHTTPRequest) (*distexec.Distribut
 	if req.PageSize < 0 || req.MaxConcurrency < 0 || req.MaxQueryMemoryBytes < 0 {
 		return nil, nil, fmt.Errorf("%w: page_size, max_concurrency, and max_query_memory_bytes must be >= 0", distexec.ErrInvalidPlan)
 	}
-	readTS := resolveQueryReadTS(req.ReadTS)
+	if req.PageSize > maxQueryPageSize {
+		return nil, nil, fmt.Errorf("%w: page_size %d exceeds server ceiling %d", distexec.ErrInvalidPlan, req.PageSize, maxQueryPageSize)
+	}
+	if req.MaxConcurrency > maxQueryConcurrency {
+		return nil, nil, fmt.Errorf("%w: max_concurrency %d exceeds server ceiling %d", distexec.ErrInvalidPlan, req.MaxConcurrency, maxQueryConcurrency)
+	}
+	if req.MaxQueryMemoryBytes > maxQueryMemoryBytes {
+		return nil, nil, fmt.Errorf("%w: max_query_memory_bytes %d exceeds server ceiling %d", distexec.ErrInvalidPlan, req.MaxQueryMemoryBytes, maxQueryMemoryBytes)
+	}
+	startKey, err := decodeWireKey("start_key", req.StartKey, req.StartKeyB64)
+	if err != nil {
+		return nil, nil, err
+	}
+	endKey, err := decodeWireKey("end_key", req.EndKey, req.EndKeyB64)
+	if err != nil {
+		return nil, nil, err
+	}
+	readTS := resolveQueryReadTS(clk, req.ReadTS)
 	if _, err := readTS.ToMVCCUint64(); err != nil {
 		return nil, nil, err
 	}
@@ -278,8 +327,8 @@ func buildDistributedPlanFromWire(req QueryPlanHTTPRequest) (*distexec.Distribut
 	}
 
 	plan := &distexec.DistributedPlan{
-		StartKey:            stringKeyToBytes(req.StartKey),
-		EndKey:              stringKeyToBytes(req.EndKey),
+		StartKey:            startKey,
+		EndKey:              endKey,
 		ReadTS:              readTS,
 		Isolation:           txn.IsolationSnapshot,
 		AsOfSystemTime:      true,
@@ -296,9 +345,21 @@ func buildDistributedPlanFromWire(req QueryPlanHTTPRequest) (*distexec.Distribut
 	return plan, overrideCache, nil
 }
 
-func buildHybridSearchConfigFromWire(req QueryHybridHTTPRequest) (distexec.HybridSearchConfig, error) {
+func buildHybridSearchConfigFromWire(req QueryHybridHTTPRequest, clk *hlc.Clock) (distexec.HybridSearchConfig, error) {
+	if strings.TrimSpace(req.QueryText) == "" && len(req.QueryVector) == 0 {
+		return distexec.HybridSearchConfig{}, fmt.Errorf("%w: query_text or query_vector is required", distexec.ErrInvalidPlan)
+	}
+	if req.TopK <= 0 {
+		return distexec.HybridSearchConfig{}, fmt.Errorf("%w: top_k must be > 0", distexec.ErrInvalidPlan)
+	}
+	if req.TopK > maxHybridTopK {
+		return distexec.HybridSearchConfig{}, fmt.Errorf("%w: top_k %d exceeds server ceiling %d", distexec.ErrInvalidPlan, req.TopK, maxHybridTopK)
+	}
 	if req.CandidateLimit < 0 || req.RRFK < 0 {
 		return distexec.HybridSearchConfig{}, fmt.Errorf("%w: candidate_limit and rrf_k must be >= 0", distexec.ErrInvalidPlan)
+	}
+	if req.CandidateLimit > maxHybridCandidateLimit {
+		return distexec.HybridSearchConfig{}, fmt.Errorf("%w: candidate_limit %d exceeds server ceiling %d", distexec.ErrInvalidPlan, req.CandidateLimit, maxHybridCandidateLimit)
 	}
 	if req.TextWeight < 0 || req.VectorWeight < 0 ||
 		math.IsNaN(req.TextWeight) || math.IsInf(req.TextWeight, 0) ||
@@ -315,7 +376,15 @@ func buildHybridSearchConfigFromWire(req QueryHybridHTTPRequest) (distexec.Hybri
 	if err != nil {
 		return distexec.HybridSearchConfig{}, err
 	}
-	readTS := resolveQueryReadTS(req.ReadTS)
+	startKey, err := decodeWireKey("start_key", req.StartKey, req.StartKeyB64)
+	if err != nil {
+		return distexec.HybridSearchConfig{}, err
+	}
+	endKey, err := decodeWireKey("end_key", req.EndKey, req.EndKeyB64)
+	if err != nil {
+		return distexec.HybridSearchConfig{}, err
+	}
+	readTS := resolveQueryReadTS(clk, req.ReadTS)
 	if _, err := readTS.ToMVCCUint64(); err != nil {
 		return distexec.HybridSearchConfig{}, err
 	}
@@ -326,8 +395,8 @@ func buildHybridSearchConfigFromWire(req QueryHybridHTTPRequest) (distexec.Hybri
 
 	return distexec.HybridSearchConfig{
 		RangeCache:     overrideCache,
-		StartKey:       stringKeyToBytes(req.StartKey),
-		EndKey:         stringKeyToBytes(req.EndKey),
+		StartKey:       startKey,
+		EndKey:         endKey,
 		ReadTS:         readTS,
 		Isolation:      txn.IsolationSnapshot,
 		AsOfSystemTime: true,
@@ -352,11 +421,19 @@ func buildEphemeralRangeCache(wireRanges []QueryRangeDescriptorWire) (*rangedir.
 	}
 	descs := make([]rangedir.RangeDescriptor, len(wireRanges))
 	for i, item := range wireRanges {
+		sk, err := decodeWireKey("ranges.start_key", item.StartKey, item.StartKeyB64)
+		if err != nil {
+			return nil, err
+		}
+		ek, err := decodeWireKey("ranges.end_key", item.EndKey, item.EndKeyB64)
+		if err != nil {
+			return nil, err
+		}
 		descs[i] = rangedir.RangeDescriptor{
 			RangeID:    rangedir.RangeID(item.RangeID),
 			RangeEpoch: item.RangeEpoch,
-			StartKey:   stringKeyToBytes(item.StartKey),
-			EndKey:     stringKeyToBytes(item.EndKey),
+			StartKey:   sk,
+			EndKey:     ek,
 		}
 	}
 	rc := rangedir.NewRangeCache(nil)
@@ -366,18 +443,34 @@ func buildEphemeralRangeCache(wireRanges []QueryRangeDescriptorWire) (*rangedir.
 	return rc, nil
 }
 
-func resolveQueryReadTS(ts *hlc.Timestamp) hlc.Timestamp {
+func resolveQueryReadTS(clk *hlc.Clock, ts *hlc.Timestamp) hlc.Timestamp {
 	if ts == nil || ts.IsZero() {
+		if clk != nil {
+			return clk.Now()
+		}
 		return hlc.Timestamp{WallTime: time.Now().UTC().UnixNano()}
 	}
 	return *ts
 }
 
-func stringKeyToBytes(key string) []byte {
-	if key == "" {
-		return nil
+func decodeWireKey(field, rawStr, b64 string) ([]byte, error) {
+	if rawStr != "" && b64 != "" {
+		return nil, fmt.Errorf("%w: specify either %s or %s_b64, not both", distexec.ErrInvalidPlan, field, field)
 	}
-	return []byte(key)
+	if b64 != "" {
+		decoded, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid %s_b64: %v", distexec.ErrInvalidPlan, field, err)
+		}
+		if len(decoded) == 0 {
+			return nil, nil
+		}
+		return decoded, nil
+	}
+	if rawStr == "" {
+		return nil, nil
+	}
+	return []byte(rawStr), nil
 }
 
 func parseQueryAggOp(raw string) (distexec.AggOp, error) {
