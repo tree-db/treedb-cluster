@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -437,5 +438,125 @@ func TestNode_OffsetMonitorSelfFencesHealthz(t *testing.T) {
 	}
 	if !n2.OffsetMonitor().IsFenced() {
 		t.Fatal("expected /healthz probe to latch OffsetMonitor.IsFenced() == true")
+	}
+}
+
+func TestNode_ProductionPeerClockProbeLatchesFenceAndRejectsTraffic(t *testing.T) {
+	// Spin up two mock peer /healthz servers reporting a +500ms skewed wall clock
+	// (exceeding MaxOffset=250ms * 0.80 = 200ms). Do NOT call RecordPeerSample directly.
+	makeSkewedPeer := func() *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/healthz" {
+				http.NotFound(w, r)
+				return
+			}
+			skewedNS := time.Now().UTC().Add(500 * time.Millisecond).UnixNano()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":           true,
+				"wall_time_ns": skewedNS,
+			})
+		}))
+	}
+	peer2 := makeSkewedPeer()
+	defer peer2.Close()
+	peer3 := makeSkewedPeer()
+	defer peer3.Close()
+
+	ctx := context.Background()
+	n, err := NewNode(ctx, NodeConfig{
+		Mode:               ModeSelfHosted,
+		NodeID:             1,
+		PartitionID:        "p-prod-skew",
+		DataDir:            t.TempDir(),
+		DisableP2PSnapshot: true,
+		DisableWALSync:     true,
+		ClockSource:        "ntp",
+		ClockMaxOffset:     250 * time.Millisecond,
+		HeartbeatInterval:  50 * time.Millisecond,
+		PeerHTTPAddrs: map[uint64]string{
+			2: peer2.URL,
+			3: peer3.URL,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	defer func() { _ = n.Close(context.Background()) }()
+
+	// Wait for the background production peer clock monitor to latch the fence.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if n.OffsetMonitor().IsFenced() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !n.OffsetMonitor().IsFenced() {
+		t.Fatal("expected production peer clock monitor to automatically latch fence from skewed peers")
+	}
+
+	// Verify /healthz returns 503 with wall_time_ns present.
+	hzResp, err := http.Get(n.HTTPURL() + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	hzBody, _ := io.ReadAll(hzResp.Body)
+	_ = hzResp.Body.Close()
+	if hzResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("GET /healthz status = %d, want 503 (%s)", hzResp.StatusCode, string(hzBody))
+	}
+	var hzJSON map[string]any
+	if err := json.Unmarshal(hzBody, &hzJSON); err != nil {
+		t.Fatalf("unmarshal /healthz: %v", err)
+	}
+	if wt, ok := hzJSON["wall_time_ns"].(float64); !ok || wt <= 0 {
+		t.Fatalf("expected positive wall_time_ns in /healthz, got %v", hzJSON["wall_time_ns"])
+	}
+
+	// Verify BOTH reads and writes are rejected at HTTP data-plane admission with 503.
+	putReq, err := http.NewRequest(http.MethodPut, n.HTTPURL()+"/kv/fenced-key", strings.NewReader("val"))
+	if err != nil {
+		t.Fatalf("NewRequest PUT: %v", err)
+	}
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil {
+		t.Fatalf("PUT /kv/fenced-key: %v", err)
+	}
+	_ = putResp.Body.Close()
+	if putResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("PUT /kv/fenced-key status = %d, want 503", putResp.StatusCode)
+	}
+
+	getResp, err := http.Get(n.HTTPURL() + "/kv/fenced-key")
+	if err != nil {
+		t.Fatalf("GET /kv/fenced-key: %v", err)
+	}
+	_ = getResp.Body.Close()
+	if getResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("GET /kv/fenced-key status = %d, want 503", getResp.StatusCode)
+	}
+
+	v1ReadResp, err := http.Post(n.HTTPURL()+"/v1/kv/read", "application/json", strings.NewReader(`{"partition":"p-prod-skew","key":"k"}`))
+	if err != nil {
+		t.Fatalf("POST /v1/kv/read: %v", err)
+	}
+	_ = v1ReadResp.Body.Close()
+	if v1ReadResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("POST /v1/kv/read status = %d, want 503", v1ReadResp.StatusCode)
+	}
+
+	v1WriteResp, err := http.Post(n.HTTPURL()+"/v1/kv/write", "application/json", strings.NewReader(`{"partition":"p-prod-skew","key":"k","value":"v"}`))
+	if err != nil {
+		t.Fatalf("POST /v1/kv/write: %v", err)
+	}
+	_ = v1WriteResp.Body.Close()
+	if v1WriteResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("POST /v1/kv/write status = %d, want 503", v1WriteResp.StatusCode)
+	}
+
+	// Verify wire-protocol gateway HostProvider also rejects traffic once fenced.
+	if !(*nodeGatewayProvider)(n).IsClosed() {
+		t.Fatal("expected nodeGatewayProvider.IsClosed() == true when clock-fenced")
 	}
 }
