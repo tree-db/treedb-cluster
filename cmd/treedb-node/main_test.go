@@ -244,3 +244,65 @@ func TestTreeDBNodeCLI_QueryOnlyFlags(t *testing.T) {
 		}
 	})
 }
+
+func TestTreeDBNodeCLI_AsyncCRDTFlags(t *testing.T) {
+	t.Run("disabled_by_default", func(t *testing.T) {
+		cfg, err := parseNodeConfig([]string{"-data-dir=" + t.TempDir()})
+		if err != nil {
+			t.Fatalf("parseNodeConfig(defaults): %v", err)
+		}
+		if cfg.AsyncCRDT.Region != "" || len(cfg.AsyncCRDT.Peers) != 0 || cfg.AsyncCRDT.RepairInterval != nil {
+			t.Fatalf("unexpected non-empty async CRDT defaults: %+v", cfg.AsyncCRDT)
+		}
+	})
+
+	t.Run("explicit_flags", func(t *testing.T) {
+		cfg, err := parseNodeConfig([]string{
+			"-data-dir=" + t.TempDir(),
+			"-async-crdt-region=us-east",
+			"-async-crdt-table=profiles",
+			"-async-crdt-policy=CRDT",
+			"-async-crdt-peers=eu-west=http://10.0.0.2:8080,ap-south=http://10.0.0.3:8080",
+			"-async-crdt-repair-interval=15s",
+		})
+		if err != nil {
+			t.Fatalf("parseNodeConfig(explicit): %v", err)
+		}
+		if cfg.AsyncCRDT.Region != "us-east" || cfg.AsyncCRDT.Table != "profiles" || cfg.AsyncCRDT.Policy != "CRDT" {
+			t.Fatalf("unexpected async CRDT config: %+v", cfg.AsyncCRDT)
+		}
+		if cfg.AsyncCRDT.Peers["eu-west"] != "http://10.0.0.2:8080" || cfg.AsyncCRDT.Peers["ap-south"] != "http://10.0.0.3:8080" {
+			t.Fatalf("unexpected async CRDT peers: %+v", cfg.AsyncCRDT.Peers)
+		}
+		if cfg.AsyncCRDT.RepairInterval == nil || *cfg.AsyncCRDT.RepairInterval != 15*time.Second {
+			t.Fatalf("unexpected repair interval: %v", cfg.AsyncCRDT.RepairInterval)
+		}
+	})
+
+	t.Run("invalid_flags_fail_closed", func(t *testing.T) {
+		cases := []struct {
+			name string
+			args []string
+		}{
+			{
+				name: "policy_without_region",
+				args: []string{"-data-dir=" + t.TempDir(), "-async-crdt-policy=LWW_FIELD"},
+			},
+			{
+				name: "negative_repair_interval",
+				args: []string{"-data-dir=" + t.TempDir(), "-async-crdt-region=us-east", "-async-crdt-repair-interval=-1s"},
+			},
+			{
+				name: "bad_peers_syntax",
+				args: []string{"-data-dir=" + t.TempDir(), "-async-crdt-region=us-east", "-async-crdt-peers=missing-equals"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := parseNodeConfig(tc.args); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+					t.Fatalf("%s: expected ErrInvalidConfig, got %v", tc.name, err)
+				}
+			})
+		}
+	})
+}

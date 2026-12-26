@@ -117,6 +117,11 @@ func parseNodeConfig(args []string) (node.NodeConfig, error) {
 		tlsCAFile           = fs.String("tls-ca", "", "path to PEM-encoded root CA bundle for verifying cluster peers/clients")
 		tlsRequireClient    = fs.Bool("tls-require-client-cert", false, "require and verify client X.509 certificates on HTTP endpoints")
 		tlsReloadInterval   = fs.Duration("tls-reload-interval", 5*time.Second, "background check interval for hot-reloading rotated TLS certificates on disk")
+		asyncCRDTRegion     = fs.String("async-crdt-region", "", "optional local region ID enabling opt-in async active-active CRDT replication")
+		asyncCRDTTable      = fs.String("async-crdt-table", "", "table name for opt-in async active-active CRDT replication (defaults to \"default\")")
+		asyncCRDTPolicy     = fs.String("async-crdt-policy", "", "conflict policy for opt-in async active-active CRDT replication: LWW_ROW, LWW_FIELD, or CRDT")
+		asyncCRDTPeers      = fs.String("async-crdt-peers", "", "comma-separated peer region URLs (region=http(s)://host:port,...) for async active-active CRDT replication")
+		asyncCRDTRepairInt  = fs.Duration("async-crdt-repair-interval", 30*time.Second, "periodic Range Merkle anti-entropy repair interval for async CRDT replication (0 disables periodic timer)")
 	)
 	if err := fs.Parse(args); err != nil {
 		return node.NodeConfig{}, err
@@ -347,6 +352,40 @@ func parseNodeConfig(args []string) (node.NodeConfig, error) {
 	}
 	if setFlags["tls-reload-interval"] {
 		cfg.TLS.ReloadCheckInterval = *tlsReloadInterval
+	}
+	if setFlags["async-crdt-region"] {
+		cfg.AsyncCRDT.Region = *asyncCRDTRegion
+	}
+	if setFlags["async-crdt-table"] {
+		cfg.AsyncCRDT.Table = *asyncCRDTTable
+	}
+	if setFlags["async-crdt-policy"] {
+		cfg.AsyncCRDT.Policy = *asyncCRDTPolicy
+	}
+	if setFlags["async-crdt-peers"] {
+		defaultScheme := "http"
+		if cfg.TLS.Enabled() {
+			defaultScheme = "https"
+		}
+		peers, err := node.ParseAsyncCRDTPeers(*asyncCRDTPeers, defaultScheme)
+		if err != nil {
+			return node.NodeConfig{}, err
+		}
+		cfg.AsyncCRDT.Peers = peers
+	}
+	if setFlags["async-crdt-repair-interval"] {
+		d := *asyncCRDTRepairInt
+		if d < 0 {
+			return node.NodeConfig{}, fmt.Errorf("%w: -async-crdt-repair-interval (%s) must be >= 0", virtuallog.ErrInvalidConfig, d)
+		}
+		cfg.AsyncCRDT.RepairInterval = &d
+	}
+	if strings.TrimSpace(cfg.AsyncCRDT.Region) == "" &&
+		(strings.TrimSpace(cfg.AsyncCRDT.Table) != "" ||
+			strings.TrimSpace(cfg.AsyncCRDT.Policy) != "" ||
+			len(cfg.AsyncCRDT.Peers) > 0 ||
+			cfg.AsyncCRDT.RepairInterval != nil) {
+		return node.NodeConfig{}, fmt.Errorf("%w: -async-crdt-region is required when other -async-crdt-* flags are set", virtuallog.ErrInvalidConfig)
 	}
 	if strings.TrimSpace(cfg.QueryDatabase) != "" && cfg.QueryPerRangePrefix {
 		return node.NodeConfig{}, fmt.Errorf("%w: -query-database cannot be combined with -query-per-range-prefix", virtuallog.ErrInvalidConfig)

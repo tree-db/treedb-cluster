@@ -565,6 +565,14 @@ func newSchemaTarget(schema string) (any, bool) {
 		return new(node.JepsenDeleteRequest), true
 	case "node.JepsenCASRequest":
 		return new(node.JepsenCASRequest), true
+	case "node.QueryPlanHTTPRequest":
+		return new(node.QueryPlanHTTPRequest), true
+	case "node.QueryHybridHTTPRequest":
+		return new(node.QueryHybridHTTPRequest), true
+	case "node.AsyncCRDTWriteRequest":
+		return new(node.AsyncCRDTWriteRequest), true
+	case "node.AsyncCRDTMerkleRequest":
+		return new(node.AsyncCRDTMerkleRequest), true
 	case "controlplane.CreatePartitionRequest":
 		return new(controlplane.CreatePartitionRequest), true
 	case "controlplane.MigrateTierRequest":
@@ -1321,6 +1329,11 @@ func TestDocs_SQLDDLAndDRCommandsParseCleanly(t *testing.T) {
 				for _, stmt := range stmts {
 					upper := strings.ToUpper(strings.TrimSpace(stmt))
 					switch {
+					case gateway.IsCloneDatabaseDDL(stmt):
+						if _, err := gateway.ParseCloneDatabaseDDL(stmt, time.Now().UTC()); err != nil {
+							t.Errorf("%s:%d: gateway.ParseCloneDatabaseDDL(%q) failed: %v", rel, blk.startLine, stmt, err)
+							continue
+						}
 					case strings.HasPrefix(upper, "ALTER TABLE") &&
 						(strings.Contains(upper, "ASYNC ACTIVE_ACTIVE") || strings.Contains(upper, "ASYNC ACTIVE-ACTIVE")):
 						if _, err := gateway.ParseAsyncConflictPolicyDDL(stmt); err != nil {

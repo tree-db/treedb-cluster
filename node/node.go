@@ -144,6 +144,8 @@ type Node struct {
 	host             *virtuallog.PartitionHost
 	queryOnly        *QueryOnlyHostManager
 	queryRangeCache  *rangedir.RangeCache
+	branchMgr        *controlplane.PITRBranchManager
+	asyncCRDT        *nodeAsyncCRDT
 	p2pRestoredWM    *replication.Watermark
 
 	cpClient            *controlplane.Client
@@ -280,6 +282,9 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 				_ = n.p2pSrv.Close(context.Background())
 			}
 			_ = n.closeAllCollectionStates()
+			if n.asyncCRDT != nil {
+				_ = n.asyncCRDT.Close()
+			}
 			if n.queryOnly != nil {
 				_ = n.queryOnly.Close()
 			}
@@ -500,6 +505,41 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		}
 	}
 
+	// Opt-in PITR/zero-copy BranchManager for SQL CLONE DATABASE over pgwire:
+	// enabled strictly when --objstore / S3Config is configured (never on
+	// zero-S3 bare-metal ModeSelfHosted).
+	if normCfg.Role != RoleQueryOnly && (strings.TrimSpace(normCfg.S3.Endpoint) != "" || strings.TrimSpace(normCfg.S3.FSDir) != "") {
+		var branchBackend objstore.Backend
+		if normCfg.Mode != ModeSelfHosted && n.objBackend != nil {
+			branchBackend = n.objBackend
+		} else {
+			branchBackend, err = buildObjstoreBackend(normCfg.S3)
+			if err != nil {
+				n.closeManagedPartitions()
+				return nil, fmt.Errorf("node: init branch manager objstore backend: %w", err)
+			}
+		}
+		bm, berr := controlplane.NewPITRBranchManager(controlplane.PITRBranchConfig{
+			Backend: branchBackend,
+			Prefix:  normCfg.S3.Prefix,
+		})
+		if berr != nil {
+			n.closeManagedPartitions()
+			return nil, fmt.Errorf("node: init branch manager: %w", berr)
+		}
+		n.branchMgr = bm
+		protoCfg.BranchManager = bm
+	}
+
+	if normCfg.AsyncCRDT.Region != "" {
+		ac, aerr := newNodeAsyncCRDT(normCfg.AsyncCRDT, normCfg.NodeID, n.clock, n.forwardClient, normCfg.MaxBodyBytes)
+		if aerr != nil {
+			n.closeManagedPartitions()
+			return nil, aerr
+		}
+		n.asyncCRDT = ac
+	}
+
 	httpLn, err := net.Listen("tcp", normCfg.HTTPAddr)
 	if err != nil {
 		n.closeManagedPartitions()
@@ -541,6 +581,12 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	mux.HandleFunc("/v1/query/plan", n.handleV1QueryPlan)
 	mux.HandleFunc("/v1/query/hybrid", n.handleV1QueryHybrid)
 
+	// Opt-in async active-active CRDT HTTP/JSON API
+	mux.HandleFunc("/v1/async-crdt/write", n.rejectClockFenced(n.rejectQueryOnlyWrite(n.handleV1AsyncCRDTWrite)))
+	mux.HandleFunc("/v1/async-crdt/replicate", n.rejectQueryOnlyWrite(n.handleV1AsyncCRDTReplicate))
+	mux.HandleFunc("/v1/async-crdt/merkle", n.rejectQueryOnlyWrite(n.handleV1AsyncCRDTMerkle))
+	mux.HandleFunc("/v1/async-crdt/stats", n.handleV1AsyncCRDTStats)
+
 	// Phase 2 Control Plane Node Admin API
 	mux.HandleFunc("/v1/admin/mount", n.rejectQueryOnlyWrite(n.handleV1AdminMount))
 	mux.HandleFunc("/v1/admin/promote-replica", n.handleV1AdminPromoteReplica)
@@ -567,9 +613,19 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		n.startControlPlaneHeartbeat(initialRestored)
 	}
 	n.ensurePeerClockMonitorStarted()
+	n.startAsyncCRDTLoops()
 
 	cleanup = false
 	return n, nil
+}
+
+// BranchManager returns the node's opt-in PITRBranchManager when --objstore /
+// S3Config is configured on an OLTP node, or nil on zero-S3 deployments.
+func (n *Node) BranchManager() *controlplane.PITRBranchManager {
+	if n == nil {
+		return nil
+	}
+	return n.branchMgr
 }
 
 func (n *Node) closeManagedPartitions() {
@@ -1354,6 +1410,11 @@ func (n *Node) Close(ctx context.Context) error {
 			if err := n.httpSrv.Shutdown(ctx); err != nil {
 				n.closeErr = err
 				_ = n.httpSrv.Close()
+			}
+		}
+		if n.asyncCRDT != nil {
+			if err := n.asyncCRDT.Close(); err != nil && n.closeErr == nil {
+				n.closeErr = err
 			}
 		}
 		if n.p2pSrv != nil {

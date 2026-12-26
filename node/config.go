@@ -411,6 +411,7 @@ type NodeConfig struct {
 	ReadHeaderTimeout   time.Duration     `json:"read_header_timeout,omitempty"`
 	MaxBodyBytes        int64             `json:"max_body_bytes,omitempty"`
 	TLS                 TLSConfig         `json:"tls,omitempty"`
+	AsyncCRDT           AsyncCRDTConfig   `json:"async_crdt,omitempty"`
 }
 
 func (cfg NodeConfig) isDynamicControlPlane() bool {
@@ -581,6 +582,15 @@ func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 		out.S3.Prefix = normalizeObjstorePrefix(out.S3.Prefix, out.PartitionID)
 	} else {
 		out.S3.Prefix = strings.Trim(strings.ReplaceAll(strings.TrimSpace(out.S3.Prefix), "\\", "/"), "/")
+	}
+
+	normAsyncCRDT, err := normalizeAsyncCRDTConfig(out.AsyncCRDT, defaultScheme)
+	if err != nil {
+		return NodeConfig{}, err
+	}
+	out.AsyncCRDT = normAsyncCRDT
+	if out.Role == RoleQueryOnly && out.AsyncCRDT.Region != "" {
+		return NodeConfig{}, fmt.Errorf("%w: async_crdt cannot be enabled on -role=query-only nodes", virtuallog.ErrInvalidConfig)
 	}
 
 	if out.Role == RoleQueryOnly {

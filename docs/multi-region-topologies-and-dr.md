@@ -98,6 +98,7 @@ treedb-controlplane dr-recover \
 Execute fenced disaster-recovery cutover and materialize recovered ranges locally in the surviving region using a mode `0600` `-config` file (which may supply credentials alone alongside `-objstore`/`-objstore-dr-mirror` flags, or declare `objstore`/`objstore_dr_mirror` directly in the JSON config):
 
 ```sh
+install -m 0600 /dev/null /etc/treedb/dr.json
 cat <<'EOF' > /etc/treedb/dr.json
 {
   "s3": {
