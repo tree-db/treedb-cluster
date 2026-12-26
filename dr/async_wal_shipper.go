@@ -612,7 +612,7 @@ func (s *AsyncWALShipper) MirrorRangeSnapshot(ctx context.Context, rangeID strin
 	st.mirrorMu.Lock()
 	defer st.mirrorMu.Unlock()
 
-	if err := s.verifyNotFencedUnlocked(ctx); err != nil {
+	if err := s.verifyNotFencedMirror(ctx); err != nil {
 		return nil, err
 	}
 	s.flushMu.Lock()
@@ -625,17 +625,21 @@ func (s *AsyncWALShipper) MirrorRangeSnapshot(ctx context.Context, rangeID strin
 
 	rangePrefix := RangeSnapshotPrefix(s.prefix, rangeID)
 	fencedDst := &fencedMirrorBackend{
-		inner: s.drBackend, cond: s.drCond,
-		pointerKey:    joinKey(rangePrefix, objstore.DefaultManifestFileName),
-		expectedETag:  expectedETag,
-		verifyEpochFn: s.verifyNotFencedUnlocked,
+		inner:      s.drBackend,
+		pointerKey: joinKey(rangePrefix, objstore.DefaultManifestFileName),
+		publishPointerFn: func(pctx context.Context, key string, data []byte) (string, error) {
+			return s.publishMirrorPointer(pctx, key, data, expectedETag)
+		},
 	}
 	man, stats, err := objstore.MirrorSnapshot(ctx, s.primary, fencedDst, rangePrefix, objstore.MirrorOptions{
 		Concurrency: s.mirrorConcurrency,
 	})
 	if err != nil {
 		if errors.Is(err, ErrFenced) || errors.Is(err, objstore.ErrPreconditionFailed) {
-			return nil, s.tripFence(fmt.Errorf("%w: mirror snapshot %s: %w", ErrFenced, rangeID, err))
+			s.flushMu.Lock()
+			fencedErr := s.tripFence(fmt.Errorf("%w: mirror snapshot %s: %w", ErrFenced, rangeID, err))
+			s.flushMu.Unlock()
+			return nil, fencedErr
 		}
 		return nil, fmt.Errorf("dr: mirror snapshot %s: %w", rangeID, err)
 	}
@@ -873,7 +877,10 @@ func (s *AsyncWALShipper) ensureEpochLoadedLocked(ctx context.Context) error {
 	return s.persistEpochManifestLocked(ctx)
 }
 
-func (s *AsyncWALShipper) verifyNotFencedUnlocked(ctx context.Context) error {
+// verifyNotFencedMirror checks remote DRGeneration before starting an unlocked
+// snapshot blob copy and serializes any fence transition under flushMu so
+// concurrent FlushOnce and snapshot pointer publications observe the fence atomically.
+func (s *AsyncWALShipper) verifyNotFencedMirror(ctx context.Context) error {
 	if s.fenced.Load() {
 		return fmt.Errorf("%w: %w", ErrFenced, objstore.ErrPreconditionFailed)
 	}
@@ -890,9 +897,34 @@ func (s *AsyncWALShipper) verifyNotFencedUnlocked(ctx context.Context) error {
 		return fmt.Errorf("dr: decode epoch manifest %q: %w", epochKey, uerr)
 	}
 	if loaded.DRGeneration > s.drGeneration {
-		return s.tripFence(fmt.Errorf("%w: %w: DR generation %d > local %d", ErrFenced, objstore.ErrPreconditionFailed, loaded.DRGeneration, s.drGeneration))
+		s.flushMu.Lock()
+		fencedErr := s.tripFence(fmt.Errorf("%w: %w: DR generation %d > local %d", ErrFenced, objstore.ErrPreconditionFailed, loaded.DRGeneration, s.drGeneration))
+		s.flushMu.Unlock()
+		return fencedErr
 	}
 	return nil
+}
+
+// publishMirrorPointer serializes the final range snapshot pointer CAS and
+// remote DRGeneration check under flushMu alongside WAL publications and local
+// fence transitions, while heavy immutable object blob copies stay unlocked.
+func (s *AsyncWALShipper) publishMirrorPointer(ctx context.Context, key string, data []byte, expectedETag string) (string, error) {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+	if s.fenced.Load() {
+		return "", fmt.Errorf("%w: %w", ErrFenced, objstore.ErrPreconditionFailed)
+	}
+	if err := s.verifyNotFencedLocked(ctx); err != nil {
+		return "", err
+	}
+	etag, err := putConditional(ctx, s.drCond, key, data, expectedETag)
+	if err != nil {
+		if errors.Is(err, objstore.ErrPreconditionFailed) {
+			return "", s.tripFence(fmt.Errorf("%w: snapshot pointer %q: %w", ErrFenced, key, err))
+		}
+		return "", err
+	}
+	return etag, nil
 }
 
 func (s *AsyncWALShipper) verifyNotFencedLocked(ctx context.Context) error {
@@ -968,26 +1000,19 @@ func (s *AsyncWALShipper) tripFence(err error) error {
 	return err
 }
 
-// fencedMirrorBackend wraps DRBackend for objstore.MirrorSnapshot so pointer
-// manifest updates re-verify cluster DRGeneration and use CAS PutIfMatch /
-// PutIfAbsent instead of unfenced Put.
+// fencedMirrorBackend wraps DRBackend for objstore.MirrorSnapshot so immutable
+// snapshot blobs stream in parallel outside flushMu while pointer manifest
+// updates serialize DRGeneration verification and CAS publication under flushMu.
 type fencedMirrorBackend struct {
-	inner         objstore.Backend
-	cond          objstore.ConditionalBackend
-	pointerKey    string
-	expectedETag  string
-	newETag       string
-	verifyEpochFn func(context.Context) error
+	inner            objstore.Backend
+	pointerKey       string
+	newETag          string
+	publishPointerFn func(ctx context.Context, key string, data []byte) (string, error)
 }
 
 func (f *fencedMirrorBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
 	if key == f.pointerKey {
-		if f.verifyEpochFn != nil {
-			if err := f.verifyEpochFn(ctx); err != nil {
-				return err
-			}
-		}
-		etag, err := putConditional(ctx, f.cond, key, data, f.expectedETag)
+		etag, err := f.publishPointerFn(ctx, key, data)
 		if err != nil {
 			return err
 		}
