@@ -485,7 +485,7 @@ func TestNode_AsyncCRDT_MerkleHTTPErrorFailsClosed(t *testing.T) {
 			}
 			// Return an empty tree digest (which diverges from our local non-empty tree).
 			emptyDigest := encodeMerkleDigestWire(asyncmm.NewRangeMerkleTree().Digest())
-			writeJSON(w, http.StatusOK, AsyncCRDTMerkleResponse{Op: "digest", Digest: &emptyDigest})
+			writeJSON(w, http.StatusOK, AsyncCRDTMerkleResponse{Op: "digest", Region: "eu-west", Digest: &emptyDigest})
 			return
 		}
 		if req.Op == "buckets" {
@@ -537,8 +537,8 @@ func TestNode_AsyncCRDT_MerkleHTTPErrorFailsClosed(t *testing.T) {
 	// httpMerklePeerAdapter + failClosedLocalMerklePeer MUST abort WITHOUT
 	// calling local ApplyMerkleRepairEntries or bumping MerkleSyncsTotal.
 	failMode.Store(2)
-	if _, err := n.RepairAsyncCRDTPeer(ctx, "eu-west"); err == nil {
-		t.Fatal("expected RepairAsyncCRDTPeer to fail on buckets HTTP 500")
+	if _, err := n.RepairAsyncCRDTPeer(ctx, "eu-west"); err == nil || !strings.Contains(err.Error(), "injected buckets 500") {
+		t.Fatalf("expected RepairAsyncCRDTPeer to fail on buckets HTTP 500, got %v", err)
 	}
 
 	stats := n.AsyncCRDT().LagStats()
