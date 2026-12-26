@@ -222,6 +222,32 @@ func TestDRRecover_ConfigFileEnvAndPermGuard(t *testing.T) {
 		if gotMixed.AccessKeyID != "AK_EXPLICIT" || gotMixed.SecretAccessKey != "" {
 			t.Fatalf("explicit empty secret flag unexpectedly pulled ambient R2 secret: %+v", gotMixed)
 		}
+		// Setting ONLY one credential flag (counterpart genuinely absent from setFlags)
+		// must NOT pair with ambient R2_* credentials.
+		gotSingleFlag := resolveDRCreds("r2://acct123/mybucket/pfx", true, drS3Creds{}, drS3Creds{AccessKeyID: "AK_ONLY_FLAG"}, map[string]bool{
+			"dr-s3-access-key": true,
+		})
+		if gotSingleFlag.AccessKeyID != "AK_ONLY_FLAG" || gotSingleFlag.SecretAccessKey != "" {
+			t.Fatalf("single CLI access-key flag unexpectedly paired with ambient R2 secret: %+v", gotSingleFlag)
+		}
+		// Partial config or TREEDB_* env credential must NOT pair with ambient R2_*.
+		gotSingleCfg := resolveDRCreds("r2://acct123/mybucket/pfx", true, drS3Creds{AccessKeyID: "AK_ONLY_CFG"}, drS3Creds{}, map[string]bool{})
+		if gotSingleCfg.AccessKeyID != "AK_ONLY_CFG" || gotSingleCfg.SecretAccessKey != "" {
+			t.Fatalf("single config access key unexpectedly paired with ambient R2 secret: %+v", gotSingleCfg)
+		}
+		t.Setenv("TREEDB_DR_S3_ACCESS_KEY", "AK_ONLY_ENV")
+		gotSingleEnv := resolveDRCreds("r2://acct123/mybucket/pfx", true, drS3Creds{}, drS3Creds{}, map[string]bool{})
+		if gotSingleEnv.AccessKeyID != "AK_ONLY_ENV" || gotSingleEnv.SecretAccessKey != "" {
+			t.Fatalf("single TREEDB_* env access key unexpectedly paired with ambient R2 secret: %+v", gotSingleEnv)
+		}
+		t.Setenv("TREEDB_DR_S3_ACCESS_KEY", "")
+		// Incomplete credential pairs must fail closed in openObjStoreURI without leaking secrets.
+		if _, _, err := openObjStoreURI("r2://acct123/mybucket/pfx", "", "AK_ONLY_FLAG", ""); !errors.Is(err, dr.ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig for incomplete r2 pair, got %v", err)
+		}
+		if _, _, err := openObjStoreURI("s3://mybucket/pfx", "us-east-1", "", "SECRET_ONLY_LEAK_CHECK"); !errors.Is(err, dr.ErrInvalidConfig) || strings.Contains(err.Error(), "SECRET_ONLY_LEAK_CHECK") {
+			t.Fatalf("expected secret-free ErrInvalidConfig for incomplete s3 pair, got %v", err)
+		}
 	})
 
 	t.Run("oversized_config_exceeding_1MiB_fails_closed", func(t *testing.T) {

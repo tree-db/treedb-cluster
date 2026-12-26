@@ -211,13 +211,9 @@ func resolveDRCreds(uri string, isDR bool, fromCfg, fromFlag drS3Creds, setFlags
 		out.SecretAccessKey = strings.TrimSpace(fromFlag.SecretAccessKey)
 	}
 
-	if isR2URI(uri) {
-		if !setFlags[flagAK] && out.AccessKeyID == "" {
-			out.AccessKeyID = strings.TrimSpace(os.Getenv("R2_ACCESS_KEY_ID"))
-		}
-		if !setFlags[flagSK] && out.SecretAccessKey == "" {
-			out.SecretAccessKey = strings.TrimSpace(os.Getenv("R2_SECRET_ACCESS_KEY"))
-		}
+	if isR2URI(uri) && !setFlags[flagAK] && !setFlags[flagSK] && out.AccessKeyID == "" && out.SecretAccessKey == "" {
+		out.AccessKeyID = strings.TrimSpace(os.Getenv("R2_ACCESS_KEY_ID"))
+		out.SecretAccessKey = strings.TrimSpace(os.Getenv("R2_SECRET_ACCESS_KEY"))
 	}
 	return out
 }
@@ -433,6 +429,9 @@ func openObjStoreURI(rawURI, region, accessKey, secretKey string) (objstore.Back
 		if bucket == "" {
 			return nil, "", fmt.Errorf("%w: missing s3 bucket in %q", dr.ErrInvalidConfig, trimmed)
 		}
+		if (strings.TrimSpace(accessKey) == "") != (strings.TrimSpace(secretKey) == "") {
+			return nil, "", fmt.Errorf("%w: incomplete s3 credentials for %q (access key and secret key must both be set)", dr.ErrInvalidConfig, trimmed)
+		}
 		b, err := objstore.NewS3Backend(region, bucket, accessKey, secretKey)
 		return b, strings.Trim(u.Path, "/"), err
 	case "r2":
@@ -440,6 +439,9 @@ func openObjStoreURI(rawURI, region, accessKey, secretKey string) (objstore.Back
 		parts := strings.SplitN(strings.Trim(u.Path, "/"), "/", 2)
 		if accountID == "" || len(parts) == 0 || parts[0] == "" {
 			return nil, "", fmt.Errorf("%w: expected r2://<account-id>/<bucket>[/<prefix>], got %q", dr.ErrInvalidConfig, trimmed)
+		}
+		if (strings.TrimSpace(accessKey) == "") != (strings.TrimSpace(secretKey) == "") {
+			return nil, "", fmt.Errorf("%w: incomplete r2 credentials for %q (access key and secret key must both be set)", dr.ErrInvalidConfig, trimmed)
 		}
 		derivedPrefix := ""
 		if len(parts) == 2 {
