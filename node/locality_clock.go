@@ -16,6 +16,13 @@ import (
 	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
+const (
+	peerClockProbeMaxConcurrency = 8
+	peerClockProbePerPeerTimeout = 1 * time.Second
+	peerClockProbeRoundTimeout   = 3 * time.Second
+	peerClockSampleTTL           = 30 * time.Second
+)
+
 type nodeClockResources struct {
 	sourceName    string
 	clock         *hlc.Clock
@@ -141,19 +148,41 @@ func (n *Node) Locality() controlplane.Locality {
 	return n.locality.Clone()
 }
 
+// isClockFencedFast checks the latched fence state on hot request and gateway
+// paths without allocating or scanning the peer sample map.
+func (n *Node) isClockFencedFast() bool {
+	if n == nil {
+		return false
+	}
+	if n.clockFenced.Load() {
+		return true
+	}
+	if n.offsetMonitor != nil && n.offsetMonitor.IsFenced() {
+		n.clockFenced.Store(true)
+		return true
+	}
+	return false
+}
+
+// isClockFenced evaluates health probes (/healthz, /v1/health, heartbeats),
+// latching clockFenced if OffsetMonitor transitions into the fenced state.
 func (n *Node) isClockFenced() bool {
+	if n.isClockFencedFast() {
+		return true
+	}
 	if n == nil || n.offsetMonitor == nil {
 		return false
 	}
-	if n.offsetMonitor.IsFenced() {
+	if n.offsetMonitor.CheckHealthy(time.Now()) != nil {
+		n.clockFenced.Store(true)
 		return true
 	}
-	return n.offsetMonitor.CheckHealthy(time.Now()) != nil
+	return false
 }
 
 func (n *Node) rejectClockFenced(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if n.isClockFenced() {
+		if n.isClockFencedFast() {
 			writeAPIError(w, http.StatusServiceUnavailable, "clock_fenced", "node clock offset exceeded max_offset; node is self-fenced")
 			return
 		}
@@ -166,10 +195,45 @@ type peerClockTarget struct {
 	url string
 }
 
-func (n *Node) collectPeerClockTargets(ctx context.Context) []peerClockTarget {
+type peerClockSample struct {
+	peerID     string
+	offset     time.Duration
+	rtt        time.Duration
+	recordedAt time.Time
+}
+
+// collectPeerClockTargets merges static PeerHTTPAddrs and Control Plane nodes,
+// deduplicating strictly by normalized endpoint URL so a physical peer listed
+// in both discovery sources can never cast two votes.
+// authoritative is true when the returned slice represents the complete current
+// membership (i.e., either no Control Plane is configured or ListNodes succeeded).
+func (n *Node) collectPeerClockTargets(ctx context.Context) (targets []peerClockTarget, authoritative bool) {
 	selfURL := strings.TrimRight(strings.TrimSpace(n.AdvertiseHTTPURL()), "/")
 	selfID := strings.TrimSpace(n.cfg.ControlPlaneNodeID)
-	seen := make(map[string]string, 8) // peerID -> url
+	// Key strictly by normalized URL so one physical peer gets at most one vote.
+	// Control Plane NodeIDs take precedence over synthetic static "peer-<id>" keys.
+	byURL := make(map[string]string, 8)
+
+	authoritative = true
+	if n.cpClient != nil {
+		listCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		nodes, err := n.cpClient.ListNodes(listCtx)
+		cancel()
+		if err != nil {
+			authoritative = false
+		} else {
+			for _, nd := range nodes {
+				if nd == nil || strings.TrimSpace(nd.NodeID) == "" || nd.NodeID == selfID {
+					continue
+				}
+				u, uerr := normalizeHTTPURLWithDefaultScheme(nd.Addr, n.tls.scheme())
+				if uerr != nil || u == "" || u == selfURL {
+					continue
+				}
+				byURL[u] = nd.NodeID
+			}
+		}
+	}
 
 	n.routeMu.RLock()
 	for id, rawURL := range n.peerHTTPAddrs {
@@ -180,52 +244,36 @@ func (n *Node) collectPeerClockTargets(ctx context.Context) []peerClockTarget {
 		if u == "" || u == selfURL {
 			continue
 		}
-		seen[fmt.Sprintf("peer-%d", id)] = u
+		if _, exists := byURL[u]; !exists {
+			byURL[u] = fmt.Sprintf("peer-%d", id)
+		}
 	}
 	n.routeMu.RUnlock()
 
-	if n.cpClient != nil {
-		listCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		nodes, err := n.cpClient.ListNodes(listCtx)
-		cancel()
-		if err == nil {
-			for _, nd := range nodes {
-				if nd == nil || strings.TrimSpace(nd.NodeID) == "" || nd.NodeID == selfID {
-					continue
-				}
-				u, uerr := normalizeHTTPURLWithDefaultScheme(nd.Addr, n.tls.scheme())
-				if uerr != nil || u == "" || u == selfURL {
-					continue
-				}
-				seen[nd.NodeID] = u
-			}
-		}
+	if len(byURL) == 0 {
+		return nil, authoritative
 	}
-
-	if len(seen) == 0 {
-		return nil
+	urls := make([]string, 0, len(byURL))
+	for u := range byURL {
+		urls = append(urls, u)
 	}
-	ids := make([]string, 0, len(seen))
-	for id := range seen {
-		ids = append(ids, id)
+	sort.Strings(urls)
+	out := make([]peerClockTarget, 0, len(urls))
+	for _, u := range urls {
+		out = append(out, peerClockTarget{id: byURL[u], url: u})
 	}
-	sort.Strings(ids)
-	out := make([]peerClockTarget, 0, len(ids))
-	for _, id := range ids {
-		out = append(out, peerClockTarget{id: id, url: seen[id]})
-	}
-	return out
+	return out, authoritative
 }
 
-func (n *Node) probePeerClockOnce(ctx context.Context, target peerClockTarget) {
-	if n.offsetMonitor == nil || target.url == "" {
-		return
+func (n *Node) probePeerClockOnce(ctx context.Context, target peerClockTarget) (peerClockSample, bool) {
+	if target.url == "" {
+		return peerClockSample{}, false
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, peerClockProbePerPeerTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, target.url+"/healthz", nil)
 	if err != nil {
-		return
+		return peerClockSample{}, false
 	}
 	client := n.forwardClient
 	if client == nil {
@@ -234,19 +282,19 @@ func (n *Node) probePeerClockOnce(ctx context.Context, target peerClockTarget) {
 	t0 := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
-		return
+		return peerClockSample{}, false
 	}
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	_ = resp.Body.Close()
 	t1 := time.Now()
 	if readErr != nil || (resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusServiceUnavailable) {
-		return
+		return peerClockSample{}, false
 	}
 	var payload struct {
 		WallTimeNS int64 `json:"wall_time_ns"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil || payload.WallTimeNS <= 0 {
-		return
+		return peerClockSample{}, false
 	}
 	rtt := t1.Sub(t0)
 	if rtt < 0 {
@@ -254,11 +302,106 @@ func (n *Node) probePeerClockOnce(ctx context.Context, target peerClockTarget) {
 	}
 	localMid := t0.Add(rtt / 2)
 	offset := localMid.Sub(time.Unix(0, payload.WallTimeNS))
-	n.offsetMonitor.RecordPeerSample(target.id, offset, rtt, t1)
+	return peerClockSample{
+		peerID:     target.id,
+		offset:     offset,
+		rtt:        rtt,
+		recordedAt: t1,
+	}, true
 }
 
-func (n *Node) startPeerClockMonitor() {
-	if n == nil || n.offsetMonitor == nil {
+func (n *Node) runPeerClockProbeRound(ctx context.Context, cache map[string]peerClockSample) {
+	targets, authoritative := n.collectPeerClockTargets(ctx)
+	if authoritative {
+		active := make(map[string]struct{}, len(targets))
+		for _, tgt := range targets {
+			active[tgt.id] = struct{}{}
+		}
+		for peerID := range cache {
+			if _, keep := active[peerID]; !keep {
+				delete(cache, peerID)
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+
+	// Probe peers concurrently with bounded parallelism under an overall round
+	// deadline well below the 30s sample TTL so slow/unreachable peers cannot
+	// age out early successful samples or trigger partial-round fencing.
+	roundCtx, cancel := context.WithTimeout(ctx, peerClockProbeRoundTimeout)
+	defer cancel()
+
+	sem := make(chan struct{}, min(len(targets), peerClockProbeMaxConcurrency))
+	var (
+		wg           sync.WaitGroup
+		mu           sync.Mutex
+		roundSamples = make([]peerClockSample, 0, len(targets))
+	)
+	for _, tgt := range targets {
+		if roundCtx.Err() != nil {
+			break
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-roundCtx.Done():
+		}
+		if roundCtx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func(t peerClockTarget) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if sample, ok := n.probePeerClockOnce(roundCtx, t); ok {
+				mu.Lock()
+				roundSamples = append(roundSamples, sample)
+				mu.Unlock()
+			}
+		}(tgt)
+	}
+	wg.Wait()
+
+	now := time.Now()
+	for _, s := range roundSamples {
+		cache[s.peerID] = s
+	}
+	// Prune expired entries from the monitor-local cache.
+	for peerID, s := range cache {
+		if now.Sub(s.recordedAt) > peerClockSampleTTL {
+			delete(cache, peerID)
+		}
+	}
+	if len(cache) == 0 {
+		return
+	}
+
+	// Evaluate the full reconciled peer set atomically against a round-local
+	// OffsetMonitor so partial rounds and removed peers never pollute the live
+	// fence state. Only latch n.offsetMonitor + clockFenced when the full
+	// reconciled round exceeds the majority-median threshold.
+	maxOffset := n.cfg.ClockMaxOffset
+	if maxOffset <= 0 {
+		maxOffset = hlc.DefaultMaxOffset
+	}
+	roundMon := hlc.NewOffsetMonitor(hlc.OffsetMonitorConfig{
+		MaxOffset: maxOffset,
+	})
+	for _, s := range cache {
+		roundMon.RecordPeerSample(s.peerID, s.offset, s.rtt, s.recordedAt)
+	}
+	if roundMon.CheckHealthy(now) != nil {
+		for _, s := range cache {
+			n.offsetMonitor.RecordPeerSample(s.peerID, s.offset, s.rtt, s.recordedAt)
+		}
+		_ = n.offsetMonitor.CheckHealthy(now)
+		n.clockFenced.Store(true)
+	}
+}
+
+func (n *Node) ensurePeerClockMonitorStarted() {
+	if n == nil || n.offsetMonitor == nil || n.baseCtx == nil {
 		return
 	}
 	n.routeMu.RLock()
@@ -267,6 +410,16 @@ func (n *Node) startPeerClockMonitor() {
 	if !hasStaticPeers && n.cpClient == nil {
 		return
 	}
+
+	n.peerClockMu.Lock()
+	if n.peerClockStarted || n.isClosed() || n.baseCtx.Err() != nil {
+		n.peerClockMu.Unlock()
+		return
+	}
+	n.peerClockStarted = true
+	n.bgWG.Add(1)
+	n.peerClockMu.Unlock()
+
 	interval := n.cfg.HeartbeatInterval
 	if interval <= 0 {
 		interval = defaultHeartbeatInterval
@@ -278,22 +431,10 @@ func (n *Node) startPeerClockMonitor() {
 		interval = 50 * time.Millisecond
 	}
 
-	n.bgWG.Add(1)
 	go func() {
 		defer n.bgWG.Done()
-		probeAll := func() {
-			targets := n.collectPeerClockTargets(n.baseCtx)
-			for _, tgt := range targets {
-				if n.baseCtx.Err() != nil {
-					return
-				}
-				n.probePeerClockOnce(n.baseCtx, tgt)
-			}
-			if len(targets) > 0 {
-				_ = n.offsetMonitor.CheckHealthy(time.Now())
-			}
-		}
-		probeAll()
+		cache := make(map[string]peerClockSample, 8)
+		n.runPeerClockProbeRound(n.baseCtx, cache)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -301,7 +442,10 @@ func (n *Node) startPeerClockMonitor() {
 			case <-n.baseCtx.Done():
 				return
 			case <-ticker.C:
-				probeAll()
+				if n.isClockFencedFast() {
+					return
+				}
+				n.runPeerClockProbeRound(n.baseCtx, cache)
 			}
 		}
 	}()

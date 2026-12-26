@@ -560,3 +560,171 @@ func TestNode_ProductionPeerClockProbeLatchesFenceAndRejectsTraffic(t *testing.T
 		t.Fatal("expected nodeGatewayProvider.IsClosed() == true when clock-fenced")
 	}
 }
+
+func TestNode_PeerClockMonitor_DedupRemovedPeersAndLatePeerInstall(t *testing.T) {
+	ctx := context.Background()
+
+	makePeer := func(skew time.Duration, delay time.Duration) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if delay > 0 {
+				select {
+				case <-time.After(delay):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":           true,
+				"wall_time_ns": time.Now().UTC().Add(skew).UnixNano(),
+			})
+		}))
+	}
+
+	t.Run("deduplicates_same_endpoint_across_static_and_controlplane", func(t *testing.T) {
+		cpSrv, ctrl := startInProcessControlPlane(t, nil)
+		skewed := makePeer(600*time.Millisecond, 0)
+		defer skewed.Close()
+		if _, err := ctrl.RegisterNode(ctx, controlplane.NodeInfo{
+			NodeID: "cp-skewed-peer",
+			AZ:     "az-1",
+			Addr:   skewed.URL,
+			Role:   controlplane.NodeRoleCompute,
+		}); err != nil {
+			t.Fatalf("RegisterNode: %v", err)
+		}
+
+		n, err := NewNode(ctx, NodeConfig{
+			ControlPlaneURL:    cpSrv.URL,
+			ControlPlaneNodeID: "node-dedup-self",
+			DataDir:            t.TempDir(),
+			ClockMaxOffset:     250 * time.Millisecond,
+			HeartbeatInterval:  50 * time.Millisecond,
+			PeerHTTPAddrs:      map[uint64]string{2: skewed.URL},
+		})
+		if err != nil {
+			t.Fatalf("NewNode: %v", err)
+		}
+		defer func() { _ = n.Close(context.Background()) }()
+
+		targets, auth := n.collectPeerClockTargets(ctx)
+		if !auth {
+			t.Fatal("expected authoritative target list")
+		}
+		if len(targets) != 1 {
+			t.Fatalf("expected 1 deduplicated peer target, got %+v", targets)
+		}
+		time.Sleep(200 * time.Millisecond)
+		if n.isClockFencedFast() {
+			t.Fatal("single physical skewed peer must NOT cast 2 votes and fence healthy node")
+		}
+	})
+
+	t.Run("replacing_single_skewed_peer_purges_removed_peer_and_does_not_fence", func(t *testing.T) {
+		skewA := makePeer(600*time.Millisecond, 0)
+		defer skewA.Close()
+		skewB := makePeer(600*time.Millisecond, 0)
+		defer skewB.Close()
+
+		n, err := NewNode(ctx, NodeConfig{
+			Mode:               ModeSelfHosted,
+			NodeID:             1,
+			PartitionID:        "p-replace-peer",
+			DataDir:            t.TempDir(),
+			DisableP2PSnapshot: true,
+			DisableWALSync:     true,
+			ClockMaxOffset:     250 * time.Millisecond,
+			HeartbeatInterval:  50 * time.Millisecond,
+			PeerHTTPAddrs:      map[uint64]string{2: skewA.URL},
+		})
+		if err != nil {
+			t.Fatalf("NewNode: %v", err)
+		}
+		defer func() { _ = n.Close(context.Background()) }()
+
+		time.Sleep(150 * time.Millisecond)
+		// Replace sole peer 2 with sole peer 3 — neither config ever had 2 peers!
+		n.SetPeerHTTPAddrs(map[uint64]string{3: skewB.URL})
+		time.Sleep(200 * time.Millisecond)
+		if n.isClockFencedFast() {
+			t.Fatal("replacing sole skewed peer with another sole skewed peer must NOT accumulate 2 votes and fence")
+		}
+	})
+
+	t.Run("late_SetPeerHTTPAddrs_starts_monitor_and_fences_with_two_skewed_peers", func(t *testing.T) {
+		skew1 := makePeer(600*time.Millisecond, 0)
+		defer skew1.Close()
+		skew2 := makePeer(600*time.Millisecond, 0)
+		defer skew2.Close()
+
+		// Start with empty PeerHTTPAddrs and no ControlPlane.
+		n, err := NewNode(ctx, NodeConfig{
+			Mode:               ModeSelfHosted,
+			NodeID:             1,
+			PartitionID:        "p-late-peers",
+			DataDir:            t.TempDir(),
+			DisableP2PSnapshot: true,
+			DisableWALSync:     true,
+			ClockMaxOffset:     250 * time.Millisecond,
+			HeartbeatInterval:  50 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewNode: %v", err)
+		}
+		defer func() { _ = n.Close(context.Background()) }()
+
+		// Install peers after startup via SetPeerHTTPAddrs.
+		n.SetPeerHTTPAddrs(map[uint64]string{2: skew1.URL, 3: skew2.URL})
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if n.isClockFencedFast() {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if !n.isClockFencedFast() {
+			t.Fatal("expected monitor started by SetPeerHTTPAddrs to latch clock fence")
+		}
+	})
+
+	t.Run("partial_round_does_not_prematurely_fence_when_healthy_majority_is_slower", func(t *testing.T) {
+		// 2 fast skewed peers + 2 slightly slower healthy peers -> no strict majority skewed!
+		skew1 := makePeer(600*time.Millisecond, 0)
+		defer skew1.Close()
+		skew2 := makePeer(600*time.Millisecond, 0)
+		defer skew2.Close()
+		ok1 := makePeer(0, 120*time.Millisecond)
+		defer ok1.Close()
+		ok2 := makePeer(0, 120*time.Millisecond)
+		defer ok2.Close()
+
+		n, err := NewNode(ctx, NodeConfig{
+			Mode:               ModeSelfHosted,
+			NodeID:             1,
+			PartitionID:        "p-partial-round",
+			DataDir:            t.TempDir(),
+			DisableP2PSnapshot: true,
+			DisableWALSync:     true,
+			ClockMaxOffset:     250 * time.Millisecond,
+			HeartbeatInterval:  200 * time.Millisecond,
+			PeerHTTPAddrs: map[uint64]string{
+				2: skew1.URL,
+				3: skew2.URL,
+				4: ok1.URL,
+				5: ok2.URL,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewNode: %v", err)
+		}
+		defer func() { _ = n.Close(context.Background()) }()
+
+		// Poll /kv/probe during the probe round — must NEVER fence prematurely!
+		for i := 0; i < 10; i++ {
+			if n.isClockFencedFast() {
+				t.Fatal("partial probe round prematurely latched fence before slower healthy peers responded")
+			}
+			time.Sleep(35 * time.Millisecond)
+		}
+	})
+}

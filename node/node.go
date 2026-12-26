@@ -123,23 +123,26 @@ var ErrDataDirLocked = errors.New("node: data directory is already locked")
 // Node is a runnable TreeDB cluster daemon supporting ModeSelfHosted (zero S3),
 // ModeCloudHot (disaggregated Safekeeper pool + S3), and ModeCloudCold (S3 CAS).
 type Node struct {
-	cfg             NodeConfig
-	tls             *nodeTLSState
-	locality        controlplane.Locality
-	clock           *hlc.Clock
-	clockSourceName string
-	clockCloser     io.Closer
-	offsetMonitor   *hlc.OffsetMonitor
-	dbDir           string
-	dataLock        *os.File
-	bootNonce       string
-	reqSeq          atomic.Uint64
-	raftTransport   *tcp.TCPTransport
-	p2pSrv          *tcp.P2PSnapshotServer
-	objBackend      objstore.Backend
-	host            *virtuallog.PartitionHost
-	queryOnly       *QueryOnlyHostManager
-	p2pRestoredWM   *replication.Watermark
+	cfg              NodeConfig
+	tls              *nodeTLSState
+	locality         controlplane.Locality
+	clock            *hlc.Clock
+	clockSourceName  string
+	clockCloser      io.Closer
+	offsetMonitor    *hlc.OffsetMonitor
+	clockFenced      atomic.Bool
+	peerClockMu      sync.Mutex
+	peerClockStarted bool
+	dbDir            string
+	dataLock         *os.File
+	bootNonce        string
+	reqSeq           atomic.Uint64
+	raftTransport    *tcp.TCPTransport
+	p2pSrv           *tcp.P2PSnapshotServer
+	objBackend       objstore.Backend
+	host             *virtuallog.PartitionHost
+	queryOnly        *QueryOnlyHostManager
+	p2pRestoredWM    *replication.Watermark
 
 	cpClient            *controlplane.Client
 	forwardClient       *http.Client
@@ -544,7 +547,7 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	if n.cpClient != nil {
 		n.startControlPlaneHeartbeat(initialRestored)
 	}
-	n.startPeerClockMonitor()
+	n.ensurePeerClockMonitorStarted()
 
 	cleanup = false
 	return n, nil
@@ -1065,6 +1068,9 @@ func (n *Node) SetPeerHTTPAddrs(peers map[uint64]string) {
 	n.routeMu.Lock()
 	n.peerHTTPAddrs = next
 	n.routeMu.Unlock()
+	if len(next) > 0 {
+		n.ensurePeerClockMonitorStarted()
+	}
 }
 
 // HTTPURL returns the base HTTP(S) URL of the node.
@@ -2494,5 +2500,5 @@ func (p *nodeGatewayProvider) RecordWrite(partitionID string) {
 
 func (p *nodeGatewayProvider) IsClosed() bool {
 	n := (*Node)(p)
-	return n.isClosed() || n.isClockFenced()
+	return n.isClosed() || n.isClockFencedFast()
 }
