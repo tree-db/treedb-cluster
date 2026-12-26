@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -37,13 +38,144 @@ type drRecoverReceipt struct {
 	FailoverStats        objstore.FailoverStats `json:"failover_stats"`
 }
 
+type drS3Creds struct {
+	Region          string `json:"region,omitempty"`
+	AccessKeyID     string `json:"access_key_id,omitempty"`
+	SecretAccessKey string `json:"secret_access_key,omitempty"`
+}
+
+func (c drS3Creds) hasSecrets() bool {
+	return strings.TrimSpace(c.AccessKeyID) != "" || strings.TrimSpace(c.SecretAccessKey) != ""
+}
+
+type drRecoverFileConfig struct {
+	ObjStore         string    `json:"objstore,omitempty"`
+	ObjStoreDRMirror string    `json:"objstore_dr_mirror,omitempty"`
+	Prefix           string    `json:"prefix,omitempty"`
+	RestoreDir       string    `json:"restore_dir,omitempty"`
+	Region           string    `json:"region,omitempty"`
+	DryRun           *bool     `json:"dry_run,omitempty"`
+	PrimaryTimeout   string    `json:"primary_timeout,omitempty"`
+	Concurrency      int       `json:"concurrency,omitempty"`
+	S3               drS3Creds `json:"s3,omitempty"`
+	DRS3             drS3Creds `json:"dr_s3,omitempty"`
+}
+
+func loadDRRecoverFileConfig(path string) (drRecoverFileConfig, time.Duration, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return drRecoverFileConfig{}, 0, fmt.Errorf("%w: open -config %q: %v", dr.ErrInvalidConfig, path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return drRecoverFileConfig{}, 0, fmt.Errorf("%w: stat -config %q: %v", dr.ErrInvalidConfig, path, err)
+	}
+
+	var cfg drRecoverFileConfig
+	dec := json.NewDecoder(io.LimitReader(f, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		return drRecoverFileConfig{}, 0, fmt.Errorf("%w: decode -config %q: %v", dr.ErrInvalidConfig, path, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return drRecoverFileConfig{}, 0, fmt.Errorf("%w: trailing content in -config %q", dr.ErrInvalidConfig, path)
+	}
+
+	if runtime.GOOS != "windows" && (cfg.S3.hasSecrets() || cfg.DRS3.hasSecrets()) {
+		if info.Mode().Perm()&0o077 != 0 {
+			return drRecoverFileConfig{}, 0, fmt.Errorf("%w: -config %q contains S3/R2 credentials with insecure permissions %#o (require 0600)", dr.ErrInvalidConfig, path, info.Mode().Perm())
+		}
+	}
+
+	var parsedTimeout time.Duration
+	if raw := strings.TrimSpace(cfg.PrimaryTimeout); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d <= 0 {
+			return drRecoverFileConfig{}, 0, fmt.Errorf("%w: invalid primary_timeout %q in -config (want positive Go duration such as \"2s\")", dr.ErrInvalidConfig, cfg.PrimaryTimeout)
+		}
+		parsedTimeout = d
+	}
+	if cfg.Concurrency < 0 {
+		return drRecoverFileConfig{}, 0, fmt.Errorf("%w: negative concurrency %d in -config", dr.ErrInvalidConfig, cfg.Concurrency)
+	}
+	return cfg, parsedTimeout, nil
+}
+
+func isR2URI(rawURI string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURI))
+	return err == nil && strings.EqualFold(u.Scheme, "r2")
+}
+
+// resolveDRCreds merges credentials with precedence:
+// explicit CLI flag > environment variable > -config JSON file > default.
+// For r2:// URIs, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY act as fallbacks
+// when TREEDB_* env vars, config, and CLI flags do not supply them.
+func resolveDRCreds(uri string, isDR bool, fromCfg, fromFlag drS3Creds, setFlags map[string]bool) drS3Creds {
+	out := drS3Creds{
+		Region:          strings.TrimSpace(fromCfg.Region),
+		AccessKeyID:     strings.TrimSpace(fromCfg.AccessKeyID),
+		SecretAccessKey: strings.TrimSpace(fromCfg.SecretAccessKey),
+	}
+
+	var envRegion, envAK, envSK string
+	var flagRegion, flagAK, flagSK string
+	if isDR {
+		envRegion, envAK, envSK = "TREEDB_DR_S3_REGION", "TREEDB_DR_S3_ACCESS_KEY", "TREEDB_DR_S3_SECRET_KEY"
+		flagRegion, flagAK, flagSK = "dr-s3-region", "dr-s3-access-key", "dr-s3-secret-key"
+	} else {
+		envRegion, envAK, envSK = "TREEDB_S3_REGION", "TREEDB_S3_ACCESS_KEY", "TREEDB_S3_SECRET_KEY"
+		flagRegion, flagAK, flagSK = "s3-region", "s3-access-key", "s3-secret-key"
+	}
+
+	if v := strings.TrimSpace(os.Getenv(envRegion)); v != "" {
+		out.Region = v
+	}
+	if v := strings.TrimSpace(os.Getenv(envAK)); v != "" {
+		out.AccessKeyID = v
+	}
+	if v := strings.TrimSpace(os.Getenv(envSK)); v != "" {
+		out.SecretAccessKey = v
+	}
+
+	if setFlags[flagRegion] {
+		out.Region = strings.TrimSpace(fromFlag.Region)
+	}
+	if setFlags[flagAK] {
+		out.AccessKeyID = strings.TrimSpace(fromFlag.AccessKeyID)
+	}
+	if setFlags[flagSK] {
+		out.SecretAccessKey = strings.TrimSpace(fromFlag.SecretAccessKey)
+	}
+
+	if isR2URI(uri) {
+		if out.AccessKeyID == "" {
+			out.AccessKeyID = strings.TrimSpace(os.Getenv("R2_ACCESS_KEY_ID"))
+		}
+		if out.SecretAccessKey == "" {
+			out.SecretAccessKey = strings.TrimSpace(os.Getenv("R2_SECRET_ACCESS_KEY"))
+		}
+	}
+	return out
+}
+
 func runDRRecover(args []string, out io.Writer) error {
+	return runDRRecoverWithIO(args, out, os.Stderr)
+}
+
+func runDRRecoverWithIO(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("treedb-controlplane dr-recover", flag.ContinueOnError)
 	if out == nil {
 		out = os.Stdout
 	}
+	if errOut == nil {
+		errOut = os.Stderr
+	}
 	fs.SetOutput(io.Discard)
 	var (
+		configPath     = fs.String("config", "", "path to optional JSON config file (must be 0600 when containing S3/R2 secrets)")
 		primaryURI     = fs.String("objstore", "", "optional primary object-store URI (file://..., http(s)://..., s3://..., r2://...)")
 		drMirrorURI    = fs.String("objstore-dr-mirror", "", "DR mirror object-store URI (required; file://..., http(s)://..., s3://..., r2://...)")
 		prefix         = fs.String("prefix", "", "object-store prefix (optional)")
@@ -54,11 +186,11 @@ func runDRRecover(args []string, out io.Writer) error {
 		primaryTimeout = fs.Duration("primary-timeout", 2*time.Second, "per-read timeout for primary FailoverBackend probe before DR fallback")
 		concurrency    = fs.Int("concurrency", 16, "parallel range recovery concurrency")
 		s3Region       = fs.String("s3-region", "", "AWS S3 region for --objstore")
-		s3AccessKey    = fs.String("s3-access-key", "", "AWS S3 access key ID for --objstore")
-		s3SecretKey    = fs.String("s3-secret-key", "", "AWS S3 secret access key for --objstore")
+		s3AccessKey    = fs.String("s3-access-key", "", "DEPRECATED (use -config or TREEDB_S3_ACCESS_KEY): AWS S3 access key ID for --objstore")
+		s3SecretKey    = fs.String("s3-secret-key", "", "DEPRECATED (use -config or TREEDB_S3_SECRET_KEY): AWS S3 secret access key for --objstore")
 		drS3Region     = fs.String("dr-s3-region", "", "AWS S3 / R2 region for --objstore-dr-mirror")
-		drS3AccessKey  = fs.String("dr-s3-access-key", "", "AWS S3 / R2 access key ID for --objstore-dr-mirror")
-		drS3SecretKey  = fs.String("dr-s3-secret-key", "", "AWS S3 / R2 secret access key for --objstore-dr-mirror")
+		drS3AccessKey  = fs.String("dr-s3-access-key", "", "DEPRECATED (use -config or TREEDB_DR_S3_ACCESS_KEY): AWS S3 / R2 access key ID for --objstore-dr-mirror")
+		drS3SecretKey  = fs.String("dr-s3-secret-key", "", "DEPRECATED (use -config or TREEDB_DR_S3_SECRET_KEY): AWS S3 / R2 secret access key for --objstore-dr-mirror")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -66,9 +198,40 @@ func runDRRecover(args []string, out io.Writer) error {
 	if fs.NArg() > 0 {
 		return fmt.Errorf("%w: unexpected positional arguments: %v", dr.ErrInvalidConfig, fs.Args())
 	}
-	if strings.TrimSpace(*drMirrorURI) == "" {
+
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
+	})
+
+	if setFlags["s3-access-key"] || setFlags["s3-secret-key"] || setFlags["dr-s3-access-key"] || setFlags["dr-s3-secret-key"] {
+		_, _ = fmt.Fprintln(errOut, "WARNING: passing S3/R2 credentials via CLI flags is deprecated (CWE-214 process-listing exposure); prefer -config (chmod 0600) or TREEDB_S3_*/TREEDB_DR_S3_*/R2_* environment variables")
+	}
+
+	var (
+		fileCfg    drRecoverFileConfig
+		cfgTimeout time.Duration
+		err        error
+	)
+	if strings.TrimSpace(*configPath) != "" {
+		fileCfg, cfgTimeout, err = loadDRRecoverFileConfig(strings.TrimSpace(*configPath))
+		if err != nil {
+			return err
+		}
+	}
+
+	effPrimaryURI := strings.TrimSpace(fileCfg.ObjStore)
+	if setFlags["objstore"] {
+		effPrimaryURI = strings.TrimSpace(*primaryURI)
+	}
+	effDRMirrorURI := strings.TrimSpace(fileCfg.ObjStoreDRMirror)
+	if setFlags["objstore-dr-mirror"] {
+		effDRMirrorURI = strings.TrimSpace(*drMirrorURI)
+	}
+	if effDRMirrorURI == "" {
 		return dr.ErrObjStoreRequired
 	}
+
 	normPrefix := func(p string) string {
 		return strings.Trim(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"), "/")
 	}
@@ -77,12 +240,43 @@ func runDRRecover(args []string, out io.Writer) error {
 	if pFlag != "" && pAlias != "" && pFlag != pAlias {
 		return fmt.Errorf("%w: conflicting --prefix %q and --objstore-prefix %q", dr.ErrInvalidConfig, *prefix, *objPrefixAlias)
 	}
-	effPrefix := pFlag
-	if effPrefix == "" {
+	effPrefix := normPrefix(fileCfg.Prefix)
+	if setFlags["prefix"] {
+		effPrefix = pFlag
+	} else if setFlags["objstore-prefix"] {
 		effPrefix = pAlias
 	}
 
-	drBackend, drDerivedPrefix, err := openObjStoreURI(*drMirrorURI, *drS3Region, *drS3AccessKey, *drS3SecretKey)
+	effRestoreDir := strings.TrimSpace(fileCfg.RestoreDir)
+	if setFlags["restore-dir"] {
+		effRestoreDir = strings.TrimSpace(*restoreDir)
+	}
+	effRegion := strings.TrimSpace(fileCfg.Region)
+	if setFlags["region"] {
+		effRegion = strings.TrimSpace(*region)
+	}
+	effDryRun := false
+	if fileCfg.DryRun != nil {
+		effDryRun = *fileCfg.DryRun
+	}
+	if setFlags["dry-run"] {
+		effDryRun = *dryRun
+	}
+	effPrimaryTimeout := *primaryTimeout
+	if !setFlags["primary-timeout"] && cfgTimeout > 0 {
+		effPrimaryTimeout = cfgTimeout
+	}
+	effConcurrency := *concurrency
+	if !setFlags["concurrency"] && fileCfg.Concurrency > 0 {
+		effConcurrency = fileCfg.Concurrency
+	}
+
+	drCreds := resolveDRCreds(effDRMirrorURI, true, fileCfg.DRS3, drS3Creds{
+		Region:          *drS3Region,
+		AccessKeyID:     *drS3AccessKey,
+		SecretAccessKey: *drS3SecretKey,
+	}, setFlags)
+	drBackend, drDerivedPrefix, err := openObjStoreURI(effDRMirrorURI, drCreds.Region, drCreds.AccessKeyID, drCreds.SecretAccessKey)
 	if err != nil {
 		return fmt.Errorf("open --objstore-dr-mirror: %w", err)
 	}
@@ -95,8 +289,13 @@ func runDRRecover(args []string, out io.Writer) error {
 	}
 
 	var primaryBackend objstore.Backend
-	if strings.TrimSpace(*primaryURI) != "" {
-		primaryBackend, _, err = openObjStoreURI(*primaryURI, *s3Region, *s3AccessKey, *s3SecretKey)
+	if effPrimaryURI != "" {
+		priCreds := resolveDRCreds(effPrimaryURI, false, fileCfg.S3, drS3Creds{
+			Region:          *s3Region,
+			AccessKeyID:     *s3AccessKey,
+			SecretAccessKey: *s3SecretKey,
+		}, setFlags)
+		primaryBackend, _, err = openObjStoreURI(effPrimaryURI, priCreds.Region, priCreds.AccessKeyID, priCreds.SecretAccessKey)
 		if err != nil {
 			return fmt.Errorf("open --objstore: %w", err)
 		}
@@ -106,11 +305,11 @@ func runDRRecover(args []string, out io.Writer) error {
 		PrimaryBackend:      primaryBackend,
 		DRBackend:           drBackend,
 		Prefix:              effPrefix,
-		Region:              strings.TrimSpace(*region),
-		RestoreDir:          strings.TrimSpace(*restoreDir),
-		DryRun:              *dryRun,
-		PrimaryTimeout:      *primaryTimeout,
-		RecoveryConcurrency: *concurrency,
+		Region:              effRegion,
+		RestoreDir:          effRestoreDir,
+		DryRun:              effDryRun,
+		PrimaryTimeout:      effPrimaryTimeout,
+		RecoveryConcurrency: effConcurrency,
 	})
 	if err != nil {
 		return err
