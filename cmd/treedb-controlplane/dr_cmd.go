@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
@@ -73,8 +74,17 @@ func loadDRRecoverFileConfig(path string) (drRecoverFileConfig, time.Duration, e
 		return drRecoverFileConfig{}, 0, fmt.Errorf("%w: stat -config %q: %v", dr.ErrInvalidConfig, path, err)
 	}
 
+	const maxConfigBytes = 1 << 20
+	raw, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
+	if err != nil {
+		return drRecoverFileConfig{}, 0, fmt.Errorf("%w: read -config %q: %v", dr.ErrInvalidConfig, path, err)
+	}
+	if len(raw) > maxConfigBytes {
+		return drRecoverFileConfig{}, 0, fmt.Errorf("%w: -config %q exceeds %d-byte limit", dr.ErrInvalidConfig, path, maxConfigBytes)
+	}
+
 	var cfg drRecoverFileConfig
-	dec := json.NewDecoder(io.LimitReader(f, 1<<20))
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&cfg); err != nil {
 		return drRecoverFileConfig{}, 0, fmt.Errorf("%w: decode -config %q: %v", dr.ErrInvalidConfig, path, err)
@@ -151,10 +161,10 @@ func resolveDRCreds(uri string, isDR bool, fromCfg, fromFlag drS3Creds, setFlags
 	}
 
 	if isR2URI(uri) {
-		if out.AccessKeyID == "" {
+		if !setFlags[flagAK] && out.AccessKeyID == "" {
 			out.AccessKeyID = strings.TrimSpace(os.Getenv("R2_ACCESS_KEY_ID"))
 		}
-		if out.SecretAccessKey == "" {
+		if !setFlags[flagSK] && out.SecretAccessKey == "" {
 			out.SecretAccessKey = strings.TrimSpace(os.Getenv("R2_SECRET_ACCESS_KEY"))
 		}
 	}
@@ -241,10 +251,13 @@ func runDRRecoverWithIO(args []string, out, errOut io.Writer) error {
 		return fmt.Errorf("%w: conflicting --prefix %q and --objstore-prefix %q", dr.ErrInvalidConfig, *prefix, *objPrefixAlias)
 	}
 	effPrefix := normPrefix(fileCfg.Prefix)
-	if setFlags["prefix"] {
+	switch {
+	case pFlag != "":
 		effPrefix = pFlag
-	} else if setFlags["objstore-prefix"] {
+	case pAlias != "":
 		effPrefix = pAlias
+	case setFlags["prefix"] || setFlags["objstore-prefix"]:
+		effPrefix = ""
 	}
 
 	effRestoreDir := strings.TrimSpace(fileCfg.RestoreDir)

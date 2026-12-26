@@ -191,6 +191,55 @@ func TestDRRecover_ConfigFileEnvAndPermGuard(t *testing.T) {
 		if gotS3.AccessKeyID != "" || gotS3.SecretAccessKey != "" {
 			t.Fatalf("s3:// URI unexpectedly used R2_* fallback: %+v", gotS3)
 		}
+		// Explicitly empty CLI credential flags MUST NOT silently fall back to R2_* env vars.
+		gotEmptyFlag := resolveDRCreds("r2://acct123/mybucket/pfx", true, drS3Creds{}, drS3Creds{AccessKeyID: "", SecretAccessKey: ""}, map[string]bool{
+			"dr-s3-access-key": true,
+			"dr-s3-secret-key": true,
+		})
+		if gotEmptyFlag.AccessKeyID != "" || gotEmptyFlag.SecretAccessKey != "" {
+			t.Fatalf("explicitly empty CLI flags unexpectedly fell back to R2_*: %+v", gotEmptyFlag)
+		}
+		// Partial explicitly empty flag must not mix with ambient R2_* for that field.
+		gotMixed := resolveDRCreds("r2://acct123/mybucket/pfx", true, drS3Creds{}, drS3Creds{AccessKeyID: "AK_EXPLICIT", SecretAccessKey: ""}, map[string]bool{
+			"dr-s3-access-key": true,
+			"dr-s3-secret-key": true,
+		})
+		if gotMixed.AccessKeyID != "AK_EXPLICIT" || gotMixed.SecretAccessKey != "" {
+			t.Fatalf("explicit empty secret flag unexpectedly pulled ambient R2 secret: %+v", gotMixed)
+		}
+	})
+
+	t.Run("oversized_config_exceeding_1MiB_fails_closed", func(t *testing.T) {
+		bigPath := filepath.Join(t.TempDir(), "oversized.json")
+		pad := strings.Repeat(" ", (1<<20)+16)
+		body := `{"objstore_dr_mirror":"file://` + filepath.ToSlash(drDir) + `"}` + pad + `{"trailing":1}`
+		if err := os.WriteFile(bigPath, []byte(body), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		var out, errOut bytes.Buffer
+		if err := runDRRecoverWithIO([]string{"-config", bigPath}, &out, &errOut); !errors.Is(err, dr.ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig for >1 MiB config, got %v", err)
+		}
+	})
+
+	t.Run("empty_prefix_flag_preserves_nonempty_objstore_prefix_alias", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		err := runDRRecoverWithIO([]string{
+			"--objstore-dr-mirror", "file://" + drDir,
+			"--prefix=",
+			"--objstore-prefix", prefix,
+			"--dry-run",
+		}, &out, &errOut)
+		if err != nil {
+			t.Fatalf("expected --prefix= --objstore-prefix=%s to succeed, got %v", prefix, err)
+		}
+		var receipt drRecoverReceipt
+		if err := json.Unmarshal(out.Bytes(), &receipt); err != nil {
+			t.Fatalf("unmarshal receipt: %v", err)
+		}
+		if receipt.RecoveredRanges != 1 {
+			t.Fatalf("RecoveredRanges = %d, want 1", receipt.RecoveredRanges)
+		}
 	})
 
 	t.Run("cli_secret_flags_emit_deprecation_warning_without_leaking_secrets", func(t *testing.T) {

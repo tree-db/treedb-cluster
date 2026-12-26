@@ -73,29 +73,33 @@ Clusters that choose `SURVIVE ZONE` (`0` WAN write RTTs) instead of `2+2+1` sync
 
 ### Checking the DR frontier (`-dry-run`) and executing cutover
 
-`treedb-controlplane dr-recover` accepts `-objstore` (optional primary bucket probed via `objstore.FailoverBackend` up to `-primary-timeout`, default `2s`), `-objstore-dr-mirror` (required DR bucket), `-prefix` (or alias `-objstore-prefix`), `-region`, `-restore-dir` (required unless `-dry-run`), `-concurrency` (default `16`), and `-dry-run`.
+`treedb-controlplane dr-recover` accepts `-config` (optional JSON config file; must be mode `0600` on Unix whenever it contains S3/R2 secrets), `-objstore` (optional primary bucket probed via `objstore.FailoverBackend` up to `-primary-timeout`, default `2s`), `-objstore-dr-mirror` (required DR bucket), `-prefix` (or alias `-objstore-prefix`), `-region`, `-restore-dir` (required unless `-dry-run`), `-concurrency` (default `16`), and `-dry-run`.
 
-*URI syntax and required S3/R2 credential flags:* Unlike `treedb-node -objstore` (which accepts `r2://<bucket>?account=<id>` or `r2://<account>.r2.cloudflarestorage.com/<bucket>[/<prefix>]` and reads `-config` JSON credentials), `treedb-controlplane dr-recover` parses `s3://<bucket>[/<prefix>]` and `r2://<account-id>/<bucket>[/<prefix>]` via `objstore.NewS3Backend` and `objstore.NewR2Backend`. Neither constructor reads ambient AWS environment variables or IAM roles: `-s3-region`, `-s3-access-key`, and `-s3-secret-key` are **required** for `s3://` on `-objstore`, and `-dr-s3-region`, `-dr-s3-access-key`, and `-dr-s3-secret-key` are **required** for `s3://` on `-objstore-dr-mirror` (`r2://` requires the corresponding access/secret key flags and signs with region `"auto"`; only `file://` and `http(s)://` require no credential flags). **Process-argument credential warning (CWE-214):** Passing `-s3-access-key`, `-s3-secret-key`, `-dr-s3-access-key`, or `-dr-s3-secret-key` on the CLI exposes credentials in process arguments (`ps` and `/proc/<pid>/cmdline`), even when expanded from `$VAR` shell variables. Do not run `dr-recover` with S3/R2 credential flags on shared multi-user hosts where other local users can inspect process arguments; for hardened production DR automation, invoke `dr.ExecuteDRRecover` from Go loading credentials from a mode `0600` secret file or KMS.
+*URI syntax and S3/R2 credential resolution:* Unlike `treedb-node -objstore` (which accepts `r2://<bucket>?account=<id>` or `r2://<account>.r2.cloudflarestorage.com/<bucket>[/<prefix>]`), `treedb-controlplane dr-recover` parses `s3://<bucket>[/<prefix>]` and `r2://<account-id>/<bucket>[/<prefix>]` via `objstore.NewS3Backend` and `objstore.NewR2Backend` (`file://` and `http(s)://` require no credentials). Supply S3/R2 credentials through a mode `0600` `-config` JSON file or environment variables:
+- Primary `-objstore`: `TREEDB_S3_REGION`, `TREEDB_S3_ACCESS_KEY`, `TREEDB_S3_SECRET_KEY`.
+- DR mirror `-objstore-dr-mirror`: `TREEDB_DR_S3_REGION`, `TREEDB_DR_S3_ACCESS_KEY`, `TREEDB_DR_S3_SECRET_KEY`.
+- Cloudflare R2 (`r2://` URIs): falls back to `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` when neither `-config`, `TREEDB_*` env vars, nor explicit CLI flags supply credentials (`NewR2Backend` signs with region `"auto"`).
+- Precedence (highest to lowest): **explicit CLI flag > environment variable > `-config` JSON file > built-in default**.
+- **Deprecated CLI credential flags (CWE-214):** `-s3-access-key`, `-s3-secret-key`, `-dr-s3-access-key`, and `-dr-s3-secret-key` remain accepted for backward compatibility but emit a deprecation warning on `stderr` because CLI arguments are exposed in `ps` and `/proc/<pid>/cmdline`. Always use `-config` (`chmod 0600`) or environment variables in production.
 
-Inspect the consistent `T_safe` frontier without mutating or fencing the DR bucket:
+Inspect the consistent `T_safe` frontier without mutating or fencing the DR bucket (reading S3 credentials from `TREEDB_S3_*` / `TREEDB_DR_S3_*` env vars or a `0600` `-config` file):
 
 ```sh
+export TREEDB_S3_REGION=us-east-1
+export TREEDB_DR_S3_REGION=eu-central-1
+# Also export TREEDB_S3_ACCESS_KEY, TREEDB_S3_SECRET_KEY,
+# TREEDB_DR_S3_ACCESS_KEY, TREEDB_DR_S3_SECRET_KEY (or pass -config /etc/treedb/dr.json with chmod 0600).
 treedb-controlplane dr-recover \
   -objstore="s3://prod-primary-us-east/cluster-a" \
-  -s3-region=us-east-1 -s3-access-key="$S3_ACCESS_KEY" -s3-secret-key="$S3_SECRET_KEY" \
   -objstore-dr-mirror="s3://prod-dr-eu-central/cluster-a" \
-  -dr-s3-region=eu-central-1 -dr-s3-access-key="$DR_S3_ACCESS_KEY" -dr-s3-secret-key="$DR_S3_SECRET_KEY" \
   -region=eu-central -primary-timeout=2s -dry-run
 ```
 
-Execute fenced disaster-recovery cutover and materialize recovered ranges locally in the surviving region:
+Execute fenced disaster-recovery cutover and materialize recovered ranges locally in the surviving region using a mode `0600` config file (or the same environment variables):
 
 ```sh
 treedb-controlplane dr-recover \
-  -objstore="s3://prod-primary-us-east/cluster-a" \
-  -s3-region=us-east-1 -s3-access-key="$S3_ACCESS_KEY" -s3-secret-key="$S3_SECRET_KEY" \
-  -objstore-dr-mirror="s3://prod-dr-eu-central/cluster-a" \
-  -dr-s3-region=eu-central-1 -dr-s3-access-key="$DR_S3_ACCESS_KEY" -dr-s3-secret-key="$DR_S3_SECRET_KEY" \
+  -config=/etc/treedb/dr.json \
   -region=eu-central -restore-dir=/var/lib/treedb/dr-recovered \
   -concurrency=16 -primary-timeout=2s
 ```
