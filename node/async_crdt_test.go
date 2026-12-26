@@ -925,6 +925,79 @@ func TestNode_OptInBranchManager_CloneDatabase(t *testing.T) {
 			t.Fatal("expected CLONE DATABASE to fail on corrupt catalog")
 		}
 	})
+
+	t.Run("lazy_branch_manager_preserves_catalog_on_non_clone_ops", func(t *testing.T) {
+		s3Dir := t.TempDir()
+		// Seed "prod" from an external manager before starting node.
+		extBackend, err := objstore.NewFSBackend(s3Dir)
+		if err != nil {
+			t.Fatalf("NewFSBackend: %v", err)
+		}
+		extBM, err := controlplane.NewPITRBranchManager(controlplane.PITRBranchConfig{
+			Backend: extBackend,
+			Prefix:  "lazy-gc-safe",
+		})
+		if err != nil {
+			t.Fatalf("ext NewPITRBranchManager: %v", err)
+		}
+		srcDir := filepath.Join(t.TempDir(), "gc-src")
+		db, err := treedb.Open(treedb.Options{Dir: srcDir, MemtableMode: "cow_btree"})
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		_ = db.Set([]byte("k1"), []byte("v1"))
+		_ = db.Checkpoint()
+		pubRes, err := extBM.PublishRangeSnapshot(ctx, controlplane.PublishRangeSnapshotRequest{
+			Database:    "prod",
+			RangeID:     "r1",
+			Epoch:       1,
+			DB:          db,
+			LocalDir:    srcDir,
+			SnapshotHLC: hlc.Timestamp{WallTime: time.Now().UTC().UnixNano(), Logical: 1},
+		})
+		_ = db.Close()
+		if err != nil {
+			t.Fatalf("ext PublishRangeSnapshot: %v", err)
+		}
+
+		// Start node with LazyLoad: true and invoke PinnedSnapshotIDs + MultiRootGC BEFORE any CLONE.
+		n, err := NewNode(ctx, NodeConfig{
+			Mode:               ModeSelfHosted,
+			NodeID:             1,
+			PartitionID:        "p-lazy-gc",
+			DataDir:            t.TempDir(),
+			HTTPAddr:           "127.0.0.1:0",
+			DisableP2PSnapshot: true,
+			DisableWALSync:     true,
+			S3: S3Config{
+				FSDir:  s3Dir,
+				Prefix: "lazy-gc-safe",
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewNode: %v", err)
+		}
+		defer func() { _ = n.Close(context.Background()) }()
+
+		pinned, err := n.BranchManager().PinnedSnapshotIDs(ctx, time.Hour)
+		if err != nil {
+			t.Fatalf("PinnedSnapshotIDs: %v", err)
+		}
+		if len(pinned) != 1 || pinned[0] != pubRes.Manifest.SnapshotID {
+			t.Fatalf("lazy PinnedSnapshotIDs = %v, want [%s]", pinned, pubRes.Manifest.SnapshotID)
+		}
+		gcStats, err := n.BranchManager().MultiRootGC(ctx, controlplane.MultiRootGCOptions{
+			PITRRetention:       time.Hour,
+			KeepRecentSnapshots: 2,
+			MinObjectAge:        0,
+		})
+		if err != nil {
+			t.Fatalf("MultiRootGC: %v", err)
+		}
+		if gcStats.LiveBranches < 1 || gcStats.UnreferencedObjectsDeleted != 0 {
+			t.Fatalf("lazy MultiRootGC must protect live catalog: %+v", gcStats)
+		}
+	})
 }
 
 func TestNode_AsyncCRDT_DurableRestartAndWALPruning(t *testing.T) {
@@ -1043,7 +1116,7 @@ func TestNode_AsyncCRDT_MerkleScopeWireLimitAndPartialFailure(t *testing.T) {
 		t.Fatalf("missing table/policy on merkle apply status = %d, want 400", missingScopeResp.StatusCode)
 	}
 
-	// 2. Oversized write that would exceed replication wire budget must fail closed with 413.
+	// 2. Oversized write (including cumulative LWW_FIELD growth) must fail closed with 413.
 	bigVal := strings.Repeat("x", 10<<10) // > 40% of 16 KiB MaxBodyBytes
 	bigResp, _ := doJSONPost(t, http.DefaultClient, nA.HTTPURL()+"/v1/async-crdt/write", AsyncCRDTWriteRequest{
 		Key:   "big",
@@ -1051,6 +1124,43 @@ func TestNode_AsyncCRDT_MerkleScopeWireLimitAndPartialFailure(t *testing.T) {
 	})
 	if bigResp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized CRDT write status = %d, want 413", bigResp.StatusCode)
+	}
+
+	nField, err := NewNode(ctx, NodeConfig{
+		Mode:               ModeSelfHosted,
+		NodeID:             1,
+		PartitionID:        "p-field-budget",
+		DataDir:            t.TempDir(),
+		HTTPAddr:           "127.0.0.1:0",
+		DisableP2PSnapshot: true,
+		DisableWALSync:     true,
+		MaxBodyBytes:       12 << 10, // safe single raw ~4.8 KiB
+		AsyncCRDT: AsyncCRDTConfig{
+			Region:         "us-east",
+			Table:          "profiles",
+			Policy:         "LWW_FIELD",
+			RepairInterval: &zeroInterval,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode(nField): %v", err)
+	}
+	defer func() { _ = nField.Close(context.Background()) }()
+
+	chunkStr := fmt.Sprintf("%q", strings.Repeat("a", 2500))
+	f1, _ := doJSONPost(t, http.DefaultClient, nField.HTTPURL()+"/v1/async-crdt/write", AsyncCRDTWriteRequest{
+		Key:    "cumul",
+		Fields: map[string]json.RawMessage{"f1": json.RawMessage(chunkStr)},
+	})
+	if f1.StatusCode != http.StatusOK {
+		t.Fatalf("first LWW_FIELD write status = %d, want 200", f1.StatusCode)
+	}
+	f2, _ := doJSONPost(t, http.DefaultClient, nField.HTTPURL()+"/v1/async-crdt/write", AsyncCRDTWriteRequest{
+		Key:    "cumul",
+		Fields: map[string]json.RawMessage{"f2": json.RawMessage(chunkStr)},
+	})
+	if f2.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("cumulative LWW_FIELD write exceeding wire budget status = %d, want 413", f2.StatusCode)
 	}
 
 	// 3. Remote apply failure AFTER local apply must NOT increment MerkleSyncsTotal.

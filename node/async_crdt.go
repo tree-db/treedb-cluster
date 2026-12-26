@@ -231,6 +231,8 @@ type nodeAsyncCRDT struct {
 
 	dbMu              sync.Mutex
 	peerAckedSeq      map[string]uint64
+	peerAppliedWM     map[string]uint64
+	lastDBPrunedSeq   uint64
 	writeMu           sync.Mutex
 	repairRoundsTotal atomic.Uint64
 	repairErrorsTotal atomic.Uint64
@@ -308,6 +310,7 @@ func newNodeAsyncCRDT(cfg AsyncCRDTConfig, nodeID uint64, dataDir string, disabl
 		clock:             clk,
 		db:                db,
 		peerAckedSeq:      make(map[string]uint64, len(peerNames)),
+		peerAppliedWM:     make(map[string]uint64),
 	}
 
 	maxBatchBytes := int(min(int64(256<<10), safeRaw))
@@ -359,12 +362,12 @@ func (rt *nodeAsyncCRDT) commitDurableEnvelope(ctx context.Context, env asyncmm.
 			return err
 		}
 	}
-	if rt.db == nil {
-		return nil
-	}
 	dbKey := append([]byte(asyncCRDTKVPrefix), env.Key...)
 	rt.dbMu.Lock()
 	defer rt.dbMu.Unlock()
+	if rt.db == nil {
+		return asyncmm.ErrClosed
+	}
 
 	var existing []byte
 	if got, err := rt.db.GetAppend(dbKey, nil); err == nil {
@@ -386,9 +389,6 @@ func (rt *nodeAsyncCRDT) commitDurableEnvelope(ctx context.Context, env asyncmm.
 }
 
 func (rt *nodeAsyncCRDT) persistLocalMutation(mut asyncmm.Mutation) error {
-	if rt.db == nil {
-		return nil
-	}
 	rawMut, err := json.Marshal(mut)
 	if err != nil {
 		return err
@@ -399,7 +399,10 @@ func (rt *nodeAsyncCRDT) persistLocalMutation(mut asyncmm.Mutation) error {
 
 	rt.dbMu.Lock()
 	defer rt.dbMu.Unlock()
-	if len(rt.peerNames) > 0 {
+	if rt.db == nil {
+		return asyncmm.ErrClosed
+	}
+	if len(rt.peerNames) > 0 && mut.Seq > rt.lastDBPrunedSeq {
 		if err := rt.putDB(walKey, rawMut); err != nil {
 			return fmt.Errorf("async crdt persist wal seq %d: %w", mut.Seq, err)
 		}
@@ -411,28 +414,44 @@ func (rt *nodeAsyncCRDT) persistLocalMutation(mut asyncmm.Mutation) error {
 }
 
 func (rt *nodeAsyncCRDT) persistWatermark(prefix, region string, seq uint64) {
-	if rt.db == nil || region == "" || seq == 0 {
+	if region == "" || seq == 0 {
 		return
+	}
+	rt.dbMu.Lock()
+	defer rt.dbMu.Unlock()
+	if rt.db == nil {
+		return
+	}
+	switch prefix {
+	case asyncCRDTAckPrefix:
+		if seq <= rt.peerAckedSeq[region] {
+			return
+		}
+		rt.peerAckedSeq[region] = seq
+	case asyncCRDTWMPrefix:
+		if seq <= rt.peerAppliedWM[region] {
+			return
+		}
+		rt.peerAppliedWM[region] = seq
 	}
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], seq)
-	rt.dbMu.Lock()
 	_ = rt.putDB([]byte(prefix+region), buf[:])
-	rt.dbMu.Unlock()
 }
 
 func (rt *nodeAsyncCRDT) pruneOutboundWAL(upToSeq uint64) {
 	if upToSeq == 0 {
 		return
 	}
-	pruned := rt.shipper.PruneLocalWAL(upToSeq)
-	if rt.db == nil || pruned == 0 {
-		return
-	}
+	rt.shipper.PruneLocalWAL(upToSeq)
 	start := []byte(asyncCRDTWALPrefix)
 	end := []byte(fmt.Sprintf("%s%020d", asyncCRDTWALPrefix, upToSeq+1))
 	rt.dbMu.Lock()
 	defer rt.dbMu.Unlock()
+	if rt.db == nil || upToSeq <= rt.lastDBPrunedSeq {
+		return
+	}
+	rt.lastDBPrunedSeq = upToSeq
 	it, err := rt.db.Iterator(start, end)
 	if err != nil {
 		return
@@ -575,6 +594,9 @@ func (rt *nodeAsyncCRDT) restoreFromDB() error {
 	if err != nil {
 		return err
 	}
+	for r, seq := range peerWM {
+		rt.peerAppliedWM[r] = seq
+	}
 	for p, seq := range peerAck {
 		rt.peerAckedSeq[p] = seq
 	}
@@ -619,16 +641,12 @@ func (t *httpAsyncCRDTTransport) SendBatch(ctx context.Context, peerRegion strin
 	if err := t.rt.postJSON(reqCtx, peerURL+"/v1/async-crdt/replicate", batch, &resp); err != nil {
 		return asyncmm.BatchAck{}, err
 	}
-	t.rt.dbMu.Lock()
-	if resp.AckedSeq > t.rt.peerAckedSeq[peerRegion] {
-		t.rt.peerAckedSeq[peerRegion] = resp.AckedSeq
-	}
-	t.rt.dbMu.Unlock()
-	t.rt.persistWatermark(asyncCRDTAckPrefix, peerRegion, resp.AckedSeq)
+	ackedSeq := min(batch.MaxSeq, resp.AckedSeq)
+	t.rt.persistWatermark(asyncCRDTAckPrefix, peerRegion, ackedSeq)
 	t.rt.maybePruneAckedWAL()
 	return asyncmm.BatchAck{
 		ReceiverRegion: resp.ReceiverRegion,
-		AppliedMaxSeq:  resp.AckedSeq,
+		AppliedMaxSeq:  ackedSeq,
 		MergedCount:    resp.Applied,
 		ConflictsCount: resp.Conflicts,
 		AppliedAt:      time.Now().UTC(),
@@ -974,9 +992,16 @@ func (n *Node) handleV1AsyncCRDTWrite(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, err.Error())
 		return
 	}
-	if int64(len(key)+len(encoded)) > rt.maxSingleRawBytes {
+	existing, _ := rt.shipper.Get(key)
+	mergedPreview, _, _, merr := asyncmm.MergeEncoded(rt.policy, existing, encoded, nil)
+	if merr != nil {
 		rt.writeMu.Unlock()
-		writeAPIError(w, http.StatusRequestEntityTooLarge, errCodeInvalidRequest, fmt.Sprintf("encoded CRDT mutation (%d raw bytes) exceeds replication wire budget (%d bytes)", len(key)+len(encoded), rt.maxSingleRawBytes))
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, merr.Error())
+		return
+	}
+	if int64(len(key)+len(mergedPreview)+64) > rt.maxSingleRawBytes {
+		rt.writeMu.Unlock()
+		writeAPIError(w, http.StatusRequestEntityTooLarge, errCodeInvalidRequest, fmt.Sprintf("merged CRDT entry (%d raw bytes) exceeds replication wire budget (%d bytes)", len(key)+len(mergedPreview)+64, rt.maxSingleRawBytes))
 		return
 	}
 	mut, err := rt.shipper.ApplyLocalWrite(r.Context(), key, encoded)

@@ -260,6 +260,8 @@ type PITRBranchManager struct {
 	activeStageOps int
 	gcActive       bool
 	inFlightPins   map[string]int
+	catalogLoaded  bool
+	catalogGen     uint64
 	catalogETag    string
 	catalog        pitrBranchCatalog
 }
@@ -300,7 +302,8 @@ func NewPITRBranchManager(cfg PITRBranchConfig) (*PITRBranchManager, error) {
 }
 
 // ReloadCatalog fetches the latest persisted catalog and ETag from Backend
-// without holding m.mu across network I/O.
+// without holding m.mu across network I/O, refusing to overwrite a newer local
+// commit or reload that landed while the GET was in flight.
 func (m *PITRBranchManager) ReloadCatalog(ctx context.Context) error {
 	if m == nil || m.backend == nil {
 		return ErrObjStoreRequired
@@ -308,6 +311,10 @@ func (m *PITRBranchManager) ReloadCatalog(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	m.mu.Lock()
+	startGen := m.catalogGen
+	m.mu.Unlock()
+
 	catKey := m.joinKey(pitrCatalogRelKey)
 	var (
 		raw  []byte
@@ -324,11 +331,15 @@ func (m *PITRBranchManager) ReloadCatalog(ctx context.Context) error {
 			return fmt.Errorf("controlplane: load pitr catalog %q: %w", catKey, err)
 		}
 		m.mu.Lock()
-		m.catalog = pitrBranchCatalog{
-			Branches:  make(map[string]*DatabaseBranch),
-			Manifests: make(map[string]*objstore.SnapshotManifest),
+		if m.catalogGen == startGen {
+			m.catalog = pitrBranchCatalog{
+				Branches:  make(map[string]*DatabaseBranch),
+				Manifests: make(map[string]*objstore.SnapshotManifest),
+			}
+			m.catalogETag = ""
+			m.catalogLoaded = true
+			m.catalogGen++
 		}
-		m.catalogETag = ""
 		m.mu.Unlock()
 		return nil
 	}
@@ -346,10 +357,24 @@ func (m *PITRBranchManager) ReloadCatalog(ctx context.Context) error {
 		loaded.Manifests = make(map[string]*objstore.SnapshotManifest)
 	}
 	m.mu.Lock()
-	m.catalog = loaded
-	m.catalogETag = strings.TrimSpace(etag)
+	if m.catalogGen == startGen && (!m.catalogLoaded || loaded.Version >= m.catalog.Version) {
+		m.catalog = loaded
+		m.catalogETag = strings.TrimSpace(etag)
+		m.catalogLoaded = true
+		m.catalogGen++
+	}
 	m.mu.Unlock()
 	return nil
+}
+
+func (m *PITRBranchManager) ensureCatalogLoaded(ctx context.Context) error {
+	m.mu.Lock()
+	loaded := m.catalogLoaded
+	m.mu.Unlock()
+	if loaded {
+		return nil
+	}
+	return m.ReloadCatalog(ctx)
 }
 
 func (m *PITRBranchManager) enterStageOp() {
@@ -453,12 +478,16 @@ func (m *PITRBranchManager) persistCatalogLocked(ctx context.Context) error {
 			return fmt.Errorf("controlplane: persist pitr catalog %q: %w", catKey, perr)
 		}
 		m.catalogETag = strings.TrimSpace(newETag)
+		m.catalogLoaded = true
+		m.catalogGen++
 		return nil
 	}
 	if err := m.backend.Put(ctx, catKey, raw, "application/json"); err != nil {
 		m.catalog.Version = prevVer
 		return err
 	}
+	m.catalogLoaded = true
+	m.catalogGen++
 	return nil
 }
 
@@ -493,6 +522,10 @@ func (m *PITRBranchManager) PublishRangeSnapshot(ctx context.Context, req Publis
 	// list or sweep freshly uploaded objects before they are registered in catalog.
 	m.enterStageOp()
 	defer m.leaveStageOp()
+
+	if err := m.ensureCatalogLoaded(ctx); err != nil {
+		return nil, err
+	}
 
 	manifest, err := objstore.StageIncrementalSnapshot(ctx, req.DB, req.LocalDir, m.backend, m.prefix, req.PrevManifest, objstore.PublishOptions{
 		SnapshotID:     snapID,
@@ -561,6 +594,9 @@ func (m *PITRBranchManager) ArchiveWALSegment(ctx context.Context, req ArchiveWA
 	}
 	if req.Epoch == 0 || req.FirstIndex == 0 || req.LastIndex < req.FirstIndex || len(req.Entries) == 0 {
 		return ArchivedWALSegment{}, fmt.Errorf("%w: invalid WAL segment bounds or empty entries", ErrInvalidArgument)
+	}
+	if err := m.ensureCatalogLoaded(ctx); err != nil {
+		return ArchivedWALSegment{}, err
 	}
 
 	var minHLC, maxHLC hlc.Timestamp
@@ -701,6 +737,9 @@ func (m *PITRBranchManager) RestoreDatabaseAsOf(ctx context.Context, req Restore
 	}
 	startTime := m.world.Now()
 
+	if err := m.ensureCatalogLoaded(ctx); err != nil {
+		return nil, err
+	}
 	rangeIDs, rangeDescMap, baseSnaps, walByRange, err := m.snapshotRestorePlan(req.Database, req.TargetHLC)
 	if err != nil {
 		return nil, err
@@ -1227,9 +1266,14 @@ func (m *PITRBranchManager) CloneDatabaseZeroCopy(ctx context.Context, req Clone
 	}
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if m.lazyLoad || m.refreshOnClone {
-			if err := m.ReloadCatalog(ctx); err != nil {
-				return nil, err
+			m.enterStageOp()
+			rerr := m.ReloadCatalog(ctx)
+			m.leaveStageOp()
+			if rerr != nil {
+				return nil, rerr
 			}
+		} else if err := m.ensureCatalogLoaded(ctx); err != nil {
+			return nil, err
 		}
 		res, err := m.cloneDatabaseZeroCopyOnce(ctx, req)
 		if err == nil {
@@ -1413,6 +1457,9 @@ func (m *PITRBranchManager) PinnedSnapshotIDs(ctx context.Context, pitrRetention
 	if pitrRetention <= 0 {
 		pitrRetention = defaultPITRRetentionWindow
 	}
+	if err := m.ensureCatalogLoaded(ctx); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
 	snaps, _ := m.computeProtectedRootsLocked(m.world.Now().UTC(), pitrRetention, 2, nil)
 	m.mu.Unlock()
@@ -1459,6 +1506,14 @@ func (m *PITRBranchManager) MultiRootGC(ctx context.Context, opts MultiRootGCOpt
 	// listed and deleted before catalog registration.
 	m.enterGC()
 	defer m.leaveGC()
+
+	if m.lazyLoad || m.refreshOnClone {
+		if err := m.ReloadCatalog(ctx); err != nil {
+			return MultiRootGCStats{}, err
+		}
+	} else if err := m.ensureCatalogLoaded(ctx); err != nil {
+		return MultiRootGCStats{}, err
+	}
 
 	objectsPrefix, snapshotsPrefix, walPrefix := m.joinKey("objects")+"/", m.joinKey("snapshots")+"/", m.joinKey("wal")+"/"
 	objEntries, err := listAllObjStore(ctx, lb, objectsPrefix)
