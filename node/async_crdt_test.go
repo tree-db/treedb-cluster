@@ -1201,10 +1201,11 @@ func TestNode_AsyncCRDT_MerkleScopeWireLimitAndPartialFailure(t *testing.T) {
 		switch req.Op {
 		case "digest":
 			d := encodeMerkleDigestWire(remotePeer.MerkleDigest())
-			writeJSON(w, http.StatusOK, AsyncCRDTMerkleResponse{Op: "digest", Digest: &d})
+			writeJSON(w, http.StatusOK, AsyncCRDTMerkleResponse{Op: "digest", Region: "eu-west", Digest: &d})
 		case "buckets":
 			writeJSON(w, http.StatusOK, AsyncCRDTMerkleResponse{
 				Op:      "buckets",
+				Region:  "eu-west",
 				Entries: encodeMerkleEntriesWire(remotePeer.BucketEntries(req.Buckets)),
 			})
 		case "apply":

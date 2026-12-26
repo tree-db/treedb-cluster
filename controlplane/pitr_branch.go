@@ -357,7 +357,8 @@ func (m *PITRBranchManager) ReloadCatalog(ctx context.Context) error {
 		loaded.Manifests = make(map[string]*objstore.SnapshotManifest)
 	}
 	m.mu.Lock()
-	if m.catalogGen == startGen && (!m.catalogLoaded || loaded.Version >= m.catalog.Version) {
+	if (m.catalogGen == startGen && (!m.catalogLoaded || loaded.Version >= m.catalog.Version)) ||
+		(m.catalogLoaded && loaded.Version > m.catalog.Version) {
 		m.catalog = loaded
 		m.catalogETag = strings.TrimSpace(etag)
 		m.catalogLoaded = true

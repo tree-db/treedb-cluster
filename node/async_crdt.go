@@ -210,6 +210,7 @@ type AsyncCRDTMerkleRequest struct {
 // AsyncCRDTMerkleResponse is returned by POST /v1/async-crdt/merkle.
 type AsyncCRDTMerkleResponse struct {
 	Op            string                     `json:"op"`
+	Region        string                     `json:"region,omitempty"`
 	Digest        *AsyncCRDTMerkleDigestWire `json:"digest,omitempty"`
 	Entries       []AsyncCRDTKVEntryWire     `json:"entries,omitempty"`
 	NextCursorB64 string                     `json:"next_cursor_b64,omitempty"`
@@ -730,6 +731,11 @@ func (rt *nodeAsyncCRDT) postJSON(ctx context.Context, url string, reqBody any, 
 	if maxResp <= 0 {
 		maxResp = defaultMaxBodyBytes
 	}
+	// Fixed 256-bucket Merkle digest JSON is ~11 KiB; floor response cap at
+	// 64 KiB so small configured MaxBodyBytes (e.g. 8 KiB) never block digests.
+	if maxResp < 64<<10 {
+		maxResp = 64 << 10
+	}
 	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
 	if err != nil {
 		return err
@@ -811,6 +817,9 @@ func (a *httpMerklePeerAdapter) BucketEntries(buckets []uint8) []asyncmm.KVEntry
 			cancel()
 			if err != nil {
 				return nil, err
+			}
+			if got := strings.TrimSpace(resp.Region); got != a.peerRegion {
+				return nil, fmt.Errorf("async crdt merkle buckets peer %q returned mismatched region %q", a.peerRegion, resp.Region)
 			}
 			page, err := decodeMerkleEntriesWire(resp.Entries)
 			if err != nil {
@@ -1010,6 +1019,11 @@ func (a *httpMerklePeerAdapter) ApplyMerkleRepairEntries(ctx context.Context, en
 			a.setErr(err)
 			return totalMerged, totalConflicts, err
 		}
+		if got := strings.TrimSpace(resp.Region); got != a.peerRegion {
+			err := fmt.Errorf("async crdt merkle apply peer %q returned mismatched region %q", a.peerRegion, resp.Region)
+			a.setErr(err)
+			return totalMerged, totalConflicts, err
+		}
 		totalMerged += resp.Merged
 		totalConflicts += resp.Conflicts
 		i = j
@@ -1049,7 +1063,7 @@ func (p *failClosedLocalMerklePeer) MarkPeerSynced(peerRegion string) {
 	}
 }
 
-func (rt *nodeAsyncCRDT) fetchRemoteMerkleDigest(ctx context.Context, peerURL string) (asyncmm.MerkleDigest, error) {
+func (rt *nodeAsyncCRDT) fetchRemoteMerkleDigest(ctx context.Context, peerRegion, peerURL string) (asyncmm.MerkleDigest, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, asyncCRDTHTTPTimeout)
 	defer cancel()
 
@@ -1060,6 +1074,9 @@ func (rt *nodeAsyncCRDT) fetchRemoteMerkleDigest(ctx context.Context, peerURL st
 		Policy: rt.policy,
 	}, &resp); err != nil {
 		return asyncmm.MerkleDigest{}, err
+	}
+	if got := strings.TrimSpace(resp.Region); got != peerRegion {
+		return asyncmm.MerkleDigest{}, fmt.Errorf("async crdt merkle digest peer %q returned mismatched region %q", peerRegion, resp.Region)
 	}
 	if resp.Digest == nil {
 		return asyncmm.MerkleDigest{}, errors.New("async crdt merkle digest response missing digest payload")
@@ -1081,7 +1098,7 @@ func (rt *nodeAsyncCRDT) repairPeerOnce(ctx context.Context, peerRegion string) 
 	// Step 1: Fetch remote digest with explicit ctx + error check BEFORE
 	// entering DiffAndRepairBuckets so unreachable/500 peers never look like
 	// empty Merkle trees.
-	remoteDigest, err := rt.fetchRemoteMerkleDigest(ctx, peerURL)
+	remoteDigest, err := rt.fetchRemoteMerkleDigest(ctx, peerRegion, peerURL)
 	if err != nil {
 		rt.repairErrorsTotal.Add(1)
 		return asyncmm.MerkleRepairResult{}, err
@@ -1445,6 +1462,7 @@ func (n *Node) handleV1AsyncCRDTMerkle(w http.ResponseWriter, r *http.Request) {
 		wireDigest := encodeMerkleDigestWire(d)
 		writeJSON(w, http.StatusOK, AsyncCRDTMerkleResponse{
 			Op:     "digest",
+			Region: n.asyncCRDT.region,
 			Digest: &wireDigest,
 		})
 	case "buckets":
@@ -1519,6 +1537,7 @@ func (n *Node) handleV1AsyncCRDTMerkle(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, AsyncCRDTMerkleResponse{
 			Op:            "buckets",
+			Region:        n.asyncCRDT.region,
 			Entries:       encodeMerkleEntriesWire(page),
 			NextCursorB64: nextCursor,
 			NextFragIdx:   nextFragIdx,
@@ -1540,6 +1559,7 @@ func (n *Node) handleV1AsyncCRDTMerkle(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, AsyncCRDTMerkleResponse{
 			Op:        "apply",
+			Region:    n.asyncCRDT.region,
 			Merged:    merged,
 			Conflicts: conflicts,
 		})
