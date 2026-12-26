@@ -66,54 +66,57 @@ func run(args []string) error {
 func parseNodeConfig(args []string) (node.NodeConfig, error) {
 	fs := flag.NewFlagSet("treedb-node", flag.ContinueOnError)
 	var (
-		configPath         = fs.String("config", "", "path to optional JSON config file")
-		modeFlag           = fs.String("mode", string(node.ModeSelfHosted), "deployment mode: selfhosted, cloud-hot, or cloud-cold")
-		nodeIDFlag         = fs.String("node-id", "", "node ID (numeric ID for selfhosted, or control-plane string ID like node-1)")
-		controlPlaneURL    = fs.String("controlplane-url", "", "Control Plane base HTTP URL for node registration & heartbeats")
-		azFlag             = fs.String("az", "", "availability zone label registered with Control Plane")
-		localityFlag       = fs.String("locality", "", "hierarchical failure-domain locality (e.g. region=us-east,zone=us-east-1a)")
-		clockSourceFlag    = fs.String("clock-source", string(hlc.ClockSourceNTP), "physical clock source mode: ntp, auto, clockbound, or ptp")
-		clockMaxOffsetFlag = fs.Duration("clock-max-offset", hlc.DefaultMaxOffset, "maximum tolerated wall-clock skew bound across peers")
-		ownerID            = fs.String("owner-id", "", "logical owner identifier (optional)")
-		partition          = fs.String("partition", "p0", "partition identifier (optional when -controlplane-url is set)")
-		epoch              = fs.Uint64("epoch", 1, "initial epoch number (>= 1)")
-		roleFlag           = fs.String("role", "primary", "initial host role: primary or follower")
-		dataDir            = fs.String("data-dir", "", "local data directory")
-		httpAddr           = fs.String("http-addr", "127.0.0.1:8080", "HTTP/JSON KV & admin listen address")
-		httpListen         = fs.String("http-listen", "", "HTTP/JSON listen address (alias for -http-addr)")
-		nativeAddr         = fs.String("native-addr", "", "optional TreeDB nativewire TCP listen address (disabled when empty)")
-		pgAddr             = fs.String("pg-addr", "", "optional PostgreSQL v3 (pgwire) TCP listen address (disabled when empty)")
-		mongoAddr          = fs.String("mongo-addr", "", "optional MongoDB wire (mongo_gateway) TCP listen address (disabled when empty)")
-		peerHTTPAddrsFlag  = fs.String("peer-http-addrs", "", "optional comma-separated peer HTTP URLs (id=http://host:port,...) for static gateway forwarding")
-		advertiseHTTPAddr  = fs.String("advertise-http-addr", "", "advertised HTTP base URL registered with Control Plane")
-		heartbeatInterval  = fs.Duration("heartbeat-interval", 2*time.Second, "Control Plane heartbeat interval")
-		capacityPartitions = fs.Int("capacity-partitions", 0, "optional compute partition capacity bound (0 = unbounded)")
-		raftAddr           = fs.String("raft-addr", "127.0.0.1:7400", "TCP Raft transport listen address (selfhosted)")
-		p2pAddr            = fs.String("p2p-addr", "127.0.0.1:0", "P2P snapshot HTTP server listen address (selfhosted)")
-		peersFlag          = fs.String("peers", "", "comma-separated Raft peers (id=host:port,...) for selfhosted")
-		skAddrsFlag        = fs.String("safekeeper-addrs", "", "comma-separated Safekeeper HTTP URLs for cloud-hot")
-		snapshotDir        = fs.String("snapshot-dir", "", "local snapshot directory (selfhosted P2P server or FS backend)")
-		disableP2P         = fs.Bool("disable-p2p-snapshot", false, "disable local P2P snapshot server in selfhosted mode")
-		p2pSnapshotURL     = fs.String("p2p-snapshot-url", "", "remote peer P2P snapshot URL for zero-S3 initial bootstrap")
-		objstoreURI        = fs.String("objstore", "", "optional object-store URI (s3://..., r2://..., or file:///...); alias for -s3-* flags")
-		s3Endpoint         = fs.String("s3-endpoint", "", "S3-compatible HTTP endpoint base URL (cloud-hot / cloud-cold)")
-		s3Prefix           = fs.String("s3-prefix", "", "object-store key prefix (defaults to partitions/<partition>)")
-		s3FSDir            = fs.String("s3-fs-dir", "", "local filesystem object-store directory alternative to --s3-endpoint")
-		s3Region           = fs.String("s3-region", "", "AWS SigV4 signing region (optional)")
-		s3AccessKey        = fs.String("s3-access-key", "", "AWS SigV4 access key ID (optional)")
-		s3SecretKey        = fs.String("s3-secret-key", "", "AWS SigV4 secret access key (optional)")
-		s3SessionToken     = fs.String("s3-session-token", "", "AWS SigV4 session token (optional)")
-		pollInterval       = fs.Duration("poll-interval", 10*time.Millisecond, "follower background tail poll interval")
-		tickInterval       = fs.Duration("tick-interval", 10*time.Millisecond, "Raft tick interval")
-		electionTick       = fs.Int("election-tick", 10, "Raft election timeout in ticks")
-		heartbeatTick      = fs.Int("heartbeat-tick", 1, "Raft heartbeat interval in ticks")
-		disableWALSync     = fs.Bool("disable-wal-sync", false, "disable per-batch WAL fsync (testing only)")
-		dbProfileFlag      = fs.String("db-profile", string(treedb.ProfileCommandWALRelaxed), "local TreeDB durability profile for fresh DB dirs: command_wal_relaxed, command_wal_durable, or no_wal_fast")
-		tlsCertFile        = fs.String("tls-cert", "", "path to PEM-encoded TLS certificate for cluster mTLS 1.3")
-		tlsKeyFile         = fs.String("tls-key", "", "path to PEM-encoded TLS private key for cluster mTLS 1.3")
-		tlsCAFile          = fs.String("tls-ca", "", "path to PEM-encoded root CA bundle for verifying cluster peers/clients")
-		tlsRequireClient   = fs.Bool("tls-require-client-cert", false, "require and verify client X.509 certificates on HTTP endpoints")
-		tlsReloadInterval  = fs.Duration("tls-reload-interval", 5*time.Second, "background check interval for hot-reloading rotated TLS certificates on disk")
+		configPath          = fs.String("config", "", "path to optional JSON config file")
+		modeFlag            = fs.String("mode", string(node.ModeSelfHosted), "deployment mode: selfhosted, cloud-hot, or cloud-cold")
+		nodeIDFlag          = fs.String("node-id", "", "node ID (numeric ID for selfhosted, or control-plane string ID like node-1)")
+		controlPlaneURL     = fs.String("controlplane-url", "", "Control Plane base HTTP URL for node registration & heartbeats")
+		azFlag              = fs.String("az", "", "availability zone label registered with Control Plane")
+		localityFlag        = fs.String("locality", "", "hierarchical failure-domain locality (e.g. region=us-east,zone=us-east-1a)")
+		clockSourceFlag     = fs.String("clock-source", string(hlc.ClockSourceNTP), "physical clock source mode: ntp, auto, clockbound, or ptp")
+		clockMaxOffsetFlag  = fs.Duration("clock-max-offset", hlc.DefaultMaxOffset, "maximum tolerated wall-clock skew bound across peers")
+		ownerID             = fs.String("owner-id", "", "logical owner identifier (optional)")
+		partition           = fs.String("partition", "p0", "partition identifier (optional when -controlplane-url is set)")
+		epoch               = fs.Uint64("epoch", 1, "initial epoch number (>= 1)")
+		roleFlag            = fs.String("role", "primary", "initial host role: primary, follower, or query-only")
+		queryDatabase       = fs.String("query-database", "", "optional database/branch name for -role=query-only manifest lookup")
+		queryMaxStaleness   = fs.Duration("query-max-staleness", 0, "optional manifest refresh interval for -role=query-only (0 disables auto-refresh)")
+		queryPerRangePrefix = fs.Bool("query-per-range-prefix", false, "resolve -role=query-only manifests under per-range object prefixes")
+		dataDir             = fs.String("data-dir", "", "local data directory")
+		httpAddr            = fs.String("http-addr", "127.0.0.1:8080", "HTTP/JSON KV & admin listen address")
+		httpListen          = fs.String("http-listen", "", "HTTP/JSON listen address (alias for -http-addr)")
+		nativeAddr          = fs.String("native-addr", "", "optional TreeDB nativewire TCP listen address (disabled when empty)")
+		pgAddr              = fs.String("pg-addr", "", "optional PostgreSQL v3 (pgwire) TCP listen address (disabled when empty)")
+		mongoAddr           = fs.String("mongo-addr", "", "optional MongoDB wire (mongo_gateway) TCP listen address (disabled when empty)")
+		peerHTTPAddrsFlag   = fs.String("peer-http-addrs", "", "optional comma-separated peer HTTP URLs (id=http://host:port,...) for static gateway forwarding")
+		advertiseHTTPAddr   = fs.String("advertise-http-addr", "", "advertised HTTP base URL registered with Control Plane")
+		heartbeatInterval   = fs.Duration("heartbeat-interval", 2*time.Second, "Control Plane heartbeat interval")
+		capacityPartitions  = fs.Int("capacity-partitions", 0, "optional compute partition capacity bound (0 = unbounded)")
+		raftAddr            = fs.String("raft-addr", "127.0.0.1:7400", "TCP Raft transport listen address (selfhosted)")
+		p2pAddr             = fs.String("p2p-addr", "127.0.0.1:0", "P2P snapshot HTTP server listen address (selfhosted)")
+		peersFlag           = fs.String("peers", "", "comma-separated Raft peers (id=host:port,...) for selfhosted")
+		skAddrsFlag         = fs.String("safekeeper-addrs", "", "comma-separated Safekeeper HTTP URLs for cloud-hot")
+		snapshotDir         = fs.String("snapshot-dir", "", "local snapshot directory (selfhosted P2P server or FS backend)")
+		disableP2P          = fs.Bool("disable-p2p-snapshot", false, "disable local P2P snapshot server in selfhosted mode")
+		p2pSnapshotURL      = fs.String("p2p-snapshot-url", "", "remote peer P2P snapshot URL for zero-S3 initial bootstrap")
+		objstoreURI         = fs.String("objstore", "", "optional object-store URI (s3://..., r2://..., or file:///...); alias for -s3-* flags")
+		s3Endpoint          = fs.String("s3-endpoint", "", "S3-compatible HTTP endpoint base URL (cloud-hot / cloud-cold)")
+		s3Prefix            = fs.String("s3-prefix", "", "object-store key prefix (defaults to partitions/<partition>)")
+		s3FSDir             = fs.String("s3-fs-dir", "", "local filesystem object-store directory alternative to --s3-endpoint")
+		s3Region            = fs.String("s3-region", "", "AWS SigV4 signing region (optional)")
+		s3AccessKey         = fs.String("s3-access-key", "", "AWS SigV4 access key ID (optional)")
+		s3SecretKey         = fs.String("s3-secret-key", "", "AWS SigV4 secret access key (optional)")
+		s3SessionToken      = fs.String("s3-session-token", "", "AWS SigV4 session token (optional)")
+		pollInterval        = fs.Duration("poll-interval", 10*time.Millisecond, "follower background tail poll interval")
+		tickInterval        = fs.Duration("tick-interval", 10*time.Millisecond, "Raft tick interval")
+		electionTick        = fs.Int("election-tick", 10, "Raft election timeout in ticks")
+		heartbeatTick       = fs.Int("heartbeat-tick", 1, "Raft heartbeat interval in ticks")
+		disableWALSync      = fs.Bool("disable-wal-sync", false, "disable per-batch WAL fsync (testing only)")
+		dbProfileFlag       = fs.String("db-profile", string(treedb.ProfileCommandWALRelaxed), "local TreeDB durability profile for fresh DB dirs: command_wal_relaxed, command_wal_durable, or no_wal_fast")
+		tlsCertFile         = fs.String("tls-cert", "", "path to PEM-encoded TLS certificate for cluster mTLS 1.3")
+		tlsKeyFile          = fs.String("tls-key", "", "path to PEM-encoded TLS private key for cluster mTLS 1.3")
+		tlsCAFile           = fs.String("tls-ca", "", "path to PEM-encoded root CA bundle for verifying cluster peers/clients")
+		tlsRequireClient    = fs.Bool("tls-require-client-cert", false, "require and verify client X.509 certificates on HTTP endpoints")
+		tlsReloadInterval   = fs.Duration("tls-reload-interval", 5*time.Second, "background check interval for hot-reloading rotated TLS certificates on disk")
 	)
 	if err := fs.Parse(args); err != nil {
 		return node.NodeConfig{}, err
@@ -209,6 +212,18 @@ func parseNodeConfig(args []string) (node.NodeConfig, error) {
 			return node.NodeConfig{}, err
 		}
 		cfg.Role = r
+	}
+	if setFlags["query-database"] {
+		cfg.QueryDatabase = *queryDatabase
+	}
+	if setFlags["query-max-staleness"] {
+		cfg.QueryMaxStaleness = *queryMaxStaleness
+	}
+	if cfg.QueryMaxStaleness < 0 {
+		return node.NodeConfig{}, fmt.Errorf("%w: query-max-staleness (%s) must be >= 0", virtuallog.ErrInvalidConfig, cfg.QueryMaxStaleness)
+	}
+	if setFlags["query-per-range-prefix"] {
+		cfg.QueryPerRangePrefix = *queryPerRangePrefix
 	}
 	if setFlags["data-dir"] || cfg.DataDir == "" {
 		cfg.DataDir = *dataDir
@@ -332,6 +347,9 @@ func parseNodeConfig(args []string) (node.NodeConfig, error) {
 	}
 	if setFlags["tls-reload-interval"] {
 		cfg.TLS.ReloadCheckInterval = *tlsReloadInterval
+	}
+	if strings.TrimSpace(cfg.QueryDatabase) != "" && cfg.QueryPerRangePrefix {
+		return node.NodeConfig{}, fmt.Errorf("%w: -query-database cannot be combined with -query-per-range-prefix", virtuallog.ErrInvalidConfig)
 	}
 
 	return cfg, nil

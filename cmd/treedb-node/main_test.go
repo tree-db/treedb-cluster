@@ -128,3 +128,119 @@ func TestTreeDBNodeCLI_LocalityAndClockFlags(t *testing.T) {
 		}
 	})
 }
+
+func TestTreeDBNodeCLI_QueryOnlyFlags(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		cfg, err := parseNodeConfig([]string{"-data-dir=" + t.TempDir()})
+		if err != nil {
+			t.Fatalf("parseNodeConfig(defaults): %v", err)
+		}
+		if cfg.QueryDatabase != "" || cfg.QueryMaxStaleness != 0 || cfg.QueryPerRangePrefix {
+			t.Fatalf("unexpected defaults: db=%q staleness=%s perRangePrefix=%v",
+				cfg.QueryDatabase, cfg.QueryMaxStaleness, cfg.QueryPerRangePrefix)
+		}
+	})
+
+	t.Run("explicit_flags", func(t *testing.T) {
+		cfg, err := parseNodeConfig([]string{
+			"-data-dir=" + t.TempDir(),
+			"-mode=cloud-cold",
+			"-role=query-only",
+			"-s3-fs-dir=" + t.TempDir(),
+			"-query-database=analytics_v1",
+			"-query-max-staleness=250ms",
+		})
+		if err != nil {
+			t.Fatalf("parseNodeConfig(explicit): %v", err)
+		}
+		if cfg.QueryDatabase != "analytics_v1" {
+			t.Fatalf("QueryDatabase = %q, want analytics_v1", cfg.QueryDatabase)
+		}
+		if cfg.QueryMaxStaleness != 250*time.Millisecond {
+			t.Fatalf("QueryMaxStaleness = %s, want 250ms", cfg.QueryMaxStaleness)
+		}
+		if cfg.QueryPerRangePrefix {
+			t.Fatalf("QueryPerRangePrefix = true, want false")
+		}
+
+		cfgPRP, err := parseNodeConfig([]string{
+			"-data-dir=" + t.TempDir(),
+			"-mode=cloud-cold",
+			"-role=query-only",
+			"-s3-fs-dir=" + t.TempDir(),
+			"-query-per-range-prefix=true",
+		})
+		if err != nil {
+			t.Fatalf("parseNodeConfig(per-range-prefix): %v", err)
+		}
+		if !cfgPRP.QueryPerRangePrefix {
+			t.Fatalf("QueryPerRangePrefix = false, want true")
+		}
+	})
+
+	t.Run("config_file_and_cli_precedence", func(t *testing.T) {
+		dir := t.TempDir()
+		s3Dir := t.TempDir()
+		cfgFile := filepath.Join(dir, "node.json")
+		raw := `{
+			"mode": "cloud-cold",
+			"role": "query-only",
+			"data_dir": "` + filepath.ToSlash(dir) + `",
+			"s3": {"fs_dir": "` + filepath.ToSlash(s3Dir) + `"},
+			"query_database": "from_file",
+			"query_max_staleness": 300000000
+		}`
+		if err := os.WriteFile(cfgFile, []byte(raw), 0o600); err != nil {
+			t.Fatalf("write config file: %v", err)
+		}
+
+		cfgFromFile, err := parseNodeConfig([]string{"-config=" + cfgFile})
+		if err != nil {
+			t.Fatalf("parseNodeConfig(file): %v", err)
+		}
+		if cfgFromFile.QueryDatabase != "from_file" ||
+			cfgFromFile.QueryMaxStaleness != 300*time.Millisecond ||
+			cfgFromFile.QueryPerRangePrefix {
+			t.Fatalf("file query config mismatch: db=%q staleness=%s perRangePrefix=%v",
+				cfgFromFile.QueryDatabase, cfgFromFile.QueryMaxStaleness, cfgFromFile.QueryPerRangePrefix)
+		}
+
+		cfgOverride, err := parseNodeConfig([]string{
+			"-config=" + cfgFile,
+			"-query-database=from_cli",
+			"-query-max-staleness=50ms",
+		})
+		if err != nil {
+			t.Fatalf("parseNodeConfig(override): %v", err)
+		}
+		if cfgOverride.QueryDatabase != "from_cli" ||
+			cfgOverride.QueryMaxStaleness != 50*time.Millisecond {
+			t.Fatalf("override query config mismatch: db=%q staleness=%s",
+				cfgOverride.QueryDatabase, cfgOverride.QueryMaxStaleness)
+		}
+	})
+
+	t.Run("invalid_query_flags_fail_closed", func(t *testing.T) {
+		_, err := parseNodeConfig([]string{
+			"-data-dir=" + t.TempDir(),
+			"-mode=cloud-cold",
+			"-role=query-only",
+			"-s3-fs-dir=" + t.TempDir(),
+			"-query-max-staleness=-10ms",
+		})
+		if !errors.Is(err, virtuallog.ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig for negative -query-max-staleness, got %v", err)
+		}
+		_, err = parseNodeConfig([]string{
+			"-data-dir=" + t.TempDir(),
+			"-mode=cloud-cold",
+			"-role=query-only",
+			"-s3-fs-dir=" + t.TempDir(),
+			"-query-database=analytics_v1",
+			"-query-per-range-prefix=true",
+		})
+		if !errors.Is(err, virtuallog.ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig when combining -query-database and -query-per-range-prefix, got %v", err)
+		}
+	})
+}
