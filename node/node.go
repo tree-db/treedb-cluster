@@ -130,7 +130,7 @@ type Node struct {
 	clockSourceName  string
 	clockCloser      io.Closer
 	offsetMonitor    *hlc.OffsetMonitor
-	clockFenced      atomic.Bool
+	clockFenced      *atomic.Bool
 	peerClockMu      sync.Mutex
 	peerClockStarted bool
 	dbDir            string
@@ -249,6 +249,7 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		clockSourceName: clockRes.sourceName,
 		clockCloser:     clockRes,
 		offsetMonitor:   clockRes.offsetMonitor,
+		clockFenced:     clockRes.clockFenced,
 		dataLock:        dataLock,
 		bootNonce:       hex.EncodeToString(nonceBuf[:]),
 		cpClient:        cpClient,
@@ -1317,6 +1318,9 @@ func (n *Node) Close(ctx context.Context) error {
 				n.closeErr = err
 			}
 		}
+		n.peerClockMu.Lock()
+		n.peerClockStarted = true
+		n.peerClockMu.Unlock()
 		n.baseCancel()
 		n.bgWG.Wait()
 		if n.httpSrv != nil {

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tree-db/treedb-distributed/controlplane"
@@ -28,6 +29,7 @@ type nodeClockResources struct {
 	clock         *hlc.Clock
 	closer        io.Closer
 	offsetMonitor *hlc.OffsetMonitor
+	clockFenced   *atomic.Bool
 	closeOnce     sync.Once
 	closeErr      error
 }
@@ -86,8 +88,12 @@ func initNodeLocalityAndClock(cfg NodeConfig) (controlplane.Locality, *nodeClock
 		return nil, nil, fmt.Errorf("node: init hlc clock: %w", err)
 	}
 
+	clockFenced := &atomic.Bool{}
 	monitor := hlc.NewOffsetMonitor(hlc.OffsetMonitorConfig{
 		MaxOffset: maxOffset,
+		OnSelfFence: func(time.Duration) {
+			clockFenced.Store(true)
+		},
 	})
 
 	return locality, &nodeClockResources{
@@ -95,6 +101,7 @@ func initNodeLocalityAndClock(cfg NodeConfig) (controlplane.Locality, *nodeClock
 		clock:         clk,
 		closer:        closer,
 		offsetMonitor: monitor,
+		clockFenced:   clockFenced,
 	}, nil
 }
 
@@ -149,19 +156,10 @@ func (n *Node) Locality() controlplane.Locality {
 }
 
 // isClockFencedFast checks the latched fence state on hot request and gateway
-// paths without allocating or scanning the peer sample map.
+// paths via a single lock-free atomic load (populated synchronously by
+// OffsetMonitor's OnSelfFence callback).
 func (n *Node) isClockFencedFast() bool {
-	if n == nil {
-		return false
-	}
-	if n.clockFenced.Load() {
-		return true
-	}
-	if n.offsetMonitor != nil && n.offsetMonitor.IsFenced() {
-		n.clockFenced.Store(true)
-		return true
-	}
-	return false
+	return n != nil && n.clockFenced != nil && n.clockFenced.Load()
 }
 
 // isClockFenced evaluates health probes (/healthz, /v1/health, heartbeats),
@@ -174,7 +172,9 @@ func (n *Node) isClockFenced() bool {
 		return false
 	}
 	if n.offsetMonitor.CheckHealthy(time.Now()) != nil {
-		n.clockFenced.Store(true)
+		if n.clockFenced != nil {
+			n.clockFenced.Store(true)
+		}
 		return true
 	}
 	return false
@@ -224,6 +224,9 @@ func (n *Node) collectPeerClockTargets(ctx context.Context) (targets []peerClock
 		} else {
 			for _, nd := range nodes {
 				if nd == nil || strings.TrimSpace(nd.NodeID) == "" || nd.NodeID == selfID {
+					continue
+				}
+				if nd.Role == controlplane.NodeRoleSafekeeper {
 					continue
 				}
 				u, uerr := normalizeHTTPURLWithDefaultScheme(nd.Addr, n.tls.scheme())
@@ -396,7 +399,9 @@ func (n *Node) runPeerClockProbeRound(ctx context.Context, cache map[string]peer
 			n.offsetMonitor.RecordPeerSample(s.peerID, s.offset, s.rtt, s.recordedAt)
 		}
 		_ = n.offsetMonitor.CheckHealthy(now)
-		n.clockFenced.Store(true)
+		if n.clockFenced != nil {
+			n.clockFenced.Store(true)
+		}
 	}
 }
 

@@ -727,4 +727,48 @@ func TestNode_PeerClockMonitor_DedupRemovedPeersAndLatePeerInstall(t *testing.T)
 			time.Sleep(35 * time.Millisecond)
 		}
 	})
+
+	t.Run("direct_offset_monitor_fence_sets_lockfree_flag_and_close_races_cleanly", func(t *testing.T) {
+		n, err := NewNode(ctx, NodeConfig{
+			Mode:               ModeSelfHosted,
+			NodeID:             1,
+			PartitionID:        "p-close-race",
+			DataDir:            t.TempDir(),
+			DisableP2PSnapshot: true,
+			DisableWALSync:     true,
+			ClockMaxOffset:     250 * time.Millisecond,
+			HeartbeatInterval:  10 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewNode: %v", err)
+		}
+		if n.isClockFencedFast() {
+			t.Fatal("expected healthy node not fenced")
+		}
+		now := time.Now()
+		n.OffsetMonitor().RecordPeerSample("p-1", 600*time.Millisecond, 2*time.Millisecond, now)
+		n.OffsetMonitor().RecordPeerSample("p-2", 610*time.Millisecond, 2*time.Millisecond, now)
+		if err := n.OffsetMonitor().CheckHealthy(now); err == nil {
+			t.Fatal("expected CheckHealthy to return ErrSelfFenced")
+		}
+		// OnSelfFence must have flipped the lock-free atomic immediately.
+		if !n.isClockFencedFast() {
+			t.Fatal("expected lock-free isClockFencedFast() == true immediately after OffsetMonitor.CheckHealthy")
+		}
+
+		// Concurrently race SetPeerHTTPAddrs against Close() (must not violate WaitGroup under -race).
+		peer := makePeer(0, 0)
+		defer peer.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for i := 0; i < 32; i++ {
+				n.SetPeerHTTPAddrs(map[uint64]string{2: peer.URL})
+			}
+		}()
+		if err := n.Close(context.Background()); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		<-done
+	})
 }
