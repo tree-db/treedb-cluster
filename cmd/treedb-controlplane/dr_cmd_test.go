@@ -136,6 +136,21 @@ func TestDRRecover_ConfigFileEnvAndPermGuard(t *testing.T) {
 		if strings.Contains(err.Error(), "AKIA_LEAKED") || strings.Contains(err.Error(), "SUPER_SECRET_LEAKED") {
 			t.Fatalf("secret leaked in error message: %v", err)
 		}
+
+		// Duplicate key erasing a preceding plaintext secret MUST still fail closed on 0644!
+		dupPath := filepath.Join(t.TempDir(), "dr-dup-secret.json")
+		dupJSON := `{"objstore_dr_mirror":"file://` + filepath.ToSlash(drDir) + `","dry_run":true,"dr_s3":{"secret_access_key":"DUP_SECRET_VAL","secret_access_key":""}}`
+		if err := os.WriteFile(dupPath, []byte(dupJSON), 0o644); err != nil {
+			t.Fatalf("WriteFile(dup): %v", err)
+		}
+		if err := os.Chmod(dupPath, 0o644); err != nil {
+			t.Fatalf("Chmod(dup): %v", err)
+		}
+		var dupOut, dupErr bytes.Buffer
+		err = runDRRecoverWithIO([]string{"-config", dupPath}, &dupOut, &dupErr)
+		if !errors.Is(err, dr.ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig for 0644 duplicate-key secret bypass attempt, got %v", err)
+		}
 	})
 
 	t.Run("config_unknown_field_and_invalid_timeout_fail_closed", func(t *testing.T) {

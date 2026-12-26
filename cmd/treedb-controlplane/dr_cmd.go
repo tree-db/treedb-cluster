@@ -62,6 +62,57 @@ type drRecoverFileConfig struct {
 	DRS3             drS3Creds `json:"dr_s3,omitempty"`
 }
 
+// rawJSONContainsSecrets walks the raw JSON token stream so duplicate keys
+// (e.g. {"dr_s3":{"secret_access_key":"real","secret_access_key":""}}) cannot
+// overwrite and hide a plaintext credential from the Unix 0600 guard.
+func rawJSONContainsSecrets(raw []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var walk func() bool
+	walk = func() bool {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		delim, ok := tok.(json.Delim)
+		if !ok {
+			return false
+		}
+		switch delim {
+		case '{':
+			for dec.More() {
+				kTok, kErr := dec.Token()
+				if kErr != nil {
+					return false
+				}
+				key, _ := kTok.(string)
+				if strings.EqualFold(key, "access_key_id") || strings.EqualFold(key, "secret_access_key") {
+					vTok, vErr := dec.Token()
+					if vErr != nil {
+						return false
+					}
+					if s, ok := vTok.(string); ok && strings.TrimSpace(s) != "" {
+						return true
+					}
+					continue
+				}
+				if walk() {
+					return true
+				}
+			}
+			_, _ = dec.Token() // closing '}'
+		case '[':
+			for dec.More() {
+				if walk() {
+					return true
+				}
+			}
+			_, _ = dec.Token() // closing ']'
+		}
+		return false
+	}
+	return walk()
+}
+
 func loadDRRecoverFileConfig(path string) (drRecoverFileConfig, time.Duration, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -94,7 +145,7 @@ func loadDRRecoverFileConfig(path string) (drRecoverFileConfig, time.Duration, e
 		return drRecoverFileConfig{}, 0, fmt.Errorf("%w: trailing content in -config %q", dr.ErrInvalidConfig, path)
 	}
 
-	if runtime.GOOS != "windows" && (cfg.S3.hasSecrets() || cfg.DRS3.hasSecrets()) {
+	if runtime.GOOS != "windows" && (cfg.S3.hasSecrets() || cfg.DRS3.hasSecrets() || rawJSONContainsSecrets(raw)) {
 		if info.Mode().Perm()&0o077 != 0 {
 			return drRecoverFileConfig{}, 0, fmt.Errorf("%w: -config %q contains S3/R2 credentials with insecure permissions %#o (require 0600)", dr.ErrInvalidConfig, path, info.Mode().Perm())
 		}

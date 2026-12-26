@@ -95,11 +95,13 @@ treedb-controlplane dr-recover \
   -region=eu-central -primary-timeout=2s -dry-run
 ```
 
-Execute fenced disaster-recovery cutover and materialize recovered ranges locally in the surviving region using a mode `0600` config file (or the same environment variables):
+Execute fenced disaster-recovery cutover and materialize recovered ranges locally in the surviving region using a mode `0600` `-config` file (which may supply credentials alone alongside `-objstore`/`-objstore-dr-mirror` flags, or declare `objstore`/`objstore_dr_mirror` directly in the JSON config):
 
 ```sh
 treedb-controlplane dr-recover \
   -config=/etc/treedb/dr.json \
+  -objstore="s3://prod-primary-us-east/cluster-a" \
+  -objstore-dr-mirror="s3://prod-dr-eu-central/cluster-a" \
   -region=eu-central -restore-dir=/var/lib/treedb/dr-recovered \
   -concurrency=16 -primary-timeout=2s
 ```

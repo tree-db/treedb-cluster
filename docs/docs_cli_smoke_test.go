@@ -1620,6 +1620,17 @@ func verifyDRRecoverShellBlock(t *testing.T, docRel string, blk fencedBlock, cpB
 				switch name {
 				case "dry-run":
 					probeArgs = append(probeArgs, "-dry-run="+val)
+				case "config":
+					probeMirror := filepath.Join(t.TempDir(), "probe-config-dr")
+					if err := os.MkdirAll(probeMirror, 0o755); err != nil {
+						t.Fatalf("mkdir probe-config-dr: %v", err)
+					}
+					cfgPath := filepath.Join(t.TempDir(), "probe-dr.json")
+					cfgBytes := []byte(fmt.Sprintf(`{"objstore_dr_mirror":"file://%s","dry_run":true}`, filepath.ToSlash(probeMirror)))
+					if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
+						t.Fatalf("write probe config: %v", err)
+					}
+					probeArgs = append(probeArgs, "-config="+cfgPath)
 				case "objstore", "objstore-dr-mirror":
 					probeArgs = append(probeArgs, "-"+name+"=file://"+filepath.Join(t.TempDir(), "probe-"+name))
 				case "restore-dir":
@@ -1640,10 +1651,11 @@ func verifyDRRecoverShellBlock(t *testing.T, docRel string, blk fencedBlock, cpB
 			outStr := strings.TrimSpace(string(out))
 			if runErr != nil {
 				lower := strings.ToLower(outStr)
-				// On an empty temp file:// directory, the only expected failure is reading the missing DR epoch manifest.
-				if !strings.Contains(lower, "read epoch manifest") &&
-					!strings.Contains(lower, "not found") &&
-					!strings.Contains(lower, "no such file or directory") {
+				// Never mask a config-load error behind the missing-epoch allowlist.
+				if strings.Contains(lower, "open -config") || strings.Contains(lower, "decode -config") ||
+					(!strings.Contains(lower, "read epoch manifest") &&
+						!strings.Contains(lower, "not found") &&
+						!strings.Contains(lower, "no such file or directory")) {
 					t.Errorf("%s:%d: compiled treedb-controlplane dr-recover failed unexpectedly (%v): %s", docRel, cmd.lineNum, probeArgs, outStr)
 				}
 			}
