@@ -50,11 +50,15 @@ type JepsenCapabilities struct {
 // JepsenHealthResponse matches tree-db/treedb-bench/clusterbench/jepsenhttp.HealthResponse.
 type JepsenHealthResponse struct {
 	OK           bool               `json:"ok"`
+	Status       string             `json:"status,omitempty"`
 	Driver       string             `json:"driver"`
 	Nodes        int                `json:"nodes"`
 	Partitions   int                `json:"partitions"`
 	Capabilities JepsenCapabilities `json:"capabilities"`
 	Leaders      map[string]int     `json:"leaders,omitempty"`
+	ClockSource  string             `json:"clock_source,omitempty"`
+	ClockFenced  bool               `json:"clock_fenced,omitempty"`
+	Locality     string             `json:"locality,omitempty"`
 }
 
 // JepsenReadRequest matches tree-db/treedb-bench/clusterbench/jepsenhttp.ReadRequest.
@@ -499,8 +503,17 @@ func (n *Node) handleV1Health(w http.ResponseWriter, r *http.Request) {
 		leaders = nil
 	}
 
-	writeJSON(w, http.StatusOK, JepsenHealthResponse{
-		OK:         true,
+	fenced := n.isClockFenced()
+	statusCode := http.StatusOK
+	statusStr := "ok"
+	if fenced {
+		statusCode = http.StatusServiceUnavailable
+		statusStr = "clock_fenced"
+	}
+
+	writeJSON(w, statusCode, JepsenHealthResponse{
+		OK:         !fenced,
+		Status:     statusStr,
 		Driver:     "treedb-cluster-node",
 		Nodes:      nodesCount,
 		Partitions: partsCount,
@@ -509,7 +522,10 @@ func (n *Node) handleV1Health(w http.ResponseWriter, r *http.Request) {
 			AppendTxn:   true,
 			LeaderAware: true,
 		},
-		Leaders: leaders,
+		Leaders:     leaders,
+		ClockSource: n.ClockSourceName(),
+		ClockFenced: fenced,
+		Locality:    n.locality.String(),
 	})
 }
 

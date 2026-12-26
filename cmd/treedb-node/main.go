@@ -19,7 +19,10 @@ import (
 
 	treedb "treedb.dev"
 
+	"github.com/tree-db/treedb-distributed/controlplane"
+	"github.com/tree-db/treedb-distributed/hlc"
 	"github.com/tree-db/treedb-distributed/node"
+	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
 func main() {
@@ -29,6 +32,38 @@ func main() {
 }
 
 func run(args []string) error {
+	cfg, err := parseNodeConfig(args)
+	if err != nil {
+		return err
+	}
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	n, err := node.NewNode(sigCtx, cfg)
+	if err != nil {
+		return err
+	}
+
+	effectiveAZ := cfg.AZ
+	if effectiveAZ == "" {
+		effectiveAZ = n.Locality().Zone()
+	}
+	log.Printf("treedb-node listening mode=%s role=%s node_id=%s az=%s locality=%s clock_source=%s partition=%s epoch=%d http=%s native=%s pg=%s mongo=%s raft=%s p2p=%s",
+		cfg.Mode, cfg.Role, n.ControlPlaneNodeID(), effectiveAZ, n.Locality().String(), n.ClockSourceName(), cfg.PartitionID, cfg.Epoch, n.HTTPAddr(), n.NativeAddr(), n.PGAddr(), n.MongoAddr(), n.RaftAddr(), n.P2PSnapshotURL())
+
+	<-sigCtx.Done()
+	log.Printf("treedb-node shutting down mode=%s node_id=%s partition=%s", cfg.Mode, n.ControlPlaneNodeID(), cfg.PartitionID)
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := n.Close(shutdownCtx); err != nil {
+		return fmt.Errorf("shutdown: %w", err)
+	}
+	return nil
+}
+
+func parseNodeConfig(args []string) (node.NodeConfig, error) {
 	fs := flag.NewFlagSet("treedb-node", flag.ContinueOnError)
 	var (
 		configPath         = fs.String("config", "", "path to optional JSON config file")
@@ -36,6 +71,9 @@ func run(args []string) error {
 		nodeIDFlag         = fs.String("node-id", "", "node ID (numeric ID for selfhosted, or control-plane string ID like node-1)")
 		controlPlaneURL    = fs.String("controlplane-url", "", "Control Plane base HTTP URL for node registration & heartbeats")
 		azFlag             = fs.String("az", "", "availability zone label registered with Control Plane")
+		localityFlag       = fs.String("locality", "", "hierarchical failure-domain locality (e.g. region=us-east,zone=us-east-1a)")
+		clockSourceFlag    = fs.String("clock-source", string(hlc.ClockSourceNTP), "physical clock source mode: ntp, auto, clockbound, or ptp")
+		clockMaxOffsetFlag = fs.Duration("clock-max-offset", hlc.DefaultMaxOffset, "maximum tolerated wall-clock skew bound across peers")
 		ownerID            = fs.String("owner-id", "", "logical owner identifier (optional)")
 		partition          = fs.String("partition", "p0", "partition identifier (optional when -controlplane-url is set)")
 		epoch              = fs.Uint64("epoch", 1, "initial epoch number (>= 1)")
@@ -78,7 +116,7 @@ func run(args []string) error {
 		tlsReloadInterval  = fs.Duration("tls-reload-interval", 5*time.Second, "background check interval for hot-reloading rotated TLS certificates on disk")
 	)
 	if err := fs.Parse(args); err != nil {
-		return err
+		return node.NodeConfig{}, err
 	}
 
 	setFlags := make(map[string]bool)
@@ -89,7 +127,7 @@ func run(args []string) error {
 	var cfg node.NodeConfig
 	if *configPath != "" {
 		if err := node.LoadJSONConfig(*configPath, &cfg); err != nil {
-			return err
+			return node.NodeConfig{}, err
 		}
 	}
 
@@ -99,10 +137,41 @@ func run(args []string) error {
 	if setFlags["az"] {
 		cfg.AZ = *azFlag
 	}
+	if setFlags["locality"] {
+		cfg.Locality = *localityFlag
+	}
+	if cfg.Locality != "" {
+		parsedLoc, err := controlplane.ParseLocality(cfg.Locality)
+		if err != nil {
+			return node.NodeConfig{}, fmt.Errorf("%w: invalid locality %q: %w", virtuallog.ErrInvalidConfig, cfg.Locality, err)
+		}
+		cfg.Locality = parsedLoc.String()
+	}
+	if setFlags["clock-source"] {
+		cfg.ClockSource = *clockSourceFlag
+	} else if cfg.ClockSource == "" {
+		cfg.ClockSource = *clockSourceFlag
+	}
+	clockMode, err := hlc.ParseClockSourceMode(cfg.ClockSource)
+	if err != nil {
+		return node.NodeConfig{}, fmt.Errorf("%w: %w", virtuallog.ErrInvalidConfig, err)
+	}
+	cfg.ClockSource = string(clockMode)
+	if setFlags["clock-max-offset"] {
+		cfg.ClockMaxOffset = *clockMaxOffsetFlag
+	} else if cfg.ClockMaxOffset == 0 {
+		cfg.ClockMaxOffset = *clockMaxOffsetFlag
+	}
+	if cfg.ClockMaxOffset < 0 {
+		return node.NodeConfig{}, fmt.Errorf("%w: clock-max-offset (%s) must be >= 0", virtuallog.ErrInvalidConfig, cfg.ClockMaxOffset)
+	}
+	if cfg.ClockMaxOffset == 0 {
+		cfg.ClockMaxOffset = hlc.DefaultMaxOffset
+	}
 	if setFlags["mode"] {
 		m, err := node.ParseMode(*modeFlag)
 		if err != nil {
-			return err
+			return node.NodeConfig{}, err
 		}
 		cfg.Mode = m
 	} else if cfg.Mode == "" {
@@ -111,7 +180,7 @@ func run(args []string) error {
 		} else {
 			m, err := node.ParseMode(*modeFlag)
 			if err != nil {
-				return err
+				return node.NodeConfig{}, err
 			}
 			cfg.Mode = m
 		}
@@ -137,7 +206,7 @@ func run(args []string) error {
 	if setFlags["role"] || cfg.Role == "" {
 		r, err := node.ParseRole(*roleFlag)
 		if err != nil {
-			return err
+			return node.NodeConfig{}, err
 		}
 		cfg.Role = r
 	}
@@ -161,7 +230,7 @@ func run(args []string) error {
 	if setFlags["peer-http-addrs"] {
 		peerHTTP, err := node.ParsePeersFlag(*peerHTTPAddrsFlag)
 		if err != nil {
-			return err
+			return node.NodeConfig{}, err
 		}
 		cfg.PeerHTTPAddrs = peerHTTP
 	}
@@ -183,7 +252,7 @@ func run(args []string) error {
 	if setFlags["peers"] {
 		peers, err := node.ParsePeersFlag(*peersFlag)
 		if err != nil {
-			return err
+			return node.NodeConfig{}, err
 		}
 		cfg.Peers = peers
 	}
@@ -222,7 +291,7 @@ func run(args []string) error {
 	}
 	if setFlags["objstore"] {
 		if err := node.ApplyObjStoreURI(&cfg.S3, *objstoreURI, setFlags); err != nil {
-			return err
+			return node.NodeConfig{}, err
 		}
 	}
 	if setFlags["poll-interval"] || cfg.PollInterval == 0 {
@@ -243,7 +312,7 @@ func run(args []string) error {
 	if setFlags["db-profile"] {
 		prof, err := node.ParseDBProfile(*dbProfileFlag)
 		if err != nil {
-			return err
+			return node.NodeConfig{}, err
 		}
 		cfg.DBProfile = string(prof)
 	} else if cfg.DBProfile == "" {
@@ -265,24 +334,5 @@ func run(args []string) error {
 		cfg.TLS.ReloadCheckInterval = *tlsReloadInterval
 	}
 
-	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	n, err := node.NewNode(sigCtx, cfg)
-	if err != nil {
-		return err
-	}
-
-	log.Printf("treedb-node listening mode=%s role=%s node_id=%s az=%s partition=%s epoch=%d http=%s native=%s pg=%s mongo=%s raft=%s p2p=%s",
-		cfg.Mode, cfg.Role, n.ControlPlaneNodeID(), cfg.AZ, cfg.PartitionID, cfg.Epoch, n.HTTPAddr(), n.NativeAddr(), n.PGAddr(), n.MongoAddr(), n.RaftAddr(), n.P2PSnapshotURL())
-
-	<-sigCtx.Done()
-	log.Printf("treedb-node shutting down mode=%s node_id=%s partition=%s", cfg.Mode, n.ControlPlaneNodeID(), cfg.PartitionID)
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := n.Close(shutdownCtx); err != nil {
-		return fmt.Errorf("shutdown: %w", err)
-	}
-	return nil
+	return cfg, nil
 }
