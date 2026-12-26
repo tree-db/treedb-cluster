@@ -815,9 +815,19 @@ func TestRangeRouter_SubmitKey_FastLocalSplitRecovery(t *testing.T) {
 	if gotCands, gotForce := delayedProvider.candidateLookups.Load(), delayedProvider.forceRefreshCalls.Load(); gotCands != 1 || gotForce != 0 {
 		t.Fatalf("expected 0 remote-forwarding / retryBackoff escalations (candidateLookups=1, forceRefresh=0), got candidateLookups=%d forceRefresh=%d", gotCands, gotForce)
 	}
-	t.Logf("wall-clock fast local split recovery elapsed=%v nilLookups=%d candidateLookups=%d", elapsed, delayedProvider.nilLookups.Load(), delayedProvider.candidateLookups.Load())
-	if elapsed >= 25*time.Millisecond {
-		t.Fatalf("SubmitKey stalled %v waiting for LocalHost(R_right) (want < 25ms wall-clock sanity)", elapsed)
+	maxWallElapsed := 25 * time.Millisecond
+	if raceDetectorEnabled {
+		// Under -race on 2-vCPU CI runners executing ./... in parallel, a single
+		// Go scheduler/GC pause can briefly exceed 25ms (observed 34ms even with
+		// nilLookups=2, candidateLookups=1, forceRefresh=0). The deterministic
+		// <2ms simulated-clock test below and the candidateLookups/forceRefresh
+		// counters above enforce the fast-path invariant strictly; keep !race at
+		// <25ms while allowing -race wall-clock headroom.
+		maxWallElapsed = 150 * time.Millisecond
+	}
+	t.Logf("wall-clock fast local split recovery elapsed=%v nilLookups=%d candidateLookups=%d race=%v", elapsed, delayedProvider.nilLookups.Load(), delayedProvider.candidateLookups.Load(), raceDetectorEnabled)
+	if elapsed >= maxWallElapsed {
+		t.Fatalf("SubmitKey stalled %v waiting for LocalHost(R_right) (want < %v wall-clock sanity, race=%v)", elapsed, maxWallElapsed, raceDetectorEnabled)
 	}
 }
 
