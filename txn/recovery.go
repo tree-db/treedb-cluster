@@ -823,7 +823,7 @@ func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRP
 		}
 
 		// 5. Atomically persist intents (+ STAGING TxnRecord on anchor shard).
-		batch := s.db.NewBatchWithSize(len(norm) + 1)
+		ops := make([]intentKVOp, 0, len(norm)+1)
 		if stageAnchor {
 			rec := txn.Clone()
 			rec.State = TxnStaging
@@ -838,27 +838,21 @@ func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRP
 				rec.Participants = mergeParticipants(rec.Participants, [][]byte{norm[i].Key})
 			}
 			raw, merr := rec.MarshalBinary()
-			if merr == nil {
-				merr = batch.Set(EncodeTxnRecordKey(rec.AnchorKey, rec.ID), raw)
-			}
 			if merr != nil {
-				_ = batch.Close()
 				release()
 				return hlc.Timestamp{}, merr
 			}
+			ops = append(ops, intentKVOp{key: EncodeTxnRecordKey(rec.AnchorKey, rec.ID), val: raw})
 		}
 		for i := range norm {
 			raw, merr := norm[i].MarshalBinary()
-			if merr == nil {
-				merr = batch.Set(EncodeIntentKey(norm[i].Key), raw)
-			}
 			if merr != nil {
-				_ = batch.Close()
 				release()
 				return hlc.Timestamp{}, merr
 			}
+			ops = append(ops, intentKVOp{key: EncodeIntentKey(norm[i].Key), val: raw})
 		}
-		err = s.writeBatch(batch)
+		err = s.writeRawOps(ops)
 		if err == nil && stageAnchor {
 			s.rememberAnchor(txn.ID, txn.AnchorKey)
 		}
@@ -1076,7 +1070,7 @@ func (s *IntentStore) commitSingleRangeWithCache(
 				Delete: norm[i].Op == IntentDelete,
 			}
 		}
-		cerr := s.mvcc.CommitAt(effMVCC, muts, s.mvccMode())
+		cerr := s.commitMVCCAt(effMVCC, muts)
 		release()
 		return effCommitTS, cerr
 	}
