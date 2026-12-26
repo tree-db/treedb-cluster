@@ -868,6 +868,9 @@ func (s *IntentStore) writeRawOps(ops []intentKVOp) error {
 		return s.db.Set(ops[0].key, ops[0].val)
 	}
 	batch := s.db.NewBatchWithSize(len(ops))
+	if batch == nil {
+		return treedb.ErrClosed
+	}
 	for _, op := range ops {
 		var err error
 		if op.del {
