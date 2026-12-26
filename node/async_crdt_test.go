@@ -1294,4 +1294,97 @@ func TestNode_AsyncCRDT_MerkleScopeWireLimitAndPartialFailure(t *testing.T) {
 	if st := nWrong.AsyncCRDT().LagStats(); st.Peers["eu-west"].LastAckedSeq != 0 {
 		t.Fatalf("LastAckedSeq = %d after mismatched receiver_region, want 0", st.Peers["eu-west"].LastAckedSeq)
 	}
+
+	// 5. Enlarged 2-region merged LWW_FIELD entry + multi-page bucket repair across 3rd region.
+	nR1, err := NewNode(ctx, NodeConfig{
+		Mode:               ModeSelfHosted,
+		NodeID:             1,
+		PartitionID:        "p-r1",
+		DataDir:            t.TempDir(),
+		HTTPAddr:           "127.0.0.1:0",
+		DisableP2PSnapshot: true,
+		DisableWALSync:     true,
+		MaxBodyBytes:       12 << 10, // safe single raw ~4.8 KiB
+		AsyncCRDT: AsyncCRDTConfig{
+			Region:         "us-east",
+			Table:          "profiles",
+			Policy:         "LWW_FIELD",
+			RepairInterval: &zeroInterval,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode(nR1): %v", err)
+	}
+	defer func() { _ = nR1.Close(context.Background()) }()
+
+	// Region 1 writes f1 (~2500 B), then receives disjoint f2 (~2500 B) via remote merge
+	// so merged entry (~5.2 KiB) exceeds single-entry wire budget (~4.8 KiB), PLUS extra keys for paging!
+	val2500 := fmt.Sprintf("%q", strings.Repeat("b", 2500))
+	r1W, _ := doJSONPost(t, http.DefaultClient, nR1.HTTPURL()+"/v1/async-crdt/write", AsyncCRDTWriteRequest{
+		Key:    "shared/profile",
+		Fields: map[string]json.RawMessage{"f1": json.RawMessage(val2500)},
+	})
+	if r1W.StatusCode != http.StatusOK {
+		t.Fatalf("r1 write status=%d", r1W.StatusCode)
+	}
+	r2Delta := crdt.EncodeFieldLWW(crdt.NewFieldLWW(
+		map[string][]byte{"f2": []byte(val2500)},
+		crdt.OriginStamp{Timestamp: hlc.Timestamp{WallTime: time.Now().UnixNano(), Logical: 1}, RegionID: "eu-west", NodeID: 2},
+	))
+	if _, err := nR1.AsyncCRDT().ApplyRemoteMergeBatch(ctx, asyncmm.ReplicationBatch{
+		Table:        "profiles",
+		OriginRegion: "eu-west",
+		Policy:       asyncmm.ConflictPolicyLWWField,
+		MinSeq:       1,
+		MaxSeq:       1,
+		Mutations: []asyncmm.Mutation{{
+			Seq:          1,
+			OriginRegion: "eu-west",
+			OriginNodeID: 2,
+			Key:          []byte("shared/profile"),
+			Value:        r2Delta,
+			HLC:          hlc.Timestamp{WallTime: time.Now().UnixNano(), Logical: 1},
+		}},
+	}); err != nil {
+		t.Fatalf("r1 remote merge f2: %v", err)
+	}
+	for i := 0; i < 6; i++ {
+		resp, _ := doJSONPost(t, http.DefaultClient, nR1.HTTPURL()+"/v1/async-crdt/write", AsyncCRDTWriteRequest{
+			Key:    fmt.Sprintf("extra/k%02d", i),
+			Fields: map[string]json.RawMessage{"pad": json.RawMessage(fmt.Sprintf("%q", strings.Repeat("p", 1200)))},
+		})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("r1 extra write %d status=%d", i, resp.StatusCode)
+		}
+	}
+
+	// Region 3 pulls from Region 1 via Merkle repair (exercising BOTH pull-side fragment splitting + multi-page pagination!).
+	nR3, err := NewNode(ctx, NodeConfig{
+		Mode:               ModeSelfHosted,
+		NodeID:             3,
+		PartitionID:        "p-r3",
+		DataDir:            t.TempDir(),
+		HTTPAddr:           "127.0.0.1:0",
+		DisableP2PSnapshot: true,
+		DisableWALSync:     true,
+		MaxBodyBytes:       12 << 10,
+		AsyncCRDT: AsyncCRDTConfig{
+			Region:         "ap-south",
+			Table:          "profiles",
+			Policy:         "LWW_FIELD",
+			Peers:          map[string]string{"us-east": nR1.HTTPURL()},
+			RepairInterval: &zeroInterval,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode(nR3): %v", err)
+	}
+	defer func() { _ = nR3.Close(context.Background()) }()
+
+	if _, err := nR3.RepairAsyncCRDTPeer(ctx, "us-east"); err != nil {
+		t.Fatalf("Region 3 pull Merkle repair of enlarged merged entry + paged buckets failed: %v", err)
+	}
+	if nR3.AsyncCRDT().MerkleDigest().Root != nR1.AsyncCRDT().MerkleDigest().Root {
+		t.Fatal("Region 3 Merkle root mismatch after paged + fragmented repair")
+	}
 }

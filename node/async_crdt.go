@@ -198,12 +198,13 @@ type AsyncCRDTMerkleDigestWire struct {
 
 // AsyncCRDTMerkleRequest is the strict snake_case JSON payload for POST /v1/async-crdt/merkle.
 type AsyncCRDTMerkleRequest struct {
-	Op          string                 `json:"op"`
-	Table       string                 `json:"table,omitempty"`
-	Policy      asyncmm.ConflictPolicy `json:"policy,omitempty"`
-	Buckets     []uint8                `json:"buckets,omitempty"`
-	AfterKeyB64 string                 `json:"after_key_b64,omitempty"`
-	Entries     []AsyncCRDTKVEntryWire `json:"entries,omitempty"`
+	Op           string                 `json:"op"`
+	Table        string                 `json:"table,omitempty"`
+	Policy       asyncmm.ConflictPolicy `json:"policy,omitempty"`
+	Buckets      []uint8                `json:"buckets,omitempty"`
+	AfterKeyB64  string                 `json:"after_key_b64,omitempty"`
+	AfterFragIdx int                    `json:"after_frag_idx,omitempty"`
+	Entries      []AsyncCRDTKVEntryWire `json:"entries,omitempty"`
 }
 
 // AsyncCRDTMerkleResponse is returned by POST /v1/async-crdt/merkle.
@@ -212,6 +213,7 @@ type AsyncCRDTMerkleResponse struct {
 	Digest        *AsyncCRDTMerkleDigestWire `json:"digest,omitempty"`
 	Entries       []AsyncCRDTKVEntryWire     `json:"entries,omitempty"`
 	NextCursorB64 string                     `json:"next_cursor_b64,omitempty"`
+	NextFragIdx   int                        `json:"next_frag_idx,omitempty"`
 	Merged        int                        `json:"merged,omitempty"`
 	Conflicts     int                        `json:"conflicts,omitempty"`
 }
@@ -789,18 +791,22 @@ func (a *httpMerklePeerAdapter) BucketEntries(buckets []uint8) []asyncmm.KVEntry
 	var all []asyncmm.KVEntry
 	fetchBucketChunkPaged := func(chunk []uint8) ([]asyncmm.KVEntry, error) {
 		var (
-			collected []asyncmm.KVEntry
-			cursor    string
+			collected   []asyncmm.KVEntry
+			cursorB64   string
+			cursorKey   []byte
+			cursorFrag  int
+			hasCursor   bool
 		)
 		for {
 			reqCtx, cancel := context.WithTimeout(a.ctx, asyncCRDTHTTPTimeout)
 			var resp AsyncCRDTMerkleResponse
 			err := a.rt.postJSON(reqCtx, a.peerURL+"/v1/async-crdt/merkle", AsyncCRDTMerkleRequest{
-				Op:          "buckets",
-				Table:       a.rt.table,
-				Policy:      a.rt.policy,
-				Buckets:     chunk,
-				AfterKeyB64: cursor,
+				Op:           "buckets",
+				Table:        a.rt.table,
+				Policy:       a.rt.policy,
+				Buckets:      chunk,
+				AfterKeyB64:  cursorB64,
+				AfterFragIdx: cursorFrag,
 			}, &resp)
 			cancel()
 			if err != nil {
@@ -814,10 +820,20 @@ func (a *httpMerklePeerAdapter) BucketEntries(buckets []uint8) []asyncmm.KVEntry
 			if resp.NextCursorB64 == "" {
 				return collected, nil
 			}
-			if resp.NextCursorB64 == cursor {
-				return nil, errors.New("async crdt merkle bucket pagination stalled on duplicate cursor")
+			nextKey, derr := base64.StdEncoding.DecodeString(resp.NextCursorB64)
+			if derr != nil {
+				return nil, fmt.Errorf("async crdt merkle invalid next_cursor_b64: %w", derr)
 			}
-			cursor = resp.NextCursorB64
+			if hasCursor {
+				cmp := bytes.Compare(nextKey, cursorKey)
+				if cmp < 0 || (cmp == 0 && resp.NextFragIdx <= cursorFrag) {
+					return nil, errors.New("async crdt merkle bucket pagination failed strict forward progress check")
+				}
+			}
+			cursorB64 = resp.NextCursorB64
+			cursorKey = nextKey
+			cursorFrag = resp.NextFragIdx
+			hasCursor = true
 		}
 	}
 
@@ -835,61 +851,114 @@ func (a *httpMerklePeerAdapter) BucketEntries(buckets []uint8) []asyncmm.KVEntry
 }
 
 // expandRepairEntriesForWire splits any enlarged LWW_FIELD or CRDT entry
-// (e.g. merged across disjoint fields from multiple independent regions) into
-// smaller join-semilattice fragments that each fit within maxChunkRaw.
+// (e.g. merged across disjoint fields/counters/sets from multiple independent
+// regions) into smaller join-semilattice fragments that each fit within maxChunkRaw.
 func expandRepairEntriesForWire(policy asyncmm.ConflictPolicy, entries []asyncmm.KVEntry, maxChunkRaw int64) ([]asyncmm.KVEntry, error) {
 	out := make([]asyncmm.KVEntry, 0, len(entries))
+	splitFieldLWW := func(key []byte, env crdt.FieldLWWEnvelope, wrap func(crdt.FieldLWWEnvelope) []byte) error {
+		if len(env.Fields) <= 1 {
+			enc := wrap(env)
+			if int64(len(key)+len(enc)+64) > maxChunkRaw {
+				return fmt.Errorf("async crdt merkle repair field fragment exceeds wire budget (%d > %d raw bytes)", len(key)+len(enc)+64, maxChunkRaw)
+			}
+			out = append(out, asyncmm.KVEntry{Key: key, Value: enc})
+			return nil
+		}
+		var cur []crdt.FieldEntry
+		flushCur := func(includeRowStamps bool) error {
+			if len(cur) == 0 && !includeRowStamps {
+				return nil
+			}
+			frag := crdt.FieldLWWEnvelope{Fields: cur}
+			if includeRowStamps {
+				frag.RowAliveStamp = env.RowAliveStamp
+				frag.RowDeleteStamp = env.RowDeleteStamp
+			}
+			enc := wrap(frag)
+			if int64(len(key)+len(enc)+64) > maxChunkRaw {
+				return fmt.Errorf("async crdt merkle repair field fragment exceeds wire budget (%d > %d raw bytes)", len(key)+len(enc)+64, maxChunkRaw)
+			}
+			out = append(out, asyncmm.KVEntry{Key: key, Value: enc})
+			cur = nil
+			return nil
+		}
+		firstFrag := true
+		for _, fe := range env.Fields {
+			cur = append(cur, fe)
+			testFrag := crdt.FieldLWWEnvelope{Fields: cur}
+			if firstFrag {
+				testFrag.RowAliveStamp = env.RowAliveStamp
+				testFrag.RowDeleteStamp = env.RowDeleteStamp
+			}
+			if int64(len(key)+len(wrap(testFrag))+64) > maxChunkRaw && len(cur) > 1 {
+				cur = cur[:len(cur)-1]
+				if err := flushCur(firstFrag); err != nil {
+					return err
+				}
+				firstFrag = false
+				cur = []crdt.FieldEntry{fe}
+			}
+		}
+		return flushCur(firstFrag)
+	}
+
 	for _, ent := range entries {
 		if int64(len(ent.Key)+len(ent.Value)+64) <= maxChunkRaw {
 			out = append(out, ent)
 			continue
 		}
-		if policy == asyncmm.ConflictPolicyLWWField {
+		switch policy {
+		case asyncmm.ConflictPolicyLWWField:
 			env, err := crdt.DecodeFieldLWW(ent.Value)
-			if err != nil || len(env.Fields) <= 1 {
-				return nil, fmt.Errorf("async crdt merkle repair entry exceeds wire budget (%d > %d raw bytes)", len(ent.Key)+len(ent.Value)+64, maxChunkRaw)
+			if err != nil {
+				return nil, fmt.Errorf("async crdt merkle repair decode LWW_FIELD: %w", err)
 			}
-			var cur []crdt.FieldEntry
-			flushCur := func(includeRowStamps bool) error {
-				if len(cur) == 0 && !includeRowStamps {
-					return nil
-				}
-				frag := crdt.FieldLWWEnvelope{Fields: cur}
-				if includeRowStamps {
-					frag.RowAliveStamp = env.RowAliveStamp
-					frag.RowDeleteStamp = env.RowDeleteStamp
-				}
-				enc := crdt.EncodeFieldLWW(frag)
-				if int64(len(ent.Key)+len(enc)+64) > maxChunkRaw {
-					return fmt.Errorf("async crdt merkle repair field fragment exceeds wire budget (%d > %d raw bytes)", len(ent.Key)+len(enc)+64, maxChunkRaw)
-				}
-				out = append(out, asyncmm.KVEntry{Key: ent.Key, Value: enc})
-				cur = nil
-				return nil
-			}
-			firstFrag := true
-			for _, fe := range env.Fields {
-				cur = append(cur, fe)
-				testFrag := crdt.FieldLWWEnvelope{Fields: cur}
-				if firstFrag {
-					testFrag.RowAliveStamp = env.RowAliveStamp
-					testFrag.RowDeleteStamp = env.RowDeleteStamp
-				}
-				if int64(len(ent.Key)+len(crdt.EncodeFieldLWW(testFrag))+64) > maxChunkRaw && len(cur) > 1 {
-					cur = cur[:len(cur)-1]
-					if err := flushCur(firstFrag); err != nil {
-						return nil, err
-					}
-					firstFrag = false
-					cur = []crdt.FieldEntry{fe}
-				}
-			}
-			if err := flushCur(firstFrag); err != nil {
+			if err := splitFieldLWW(ent.Key, env, crdt.EncodeFieldLWW); err != nil {
 				return nil, err
 			}
-			continue
+		case asyncmm.ConflictPolicyCRDT:
+			comp, err := asyncmm.DecodeCompositeCRDT(ent.Value)
+			if err != nil {
+				return nil, fmt.Errorf("async crdt merkle repair decode CRDT: %w", err)
+			}
+			if len(comp.Fields.Fields) > 0 || !comp.Fields.RowAliveStamp.IsZero() || !comp.Fields.RowDeleteStamp.IsZero() {
+				if err := splitFieldLWW(ent.Key, comp.Fields, func(f crdt.FieldLWWEnvelope) []byte {
+					return asyncmm.EncodeCompositeCRDT(asyncmm.CompositeCRDT{Fields: f})
+				}); err != nil {
+					return nil, err
+				}
+			}
+			if len(comp.Counters) > 0 {
+				names := make([]string, 0, len(comp.Counters))
+				for k := range comp.Counters {
+					names = append(names, k)
+				}
+				sort.Strings(names)
+				for _, name := range names {
+					enc := asyncmm.EncodeCompositeCRDT(asyncmm.CompositeCRDT{Counters: map[string]crdt.PNCounter{name: comp.Counters[name]}})
+					if int64(len(ent.Key)+len(enc)+64) > maxChunkRaw {
+						return nil, fmt.Errorf("async crdt merkle repair counter %q exceeds wire budget (%d > %d raw bytes)", name, len(ent.Key)+len(enc)+64, maxChunkRaw)
+					}
+					out = append(out, asyncmm.KVEntry{Key: ent.Key, Value: enc})
+				}
+			}
+			if len(comp.Sets) > 0 {
+				names := make([]string, 0, len(comp.Sets))
+				for k := range comp.Sets {
+					names = append(names, k)
+				}
+				sort.Strings(names)
+				for _, name := range names {
+					enc := asyncmm.EncodeCompositeCRDT(asyncmm.CompositeCRDT{Sets: map[string]crdt.ORSet{name: comp.Sets[name]}})
+					if int64(len(ent.Key)+len(enc)+64) > maxChunkRaw {
+						return nil, fmt.Errorf("async crdt merkle repair set %q exceeds wire budget (%d > %d raw bytes)", name, len(ent.Key)+len(enc)+64, maxChunkRaw)
+					}
+					out = append(out, asyncmm.KVEntry{Key: ent.Key, Value: enc})
+				}
+			}
+		default:
+			return nil, fmt.Errorf("async crdt merkle repair entry exceeds wire budget (%d > %d raw bytes)", len(ent.Key)+len(ent.Value)+64, maxChunkRaw)
 		}
-		return nil, fmt.Errorf("async crdt merkle repair entry exceeds wire budget (%d > %d raw bytes)", len(ent.Key)+len(ent.Value)+64, maxChunkRaw)
 	}
 	return out, nil
 }
@@ -953,8 +1022,9 @@ func (a *httpMerklePeerAdapter) ApplyMerkleRepairEntries(ctx context.Context, en
 // ApplyMerkleRepairEntries immediately aborts without incrementing
 // merkleSyncsTotal or calling MarkPeerSynced.
 type failClosedLocalMerklePeer struct {
-	local  *asyncmm.PeerReplicationShipper
-	remote *httpMerklePeerAdapter
+	local         *asyncmm.PeerReplicationShipper
+	remote        *httpMerklePeerAdapter
+	preRepairHead uint64
 }
 
 func (p *failClosedLocalMerklePeer) RegionID() string { return p.local.RegionID() }
@@ -975,7 +1045,7 @@ func (p *failClosedLocalMerklePeer) ApplyMerkleRepairEntries(ctx context.Context
 }
 func (p *failClosedLocalMerklePeer) MarkPeerSynced(peerRegion string) {
 	if p.remote.Err() == nil {
-		p.local.MarkPeerSynced(peerRegion)
+		p.local.MarkPeerSyncedUpTo(peerRegion, p.preRepairHead)
 	}
 }
 
@@ -1004,6 +1074,10 @@ func (rt *nodeAsyncCRDT) repairPeerOnce(ctx context.Context, peerRegion string) 
 	}
 	rt.repairRoundsTotal.Add(1)
 
+	// Capture pre-repair local sequence floor BEFORE fetching digests so
+	// MarkPeerSyncedUpTo never jumps past writes that arrive concurrently.
+	preRepairHead := rt.shipper.LagStats().LocalHeadSeq
+
 	// Step 1: Fetch remote digest with explicit ctx + error check BEFORE
 	// entering DiffAndRepairBuckets so unreachable/500 peers never look like
 	// empty Merkle trees.
@@ -1021,8 +1095,9 @@ func (rt *nodeAsyncCRDT) repairPeerOnce(ctx context.Context, peerRegion string) 
 		digest:     remoteDigest,
 	}
 	localAdapter := &failClosedLocalMerklePeer{
-		local:  rt.shipper,
-		remote: remoteAdapter,
+		local:         rt.shipper,
+		remote:        remoteAdapter,
+		preRepairHead: preRepairHead,
 	}
 
 	res, err := asyncmm.DiffAndRepairBuckets(ctx, localAdapter, remoteAdapter, nil)
@@ -1382,29 +1457,63 @@ func (n *Node) handleV1AsyncCRDTMerkle(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		entries := n.asyncCRDT.shipper.BucketEntries(req.Buckets)
+		if req.AfterFragIdx < 0 {
+			writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, "after_frag_idx must be >= 0")
+			return
+		}
+		rawEntries := n.asyncCRDT.shipper.BucketEntries(req.Buckets)
 		maxPageRaw := n.asyncCRDT.maxSingleRawBytes
 		if maxPageRaw <= 0 {
 			maxPageRaw = computeSafeAsyncWireRawBytes(n.cfg.MaxBodyBytes)
 		}
-		var (
-			page       []asyncmm.KVEntry
-			pageRaw    int64
-			nextCursor string
-		)
-		for idx, ent := range entries {
-			if len(afterKey) > 0 && bytes.Compare(ent.Key, afterKey) <= 0 {
-				continue
+		expanded, eerr := expandRepairEntriesForWire(n.asyncCRDT.policy, rawEntries, maxPageRaw)
+		if eerr != nil {
+			writeAPIError(w, http.StatusInternalServerError, errCodeInvalidRequest, eerr.Error())
+			return
+		}
+		type indexedFrag struct {
+			entry   asyncmm.KVEntry
+			fragIdx int
+		}
+		frags := make([]indexedFrag, 0, len(expanded))
+		var prevKey []byte
+		curFragIdx := 0
+		for _, ent := range expanded {
+			if bytes.Equal(ent.Key, prevKey) {
+				curFragIdx++
+			} else {
+				prevKey = ent.Key
+				curFragIdx = 0
 			}
-			entRaw := int64(len(ent.Key) + len(ent.Value) + 64)
+			frags = append(frags, indexedFrag{entry: ent, fragIdx: curFragIdx})
+		}
+
+		var (
+			page        []asyncmm.KVEntry
+			pageRaw     int64
+			nextCursor  string
+			nextFragIdx int
+			lastFrag    indexedFrag
+		)
+		for idx, fr := range frags {
+			if len(afterKey) > 0 {
+				cmp := bytes.Compare(fr.entry.Key, afterKey)
+				if cmp < 0 || (cmp == 0 && fr.fragIdx <= req.AfterFragIdx) {
+					continue
+				}
+			}
+			entRaw := int64(len(fr.entry.Key) + len(fr.entry.Value) + 64)
 			if len(page) > 0 && pageRaw+entRaw > maxPageRaw {
-				nextCursor = base64.StdEncoding.EncodeToString(page[len(page)-1].Key)
+				nextCursor = base64.StdEncoding.EncodeToString(lastFrag.entry.Key)
+				nextFragIdx = lastFrag.fragIdx
 				break
 			}
-			page = append(page, ent)
+			page = append(page, fr.entry)
+			lastFrag = fr
 			pageRaw += entRaw
-			if pageRaw >= maxPageRaw && idx+1 < len(entries) {
-				nextCursor = base64.StdEncoding.EncodeToString(ent.Key)
+			if pageRaw >= maxPageRaw && idx+1 < len(frags) {
+				nextCursor = base64.StdEncoding.EncodeToString(fr.entry.Key)
+				nextFragIdx = fr.fragIdx
 				break
 			}
 		}
@@ -1412,6 +1521,7 @@ func (n *Node) handleV1AsyncCRDTMerkle(w http.ResponseWriter, r *http.Request) {
 			Op:            "buckets",
 			Entries:       encodeMerkleEntriesWire(page),
 			NextCursorB64: nextCursor,
+			NextFragIdx:   nextFragIdx,
 		})
 	case "apply":
 		entries, err := decodeMerkleEntriesWire(req.Entries)

@@ -472,20 +472,28 @@ func (s *PeerReplicationShipper) RegionID() string { return s.localRegion }
 // World returns the go-dst-kit World used for virtual clocks and timers.
 func (s *PeerReplicationShipper) World() *dst.World { return s.world }
 
-// MarkPeerSynced clears the active WAL-gap flag for peerRegion, advances its
-// acked floor through any already-pruned WAL prefix covered by the converged
-// Merkle repair, and increments MerkleSyncsTotal once a full bidirectional
-// Merkle anti-entropy round succeeds.
+// MarkPeerSynced clears the active WAL-gap flag for peerRegion and increments
+// MerkleSyncsTotal once a full bidirectional Merkle anti-entropy round succeeds.
 func (s *PeerReplicationShipper) MarkPeerSynced(peerRegion string) {
+	s.MarkPeerSyncedUpTo(peerRegion, 0)
+}
+
+// MarkPeerSyncedUpTo advances peerRegion's acked floor at most up to
+// min(s.walFirstSeq-1, s.localHeadSeq, syncedThroughSeq) (when syncedThroughSeq > 0)
+// so a converged Merkle repair closes an already-pruned WAL gap without ever
+// skipping newer writes that arrived after the pre-repair digest snapshot.
+func (s *PeerReplicationShipper) MarkPeerSyncedUpTo(peerRegion string, syncedThroughSeq uint64) {
 	peerRegion = strings.TrimSpace(peerRegion)
 	s.mu.Lock()
 	if ps, ok := s.peerStates[peerRegion]; ok {
-		ps.walGapDetected = false
-		if s.walFirstSeq > 1 && ps.lastAckedSeq < s.walFirstSeq-1 {
-			floor := min(s.walFirstSeq-1, s.localHeadSeq)
+		if syncedThroughSeq > 0 && s.walFirstSeq > 1 && ps.lastAckedSeq < s.walFirstSeq-1 {
+			floor := min(s.walFirstSeq-1, min(s.localHeadSeq, syncedThroughSeq))
 			if floor > ps.lastAckedSeq {
 				ps.lastAckedSeq = floor
 			}
+		}
+		if syncedThroughSeq == 0 || ps.lastAckedSeq+1 >= s.walFirstSeq {
+			ps.walGapDetected = false
 		}
 	}
 	s.merkleSyncsTotal++
@@ -671,13 +679,11 @@ func (s *PeerReplicationShipper) ApplyLocalWrite(ctx context.Context, key, encod
 		}
 	}
 	s.mu.Lock()
-	merged, _, _, err := s.applyKVLocked(key, canon)
-	if err != nil {
+	if _, _, _, err := s.applyKVLocked(key, canon); err != nil {
 		s.mu.Unlock()
 		return Mutation{}, err
 	}
 	s.localHeadSeq = nextSeq
-	mut.Value = cloneBytes(merged)
 	s.wal = append(s.wal, mut)
 	s.localWritesTotal++
 	s.mu.Unlock()
