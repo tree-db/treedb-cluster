@@ -23,6 +23,7 @@ import (
 	"treedb.dev/protocol/pgwire"
 	tdbsql "treedb.dev/sql"
 
+	"github.com/tree-db/treedb-distributed/controlplane"
 	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
@@ -43,6 +44,10 @@ type ProtocolConfig struct {
 	RouterConfig    RouterConfig
 	PGDefaultEngine string
 	PGDefaultFormat collections.DocumentFormat
+	// BranchManager optionally enables zero-copy SQL CLONE DATABASE statements
+	// over pgwire when an object store (--objstore) is configured. Nil keeps
+	// zero-S3 bare-metal default failing closed with SQLSTATE 0A000.
+	BranchManager *controlplane.PITRBranchManager
 }
 
 // Enabled reports whether at least one wire protocol listener is configured.
@@ -166,7 +171,7 @@ func StartProtocolServers(ctx context.Context, provider HostProvider, cfg Protoc
 			sqlOpts = append(sqlOpts, tdbsql.WithDefaultFormat(cfg.PGDefaultFormat))
 		}
 		localConn := tdbsql.NewConnector(mgr, sqlOpts...)
-		replConn := newReplicatedSQLConnector(router, localConn)
+		replConn := newReplicatedSQLConnector(router, localConn, cfg.BranchManager)
 		replDB := stdsql.OpenDB(replConn)
 
 		pgCfg := pgwire.Config{
@@ -589,15 +594,17 @@ func (d *replicatedSQLDriver) Open(string) (driver.Conn, error) {
 }
 
 type replicatedSQLConnector struct {
-	router *Router
-	local  *tdbsql.Connector
-	seq    atomic.Uint64
+	router    *Router
+	local     *tdbsql.Connector
+	branchMgr *controlplane.PITRBranchManager
+	seq       atomic.Uint64
 }
 
-func newReplicatedSQLConnector(router *Router, local *tdbsql.Connector) *replicatedSQLConnector {
+func newReplicatedSQLConnector(router *Router, local *tdbsql.Connector, branchMgr *controlplane.PITRBranchManager) *replicatedSQLConnector {
 	return &replicatedSQLConnector{
-		router: router,
-		local:  local,
+		router:    router,
+		local:     local,
+		branchMgr: branchMgr,
 	}
 }
 
@@ -700,7 +707,27 @@ func (c *replicatedSQLConn) Ping(ctx context.Context) error {
 	return nil
 }
 
+func (c *replicatedSQLConn) execCloneDatabaseDDL(ctx context.Context, query string, args []driver.NamedValue) error {
+	if c.inReadOnlyTx {
+		return tdbsql.ErrReadOnlyTransaction
+	}
+	if len(args) > 0 {
+		return &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateFeatureNotSupported,
+			Message: "parameterized CLONE DATABASE DDL is not supported",
+		}
+	}
+	_, err := ExecuteCloneDatabaseDDL(ctx, c.connector.branchMgr, query, time.Now().UTC())
+	return err
+}
+
 func (c *replicatedSQLConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if IsCloneDatabaseDDL(query) {
+		if err := c.execCloneDatabaseDDL(ctx, query, args); err != nil {
+			return nil, err
+		}
+		return replicatedSQLResult{rowsAffected: 0}, nil
+	}
 	if !IsMutatingSQL(query) {
 		if isReadQuerySQL(query) {
 			var res driver.Result
@@ -745,6 +772,12 @@ func (c *replicatedSQLConn) ExecContext(ctx context.Context, query string, args 
 }
 
 func (c *replicatedSQLConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if IsCloneDatabaseDDL(query) {
+		if err := c.execCloneDatabaseDDL(ctx, query, args); err != nil {
+			return nil, err
+		}
+		return &replicatedSQLRows{}, nil
+	}
 	if IsMutatingSQL(query) {
 		if c.inReadOnlyTx {
 			return nil, tdbsql.ErrReadOnlyTransaction
