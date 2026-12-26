@@ -699,6 +699,17 @@ func (t *rangeReadOnlySQLTx) Rollback() error {
 	return nil
 }
 
+var (
+	_ driver.Conn               = (*rangeSQLConn)(nil)
+	_ driver.ConnBeginTx        = (*rangeSQLConn)(nil)
+	_ driver.ExecerContext      = (*rangeSQLConn)(nil)
+	_ driver.QueryerContext     = (*rangeSQLConn)(nil)
+	_ driver.ConnPrepareContext = (*rangeSQLConn)(nil)
+	_ driver.Stmt               = (*rangeSQLStmt)(nil)
+	_ driver.StmtExecContext    = (*rangeSQLStmt)(nil)
+	_ driver.StmtQueryContext   = (*rangeSQLStmt)(nil)
+)
+
 func (c *rangeSQLConn) Prepare(query string) (driver.Stmt, error) {
 	return c.PrepareContext(context.Background(), query)
 }
@@ -712,24 +723,28 @@ func (c *rangeSQLConn) Close() error {
 	}
 	return nil
 }
-func (c *rangeSQLConn) Begin() (driver.Tx, error) { return c.local.Begin() }
+func (c *rangeSQLConn) Begin() (driver.Tx, error) {
+	return c.BeginTx(context.Background(), driver.TxOptions{})
+}
 
 func (c *rangeSQLConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	if btx, ok := c.local.(driver.ConnBeginTx); ok {
-		tx, err := btx.BeginTx(ctx, opts)
-		if err != nil {
-			return nil, err
+	if opts.ReadOnly {
+		if c.rr != nil {
+			if err := c.rr.WithSQLReadBarrier(ctx, nil, func() error { return nil }); err != nil {
+				return nil, err
+			}
 		}
-		if opts.ReadOnly {
+		if btx, ok := c.local.(driver.ConnBeginTx); ok {
+			tx, err := btx.BeginTx(ctx, opts)
+			if err != nil {
+				return nil, err
+			}
 			c.inReadOnlyTx = true
 			return &rangeReadOnlySQLTx{conn: c, inner: tx}, nil
 		}
-		return tx, nil
-	}
-	if opts.ReadOnly {
 		return nil, fmt.Errorf("read-only transaction: %w", tdbsql.ErrTransactionsUnsupported)
 	}
-	return c.local.Begin()
+	return nil, fmt.Errorf("distributed read-write transactions require autocommit or BEGIN READ ONLY: %w", tdbsql.ErrTransactionsUnsupported)
 }
 
 func (c *rangeSQLConn) execCloneDatabaseDDL(ctx context.Context, query string, args []driver.NamedValue) error {

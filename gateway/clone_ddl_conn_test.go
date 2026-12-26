@@ -128,6 +128,13 @@ func TestReplicatedSQLConn_CloneDatabase_ExecQueryReadOnlyAndParams(t *testing.T
 	if _, err := rConn.QueryContext(ctx, "DELETE FROM accounts RETURNING id;", nil); !errors.Is(err, tdbsql.ErrReadOnlyTransaction) {
 		t.Fatalf("expected ErrReadOnlyTransaction on rangeSQLConn DELETE RETURNING in read-only tx, got %v", err)
 	}
+	// Begin() and BeginTx(ReadOnly:false) must fail closed on rangeSQLConn.
+	if _, err := rConn.Begin(); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+		t.Fatalf("expected ErrTransactionsUnsupported on rangeSQLConn.Begin(), got %v", err)
+	}
+	if _, err := rConn.BeginTx(ctx, driver.TxOptions{ReadOnly: false}); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+		t.Fatalf("expected ErrTransactionsUnsupported on rangeSQLConn.BeginTx(ReadOnly:false), got %v", err)
+	}
 	// BeginTx(ReadOnly:true) fails closed when local conn lacks ConnBeginTx.
 	if _, err := rConn.BeginTx(ctx, driver.TxOptions{ReadOnly: true}); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
 		t.Fatalf("expected ErrTransactionsUnsupported when local lacks ConnBeginTx for ReadOnly, got %v", err)

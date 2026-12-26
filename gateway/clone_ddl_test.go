@@ -1,49 +1,105 @@
 package gateway_test
 
 import (
+	"bytes"
 	"context"
-	stdsql "database/sql"
+	"encoding/binary"
 	"errors"
-	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	treedb "treedb.dev"
-	"treedb.dev/collections"
-	backenddb "treedb.dev/engine/db"
 	"treedb.dev/objstore"
 	tdbsql "treedb.dev/sql"
 
 	"github.com/tree-db/treedb-distributed/controlplane"
 	"github.com/tree-db/treedb-distributed/gateway"
 	"github.com/tree-db/treedb-distributed/hlc"
+	"github.com/tree-db/treedb-distributed/rangedir"
 	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
-type cloneStubHostProvider struct {
-	mgr   *collections.CollectionManager
-	sqlDB *stdsql.DB
-}
+func (c *pgTestClient) ExtendedQuery(sql string, params ...string) pgQueryResult {
+	var res pgQueryResult
+	writeMsg := func(msgType byte, body []byte) error {
+		var hdr [5]byte
+		hdr[0] = msgType
+		binary.BigEndian.PutUint32(hdr[1:5], uint32(4+len(body)))
+		if _, err := c.w.Write(hdr[:]); err != nil {
+			return err
+		}
+		if len(body) > 0 {
+			if _, err := c.w.Write(body); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 
-func (p *cloneStubHostProvider) NodeID() string                                    { return "clone-test-node" }
-func (p *cloneStubHostProvider) RaftNodeID() uint64                                { return 1 }
-func (p *cloneStubHostProvider) DefaultPartitionID() string                        { return "p0" }
-func (p *cloneStubHostProvider) LocalHost(string) *virtuallog.PartitionHost        { return nil }
-func (p *cloneStubHostProvider) CollectionManager() *collections.CollectionManager { return p.mgr }
-func (p *cloneStubHostProvider) CollectionBackend() *backenddb.DB                  { return nil }
-func (p *cloneStubHostProvider) LocalSQLDB() *stdsql.DB                            { return p.sqlDB }
-func (p *cloneStubHostProvider) PrimaryCandidates(context.Context, string, bool) ([]string, error) {
-	return nil, nil
+	// Parse ('P'): unnamed stmt "", query, 0 param OIDs
+	var parseBody bytes.Buffer
+	parseBody.WriteByte(0)
+	parseBody.WriteString(sql)
+	parseBody.WriteByte(0)
+	_ = binary.Write(&parseBody, binary.BigEndian, uint16(0))
+	if err := writeMsg('P', parseBody.Bytes()); err != nil {
+		res.err = err
+		return res
+	}
+
+	// Bind ('B'): unnamed portal "", unnamed stmt "", 0 param format codes, N params, 0 result format codes
+	var bindBody bytes.Buffer
+	bindBody.WriteByte(0)
+	bindBody.WriteByte(0)
+	_ = binary.Write(&bindBody, binary.BigEndian, uint16(0))
+	_ = binary.Write(&bindBody, binary.BigEndian, uint16(len(params)))
+	for _, p := range params {
+		_ = binary.Write(&bindBody, binary.BigEndian, int32(len(p)))
+		bindBody.WriteString(p)
+	}
+	_ = binary.Write(&bindBody, binary.BigEndian, uint16(0))
+	if err := writeMsg('B', bindBody.Bytes()); err != nil {
+		res.err = err
+		return res
+	}
+
+	// Execute ('E'): unnamed portal "", maxRows=0
+	var execBody bytes.Buffer
+	execBody.WriteByte(0)
+	_ = binary.Write(&execBody, binary.BigEndian, uint32(0))
+	if err := writeMsg('E', execBody.Bytes()); err != nil {
+		res.err = err
+		return res
+	}
+
+	// Sync ('S')
+	if err := writeMsg('S', nil); err != nil {
+		res.err = err
+		return res
+	}
+	if err := c.w.Flush(); err != nil {
+		res.err = err
+		return res
+	}
+
+	for {
+		msgType, body, err := c.readMsg()
+		if err != nil {
+			res.err = err
+			return res
+		}
+		switch msgType {
+		case 'C':
+			res.tag = strings.TrimSuffix(string(body), "\x00")
+		case 'E':
+			res.err = errors.New(parsePGError(body))
+		case 'Z':
+			return res
+		}
+	}
 }
-func (p *cloneStubHostProvider) ResolveLeaderHint(context.Context, string, string) (string, bool) {
-	return "", false
-}
-func (p *cloneStubHostProvider) ForwardHTTPClient() *http.Client { return http.DefaultClient }
-func (p *cloneStubHostProvider) SelfHTTPURL() string             { return "" }
-func (p *cloneStubHostProvider) RecordWrite(string)              {}
-func (p *cloneStubHostProvider) IsClosed() bool                  { return false }
 
 func seedCloneBranchManager(t *testing.T) (*controlplane.PITRBranchManager, hlc.Timestamp, hlc.Timestamp) {
 	t.Helper()
@@ -262,66 +318,141 @@ func TestCloneDatabaseDDL_ParseAndExecute(t *testing.T) {
 
 func TestCloneDatabaseDDL_PGWireEndToEnd(t *testing.T) {
 	ctx := t.Context()
-	mgr, _, _ := seedCloneBranchManager(t)
 
-	startPG := func(t *testing.T, bm *controlplane.PITRBranchManager) *gateway.ProtocolServers {
+	verifyServer := func(t *testing.T, label string, start func(t *testing.T, bm *controlplane.PITRBranchManager) *gateway.ProtocolServers) {
 		t.Helper()
-		db, err := treedb.Open(treedb.Options{Dir: filepath.Join(t.TempDir(), "local-db"), MemtableMode: "cow_btree"})
-		if err != nil {
-			t.Fatalf("treedb.Open: %v", err)
-		}
-		t.Cleanup(func() { _ = db.Close() })
-		backend, err := db.NativeSemanticBackend()
-		if err != nil {
-			t.Fatalf("NativeSemanticBackend: %v", err)
-		}
-		cm := collections.NewCollectionManager(backend)
-		sqlDB := tdbsql.OpenDB(cm)
-		t.Cleanup(func() { _ = sqlDB.Close() })
-		ps, err := gateway.StartProtocolServers(ctx, &cloneStubHostProvider{mgr: cm, sqlDB: sqlDB}, gateway.ProtocolConfig{
-			PGAddr:        "127.0.0.1:0",
-			BranchManager: bm,
-		})
-		if err != nil {
-			t.Fatalf("StartProtocolServers: %v", err)
-		}
-		t.Cleanup(func() { _ = ps.Close(context.Background()) })
-		return ps
-	}
+		mgr, _, _ := seedCloneBranchManager(t)
 
-	// 1. With BranchManager configured: CLONE DATABASE succeeds over live pgwire!
-	psWithBM := startPG(t, mgr)
-	pgc := dialPGTest(t, psWithBM.PGAddr())
-	defer func() { _ = pgc.Close() }()
+		// 1. With BranchManager configured: Simple Query + Extended Query + Txn Guards.
+		psWithBM := start(t, mgr)
+		pgc := dialPGTest(t, psWithBM.PGAddr())
+		defer func() { _ = pgc.Close() }()
 
-	res := pgc.SimpleQuery("CLONE DATABASE prod TO pg_staging AS OF SYSTEM TIME '2026-12-25T12:02:00Z';")
-	if res.err != nil {
-		t.Fatalf("pgwire CLONE DATABASE failed: %v", res.err)
-	}
-	// Duplicate clone fails with SQLSTATE 42P04 over wire.
-	dupRes := pgc.SimpleQuery("CLONE DATABASE prod TO pg_staging;")
-	if dupRes.err == nil || !strings.Contains(dupRes.err.Error(), "42P04") {
-		t.Fatalf("expected SQLSTATE 42P04 on duplicate clone, got %v", dupRes.err)
-	}
-	// Read-only transaction fails closed with SQLSTATE 25006.
-	if bRes := pgc.SimpleQuery("BEGIN READ ONLY;"); bRes.err != nil {
-		// Note: stub provider has LocalHost==nil so skip if CoordinateSQLRead needs host;
-		// instead verify directly via nil BranchManager below.
-		_ = pgc.SimpleQuery("ROLLBACK;")
-	} else {
+		// 1a. Simple Query CLONE DATABASE succeeds.
+		res := pgc.SimpleQuery("CLONE DATABASE prod TO pg_staging AS OF SYSTEM TIME '2026-12-25T12:02:00Z';")
+		if res.err != nil {
+			t.Fatalf("%s: SimpleQuery CLONE DATABASE failed: %v", label, res.err)
+		}
+		// 1b. Duplicate clone fails with SQLSTATE 42P04 over wire.
+		dupRes := pgc.SimpleQuery("CLONE DATABASE prod TO pg_staging;")
+		if dupRes.err == nil || !strings.Contains(dupRes.err.Error(), "42P04") {
+			t.Fatalf("%s: expected SQLSTATE 42P04 on duplicate clone, got %v", label, dupRes.err)
+		}
+		// 1c. Extended Query Protocol (Parse/Bind/Execute/Sync) succeeds cleanly.
+		extRes := pgc.ExtendedQuery("CLONE DATABASE prod TO pg_ext_clone;")
+		if extRes.err != nil {
+			t.Fatalf("%s: ExtendedQuery CLONE DATABASE failed: %v", label, extRes.err)
+		}
+		// 1d. Parameterized Extended Query fails closed with SQLSTATE 0A000.
+		paramRes := pgc.ExtendedQuery("CLONE DATABASE prod TO pg_param_denied;", "extra")
+		if paramRes.err == nil || !strings.Contains(paramRes.err.Error(), "0A000") {
+			t.Fatalf("%s: expected SQLSTATE 0A000 on parameterized ExtendedQuery clone, got %v", label, paramRes.err)
+		}
+		// 1e. Explicit read-write BEGIN fails closed with SQLSTATE 0A000 (no phantom CLONE inside BEGIN...ROLLBACK).
+		rwRes := pgc.SimpleQuery("BEGIN;")
+		if rwRes.err == nil || !strings.Contains(rwRes.err.Error(), "0A000") {
+			t.Fatalf("%s: expected SQLSTATE 0A000 on read-write BEGIN, got %v", label, rwRes.err)
+		}
+		// 1f. BEGIN READ ONLY genuinely succeeds and rejects CLONE DATABASE with SQLSTATE 25006.
+		if bRes := pgc.SimpleQuery("BEGIN READ ONLY;"); bRes.err != nil {
+			t.Fatalf("%s: BEGIN READ ONLY failed: %v", label, bRes.err)
+		}
 		roRes := pgc.SimpleQuery("CLONE DATABASE prod TO pg_ro_denied;")
 		if roRes.err == nil || !strings.Contains(roRes.err.Error(), "25006") {
-			t.Fatalf("expected SQLSTATE 25006 in BEGIN READ ONLY, got %v", roRes.err)
+			t.Fatalf("%s: expected SQLSTATE 25006 in BEGIN READ ONLY (SimpleQuery), got %v", label, roRes.err)
 		}
-		_ = pgc.SimpleQuery("ROLLBACK;")
+		if rbRes := pgc.SimpleQuery("ROLLBACK;"); rbRes.err != nil {
+			t.Fatalf("%s: ROLLBACK after read-only rejection failed: %v", label, rbRes.err)
+		}
+		// Also verify ExtendedQuery inside BEGIN READ ONLY fails closed with SQLSTATE 25006.
+		if bRes := pgc.SimpleQuery("BEGIN READ ONLY;"); bRes.err != nil {
+			t.Fatalf("%s: BEGIN READ ONLY (extended) failed: %v", label, bRes.err)
+		}
+		roExtRes := pgc.ExtendedQuery("CLONE DATABASE prod TO pg_ro_ext_denied;")
+		if roExtRes.err == nil || !strings.Contains(roExtRes.err.Error(), "25006") {
+			t.Fatalf("%s: expected SQLSTATE 25006 in BEGIN READ ONLY (ExtendedQuery), got %v", label, roExtRes.err)
+		}
+		if rbRes := pgc.SimpleQuery("ROLLBACK;"); rbRes.err != nil {
+			t.Fatalf("%s: ROLLBACK (extended) failed: %v", label, rbRes.err)
+		}
+
+		// 2. Zero-S3 default (BranchManager == nil): fails closed with SQLSTATE 0A000 over pgwire!
+		psNoBM := start(t, nil)
+		pgcNoBM := dialPGTest(t, psNoBM.PGAddr())
+		defer func() { _ = pgcNoBM.Close() }()
+		noBMRes := pgcNoBM.SimpleQuery("CLONE DATABASE prod TO denied_zero_s3;")
+		if noBMRes.err == nil || !strings.Contains(noBMRes.err.Error(), "0A000") {
+			t.Fatalf("%s: expected SQLSTATE 0A000 when BranchManager==nil, got %v", label, noBMRes.err)
+		}
 	}
 
-	// 2. Zero-S3 default (BranchManager == nil): fails closed with SQLSTATE 0A000 over pgwire!
-	psNoBM := startPG(t, nil)
-	pgcNoBM := dialPGTest(t, psNoBM.PGAddr())
-	defer func() { _ = pgcNoBM.Close() }()
-	noBMRes := pgcNoBM.SimpleQuery("CLONE DATABASE prod TO denied_zero_s3;")
-	if noBMRes.err == nil || !strings.Contains(noBMRes.err.Error(), "0A000") {
-		t.Fatalf("expected SQLSTATE 0A000 when BranchManager==nil, got %v", noBMRes.err)
+	mountRealProvider := func(t *testing.T) (*rangeGatewayHostProvider, *gateway.RangeRouter) {
+		t.Helper()
+		provider := newRangeGatewayHostProvider(t)
+		t.Cleanup(provider.CloseAll)
+
+		store := controlplane.NewMemoryStore()
+		dir, err := rangedir.NewDirectory(store)
+		if err != nil {
+			t.Fatalf("NewDirectory: %v", err)
+		}
+		initDesc, _, err := dir.BootstrapInitialRange(ctx, rangedir.RangeDescriptor{
+			RangeID:           1,
+			RangeEpoch:        1,
+			ConsensusEpoch:    1,
+			Voters:            []uint64{1},
+			LeaseholderNodeID: 1,
+			Tier:              virtuallog.TierHotSafekeeper,
+		})
+		if err != nil {
+			t.Fatalf("BootstrapInitialRange: %v", err)
+		}
+		if _, err := provider.mountRange(ctx, initDesc); err != nil {
+			t.Fatalf("mountRange: %v", err)
+		}
+		cache := rangedir.NewRangeCache(dir)
+		if err := cache.Refresh(ctx); err != nil {
+			t.Fatalf("cache.Refresh: %v", err)
+		}
+		rr, err := gateway.NewRangeRouter(gateway.RangeRouterConfig{
+			Cache:    cache,
+			Provider: provider,
+		})
+		if err != nil {
+			t.Fatalf("NewRangeRouter: %v", err)
+		}
+		return provider, rr
 	}
+
+	t.Run("StartProtocolServers", func(t *testing.T) {
+		verifyServer(t, "StartProtocolServers", func(t *testing.T, bm *controlplane.PITRBranchManager) *gateway.ProtocolServers {
+			t.Helper()
+			provider, _ := mountRealProvider(t)
+			ps, err := gateway.StartProtocolServers(ctx, provider, gateway.ProtocolConfig{
+				PGAddr:        "127.0.0.1:0",
+				BranchManager: bm,
+			})
+			if err != nil {
+				t.Fatalf("StartProtocolServers: %v", err)
+			}
+			t.Cleanup(func() { _ = ps.Close(context.Background()) })
+			return ps
+		})
+	})
+
+	t.Run("StartRangeProtocolServers", func(t *testing.T) {
+		verifyServer(t, "StartRangeProtocolServers", func(t *testing.T, bm *controlplane.PITRBranchManager) *gateway.ProtocolServers {
+			t.Helper()
+			_, rr := mountRealProvider(t)
+			ps, err := gateway.StartRangeProtocolServers(ctx, rr, gateway.ProtocolConfig{
+				PGAddr:        "127.0.0.1:0",
+				BranchManager: bm,
+			})
+			if err != nil {
+				t.Fatalf("StartRangeProtocolServers: %v", err)
+			}
+			t.Cleanup(func() { _ = ps.Close(context.Background()) })
+			return ps
+		})
+	})
 }
