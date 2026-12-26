@@ -520,8 +520,10 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 			}
 		}
 		bm, berr := controlplane.NewPITRBranchManager(controlplane.PITRBranchConfig{
-			Backend: branchBackend,
-			Prefix:  normCfg.S3.Prefix,
+			Backend:        branchBackend,
+			Prefix:         normCfg.S3.Prefix,
+			LazyLoad:       true,
+			RefreshOnClone: true,
 		})
 		if berr != nil {
 			n.closeManagedPartitions()
@@ -532,7 +534,7 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	}
 
 	if normCfg.AsyncCRDT.Region != "" {
-		ac, aerr := newNodeAsyncCRDT(normCfg.AsyncCRDT, normCfg.NodeID, n.clock, n.forwardClient, normCfg.MaxBodyBytes)
+		ac, aerr := newNodeAsyncCRDT(normCfg.AsyncCRDT, normCfg.NodeID, normCfg.DataDir, normCfg.DisableWALSync, n.clock, n.forwardClient, normCfg.MaxBodyBytes)
 		if aerr != nil {
 			n.closeManagedPartitions()
 			return nil, aerr

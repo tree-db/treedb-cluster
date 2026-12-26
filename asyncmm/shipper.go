@@ -468,15 +468,66 @@ func (s *PeerReplicationShipper) RegionID() string { return s.localRegion }
 // World returns the go-dst-kit World used for virtual clocks and timers.
 func (s *PeerReplicationShipper) World() *dst.World { return s.world }
 
-// MarkPeerSynced clears the active WAL-gap flag for peerRegion once Merkle
-// anti-entropy has converged both peers (retaining historical WALGapsTotal).
+// MarkPeerSynced clears the active WAL-gap flag for peerRegion and increments
+// MerkleSyncsTotal once a full bidirectional Merkle anti-entropy round succeeds.
 func (s *PeerReplicationShipper) MarkPeerSynced(peerRegion string) {
 	peerRegion = strings.TrimSpace(peerRegion)
 	s.mu.Lock()
 	if ps, ok := s.peerStates[peerRegion]; ok {
 		ps.walGapDetected = false
 	}
+	s.merkleSyncsTotal++
 	s.mu.Unlock()
+}
+
+// RestoreDurableState hydrates persisted KV state, local sequence, outbound WAL,
+// and per-peer watermarks prior to Start() without invoking CommitHook or
+// echoing mutations.
+func (s *PeerReplicationShipper) RestoreDurableState(
+	entries []KVEntry,
+	headSeq uint64,
+	outboundWAL []Mutation,
+	peerAppliedWatermark map[string]uint64,
+	peerAckedSeq map[string]uint64,
+) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	for _, ent := range entries {
+		if len(ent.Key) == 0 {
+			continue
+		}
+		if _, _, _, err := s.applyKVLocked(ent.Key, ent.Value); err != nil {
+			return err
+		}
+	}
+	if len(outboundWAL) > 0 {
+		cp := make([]Mutation, len(outboundWAL))
+		copy(cp, outboundWAL)
+		sort.Slice(cp, func(i, j int) bool { return cp[i].Seq < cp[j].Seq })
+		s.wal = cp
+		s.walFirstSeq = cp[0].Seq
+		if last := cp[len(cp)-1].Seq; last > headSeq {
+			headSeq = last
+		}
+	} else {
+		s.wal = nil
+		s.walFirstSeq = headSeq + 1
+	}
+	s.localHeadSeq = headSeq
+	for reg, wm := range peerAppliedWatermark {
+		if wm > s.peerAppliedWatermark[reg] {
+			s.peerAppliedWatermark[reg] = wm
+		}
+	}
+	for peer, ack := range peerAckedSeq {
+		if ps, ok := s.peerStates[peer]; ok && ack > ps.lastAckedSeq {
+			ps.lastAckedSeq = ack
+		}
+	}
+	return nil
 }
 
 // Start launches background per-peer shipping goroutines. Calling Start
@@ -973,9 +1024,6 @@ func (s *PeerReplicationShipper) ApplyMerkleRepairEntries(ctx context.Context, e
 		}
 		s.mu.Unlock()
 	}
-	s.mu.Lock()
-	s.merkleSyncsTotal++
-	s.mu.Unlock()
 	return mergedCount, conflictsCount, nil
 }
 

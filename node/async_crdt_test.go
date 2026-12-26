@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	treedb "treedb.dev"
+	"treedb.dev/objstore"
 
 	"github.com/tree-db/treedb-distributed/asyncmm"
 	"github.com/tree-db/treedb-distributed/controlplane"
@@ -830,4 +832,291 @@ func TestNode_OptInBranchManager_CloneDatabase(t *testing.T) {
 			t.Fatalf("expected SQLSTATE 42P04 on duplicate clone, got %v", err)
 		}
 	})
+
+	t.Run("external_catalog_update_visible_without_restart", func(t *testing.T) {
+		s3Dir := t.TempDir()
+		n, err := NewNode(ctx, NodeConfig{
+			Mode:               ModeSelfHosted,
+			NodeID:             1,
+			PartitionID:        "p-ext-cat",
+			DataDir:            t.TempDir(),
+			HTTPAddr:           "127.0.0.1:0",
+			PGAddr:             "127.0.0.1:0",
+			DisableP2PSnapshot: true,
+			DisableWALSync:     true,
+			S3: S3Config{
+				FSDir:  s3Dir,
+				Prefix: "ext-clone",
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewNode: %v", err)
+		}
+		defer func() { _ = n.Close(context.Background()) }()
+
+		// External process publishes "prod" AFTER n has already started.
+		extBackend, err := objstore.NewFSBackend(s3Dir)
+		if err != nil {
+			t.Fatalf("NewFSBackend: %v", err)
+		}
+		extBM, err := controlplane.NewPITRBranchManager(controlplane.PITRBranchConfig{
+			Backend: extBackend,
+			Prefix:  "ext-clone",
+		})
+		if err != nil {
+			t.Fatalf("ext NewPITRBranchManager: %v", err)
+		}
+		srcDir := filepath.Join(t.TempDir(), "ext-src")
+		db, err := treedb.Open(treedb.Options{Dir: srcDir, MemtableMode: "cow_btree"})
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		_ = db.Set([]byte("k1"), []byte("v1"))
+		_ = db.Checkpoint()
+		_, err = extBM.PublishRangeSnapshot(ctx, controlplane.PublishRangeSnapshotRequest{
+			Database:    "prod",
+			RangeID:     "r1",
+			Epoch:       1,
+			DB:          db,
+			LocalDir:    srcDir,
+			SnapshotHLC: hlc.Timestamp{WallTime: time.Now().UTC().UnixNano(), Logical: 1},
+		})
+		_ = db.Close()
+		if err != nil {
+			t.Fatalf("ext PublishRangeSnapshot: %v", err)
+		}
+
+		// Running node reloads latest catalog on CLONE without restart.
+		if _, err := runPGSimpleQuery(t, n.PGAddr(), "CLONE DATABASE prod TO fresh_clone;"); err != nil {
+			t.Fatalf("CLONE DATABASE after external publish failed: %v", err)
+		}
+	})
+
+	t.Run("corrupt_catalog_does_not_block_oltp_startup", func(t *testing.T) {
+		s3Dir := t.TempDir()
+		badCatPath := filepath.Join(s3Dir, "broken-cat", "meta", "pitr_branch_catalog.json")
+		if err := os.MkdirAll(filepath.Dir(badCatPath), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(badCatPath, []byte("{corrupt-json"), 0o644); err != nil {
+			t.Fatalf("write corrupt catalog: %v", err)
+		}
+		n, err := NewNode(ctx, NodeConfig{
+			Mode:               ModeSelfHosted,
+			NodeID:             1,
+			PartitionID:        "p-corrupt-cat",
+			DataDir:            t.TempDir(),
+			HTTPAddr:           "127.0.0.1:0",
+			PGAddr:             "127.0.0.1:0",
+			DisableP2PSnapshot: true,
+			DisableWALSync:     true,
+			S3: S3Config{
+				FSDir:  s3Dir,
+				Prefix: "broken-cat",
+			},
+		})
+		if err != nil {
+			t.Fatalf("OLTP startup must not fail on corrupt optional clone catalog: %v", err)
+		}
+		defer func() { _ = n.Close(context.Background()) }()
+
+		// CLONE fails cleanly at query time while OLTP stays up.
+		if _, qErr := runPGSimpleQuery(t, n.PGAddr(), "CLONE DATABASE prod TO fail_clone;"); qErr == nil {
+			t.Fatal("expected CLONE DATABASE to fail on corrupt catalog")
+		}
+	})
+}
+
+func TestNode_AsyncCRDT_DurableRestartAndWALPruning(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	dataDir := t.TempDir()
+	zeroInterval := time.Duration(0)
+
+	startSingle := func() *Node {
+		n, err := NewNode(ctx, NodeConfig{
+			Mode:               ModeSelfHosted,
+			NodeID:             1,
+			PartitionID:        "p-durable-crdt",
+			DataDir:            dataDir,
+			HTTPAddr:           "127.0.0.1:0",
+			DisableP2PSnapshot: true,
+			DisableWALSync:     false,
+			AsyncCRDT: AsyncCRDTConfig{
+				Region:         "us-east",
+				Table:          "profiles",
+				Policy:         "LWW_FIELD",
+				RepairInterval: &zeroInterval,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewNode: %v", err)
+		}
+		return n
+	}
+
+	n1 := startSingle()
+	resp, body := doJSONPost(t, http.DefaultClient, n1.HTTPURL()+"/v1/async-crdt/write", AsyncCRDTWriteRequest{
+		Key:    "user/durable",
+		Fields: map[string]json.RawMessage{"name": json.RawMessage(`"alice"`)},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("write status = %d body=%s", resp.StatusCode, string(body))
+	}
+
+	// With zero peers, outbound WAL must be pruned immediately (WALFirstSeq == LocalHeadSeq+1).
+	st1 := n1.AsyncCRDT().LagStats()
+	if st1.LocalHeadSeq != 1 || st1.WALFirstSeq != 2 {
+		t.Fatalf("expected immediate WAL pruning with 0 peers: head=%d walFirst=%d", st1.LocalHeadSeq, st1.WALFirstSeq)
+	}
+	if err := n1.Close(context.Background()); err != nil {
+		t.Fatalf("n1.Close: %v", err)
+	}
+
+	// Restart node on same DataDir: key and monotonic LocalHeadSeq must survive!
+	n2 := startSingle()
+	defer func() { _ = n2.Close(context.Background()) }()
+	if _, ok := n2.AsyncCRDT().Get([]byte("user/durable")); !ok {
+		t.Fatal("acknowledged CRDT write lost across restart")
+	}
+	st2 := n2.AsyncCRDT().LagStats()
+	if st2.LocalHeadSeq != 1 {
+		t.Fatalf("LocalHeadSeq after restart = %d, want 1", st2.LocalHeadSeq)
+	}
+	resp2, body2 := doJSONPost(t, http.DefaultClient, n2.HTTPURL()+"/v1/async-crdt/write", AsyncCRDTWriteRequest{
+		Key:    "user/durable-2",
+		Fields: map[string]json.RawMessage{"name": json.RawMessage(`"bob"`)},
+	})
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("write2 status = %d body=%s", resp2.StatusCode, string(body2))
+	}
+	var wr AsyncCRDTWriteResponse
+	_ = json.Unmarshal(body2, &wr)
+	if wr.Seq != 2 {
+		t.Fatalf("next seq after restart = %d, want 2", wr.Seq)
+	}
+}
+
+func TestNode_AsyncCRDT_MerkleScopeWireLimitAndPartialFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	zeroInterval := time.Duration(0)
+
+	// 1. Table/policy mismatch on Merkle must be rejected with HTTP 400.
+	nA, err := NewNode(ctx, NodeConfig{
+		Mode:               ModeSelfHosted,
+		NodeID:             1,
+		PartitionID:        "p-scope",
+		DataDir:            t.TempDir(),
+		HTTPAddr:           "127.0.0.1:0",
+		DisableP2PSnapshot: true,
+		DisableWALSync:     true,
+		MaxBodyBytes:       16 << 10,
+		AsyncCRDT: AsyncCRDTConfig{
+			Region:         "us-east",
+			Table:          "table_a",
+			Policy:         "LWW_ROW",
+			RepairInterval: &zeroInterval,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode(nA): %v", err)
+	}
+	defer func() { _ = nA.Close(context.Background()) }()
+
+	badTableResp, _ := doJSONPost(t, http.DefaultClient, nA.HTTPURL()+"/v1/async-crdt/merkle", AsyncCRDTMerkleRequest{
+		Op:      "buckets",
+		Table:   "table_b",
+		Policy:  asyncmm.ConflictPolicyLWWRow,
+		Buckets: []uint8{0},
+	})
+	if badTableResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("mismatched table merkle status = %d, want 400", badTableResp.StatusCode)
+	}
+
+	missingScopeResp, _ := doJSONPost(t, http.DefaultClient, nA.HTTPURL()+"/v1/async-crdt/merkle", AsyncCRDTMerkleRequest{
+		Op:      "apply",
+		Entries: nil,
+	})
+	if missingScopeResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("missing table/policy on merkle apply status = %d, want 400", missingScopeResp.StatusCode)
+	}
+
+	// 2. Oversized write that would exceed replication wire budget must fail closed with 413.
+	bigVal := strings.Repeat("x", 10<<10) // > 40% of 16 KiB MaxBodyBytes
+	bigResp, _ := doJSONPost(t, http.DefaultClient, nA.HTTPURL()+"/v1/async-crdt/write", AsyncCRDTWriteRequest{
+		Key:   "big",
+		Value: bigVal,
+	})
+	if bigResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized CRDT write status = %d, want 413", bigResp.StatusCode)
+	}
+
+	// 3. Remote apply failure AFTER local apply must NOT increment MerkleSyncsTotal.
+	remotePeer, _ := asyncmm.NewPeerReplicationShipper(asyncmm.ShipperConfig{
+		Table:       "table_a",
+		LocalRegion: "eu-west",
+		LocalNodeID: 2,
+		Policy:      asyncmm.ConflictPolicyLWWRow,
+	})
+	_, _ = remotePeer.ApplyLocalWrite(ctx, []byte("from-remote"), crdt.EncodeWholeRow(crdt.WholeRowLWW{
+		Stamp:   crdt.OriginStamp{Timestamp: hlc.Timestamp{WallTime: 100, Logical: 1}, RegionID: "eu-west", NodeID: 2},
+		Payload: []byte("rv"),
+	}))
+
+	failApplySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req AsyncCRDTMerkleRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Op {
+		case "digest":
+			d := encodeMerkleDigestWire(remotePeer.MerkleDigest())
+			writeJSON(w, http.StatusOK, AsyncCRDTMerkleResponse{Op: "digest", Digest: &d})
+		case "buckets":
+			writeJSON(w, http.StatusOK, AsyncCRDTMerkleResponse{
+				Op:      "buckets",
+				Entries: encodeMerkleEntriesWire(remotePeer.BucketEntries(req.Buckets)),
+			})
+		case "apply":
+			http.Error(w, "injected remote apply failure", http.StatusInternalServerError)
+		}
+	}))
+	defer failApplySrv.Close()
+
+	nLocal, err := NewNode(ctx, NodeConfig{
+		Mode:               ModeSelfHosted,
+		NodeID:             1,
+		PartitionID:        "p-partial-fail",
+		DataDir:            t.TempDir(),
+		HTTPAddr:           "127.0.0.1:0",
+		DisableP2PSnapshot: true,
+		DisableWALSync:     true,
+		AsyncCRDT: AsyncCRDTConfig{
+			Region:         "us-east",
+			Table:          "table_a",
+			Policy:         "LWW_ROW",
+			Peers:          map[string]string{"eu-west": failApplySrv.URL},
+			RepairInterval: &zeroInterval,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode(nLocal): %v", err)
+	}
+	defer func() { _ = nLocal.Close(context.Background()) }()
+
+	// Seed local key so remote apply is required.
+	wResp, _ := doJSONPost(t, http.DefaultClient, nLocal.HTTPURL()+"/v1/async-crdt/write", AsyncCRDTWriteRequest{
+		Key:   "from-local",
+		Value: "lv",
+	})
+	if wResp.StatusCode != http.StatusOK {
+		t.Fatalf("seed local write status = %d", wResp.StatusCode)
+	}
+
+	if _, err := nLocal.RepairAsyncCRDTPeer(ctx, "eu-west"); err == nil {
+		t.Fatal("expected RepairAsyncCRDTPeer to fail when remote apply returns 500")
+	}
+	if st := nLocal.AsyncCRDT().LagStats(); st.MerkleSyncsTotal != 0 {
+		t.Fatalf("MerkleSyncsTotal = %d after failed remote apply, want 0", st.MerkleSyncsTotal)
+	}
 }

@@ -4,17 +4,22 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	treedb "treedb.dev"
 
 	"github.com/tree-db/treedb-distributed/asyncmm"
 	"github.com/tree-db/treedb-distributed/crdt"
@@ -25,6 +30,12 @@ import (
 const (
 	defaultAsyncCRDTRepairInterval = 30 * time.Second
 	asyncCRDTHTTPTimeout           = 5 * time.Second
+	defaultMaxRetainedAsyncWAL     = 4096
+	asyncCRDTKVPrefix              = "kv/"
+	asyncCRDTWALPrefix             = "wal/"
+	asyncCRDTWMPrefix              = "wm/"
+	asyncCRDTAckPrefix             = "ack/"
+	asyncCRDTHeadSeqKey            = "meta/head_seq"
 )
 
 // AsyncCRDTConfig configures opt-in standalone asynchronous active-active CRDT
@@ -180,6 +191,8 @@ type AsyncCRDTMerkleDigestWire struct {
 // AsyncCRDTMerkleRequest is the strict snake_case JSON payload for POST /v1/async-crdt/merkle.
 type AsyncCRDTMerkleRequest struct {
 	Op      string                 `json:"op"`
+	Table   string                 `json:"table,omitempty"`
+	Policy  asyncmm.ConflictPolicy `json:"policy,omitempty"`
 	Buckets []uint8                `json:"buckets,omitempty"`
 	Entries []AsyncCRDTKVEntryWire `json:"entries,omitempty"`
 }
@@ -201,24 +214,46 @@ type AsyncCRDTStatsResponse struct {
 }
 
 type nodeAsyncCRDT struct {
-	region         string
-	table          string
-	policy         asyncmm.ConflictPolicy
-	nodeID         uint64
-	peers          map[string]string
-	peerNames      []string
-	repairInterval time.Duration
-	client         *http.Client
-	maxBodyBytes   int64
-	clock          *hlc.Clock
-	shipper        *asyncmm.PeerReplicationShipper
+	region            string
+	table             string
+	policy            asyncmm.ConflictPolicy
+	nodeID            uint64
+	peers             map[string]string
+	peerNames         []string
+	repairInterval    time.Duration
+	client            *http.Client
+	maxBodyBytes      int64
+	maxSingleRawBytes int64
+	disableWALSync    bool
+	clock             *hlc.Clock
+	db                *treedb.DB
+	shipper           *asyncmm.PeerReplicationShipper
 
+	dbMu              sync.Mutex
+	peerAckedSeq      map[string]uint64
 	writeMu           sync.Mutex
 	repairRoundsTotal atomic.Uint64
 	repairErrorsTotal atomic.Uint64
 }
 
-func newNodeAsyncCRDT(cfg AsyncCRDTConfig, nodeID uint64, clk *hlc.Clock, client *http.Client, maxBodyBytes int64) (*nodeAsyncCRDT, error) {
+func computeSafeAsyncWireRawBytes(maxBodyBytes int64) int64 {
+	if maxBodyBytes <= 0 {
+		maxBodyBytes = defaultMaxBodyBytes
+	}
+	// Base64 expands payloads by 4/3 plus JSON envelope overhead. Keep raw
+	// payload bytes <= 40% of maxBodyBytes (with >= 4 KiB floor when maxBodyBytes
+	// allows) so serialized replication and Merkle apply requests never hit 413.
+	raw := (maxBodyBytes * 2) / 5
+	if maxBodyBytes > 4096 && raw > maxBodyBytes-4096 {
+		raw = maxBodyBytes - 4096
+	}
+	if raw < 1024 {
+		raw = max(int64(256), maxBodyBytes/2)
+	}
+	return raw
+}
+
+func newNodeAsyncCRDT(cfg AsyncCRDTConfig, nodeID uint64, dataDir string, disableWALSync bool, clk *hlc.Clock, client *http.Client, maxBodyBytes int64) (*nodeAsyncCRDT, error) {
 	if cfg.Region == "" {
 		return nil, nil
 	}
@@ -239,40 +274,333 @@ func newNodeAsyncCRDT(cfg AsyncCRDTConfig, nodeID uint64, clk *hlc.Clock, client
 		interval = *cfg.RepairInterval
 	}
 
-	rt := &nodeAsyncCRDT{
-		region:         cfg.Region,
-		table:          cfg.Table,
-		policy:         pol,
-		nodeID:         nodeID,
-		peers:          peersCopy,
-		peerNames:      peerNames,
-		repairInterval: interval,
-		client:         client,
-		maxBodyBytes:   maxBodyBytes,
-		clock:          clk,
+	if maxBodyBytes <= 0 {
+		maxBodyBytes = defaultMaxBodyBytes
+	}
+	safeRaw := computeSafeAsyncWireRawBytes(maxBodyBytes)
+
+	storeDir := filepath.Join(dataDir, "async_crdt")
+	if err := os.MkdirAll(storeDir, 0o755); err != nil {
+		return nil, fmt.Errorf("node: mkdir async_crdt dir %q: %w", storeDir, err)
+	}
+	opts := treedb.OptionsFor(treedb.ProfileDurable, storeDir)
+	opts.MemtableMode = "cow_btree"
+	if disableWALSync {
+		opts.Durability = treedb.DurabilityWALOnRelaxed
+	}
+	db, err := treedb.Open(opts)
+	if err != nil {
+		return nil, fmt.Errorf("node: open async_crdt db %q: %w", storeDir, err)
 	}
 
+	rt := &nodeAsyncCRDT{
+		region:            cfg.Region,
+		table:             cfg.Table,
+		policy:            pol,
+		nodeID:            nodeID,
+		peers:             peersCopy,
+		peerNames:         peerNames,
+		repairInterval:    interval,
+		client:            client,
+		maxBodyBytes:      maxBodyBytes,
+		maxSingleRawBytes: safeRaw,
+		disableWALSync:    disableWALSync,
+		clock:             clk,
+		db:                db,
+		peerAckedSeq:      make(map[string]uint64, len(peerNames)),
+	}
+
+	maxBatchBytes := int(min(int64(256<<10), safeRaw))
+	if maxBatchBytes <= 0 {
+		maxBatchBytes = 1024
+	}
 	shipper, err := asyncmm.NewPeerReplicationShipper(asyncmm.ShipperConfig{
-		Table:       cfg.Table,
-		LocalRegion: cfg.Region,
-		LocalNodeID: nodeID,
-		Policy:      pol,
-		Peers:       peerNames,
-		Transport:   &httpAsyncCRDTTransport{rt: rt},
-		Clock:       clk,
+		Table:         cfg.Table,
+		LocalRegion:   cfg.Region,
+		LocalNodeID:   nodeID,
+		Policy:        pol,
+		Peers:         peerNames,
+		Transport:     &httpAsyncCRDTTransport{rt: rt},
+		Clock:         clk,
+		CommitHook:    rt.commitDurableEnvelope,
+		MaxBatchBytes: maxBatchBytes,
 	})
 	if err != nil {
+		_ = db.Close()
 		return nil, fmt.Errorf("%w: init async crdt shipper: %v", virtuallog.ErrInvalidConfig, err)
 	}
 	rt.shipper = shipper
+
+	if err := rt.restoreFromDB(); err != nil {
+		_ = shipper.Close()
+		_ = db.Close()
+		return nil, fmt.Errorf("node: restore async_crdt state: %w", err)
+	}
 	return rt, nil
 }
 
-func (rt *nodeAsyncCRDT) Close() error {
-	if rt == nil || rt.shipper == nil {
+func (rt *nodeAsyncCRDT) putDB(key, val []byte) error {
+	if rt.disableWALSync {
+		return rt.db.Set(key, val)
+	}
+	return rt.db.SetSync(key, val)
+}
+
+func (rt *nodeAsyncCRDT) deleteDB(key []byte) error {
+	if rt.disableWALSync {
+		return rt.db.Delete(key)
+	}
+	return rt.db.DeleteSync(key)
+}
+
+func (rt *nodeAsyncCRDT) commitDurableEnvelope(ctx context.Context, env asyncmm.IdempotentMergeEnvelope) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if rt.db == nil {
 		return nil
 	}
-	return rt.shipper.Close()
+	dbKey := append([]byte(asyncCRDTKVPrefix), env.Key...)
+	rt.dbMu.Lock()
+	defer rt.dbMu.Unlock()
+
+	var existing []byte
+	if got, err := rt.db.GetAppend(dbKey, nil); err == nil {
+		existing = got
+	} else if !errors.Is(err, treedb.ErrKeyNotFound) {
+		return fmt.Errorf("async crdt durable read: %w", err)
+	}
+	merged, changed, _, err := asyncmm.MergeEncoded(rt.policy, existing, env.Value, nil)
+	if err != nil {
+		return err
+	}
+	if !changed && existing != nil {
+		return nil
+	}
+	if err := rt.putDB(dbKey, merged); err != nil {
+		return fmt.Errorf("async crdt durable write: %w", err)
+	}
+	return nil
+}
+
+func (rt *nodeAsyncCRDT) persistLocalMutation(mut asyncmm.Mutation) error {
+	if rt.db == nil {
+		return nil
+	}
+	rawMut, err := json.Marshal(mut)
+	if err != nil {
+		return err
+	}
+	var seqBuf [8]byte
+	binary.BigEndian.PutUint64(seqBuf[:], mut.Seq)
+	walKey := []byte(fmt.Sprintf("%s%020d", asyncCRDTWALPrefix, mut.Seq))
+
+	rt.dbMu.Lock()
+	defer rt.dbMu.Unlock()
+	if len(rt.peerNames) > 0 {
+		if err := rt.putDB(walKey, rawMut); err != nil {
+			return fmt.Errorf("async crdt persist wal seq %d: %w", mut.Seq, err)
+		}
+	}
+	if err := rt.putDB([]byte(asyncCRDTHeadSeqKey), seqBuf[:]); err != nil {
+		return fmt.Errorf("async crdt persist head_seq %d: %w", mut.Seq, err)
+	}
+	return nil
+}
+
+func (rt *nodeAsyncCRDT) persistWatermark(prefix, region string, seq uint64) {
+	if rt.db == nil || region == "" || seq == 0 {
+		return
+	}
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], seq)
+	rt.dbMu.Lock()
+	_ = rt.putDB([]byte(prefix+region), buf[:])
+	rt.dbMu.Unlock()
+}
+
+func (rt *nodeAsyncCRDT) pruneOutboundWAL(upToSeq uint64) {
+	if upToSeq == 0 {
+		return
+	}
+	pruned := rt.shipper.PruneLocalWAL(upToSeq)
+	if rt.db == nil || pruned == 0 {
+		return
+	}
+	start := []byte(asyncCRDTWALPrefix)
+	end := []byte(fmt.Sprintf("%s%020d", asyncCRDTWALPrefix, upToSeq+1))
+	rt.dbMu.Lock()
+	defer rt.dbMu.Unlock()
+	it, err := rt.db.Iterator(start, end)
+	if err != nil {
+		return
+	}
+	var keys [][]byte
+	for ; it.Valid(); it.Next() {
+		keys = append(keys, append([]byte(nil), it.Key()...))
+	}
+	_ = it.Close()
+	for _, k := range keys {
+		_ = rt.deleteDB(k)
+	}
+}
+
+func (rt *nodeAsyncCRDT) maybePruneAckedWAL() {
+	if rt == nil || rt.shipper == nil {
+		return
+	}
+	st := rt.shipper.LagStats()
+	if st.LocalHeadSeq == 0 {
+		return
+	}
+	if len(rt.peerNames) == 0 {
+		rt.pruneOutboundWAL(st.LocalHeadSeq)
+		return
+	}
+	var minAcked uint64
+	first := true
+	rt.dbMu.Lock()
+	for _, p := range rt.peerNames {
+		ack := st.Peers[p].LastAckedSeq
+		if tracked := rt.peerAckedSeq[p]; tracked > ack {
+			ack = tracked
+		}
+		if first || ack < minAcked {
+			minAcked = ack
+			first = false
+		}
+	}
+	rt.dbMu.Unlock()
+	pruneTo := minAcked
+	if st.LocalHeadSeq > defaultMaxRetainedAsyncWAL {
+		capFloor := st.LocalHeadSeq - defaultMaxRetainedAsyncWAL
+		if capFloor > pruneTo {
+			pruneTo = capFloor
+		}
+	}
+	if pruneTo > 0 {
+		rt.pruneOutboundWAL(pruneTo)
+	}
+}
+
+func prefixUpperBound(prefix string) []byte {
+	b := []byte(prefix)
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] < 0xff {
+			b[i]++
+			return b[:i+1]
+		}
+	}
+	return nil
+}
+
+func (rt *nodeAsyncCRDT) restoreFromDB() error {
+	if rt.db == nil {
+		return nil
+	}
+	rt.dbMu.Lock()
+	defer rt.dbMu.Unlock()
+
+	var entries []asyncmm.KVEntry
+	it, err := rt.db.Iterator([]byte(asyncCRDTKVPrefix), prefixUpperBound(asyncCRDTKVPrefix))
+	if err != nil {
+		return err
+	}
+	for ; it.Valid(); it.Next() {
+		k := strings.TrimPrefix(string(it.Key()), asyncCRDTKVPrefix)
+		entries = append(entries, asyncmm.KVEntry{
+			Key:   []byte(k),
+			Value: append([]byte(nil), it.Value()...),
+		})
+	}
+	if err := it.Error(); err != nil {
+		_ = it.Close()
+		return err
+	}
+	_ = it.Close()
+
+	var headSeq uint64
+	if rawSeq, err := rt.db.GetAppend([]byte(asyncCRDTHeadSeqKey), nil); err == nil && len(rawSeq) == 8 {
+		headSeq = binary.BigEndian.Uint64(rawSeq)
+	} else if err != nil && !errors.Is(err, treedb.ErrKeyNotFound) {
+		return err
+	}
+
+	var wal []asyncmm.Mutation
+	wit, err := rt.db.Iterator([]byte(asyncCRDTWALPrefix), prefixUpperBound(asyncCRDTWALPrefix))
+	if err != nil {
+		return err
+	}
+	for ; wit.Valid(); wit.Next() {
+		var m asyncmm.Mutation
+		if uerr := json.Unmarshal(wit.Value(), &m); uerr != nil {
+			_ = wit.Close()
+			return fmt.Errorf("decode async_crdt wal entry %q: %w", string(wit.Key()), uerr)
+		}
+		wal = append(wal, m)
+	}
+	if err := wit.Error(); err != nil {
+		_ = wit.Close()
+		return err
+	}
+	_ = wit.Close()
+
+	readSeqMap := func(pfx string) (map[string]uint64, error) {
+		out := make(map[string]uint64)
+		mit, err := rt.db.Iterator([]byte(pfx), prefixUpperBound(pfx))
+		if err != nil {
+			return nil, err
+		}
+		for ; mit.Valid(); mit.Next() {
+			if len(mit.Value()) == 8 {
+				reg := strings.TrimPrefix(string(mit.Key()), pfx)
+				out[reg] = binary.BigEndian.Uint64(mit.Value())
+			}
+		}
+		if err := mit.Error(); err != nil {
+			_ = mit.Close()
+			return nil, err
+		}
+		_ = mit.Close()
+		return out, nil
+	}
+
+	peerWM, err := readSeqMap(asyncCRDTWMPrefix)
+	if err != nil {
+		return err
+	}
+	peerAck, err := readSeqMap(asyncCRDTAckPrefix)
+	if err != nil {
+		return err
+	}
+	for p, seq := range peerAck {
+		rt.peerAckedSeq[p] = seq
+	}
+
+	return rt.shipper.RestoreDurableState(entries, headSeq, wal, peerWM, peerAck)
+}
+
+func (rt *nodeAsyncCRDT) Close() error {
+	if rt == nil {
+		return nil
+	}
+	var firstErr error
+	if rt.shipper != nil {
+		if err := rt.shipper.Close(); err != nil {
+			firstErr = err
+		}
+	}
+	rt.dbMu.Lock()
+	if rt.db != nil {
+		if err := rt.db.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		rt.db = nil
+	}
+	rt.dbMu.Unlock()
+	return firstErr
 }
 
 type httpAsyncCRDTTransport struct {
@@ -291,6 +619,13 @@ func (t *httpAsyncCRDTTransport) SendBatch(ctx context.Context, peerRegion strin
 	if err := t.rt.postJSON(reqCtx, peerURL+"/v1/async-crdt/replicate", batch, &resp); err != nil {
 		return asyncmm.BatchAck{}, err
 	}
+	t.rt.dbMu.Lock()
+	if resp.AckedSeq > t.rt.peerAckedSeq[peerRegion] {
+		t.rt.peerAckedSeq[peerRegion] = resp.AckedSeq
+	}
+	t.rt.dbMu.Unlock()
+	t.rt.persistWatermark(asyncCRDTAckPrefix, peerRegion, resp.AckedSeq)
+	t.rt.maybePruneAckedWAL()
 	return asyncmm.BatchAck{
 		ReceiverRegion: resp.ReceiverRegion,
 		AppliedMaxSeq:  resp.AckedSeq,
@@ -378,43 +713,96 @@ func (a *httpMerklePeerAdapter) BucketEntries(buckets []uint8) []asyncmm.KVEntry
 	if a.Err() != nil || len(buckets) == 0 {
 		return nil
 	}
-	reqCtx, cancel := context.WithTimeout(a.ctx, asyncCRDTHTTPTimeout)
-	defer cancel()
+	const chunkSize = 16
+	var all []asyncmm.KVEntry
+	fetchChunk := func(chunk []uint8) ([]asyncmm.KVEntry, error) {
+		reqCtx, cancel := context.WithTimeout(a.ctx, asyncCRDTHTTPTimeout)
+		defer cancel()
+		var resp AsyncCRDTMerkleResponse
+		if err := a.rt.postJSON(reqCtx, a.peerURL+"/v1/async-crdt/merkle", AsyncCRDTMerkleRequest{
+			Op:      "buckets",
+			Table:   a.rt.table,
+			Policy:  a.rt.policy,
+			Buckets: chunk,
+		}, &resp); err != nil {
+			return nil, err
+		}
+		return decodeMerkleEntriesWire(resp.Entries)
+	}
 
-	var resp AsyncCRDTMerkleResponse
-	err := a.rt.postJSON(reqCtx, a.peerURL+"/v1/async-crdt/merkle", AsyncCRDTMerkleRequest{
-		Op:      "buckets",
-		Buckets: buckets,
-	}, &resp)
-	if err != nil {
-		a.setErr(err)
-		return nil
+	for i := 0; i < len(buckets); i += chunkSize {
+		end := min(i+chunkSize, len(buckets))
+		chunk := buckets[i:end]
+		entries, err := fetchChunk(chunk)
+		if err != nil {
+			if len(chunk) > 1 {
+				// Retry 1 bucket at a time in case a multi-bucket response hit
+				// the HTTP maxBodyBytes ceiling.
+				for _, b := range chunk {
+					one, berr := fetchChunk([]uint8{b})
+					if berr != nil {
+						a.setErr(berr)
+						return nil
+					}
+					all = append(all, one...)
+				}
+				continue
+			}
+			a.setErr(err)
+			return nil
+		}
+		all = append(all, entries...)
 	}
-	entries, err := decodeMerkleEntriesWire(resp.Entries)
-	if err != nil {
-		a.setErr(err)
-		return nil
-	}
-	return entries
+	return all
 }
 
 func (a *httpMerklePeerAdapter) ApplyMerkleRepairEntries(ctx context.Context, entries []asyncmm.KVEntry) (int, int, error) {
 	if err := a.Err(); err != nil {
 		return 0, 0, err
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, asyncCRDTHTTPTimeout)
-	defer cancel()
-
-	var resp AsyncCRDTMerkleResponse
-	err := a.rt.postJSON(reqCtx, a.peerURL+"/v1/async-crdt/merkle", AsyncCRDTMerkleRequest{
-		Op:      "apply",
-		Entries: encodeMerkleEntriesWire(entries),
-	}, &resp)
-	if err != nil {
-		a.setErr(err)
-		return 0, 0, err
+	if len(entries) == 0 {
+		return 0, 0, nil
 	}
-	return resp.Merged, resp.Conflicts, nil
+	maxChunkRaw := a.rt.maxSingleRawBytes
+	if maxChunkRaw <= 0 {
+		maxChunkRaw = computeSafeAsyncWireRawBytes(a.rt.maxBodyBytes)
+	}
+
+	var totalMerged, totalConflicts int
+	for i := 0; i < len(entries); {
+		var chunkBytes int64
+		j := i
+		for j < len(entries) {
+			entryRaw := int64(len(entries[j].Key) + len(entries[j].Value) + 64)
+			if j == i && entryRaw > maxChunkRaw {
+				err := fmt.Errorf("async crdt merkle repair entry exceeds wire budget (%d > %d raw bytes)", entryRaw, maxChunkRaw)
+				a.setErr(err)
+				return totalMerged, totalConflicts, err
+			}
+			if j > i && chunkBytes+entryRaw > maxChunkRaw {
+				break
+			}
+			chunkBytes += entryRaw
+			j++
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, asyncCRDTHTTPTimeout)
+		var resp AsyncCRDTMerkleResponse
+		err := a.rt.postJSON(reqCtx, a.peerURL+"/v1/async-crdt/merkle", AsyncCRDTMerkleRequest{
+			Op:      "apply",
+			Table:   a.rt.table,
+			Policy:  a.rt.policy,
+			Entries: encodeMerkleEntriesWire(entries[i:j]),
+		}, &resp)
+		cancel()
+		if err != nil {
+			a.setErr(err)
+			return totalMerged, totalConflicts, err
+		}
+		totalMerged += resp.Merged
+		totalConflicts += resp.Conflicts
+		i = j
+	}
+	return totalMerged, totalConflicts, nil
 }
 
 // failClosedLocalMerklePeer wraps the local shipper so that if the remote
@@ -453,7 +841,11 @@ func (rt *nodeAsyncCRDT) fetchRemoteMerkleDigest(ctx context.Context, peerURL st
 	defer cancel()
 
 	var resp AsyncCRDTMerkleResponse
-	if err := rt.postJSON(reqCtx, peerURL+"/v1/async-crdt/merkle", AsyncCRDTMerkleRequest{Op: "digest"}, &resp); err != nil {
+	if err := rt.postJSON(reqCtx, peerURL+"/v1/async-crdt/merkle", AsyncCRDTMerkleRequest{
+		Op:     "digest",
+		Table:  rt.table,
+		Policy: rt.policy,
+	}, &resp); err != nil {
 		return asyncmm.MerkleDigest{}, err
 	}
 	if resp.Digest == nil {
@@ -526,6 +918,7 @@ func (n *Node) startAsyncCRDTLoops() {
 					}
 					_, _ = n.asyncCRDT.repairPeerOnce(n.baseCtx, peer)
 				}
+				n.asyncCRDT.maybePruneAckedWAL()
 			}
 		}
 	}()
@@ -581,7 +974,19 @@ func (n *Node) handleV1AsyncCRDTWrite(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, err.Error())
 		return
 	}
+	if int64(len(key)+len(encoded)) > rt.maxSingleRawBytes {
+		rt.writeMu.Unlock()
+		writeAPIError(w, http.StatusRequestEntityTooLarge, errCodeInvalidRequest, fmt.Sprintf("encoded CRDT mutation (%d raw bytes) exceeds replication wire budget (%d bytes)", len(key)+len(encoded), rt.maxSingleRawBytes))
+		return
+	}
 	mut, err := rt.shipper.ApplyLocalWrite(r.Context(), key, encoded)
+	if err == nil {
+		if perr := rt.persistLocalMutation(mut); perr != nil {
+			err = perr
+		} else {
+			rt.maybePruneAckedWAL()
+		}
+	}
 	rt.writeMu.Unlock()
 	if err != nil {
 		status := http.StatusInternalServerError
@@ -773,6 +1178,7 @@ func (n *Node) handleV1AsyncCRDTReplicate(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, status, errCodeInvalidRequest, err.Error())
 		return
 	}
+	n.asyncCRDT.persistWatermark(asyncCRDTWMPrefix, strings.TrimSpace(batch.OriginRegion), ack.AppliedMaxSeq)
 	writeJSON(w, http.StatusOK, AsyncCRDTReplicateResponse{
 		ReceiverRegion: ack.ReceiverRegion,
 		AckedSeq:       ack.AppliedMaxSeq,
@@ -796,7 +1202,20 @@ func (n *Node) handleV1AsyncCRDTMerkle(w http.ResponseWriter, r *http.Request) {
 		writeBodyDecodeError(w, err)
 		return
 	}
-	switch strings.ToLower(strings.TrimSpace(req.Op)) {
+	op := strings.ToLower(strings.TrimSpace(req.Op))
+	if req.Table != "" && req.Table != n.asyncCRDT.table {
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, fmt.Sprintf("merkle table mismatch: got %q, want %q", req.Table, n.asyncCRDT.table))
+		return
+	}
+	if req.Policy != "" && req.Policy != n.asyncCRDT.policy {
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, fmt.Sprintf("merkle policy mismatch: got %q, want %q", req.Policy, n.asyncCRDT.policy))
+		return
+	}
+	if (op == "buckets" || op == "apply") && (req.Table == "" || req.Policy == "") {
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, fmt.Sprintf("merkle op %q requires non-empty table and policy", op))
+		return
+	}
+	switch op {
 	case "digest":
 		d := n.asyncCRDT.shipper.MerkleDigest()
 		wireDigest := encodeMerkleDigestWire(d)
