@@ -411,6 +411,7 @@ type NodeConfig struct {
 	ReadHeaderTimeout   time.Duration     `json:"read_header_timeout,omitempty"`
 	MaxBodyBytes        int64             `json:"max_body_bytes,omitempty"`
 	TLS                 TLSConfig         `json:"tls,omitempty"`
+	AsyncCRDT           AsyncCRDTConfig   `json:"async_crdt,omitempty"`
 }
 
 func (cfg NodeConfig) isDynamicControlPlane() bool {
@@ -583,6 +584,15 @@ func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 		out.S3.Prefix = strings.Trim(strings.ReplaceAll(strings.TrimSpace(out.S3.Prefix), "\\", "/"), "/")
 	}
 
+	normAsyncCRDT, err := normalizeAsyncCRDTConfig(out.AsyncCRDT, defaultScheme)
+	if err != nil {
+		return NodeConfig{}, err
+	}
+	out.AsyncCRDT = normAsyncCRDT
+	if out.Role == RoleQueryOnly && out.AsyncCRDT.Region != "" {
+		return NodeConfig{}, fmt.Errorf("%w: async_crdt cannot be enabled on -role=query-only nodes", virtuallog.ErrInvalidConfig)
+	}
+
 	if out.Role == RoleQueryOnly {
 		// Stateless --role=query-only workers strictly require --objstore /
 		// S3Config and never join Raft quorums or require Safekeeper/Peer flags.
@@ -643,6 +653,16 @@ func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 				return NodeConfig{}, fmt.Errorf("%w: invalid p2p_snapshot_url: %v", virtuallog.ErrInvalidConfig, err)
 			}
 			out.P2PSnapshotURL = strings.TrimRight(strings.TrimSpace(out.P2PSnapshotURL), "/")
+		}
+		if strings.TrimSpace(out.S3.Endpoint) != "" {
+			trimmedEP := strings.TrimRight(strings.TrimSpace(out.S3.Endpoint), "/")
+			if err := validateHTTPBaseURL(trimmedEP); err != nil {
+				return NodeConfig{}, fmt.Errorf("%w: invalid s3.endpoint: %v", virtuallog.ErrInvalidConfig, err)
+			}
+			out.S3.Endpoint = trimmedEP
+		}
+		if strings.TrimSpace(out.S3.FSDir) != "" {
+			out.S3.FSDir = filepath.Clean(strings.TrimSpace(out.S3.FSDir))
 		}
 
 	case ModeCloudHot:

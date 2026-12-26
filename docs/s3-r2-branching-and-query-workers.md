@@ -2,7 +2,7 @@
 
 Cloning multi-gigabyte databases for pull-request previews or staging usually copies every data file across the network, while running analytical `GROUP BY` or hybrid vector scans directly on OLTP primaries steals CPU, page cache, and NVMe bandwidth from live writes. When an S3-compatible or Cloudflare R2 bucket is enabled, `treedb-distributed` provides object-store Point-in-Time Recovery (PITR), sub-second zero-copy database branching (`controlplane.PITRBranchManager`), split-resilient distributed query execution (`distexec`), and stateless read-offload workers (`-role=query-only`).
 
-> **Standalone binaries vs. embedded Go library:** `treedb-node -role=query-only` is a standalone daemon flag that launches `node.QueryOnlyHostManager` with write rejection (`ErrQueryOnlyReadOnly`) and zero Raft participation. However, standalone `-role=query-only` initializes `QueryOnlyHostManager` without a `RangeCache` (and leaves `ColdCacheConfig.DiskDir` unset); embedded Go callers must supply `RangeCache` (and optional `DiskDir`) to run `ExecutePlan` directly against published snapshots. `controlplane.PITRBranchManager` (`PublishRangeSnapshot`, `ArchiveWALSegment`, `RestoreAsOf`, `CloneDatabaseZeroCopy`, `MultiRootGC`) and `distexec` (`ScatterGatherIterator`, `ScannerPushdownExecutor`, `DistributedHybridSearch`) are Go library APIs; there is no SQL `CLONE DATABASE` DDL command in the standalone `pgwire` daemon yet.
+> **Standalone binaries vs. embedded Go library:** Standalone `treedb-node -role=query-only` initializes `node.QueryOnlyHostManager` with an active `RangeCache`, enforces fail-closed write rejection (`ErrQueryOnlyReadOnly`) with zero Raft participation, supports `-query-database`, `-query-max-staleness`, and `-query-per-range-prefix`, and serves authenticated `POST /v1/query/plan` and `POST /v1/query/hybrid` HTTP/JSON endpoints directly over published S3/R2 snapshots. Standalone `treedb-node -pg-addr=...` with opt-in `-objstore` (or `s3` config) also wires `controlplane.PITRBranchManager` so SQL `CLONE DATABASE <src> TO <dst> [AS OF SYSTEM TIME '<ts>']` executes over `pgwire` (zero-S3 nodes fail closed with `SQLSTATE 0A000`). Lower-level `PITRBranchManager` snapshot/WAL archival and `distexec` primitives remain composable Go library APIs.
 
 ## S3/R2 WAL Archiving and Transactionally Atomic PITR
 
@@ -52,16 +52,50 @@ Core Go operations on `controlplane.PITRBranchManager`:
 
 Stateless analytical workers read published S3/R2 range snapshots directly through `objstore.OpenHybridSnapshot` and `NodeColdCache`, imposing zero Raft votes, zero OLTP primary RPCs, and zero WAL writes on transactional nodes. Starting `-role=query-only` without `-objstore` (or `s3` JSON config) fails closed with `node.ErrObjStoreRequired`.
 
-The standalone `treedb-node -role=query-only` daemon holds `<data-dir>/NODE.LOCK` and ephemeral hybrid mount metadata under `<data-dir>/query-only-cache`, enforces fail-closed write rejection on all write endpoints, and serves health and admin status routes. Executing `distexec` `ExecutePlan` queries directly against published snapshots or enabling NVMe disk block caching requires embedding `node.QueryOnlyHostManager` in Go with a populated `RangeCache` and optional `ColdCacheConfig.DiskDir`. When reading snapshots published by `PITRBranchManager`, set `QueryOnlyConfig.Database` alongside the matching `Prefix` (or provide `ManifestKeyForRange`), because leaving `Database` empty resolves manifests under `<prefix>/ranges/...` rather than `<prefix>/branches/<Database>/ranges/...`.
+The standalone `treedb-node -role=query-only` daemon holds `<data-dir>/NODE.LOCK` and ephemeral hybrid mount metadata under `<data-dir>/query-only-cache`, initializes a `RangeCache` (single-range default or per-request `ranges` overrides without mutating the node cache), enforces fail-closed write rejection on all write endpoints, and serves `POST /v1/query/plan` and `POST /v1/query/hybrid` alongside health and admin status routes. When reading snapshots published by `PITRBranchManager`, set `-query-database=<branch>` (cannot be combined with `-query-per-range-prefix`) and optional `-query-max-staleness=<duration>` for automatic manifest refresh.
 
 Pass bucket credentials via a mode `0600` `-config` JSON file (`node.NodeConfig`) instead of CLI flags (see [Optional S3/R2 fabric and cold tiering](s3-r2-cold-tiering.md)):
 
 ```sh
 treedb-node -config=/etc/treedb/node-s3.json \
   -role=query-only -node-id=olap-worker-1 -partition=analytics \
+  -query-database=prod -query-max-staleness=5s \
   -data-dir=/var/lib/treedb/olap-worker-1 \
   -http-addr=0.0.0.0:8095 \
   -objstore="s3://my-bucket/prod-cluster?region=us-east-1"
+```
+
+Execute analytical pushdown (`POST /v1/query/plan`) or RRF hybrid text+vector search (`POST /v1/query/hybrid`) against the query-only worker:
+
+<!-- schema: node.QueryPlanHTTPRequest -->
+```json
+{
+  "start_key": "row/",
+  "end_key": "row/~",
+  "group_by": ["category"],
+  "aggregates": [{"op": "sum", "field": "amount", "alias": "total"}],
+  "order_by": [{"field": "category"}],
+  "limit": 100
+}
+```
+
+<!-- schema: node.QueryHybridHTTPRequest -->
+```json
+{
+  "query_text": "distributed storage",
+  "text_field": "text",
+  "query_vector": [0.9, 0.1, 0.0],
+  "vector_field": "vector",
+  "vector_metric": "cosine",
+  "top_k": 10
+}
+```
+
+On an OLTP `treedb-node` started with `-pg-addr=...` and opt-in `-objstore`, PostgreSQL clients can create sub-second zero-copy clones directly via SQL DDL:
+
+```sql
+CLONE DATABASE prod TO pr_preview_42;
+CLONE DATABASE prod TO staging_snap AS OF SYSTEM TIME '2026-12-25T12:00:00Z';
 ```
 
 Every write endpoint on a `-role=query-only` worker fails closed with `node.ErrQueryOnlyReadOnly` (wrapped in `node.WriteRedirectError` with the active OLTP primary hint when a `PrimaryAddrResolver` is wired). Embedded callers running `QueryOnlyHostManager` can inspect `QueryOnlyStats` (`RaftVotes`, `OLTPPrimaryRPCs`, `WALBytesWritten`, `MountedRanges`, `ManifestLoads`, `PagesScanned`, `RowsScanned`, `WritesRejected`, and `ColdCacheStats`) to verify OLTP isolation and cache hit rates continuously.

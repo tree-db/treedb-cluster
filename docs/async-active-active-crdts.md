@@ -2,7 +2,7 @@
 
 Synchronous multi-region consensus (`SURVIVE REGION`) guarantees zero data loss (`RPO = 0`) at the cost of one cross-region WAN round-trip per write and write unavailability during wide-area network partitions. For workloads that prioritize local sub-millisecond writes in every region and continued write availability during inter-region partitions (such as user profiles, shopping carts, feature flags, and distributed counters), `treedb-distributed` provides opt-in, per-table asynchronous active-active replication backed by Conflict-Free Replicated Data Types (CRDTs) in packages `crdt` and `asyncmm`.
 
-> **Default consistency and API boundary:** Every table and collection defaults to synchronous ACID (`SERIALIZABLE` or `SNAPSHOT`) replication (`gateway.IsAsyncActiveActive` returns `false`). Asynchronous active-active replication is opt-in per table or collection via Go library APIs (`gateway.ParseAsyncConflictPolicyDDL`, `gateway.ApplyAsyncConflictPolicyDDL`, `gateway.ApplyCollectionConflictPolicy`, `crdt`, and `asyncmm.PeerReplicationShipper`). `ApplyAsyncConflictPolicyDDL` and `ApplyCollectionConflictPolicy` persist policy metadata only and do not construct or start a shipper; Go callers must wire `PeerReplicationShipper`, its `PeerTransport`, and local commit integration separately for writes to replicate. The standalone `treedb-node` binary does not yet expose CLI flags for async active-active replication.
+> **Default consistency and standalone CLI boundary:** Every table and collection defaults to synchronous ACID (`SERIALIZABLE` or `SNAPSHOT`) replication (`gateway.IsAsyncActiveActive` returns `false`). Asynchronous active-active replication provides **eventual CRDT convergence**, not linearizable ACID or `SSI`, and is strictly opt-in. Standalone `treedb-node` exposes opt-in CLI flags (`-async-crdt-region`, `-async-crdt-table`, `-async-crdt-policy`, `-async-crdt-peers`, `-async-crdt-repair-interval`) wiring an HTTP `PeerReplicationShipper`, periodic fail-closed Range Merkle anti-entropy (`POST /v1/async-crdt/merkle`), and client/peer endpoints (`POST /v1/async-crdt/write`, `POST /v1/async-crdt/replicate`, `POST /v1/async-crdt/merkle`, `GET /v1/async-crdt/stats`); Go callers can also compose `gateway.ApplyAsyncConflictPolicyDDL`, `crdt`, and `asyncmm.PeerReplicationShipper` directly.
 
 ## Fail-Closed Guardrails and Conflict Policy DDL
 
@@ -57,6 +57,38 @@ If a network partition outlasts a region's local WAL retention window (`PruneLoc
 
 - **O(1) incremental 3-level tree:** `RangeMerkleTree` maps each key via SipHash-2-4-128 (`BucketForKey`) into `256` leaf buckets rolled up into `16` branches (`BucketsPerBranch = 16`) and `1` 128-bit `Root` digest. Each bucket maintains an order-independent 128-bit modular sum over `(key, canonical CRDT bytes)`, so `Insert` and `Update` recompute only `1` branch and the root in `O(1)` time.
 - **Targeted bucket repair (`DiffAndRepairBuckets`):** Peers exchange compact `MerkleDigest` snapshots (`Root -> 16 Branches -> 256 Buckets`). When roots match, zero key bytes cross the WAN. When buckets diverge, only keys inside the mismatched leaf buckets are exchanged (paced through `BulkPacer`) and merged idempotently via `ApplyMerkleRepairEntries`.
+
+## Running Standalone Async Active-Active CRDTs (`treedb-node`)
+
+Leave `-async-crdt-region` unset (the default) to keep async CRDTs disabled (`501 Not Implemented` on `/v1/async-crdt/*`, zero background goroutines). To enable opt-in eventual active-active replication between two regional nodes over HTTP (inheriting cluster mTLS 1.3 with `RoleNode` authorization on `/v1/async-crdt/replicate` and `/v1/async-crdt/merkle`):
+
+```sh
+treedb-node -mode=selfhosted -node-id=1 -partition=p0 -role=primary \
+  -locality="region=us-east,zone=us-east-1a" \
+  -clock-source=ntp -clock-max-offset=250ms \
+  -data-dir=/var/lib/treedb/us-east -http-addr=0.0.0.0:8081 \
+  -tls-cert=/etc/treedb/certs/node-1.crt \
+  -tls-key=/etc/treedb/certs/node-1.key \
+  -tls-ca=/etc/treedb/certs/ca.crt \
+  -tls-require-client-cert \
+  -async-crdt-region=us-east -async-crdt-table=profiles \
+  -async-crdt-policy=LWW_FIELD \
+  -async-crdt-peers="eu-west=https://10.0.2.10:8081" \
+  -async-crdt-repair-interval=30s
+```
+
+Write CRDT updates locally (`POST /v1/async-crdt/write`, zero WAN hops) and monitor convergence (`GET /v1/async-crdt/stats`):
+
+<!-- schema: node.AsyncCRDTWriteRequest -->
+```json
+{
+  "key": "user/42",
+  "fields": {
+    "name": "Alice",
+    "tier": "pro"
+  }
+}
+```
 
 ## Monitoring Replication Lag, WAL Gaps, and Anti-Entropy Telemetry
 

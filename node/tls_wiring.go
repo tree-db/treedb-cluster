@@ -269,7 +269,9 @@ func (t *nodeTLSState) wrapNodeHTTP(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := path.Clean(r.URL.Path)
 		switch {
-		case p == "/v1/gateway/submit":
+		case p == "/v1/gateway/submit",
+			p == "/v1/async-crdt/replicate",
+			p == "/v1/async-crdt/merkle":
 			nodePeerHandler.ServeHTTP(w, r)
 		case p == "/admin", strings.HasPrefix(p, "/admin/"),
 			p == "/v1/admin", strings.HasPrefix(p, "/v1/admin/"):

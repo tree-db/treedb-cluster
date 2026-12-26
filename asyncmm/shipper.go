@@ -332,6 +332,7 @@ type ShipperConfig struct {
 	Clock                            *hlc.Clock
 	World                            *dst.World
 	CommitHook                       CommitHook
+	WALCommitHook                    func(ctx context.Context, mut Mutation) error
 	MaxBatchMutations, MaxBatchBytes int
 	ShipInterval                     time.Duration
 }
@@ -388,9 +389,11 @@ type PeerReplicationShipper struct {
 	clock                            *hlc.Clock
 	world                            *dst.World
 	commitHook                       CommitHook
+	walCommitHook                    func(ctx context.Context, mut Mutation) error
 	maxBatchMutations, maxBatchBytes int
 	shipInterval                     time.Duration
 
+	localWriteMu                                 dst.Mutex
 	mu                                           dst.Mutex
 	closed                                       bool
 	kv                                           map[string][]byte
@@ -456,7 +459,8 @@ func NewPeerReplicationShipper(cfg ShipperConfig) (*PeerReplicationShipper, erro
 		table: table, localRegion: localRegion,
 		localNodeID: cfg.LocalNodeID, policy: cfg.Policy, peers: peers,
 		transport: cfg.Transport, pacer: cfg.Pacer, clock: clk, world: world,
-		commitHook: cfg.CommitHook, maxBatchMutations: maxMut, maxBatchBytes: maxBytes,
+		commitHook: cfg.CommitHook, walCommitHook: cfg.WALCommitHook,
+		maxBatchMutations: maxMut, maxBatchBytes: maxBytes,
 		shipInterval: interval, kv: make(map[string][]byte), merkle: NewRangeMerkleTree(),
 		walFirstSeq: 1, peerStates: peerStates, peerAppliedWatermark: make(map[string]uint64),
 	}, nil
@@ -468,15 +472,82 @@ func (s *PeerReplicationShipper) RegionID() string { return s.localRegion }
 // World returns the go-dst-kit World used for virtual clocks and timers.
 func (s *PeerReplicationShipper) World() *dst.World { return s.world }
 
-// MarkPeerSynced clears the active WAL-gap flag for peerRegion once Merkle
-// anti-entropy has converged both peers (retaining historical WALGapsTotal).
+// MarkPeerSynced clears the active WAL-gap flag for peerRegion and increments
+// MerkleSyncsTotal once a full bidirectional Merkle anti-entropy round succeeds.
 func (s *PeerReplicationShipper) MarkPeerSynced(peerRegion string) {
+	s.MarkPeerSyncedUpTo(peerRegion, 0)
+}
+
+// MarkPeerSyncedUpTo advances peerRegion's acked floor at most up to
+// min(s.walFirstSeq-1, s.localHeadSeq, syncedThroughSeq) (when syncedThroughSeq > 0)
+// so a converged Merkle repair closes an already-pruned WAL gap without ever
+// skipping newer writes that arrived after the pre-repair digest snapshot.
+func (s *PeerReplicationShipper) MarkPeerSyncedUpTo(peerRegion string, syncedThroughSeq uint64) {
 	peerRegion = strings.TrimSpace(peerRegion)
 	s.mu.Lock()
 	if ps, ok := s.peerStates[peerRegion]; ok {
-		ps.walGapDetected = false
+		if syncedThroughSeq > 0 && s.walFirstSeq > 1 && ps.lastAckedSeq < s.walFirstSeq-1 {
+			floor := min(s.walFirstSeq-1, min(s.localHeadSeq, syncedThroughSeq))
+			if floor > ps.lastAckedSeq {
+				ps.lastAckedSeq = floor
+			}
+		}
+		if syncedThroughSeq == 0 || ps.lastAckedSeq+1 >= s.walFirstSeq {
+			ps.walGapDetected = false
+		}
 	}
+	s.merkleSyncsTotal++
 	s.mu.Unlock()
+}
+
+// RestoreDurableState hydrates persisted KV state, local sequence, outbound WAL,
+// and per-peer watermarks prior to Start() without invoking CommitHook or
+// echoing mutations.
+func (s *PeerReplicationShipper) RestoreDurableState(
+	entries []KVEntry,
+	headSeq uint64,
+	outboundWAL []Mutation,
+	peerAppliedWatermark map[string]uint64,
+	peerAckedSeq map[string]uint64,
+) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	for _, ent := range entries {
+		if len(ent.Key) == 0 {
+			continue
+		}
+		if _, _, _, err := s.applyKVLocked(ent.Key, ent.Value); err != nil {
+			return err
+		}
+	}
+	if len(outboundWAL) > 0 {
+		cp := make([]Mutation, len(outboundWAL))
+		copy(cp, outboundWAL)
+		sort.Slice(cp, func(i, j int) bool { return cp[i].Seq < cp[j].Seq })
+		s.wal = cp
+		s.walFirstSeq = cp[0].Seq
+		if last := cp[len(cp)-1].Seq; last > headSeq {
+			headSeq = last
+		}
+	} else {
+		s.wal = nil
+		s.walFirstSeq = headSeq + 1
+	}
+	s.localHeadSeq = headSeq
+	for reg, wm := range peerAppliedWatermark {
+		if wm > s.peerAppliedWatermark[reg] {
+			s.peerAppliedWatermark[reg] = wm
+		}
+	}
+	for peer, ack := range peerAckedSeq {
+		if ps, ok := s.peerStates[peer]; ok && ack > ps.lastAckedSeq {
+			ps.lastAckedSeq = ack
+		}
+	}
+	return nil
 }
 
 // Start launches background per-peer shipping goroutines. Calling Start
@@ -572,12 +643,22 @@ func (s *PeerReplicationShipper) ApplyLocalWrite(ctx context.Context, key, encod
 	if err != nil {
 		return Mutation{}, err
 	}
+	s.localWriteMu.Lock()
+	defer s.localWriteMu.Unlock()
+
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return Mutation{}, ErrClosed
 	}
+	existing := cloneBytes(s.kv[string(key)])
+	nextSeq := s.localHeadSeq + 1
 	s.mu.Unlock()
+
+	mergedPreview, _, _, err := MergeEncoded(s.policy, existing, canon, nil)
+	if err != nil {
+		return Mutation{}, err
+	}
 	ts := s.clock.Now()
 	if s.commitHook != nil {
 		if err := s.commitHook(ctx, IdempotentMergeEnvelope{
@@ -587,17 +668,22 @@ func (s *PeerReplicationShipper) ApplyLocalWrite(ctx context.Context, key, encod
 			return Mutation{}, err
 		}
 	}
+	committedAt := s.world.Now()
+	mut := Mutation{
+		Seq: nextSeq, OriginRegion: s.localRegion, OriginNodeID: s.localNodeID,
+		Key: cloneBytes(key), Value: cloneBytes(mergedPreview), HLC: ts, CommittedAt: committedAt,
+	}
+	if s.walCommitHook != nil {
+		if err := s.walCommitHook(ctx, mut); err != nil {
+			return Mutation{}, err
+		}
+	}
 	s.mu.Lock()
-	merged, _, _, err := s.applyKVLocked(key, canon)
-	if err != nil {
+	if _, _, _, err := s.applyKVLocked(key, canon); err != nil {
 		s.mu.Unlock()
 		return Mutation{}, err
 	}
-	s.localHeadSeq++
-	mut := Mutation{
-		Seq: s.localHeadSeq, OriginRegion: s.localRegion, OriginNodeID: s.localNodeID,
-		Key: cloneBytes(key), Value: cloneBytes(merged), HLC: ts, CommittedAt: s.world.Now(),
-	}
+	s.localHeadSeq = nextSeq
 	s.wal = append(s.wal, mut)
 	s.localWritesTotal++
 	s.mu.Unlock()
@@ -973,9 +1059,6 @@ func (s *PeerReplicationShipper) ApplyMerkleRepairEntries(ctx context.Context, e
 		}
 		s.mu.Unlock()
 	}
-	s.mu.Lock()
-	s.merkleSyncsTotal++
-	s.mu.Unlock()
 	return mergedCount, conflictsCount, nil
 }
 

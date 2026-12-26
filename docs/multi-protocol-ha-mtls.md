@@ -112,12 +112,12 @@ Unauthorized peers are rejected during the TLS handshake with RFC 8446 `access_d
 |---|---|
 | Raft `TCPTransport` (`treedb-node`, `treedb-safekeeper`) | `node`, `safekeeper` (and `controlplane` only on Meta-Raft) |
 | P2P snapshot HTTP | `node`, `safekeeper`, `controlplane` |
-| `treedb-node` `POST /v1/gateway/submit` | `node` |
+| `treedb-node` peer RPCs (`POST /v1/gateway/submit`, `POST /v1/async-crdt/replicate`, `POST /v1/async-crdt/merkle`) | `node` |
 | `treedb-node` `/admin/*` and `/v1/admin/*` | `controlplane`, `node` |
 | `treedb-safekeeper` admin (`/v1/safekeeper/open-group`, `add-voter`, `remove-node`, `members`, `/v1/admin/*`) | `controlplane`, `safekeeper` |
 | `treedb-controlplane` node registration & heartbeats (`POST /v1/nodes/register`, `POST /v1/nodes/heartbeat`) | `node`, `safekeeper`, `controlplane` |
 | `treedb-controlplane` mutating admin APIs (`POST /v1/partitions`, `POST /v1/reconcile`, tier migrations) | `controlplane` |
-| Data and health endpoints (`/kv/`, `/v1/kv/*`, `/healthz`, `/v1/health`) | `client`, `node`, `controlplane` (plus `safekeeper` on health) |
+| Data, query, async-CRDT client, and health endpoints (`/kv/`, `/v1/kv/*`, `/v1/query/plan`, `/v1/query/hybrid`, `/v1/async-crdt/write`, `/v1/async-crdt/stats`, `/healthz`, `/v1/health`) | `client`, `node`, `controlplane` (plus `safekeeper` on health) |
 
 ### Starting a node with mTLS and rotating certificates live
 
