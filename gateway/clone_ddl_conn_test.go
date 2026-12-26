@@ -94,7 +94,7 @@ func TestReplicatedSQLConn_CloneDatabase_ExecQueryReadOnlyAndParams(t *testing.T
 		t.Fatalf("expected ErrReadOnlyTransaction on QueryContext in read-only tx, got %v", err)
 	}
 
-	// 5. Range gateway rangeSQLConn honors BranchManager identically (ExecContext, QueryContext, params 0A000, read-only 25006, nil BranchManager 0A000).
+	// 5. Range gateway rangeSQLConn honors BranchManager identically (ExecContext, QueryContext, PrepareContext Extended Query, params 0A000, read-only 25006 for BOTH CLONE and regular DML, nil BranchManager 0A000).
 	rConn := &rangeSQLConn{local: nil, branchMgr: bm}
 	if _, err := rConn.ExecContext(ctx, "CLONE DATABASE prod TO rclone_exec;", nil); err != nil {
 		t.Fatalf("rangeSQLConn.ExecContext(CLONE DATABASE): %v", err)
@@ -104,13 +104,37 @@ func TestReplicatedSQLConn_CloneDatabase_ExecQueryReadOnlyAndParams(t *testing.T
 		t.Fatalf("rangeSQLConn.QueryContext(CLONE DATABASE): rows=%v err=%v", rRows, err)
 	}
 	_ = rRows.Close()
+	// Extended Query Protocol PrepareContext -> ExecContext works for CLONE DATABASE.
+	stmt, err := rConn.PrepareContext(ctx, "CLONE DATABASE prod TO rclone_prepared;")
+	if err != nil {
+		t.Fatalf("rangeSQLConn.PrepareContext(CLONE DATABASE): %v", err)
+	}
+	if _, err := stmt.(driver.StmtExecContext).ExecContext(ctx, nil); err != nil {
+		t.Fatalf("rangeSQLStmt.ExecContext(CLONE DATABASE): %v", err)
+	}
+	_ = stmt.Close()
 	_, err = rConn.ExecContext(ctx, "CLONE DATABASE prod TO rclone_param;", []driver.NamedValue{{Ordinal: 1, Value: "x"}})
 	if !errors.As(err, &sqlErr) || sqlErr.Code != "0A000" {
 		t.Fatalf("expected SQLSTATE 0A000 on rangeSQLConn parameterized clone, got %v", err)
 	}
+	// Read-only transaction blocks BOTH CLONE DATABASE and regular mutating DML (no SubmitSQL bypass!).
 	rConn.inReadOnlyTx = true
 	if _, err := rConn.ExecContext(ctx, "CLONE DATABASE prod TO rclone_ro;", nil); !errors.Is(err, tdbsql.ErrReadOnlyTransaction) {
-		t.Fatalf("expected ErrReadOnlyTransaction on rangeSQLConn in read-only tx, got %v", err)
+		t.Fatalf("expected ErrReadOnlyTransaction on rangeSQLConn CLONE in read-only tx, got %v", err)
+	}
+	if _, err := rConn.ExecContext(ctx, "INSERT INTO accounts VALUES (1, 100);", nil); !errors.Is(err, tdbsql.ErrReadOnlyTransaction) {
+		t.Fatalf("expected ErrReadOnlyTransaction on rangeSQLConn INSERT in read-only tx, got %v", err)
+	}
+	if _, err := rConn.QueryContext(ctx, "DELETE FROM accounts RETURNING id;", nil); !errors.Is(err, tdbsql.ErrReadOnlyTransaction) {
+		t.Fatalf("expected ErrReadOnlyTransaction on rangeSQLConn DELETE RETURNING in read-only tx, got %v", err)
+	}
+	// BeginTx(ReadOnly:true) fails closed when local conn lacks ConnBeginTx.
+	if _, err := rConn.BeginTx(ctx, driver.TxOptions{ReadOnly: true}); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+		t.Fatalf("expected ErrTransactionsUnsupported when local lacks ConnBeginTx for ReadOnly, got %v", err)
+	}
+	// Trailing semicolon after DATABASE is still recognized as CLONE DATABASE so it fails locally with 42601.
+	if !IsCloneDatabaseDDL("CLONE DATABASE;") {
+		t.Fatal("expected IsCloneDatabaseDDL(\"CLONE DATABASE;\") == true")
 	}
 	rConnNoBM := &rangeSQLConn{local: nil, branchMgr: nil}
 	_, err = rConnNoBM.ExecContext(ctx, "CLONE DATABASE prod TO rclone_nobm;", nil)

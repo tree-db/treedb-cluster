@@ -87,7 +87,7 @@ func IsCloneDatabaseDDL(query string) bool {
 	fields := strings.Fields(s)
 	return len(fields) >= 2 &&
 		strings.EqualFold(fields[0], "CLONE") &&
-		strings.EqualFold(fields[1], "DATABASE")
+		strings.EqualFold(strings.TrimSuffix(fields[1], ";"), "DATABASE")
 }
 
 func isValidCloneDBIdent(id string) bool {

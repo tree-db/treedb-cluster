@@ -699,10 +699,18 @@ func (t *rangeReadOnlySQLTx) Rollback() error {
 	return nil
 }
 
-func (c *rangeSQLConn) Prepare(query string) (driver.Stmt, error) { return c.local.Prepare(query) }
+func (c *rangeSQLConn) Prepare(query string) (driver.Stmt, error) {
+	return c.PrepareContext(context.Background(), query)
+}
+func (c *rangeSQLConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	return &rangeSQLStmt{conn: c, query: query}, nil
+}
 func (c *rangeSQLConn) Close() error {
 	c.inReadOnlyTx = false
-	return c.local.Close()
+	if c.local != nil {
+		return c.local.Close()
+	}
+	return nil
 }
 func (c *rangeSQLConn) Begin() (driver.Tx, error) { return c.local.Begin() }
 
@@ -717,6 +725,9 @@ func (c *rangeSQLConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driv
 			return &rangeReadOnlySQLTx{conn: c, inner: tx}, nil
 		}
 		return tx, nil
+	}
+	if opts.ReadOnly {
+		return nil, fmt.Errorf("read-only transaction: %w", tdbsql.ErrTransactionsUnsupported)
 	}
 	return c.local.Begin()
 }
@@ -760,6 +771,9 @@ func (c *rangeSQLConn) ExecContext(ctx context.Context, query string, args []dri
 			return execer.ExecContext(ctx, query, args)
 		}
 		return nil, driver.ErrSkip
+	}
+	if c.inReadOnlyTx {
+		return nil, tdbsql.ErrReadOnlyTransaction
 	}
 	applyRes, err := c.rr.SubmitSQL(ctx, nil, query, args, false, "")
 	if err != nil {
@@ -818,11 +832,46 @@ func (c *rangeSQLConn) QueryContext(ctx context.Context, query string, args []dr
 		}
 		return nil, driver.ErrSkip
 	}
+	if c.inReadOnlyTx {
+		return nil, tdbsql.ErrReadOnlyTransaction
+	}
 	applyRes, err := c.rr.SubmitSQL(ctx, nil, query, args, true, "")
 	if err != nil {
 		return nil, err
 	}
 	return &rangeSQLRows{cols: applyRes.Columns, rows: applyRes.Rows}, nil
+}
+
+type rangeSQLStmt struct {
+	conn  *rangeSQLConn
+	query string
+}
+
+func (s *rangeSQLStmt) Close() error  { return nil }
+func (s *rangeSQLStmt) NumInput() int { return -1 }
+
+func (s *rangeSQLStmt) Exec(args []driver.Value) (driver.Result, error) {
+	named := make([]driver.NamedValue, len(args))
+	for i, v := range args {
+		named[i] = driver.NamedValue{Ordinal: i + 1, Value: v}
+	}
+	return s.conn.ExecContext(context.Background(), s.query, named)
+}
+
+func (s *rangeSQLStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	return s.conn.ExecContext(ctx, s.query, args)
+}
+
+func (s *rangeSQLStmt) Query(args []driver.Value) (driver.Rows, error) {
+	named := make([]driver.NamedValue, len(args))
+	for i, v := range args {
+		named[i] = driver.NamedValue{Ordinal: i + 1, Value: v}
+	}
+	return s.conn.QueryContext(context.Background(), s.query, named)
+}
+
+func (s *rangeSQLStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	return s.conn.QueryContext(ctx, s.query, args)
 }
 
 type rangeSQLResult struct {
