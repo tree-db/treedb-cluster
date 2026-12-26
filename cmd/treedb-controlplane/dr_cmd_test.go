@@ -263,6 +263,23 @@ func TestDRRecover_ConfigFileEnvAndPermGuard(t *testing.T) {
 		}
 	})
 
+	t.Run("null_json_config_fails_closed_even_with_cli_flags", func(t *testing.T) {
+		nullPath := filepath.Join(t.TempDir(), "null.json")
+		if err := os.WriteFile(nullPath, []byte("null\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		var out, errOut bytes.Buffer
+		err := runDRRecoverWithIO([]string{
+			"-config", nullPath,
+			"-objstore-dr-mirror", "file://" + drDir,
+			"-prefix", prefix,
+			"-restore-dir", filepath.Join(t.TempDir(), "restore"),
+		}, &out, &errOut)
+		if !errors.Is(err, dr.ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig for JSON null config, got %v", err)
+		}
+	})
+
 	t.Run("empty_prefix_flag_preserves_nonempty_objstore_prefix_alias", func(t *testing.T) {
 		var out, errOut bytes.Buffer
 		err := runDRRecoverWithIO([]string{

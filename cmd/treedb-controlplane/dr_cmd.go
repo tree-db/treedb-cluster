@@ -114,7 +114,7 @@ func rawJSONContainsSecrets(raw []byte) bool {
 }
 
 func loadDRRecoverFileConfig(path string) (drRecoverFileConfig, time.Duration, error) {
-	f, err := os.Open(path)
+	f, err := openDRConfigFile(path)
 	if err != nil {
 		return drRecoverFileConfig{}, 0, fmt.Errorf("%w: open -config %q: %v", dr.ErrInvalidConfig, path, err)
 	}
@@ -124,6 +124,9 @@ func loadDRRecoverFileConfig(path string) (drRecoverFileConfig, time.Duration, e
 	if err != nil {
 		return drRecoverFileConfig{}, 0, fmt.Errorf("%w: stat -config %q: %v", dr.ErrInvalidConfig, path, err)
 	}
+	if !info.Mode().IsRegular() {
+		return drRecoverFileConfig{}, 0, fmt.Errorf("%w: -config %q must be a regular file", dr.ErrInvalidConfig, path)
+	}
 
 	const maxConfigBytes = 1 << 20
 	raw, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
@@ -132,6 +135,11 @@ func loadDRRecoverFileConfig(path string) (drRecoverFileConfig, time.Duration, e
 	}
 	if len(raw) > maxConfigBytes {
 		return drRecoverFileConfig{}, 0, fmt.Errorf("%w: -config %q exceeds %d-byte limit", dr.ErrInvalidConfig, path, maxConfigBytes)
+	}
+
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return drRecoverFileConfig{}, 0, fmt.Errorf("%w: -config %q must be a JSON object", dr.ErrInvalidConfig, path)
 	}
 
 	var cfg drRecoverFileConfig
