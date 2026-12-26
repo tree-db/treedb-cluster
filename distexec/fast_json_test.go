@@ -62,11 +62,25 @@ func TestDecodeNeededJSONFields_ParityAndEdgeCases(t *testing.T) {
 		`{"region":"us-east"} trailing`,
 		`{"amount":01}`,
 		`{"region":"us-east","ignored":[1e400]}`,
+		`{"region":"us-east","ignored":"bad\qescape"}`,
+		`{"region":"us-east","ignored":"bad\u123g"}`,
 	}
 	for i, raw := range malformed {
 		if err := decodeNeededJSONFields([]byte(raw), needed, dst); err == nil {
 			t.Fatalf("malformed case %d (%q): expected error, got nil", i, raw)
 		}
+	}
+}
+
+func TestScanFlatJSONObject_SkipsEscapedUnreferencedStringsOnFastPath(t *testing.T) {
+	needed := map[string]string{"id": "id", "amount": "amount"}
+	dst := make(map[string]any, len(needed))
+	raw := []byte(`{"id":"r1","note":"line1\n\"quoted\"\\\u0041","nested":{"k\n":"v\t","arr":["a\/b"]},"amount":42}`)
+	if err := scanFlatJSONObject(raw, needed, dst); err != nil {
+		t.Fatalf("expected fast path without fallback, got err: %v", err)
+	}
+	if dst["id"] != "r1" || dst["amount"] != float64(42) || len(dst) != 2 {
+		t.Fatalf("unexpected decoded map: %#v", dst)
 	}
 }
 

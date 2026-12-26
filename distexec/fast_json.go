@@ -277,17 +277,55 @@ func scanJSONNumberEnd(b []byte, start int) (end int, hasExp bool, ok bool) {
 	return i, hasExp, true
 }
 
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// skipJSONString validates and skips an unreferenced RFC-8259 JSON string
+// starting at the byte immediately after the opening quote, returning the index
+// immediately after the closing quote. Valid escapes (\n, \", \uXXXX, etc.) and
+// non-ASCII bytes are skipped without triggering a full-row json.Unmarshal.
+func skipJSONString(b []byte, start int) (int, bool) {
+	for i := start; i < len(b); i++ {
+		c := b[i]
+		if c == '"' {
+			return i + 1, true
+		}
+		if c == '\\' {
+			i++
+			if i >= len(b) {
+				return 0, false
+			}
+			switch b[i] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			case 'u':
+				if i+4 >= len(b) || !isHexDigit(b[i+1]) || !isHexDigit(b[i+2]) || !isHexDigit(b[i+3]) || !isHexDigit(b[i+4]) {
+					return 0, false
+				}
+				i += 4
+			default:
+				return 0, false
+			}
+			continue
+		}
+		if c < 0x20 {
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
 func skipFastJSONValue(b []byte, i int, depth int) (int, error) {
 	if depth > 64 || i >= len(b) {
 		return 0, errFastJSONFallback
 	}
 	switch b[i] {
 	case '"':
-		end, escaped, ok := scanJSONStringEnd(b, i+1)
-		if !ok || escaped {
+		next, ok := skipJSONString(b, i+1)
+		if !ok {
 			return 0, errFastJSONFallback
 		}
-		return end + 1, nil
+		return next, nil
 	case 't':
 		if i+4 <= len(b) && b[i+1] == 'r' && b[i+2] == 'u' && b[i+3] == 'e' {
 			return i + 4, nil
@@ -349,11 +387,11 @@ func skipFastJSONValue(b []byte, i int, depth int) (int, error) {
 			if i >= len(b) || b[i] != '"' {
 				return 0, errFastJSONFallback
 			}
-			kEnd, escaped, ok := scanJSONStringEnd(b, i+1)
-			if !ok || escaped {
+			afterKey, ok := skipJSONString(b, i+1)
+			if !ok {
 				return 0, errFastJSONFallback
 			}
-			i = skipJSONWS(b, kEnd+1)
+			i = skipJSONWS(b, afterKey)
 			if i >= len(b) || b[i] != ':' {
 				return 0, errFastJSONFallback
 			}
