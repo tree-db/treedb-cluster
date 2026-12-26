@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/prince776/go-dst-kit/dst"
 	treedb "treedb.dev"
@@ -24,6 +25,7 @@ import (
 	"treedb.dev/replication"
 	tdbsql "treedb.dev/sql"
 
+	"github.com/tree-db/treedb-distributed/controlplane"
 	"github.com/tree-db/treedb-distributed/rangedir"
 	"github.com/tree-db/treedb-distributed/virtuallog"
 )
@@ -654,8 +656,9 @@ func (a *rangeSubmitterAdapter) SubmitCommandEntryWithPreCommitV1(
 }
 
 type rangeSQLConnector struct {
-	rr    *RangeRouter
-	local driver.Connector
+	rr        *RangeRouter
+	local     driver.Connector
+	branchMgr *controlplane.PITRBranchManager
 }
 
 func (c *rangeSQLConnector) Connect(ctx context.Context) (driver.Conn, error) {
@@ -663,21 +666,82 @@ func (c *rangeSQLConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &rangeSQLConn{rr: c.rr, local: localConn}, nil
+	return &rangeSQLConn{rr: c.rr, local: localConn, branchMgr: c.branchMgr}, nil
 }
 
 func (c *rangeSQLConnector) Driver() driver.Driver { return c.local.Driver() }
 
 type rangeSQLConn struct {
-	rr    *RangeRouter
-	local driver.Conn
+	rr           *RangeRouter
+	local        driver.Conn
+	branchMgr    *controlplane.PITRBranchManager
+	inReadOnlyTx bool
+}
+
+type rangeReadOnlySQLTx struct {
+	conn  *rangeSQLConn
+	inner driver.Tx
+}
+
+func (t *rangeReadOnlySQLTx) Commit() error {
+	t.conn.inReadOnlyTx = false
+	if t.inner != nil {
+		return t.inner.Commit()
+	}
+	return nil
+}
+
+func (t *rangeReadOnlySQLTx) Rollback() error {
+	t.conn.inReadOnlyTx = false
+	if t.inner != nil {
+		return t.inner.Rollback()
+	}
+	return nil
 }
 
 func (c *rangeSQLConn) Prepare(query string) (driver.Stmt, error) { return c.local.Prepare(query) }
-func (c *rangeSQLConn) Close() error                              { return c.local.Close() }
-func (c *rangeSQLConn) Begin() (driver.Tx, error)                 { return c.local.Begin() }
+func (c *rangeSQLConn) Close() error {
+	c.inReadOnlyTx = false
+	return c.local.Close()
+}
+func (c *rangeSQLConn) Begin() (driver.Tx, error) { return c.local.Begin() }
+
+func (c *rangeSQLConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if btx, ok := c.local.(driver.ConnBeginTx); ok {
+		tx, err := btx.BeginTx(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		if opts.ReadOnly {
+			c.inReadOnlyTx = true
+			return &rangeReadOnlySQLTx{conn: c, inner: tx}, nil
+		}
+		return tx, nil
+	}
+	return c.local.Begin()
+}
+
+func (c *rangeSQLConn) execCloneDatabaseDDL(ctx context.Context, query string, args []driver.NamedValue) error {
+	if c.inReadOnlyTx {
+		return tdbsql.ErrReadOnlyTransaction
+	}
+	if len(args) > 0 {
+		return &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateFeatureNotSupported,
+			Message: "parameterized CLONE DATABASE DDL is not supported",
+		}
+	}
+	_, err := ExecuteCloneDatabaseDDL(ctx, c.branchMgr, query, time.Now().UTC())
+	return err
+}
 
 func (c *rangeSQLConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if IsCloneDatabaseDDL(query) {
+		if err := c.execCloneDatabaseDDL(ctx, query, args); err != nil {
+			return nil, err
+		}
+		return rangeSQLResult{rowsAffected: 0}, nil
+	}
 	if !IsMutatingSQL(query) {
 		if isReadQuerySQL(query) {
 			var res driver.Result
@@ -705,6 +769,12 @@ func (c *rangeSQLConn) ExecContext(ctx context.Context, query string, args []dri
 }
 
 func (c *rangeSQLConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if IsCloneDatabaseDDL(query) {
+		if err := c.execCloneDatabaseDDL(ctx, query, args); err != nil {
+			return nil, err
+		}
+		return &rangeSQLRows{}, nil
+	}
 	if !IsMutatingSQL(query) {
 		if isReadQuerySQL(query) {
 			var mat *rangeSQLRows
@@ -913,7 +983,7 @@ func StartRangeProtocolServers(ctx context.Context, rr *RangeRouter, cfg Protoco
 			sqlOpts = append(sqlOpts, tdbsql.WithDefaultFormat(cfg.PGDefaultFormat))
 		}
 		localConn := tdbsql.NewConnector(mgr, sqlOpts...)
-		replDB := stdsql.OpenDB(&rangeSQLConnector{rr: rr, local: localConn})
+		replDB := stdsql.OpenDB(&rangeSQLConnector{rr: rr, local: localConn, branchMgr: cfg.BranchManager})
 		srv := pgwire.New(nil, pgwire.Config{
 			DefaultEngine: cfg.PGDefaultEngine,
 			DefaultFormat: cfg.PGDefaultFormat,

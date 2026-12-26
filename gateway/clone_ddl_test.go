@@ -184,6 +184,14 @@ func TestCloneDatabaseDDL_ParseAndExecute(t *testing.T) {
 		if gotRel.AsOfHLC.WallTime != now.Add(-5*time.Minute).UnixNano() {
 			t.Fatalf("relative wall = %d, want %d", gotRel.AsOfHLC.WallTime, now.Add(-5*time.Minute).UnixNano())
 		}
+		// Exact max int64-ns instant (2262-04-11T23:47:16.854775807Z) MUST be accepted.
+		gotMax, err := gateway.ParseCloneDatabaseDDL("CLONE DATABASE prod TO max_ts AS OF SYSTEM TIME '2262-04-11T23:47:16.854775807Z'", now)
+		if err != nil {
+			t.Fatalf("ParseCloneDatabaseDDL exact max int64-ns instant: %v", err)
+		}
+		if gotMax.AsOfHLC.WallTime != 9223372036854775807 {
+			t.Fatalf("max wall = %d, want MaxInt64", gotMax.AsOfHLC.WallTime)
+		}
 	})
 
 	t.Run("parse_invalid_syntax_and_timestamps", func(t *testing.T) {
@@ -206,6 +214,10 @@ func TestCloneDatabaseDDL_ParseAndExecute(t *testing.T) {
 			"CLONE DATABASE prod TO staging AS OF SYSTEM TIME '5m'",
 			"CLONE DATABASE prod TO staging AS OF SYSTEM TIME ''",
 			"CLONE DATABASE prod TO staging AS OF SYSTEM TIME '-1,abc'",
+			"CLONE DATABASE prod TO staging AS OF SYSTEM TIME '1970-01-01T00:00:00Z'",
+			"CLONE DATABASE prod TO staging AS OF SYSTEM TIME '1969-12-31T23:59:59Z'",
+			"CLONE DATABASE prod TO staging AS OF SYSTEM TIME '2262-04-11T23:47:16.854775808Z'",
+			"CLONE DATABASE prod TO staging AS OF SYSTEM TIME '2600-01-01T00:00:00Z'",
 		}
 		for _, q := range tsBad {
 			_, err := gateway.ParseCloneDatabaseDDL(q, now)

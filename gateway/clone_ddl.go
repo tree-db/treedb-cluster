@@ -126,6 +126,22 @@ func parseCloneIdentToken(tok string) (string, error) {
 	return t, nil
 }
 
+var (
+	unixEpochUTC  = time.Unix(0, 0).UTC()
+	maxHLCWallUTC = time.Unix(0, math.MaxInt64).UTC()
+)
+
+func timeToBoundedHLCWall(t time.Time, raw string) (int64, error) {
+	u := t.UTC()
+	if !u.After(unixEpochUTC) || u.After(maxHLCWallUTC) {
+		return 0, &tdbsql.SQLStateError{
+			Code:    sqlStateInvalidDatetimeFormat,
+			Message: fmt.Sprintf("AS OF SYSTEM TIME %q is out of int64-nanosecond HLC range (must be in (1970-01-01T00:00:00Z, 2262-04-11T23:47:16.854775807Z])", raw),
+		}
+	}
+	return u.UnixNano(), nil
+}
+
 func parseCloneSystemTime(tok string, now time.Time) (hlc.Timestamp, error) {
 	t := strings.TrimSpace(tok)
 	if len(t) < 2 || t[0] != '\'' || t[len(t)-1] != '\'' {
@@ -178,24 +194,26 @@ func parseCloneSystemTime(tok string, now time.Time) (hlc.Timestamp, error) {
 			now = time.Now().UTC()
 		}
 		target := now.UTC().Add(d)
-		if target.UnixNano() <= 0 {
-			return hlc.Timestamp{}, &tdbsql.SQLStateError{
-				Code:    sqlStateInvalidDatetimeFormat,
-				Message: fmt.Sprintf("relative AS OF SYSTEM TIME %q resolves before Unix epoch", lit),
-			}
+		wall, err := timeToBoundedHLCWall(target, lit)
+		if err != nil {
+			return hlc.Timestamp{}, err
 		}
-		return hlc.Timestamp{WallTime: target.UnixNano()}, nil
+		return hlc.Timestamp{WallTime: wall}, nil
 	}
 
 	// 3. RFC3339 / RFC3339Nano timestamp.
 	parsed, err := time.Parse(time.RFC3339Nano, lit)
-	if err != nil || parsed.UnixNano() <= 0 {
+	if err != nil {
 		return hlc.Timestamp{}, &tdbsql.SQLStateError{
 			Code:    sqlStateInvalidDatetimeFormat,
 			Message: fmt.Sprintf("invalid AS OF SYSTEM TIME %q (expected RFC3339, '<wall_ns>,<logical>', or negative duration like '-5m')", lit),
 		}
 	}
-	return hlc.Timestamp{WallTime: parsed.UTC().UnixNano()}, nil
+	wall, err := timeToBoundedHLCWall(parsed, lit)
+	if err != nil {
+		return hlc.Timestamp{}, err
+	}
+	return hlc.Timestamp{WallTime: wall}, nil
 }
 
 // ParseCloneDatabaseDDL parses:

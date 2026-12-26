@@ -44,9 +44,11 @@ type ProtocolConfig struct {
 	RouterConfig    RouterConfig
 	PGDefaultEngine string
 	PGDefaultFormat collections.DocumentFormat
-	// BranchManager optionally enables zero-copy SQL CLONE DATABASE statements
-	// over pgwire when an object store (--objstore) is configured. Nil keeps
-	// zero-S3 bare-metal default failing closed with SQLSTATE 0A000.
+	// BranchManager is an optional caller-supplied PITRBranchManager that
+	// enables zero-copy SQL CLONE DATABASE statements over pgwire on both
+	// StartProtocolServers and StartRangeProtocolServers. Standalone treedb-node
+	// wiring is opt-in (see #198); leaving this nil preserves the zero-S3
+	// bare-metal default failing closed with SQLSTATE 0A000.
 	BranchManager *controlplane.PITRBranchManager
 }
 
