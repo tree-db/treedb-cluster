@@ -23,14 +23,32 @@ type commitNotify struct {
 }
 
 type rawCommitWaiter struct {
-	ops    []intentKVOp
-	notify dst.Chan[commitNotify]
+	ops      []intentKVOp
+	notify   dst.Chan[commitNotify]
+	notified bool
 }
 
 type mvccCommitWaiter struct {
-	ts     uint64
-	muts   []mvcc.Mutation
-	notify dst.Chan[commitNotify]
+	ts       uint64
+	muts     []mvcc.Mutation
+	notify   dst.Chan[commitNotify]
+	notified bool
+}
+
+func (w *rawCommitWaiter) complete(err error) {
+	if w.notified {
+		return
+	}
+	w.notified = true
+	w.notify.Send(commitNotify{err: err})
+}
+
+func (w *mvccCommitWaiter) complete(err error) {
+	if w.notified {
+		return
+	}
+	w.notified = true
+	w.notify.Send(commitNotify{err: err})
 }
 
 // GroupCommitStats reports durable WAL group-commit coalescing counters on IntentStore.
@@ -146,9 +164,6 @@ func (c *commitCoalescer) writeRawDurable(ops []intentKVOp) error {
 	wave := c.popRawWaveLocked()
 	c.rawMu.Unlock()
 
-	if c.onBeforeRawFlush != nil {
-		c.onBeforeRawFlush(len(wave))
-	}
 	var (
 		myErr    error
 		finished bool
@@ -160,13 +175,17 @@ func (c *commitCoalescer) writeRawDurable(ops []intentKVOp) error {
 		panicErr := errors.New("txn: durable group commit aborted by panic")
 		for _, item := range wave {
 			if item != w {
-				item.notify.Send(commitNotify{err: panicErr})
+				item.complete(panicErr)
 			}
 		}
 		c.rawMu.Lock()
 		c.handoffRawLeaderLocked()
 		c.rawMu.Unlock()
 	}()
+
+	if c.onBeforeRawFlush != nil {
+		c.onBeforeRawFlush(len(wave))
+	}
 
 	myErr = c.flushRawWave(wave, w)
 	finished = true
@@ -211,7 +230,7 @@ func (c *commitCoalescer) flushRawWave(wave []*rawCommitWaiter, self *rawCommitW
 		c.rawWaves.Add(1)
 		c.rawWaiters.Add(1)
 		if wave[0] != self {
-			wave[0].notify.Send(commitNotify{err: err})
+			wave[0].complete(err)
 		}
 		return err
 	}
@@ -226,7 +245,7 @@ func (c *commitCoalescer) flushRawWave(wave []*rawCommitWaiter, self *rawCommitW
 		c.rawWaiters.Add(uint64(len(wave)))
 		for _, item := range wave {
 			if item != self {
-				item.notify.Send(commitNotify{err: err})
+				item.complete(err)
 			}
 		}
 		return err
@@ -259,7 +278,7 @@ func (c *commitCoalescer) flushRawWave(wave []*rawCommitWaiter, self *rawCommitW
 			if item == self {
 				selfErr = err
 			} else {
-				item.notify.Send(commitNotify{err: err})
+				item.complete(err)
 			}
 		}
 		return selfErr
@@ -269,7 +288,7 @@ func (c *commitCoalescer) flushRawWave(wave []*rawCommitWaiter, self *rawCommitW
 	c.rawWaiters.Add(uint64(len(wave)))
 	for _, item := range wave {
 		if item != self {
-			item.notify.Send(commitNotify{err: err})
+			item.complete(err)
 		}
 	}
 	return err
@@ -327,9 +346,6 @@ func (c *commitCoalescer) commitMVCCDurable(ts uint64, muts []mvcc.Mutation) err
 	wave := c.popMVCCWaveLocked()
 	c.mvccMu.Unlock()
 
-	if c.onBeforeMVCCFlush != nil {
-		c.onBeforeMVCCFlush(len(wave))
-	}
 	var (
 		myErr    error
 		finished bool
@@ -341,13 +357,17 @@ func (c *commitCoalescer) commitMVCCDurable(ts uint64, muts []mvcc.Mutation) err
 		panicErr := errors.New("txn: durable MVCC group commit aborted by panic")
 		for _, item := range wave {
 			if item != w {
-				item.notify.Send(commitNotify{err: panicErr})
+				item.complete(panicErr)
 			}
 		}
 		c.mvccMu.Lock()
 		c.handoffMVCCLeaderLocked()
 		c.mvccMu.Unlock()
 	}()
+
+	if c.onBeforeMVCCFlush != nil {
+		c.onBeforeMVCCFlush(len(wave))
+	}
 
 	myErr = c.flushMVCCWave(wave, w)
 	finished = true
@@ -376,7 +396,7 @@ func (c *commitCoalescer) flushMVCCWave(wave []*mvccCommitWaiter, self *mvccComm
 		c.mvccWaves.Add(1)
 		c.mvccWaiters.Add(1)
 		if wave[0] != self {
-			wave[0].notify.Send(commitNotify{err: err})
+			wave[0].complete(err)
 		}
 		return err
 	}
@@ -426,7 +446,7 @@ func (c *commitCoalescer) flushMVCCWave(wave []*mvccCommitWaiter, self *mvccComm
 				if item == self {
 					selfErr = ierr
 				} else {
-					item.notify.Send(commitNotify{err: ierr})
+					item.complete(ierr)
 				}
 			}
 		} else {
@@ -436,7 +456,7 @@ func (c *commitCoalescer) flushMVCCWave(wave []*mvccCommitWaiter, self *mvccComm
 				if item == self {
 					selfErr = err
 				} else {
-					item.notify.Send(commitNotify{err: err})
+					item.complete(err)
 				}
 			}
 		}
