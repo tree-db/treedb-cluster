@@ -6,50 +6,49 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"unicode/utf8"
 )
 
 // collectReferencedFields gathers every top-level document field name referenced
-// by WHERE, GROUP BY, aggregates, projections, or ORDER BY. Returns (nil, false)
-// when full document decoding is required (e.g., SELECT * without aggregates).
-func collectReferencedFields(where *Predicate, groupBy []string, aggs []AggregateSpec, projections []string, orderBy []OrderBySpec) (map[string]struct{}, bool) {
+// by WHERE, GROUP BY, aggregates, projections, or ORDER BY, mapping each name
+// to itself for O(1) canonical key lookup. Returns (nil, false) when full
+// document decoding is required (e.g., SELECT * without aggregates).
+func collectReferencedFields(where *Predicate, groupBy []string, aggs []AggregateSpec, projections []string, orderBy []OrderBySpec) (map[string]string, bool) {
 	isAgg := len(aggs) > 0 || len(groupBy) > 0
 	if !isAgg && len(projections) == 0 {
 		return nil, false
 	}
-	fields := make(map[string]struct{}, len(groupBy)+len(aggs)+len(projections)+len(orderBy)+4)
+	fields := make(map[string]string, len(groupBy)+len(aggs)+len(projections)+len(orderBy)+4)
 	collectPredicateFields(where, fields)
 	for _, g := range groupBy {
-		if g != "" {
-			fields[g] = struct{}{}
-		}
+		fields[g] = g
 	}
 	for _, a := range aggs {
-		if a.Field != "" && a.Field != "*" {
-			fields[a.Field] = struct{}{}
+		if a.Op == AggCount && (a.Field == "" || a.Field == "*") {
+			continue
 		}
+		fields[a.Field] = a.Field
 	}
 	for _, p := range projections {
-		if p != "" {
-			fields[p] = struct{}{}
-		}
+		fields[p] = p
 	}
 	for _, ob := range orderBy {
-		if ob.Field != "" {
-			fields[ob.Field] = struct{}{}
-		}
+		fields[ob.Field] = ob.Field
 	}
 	return fields, true
 }
 
-func collectPredicateFields(p *Predicate, out map[string]struct{}) {
+func collectPredicateFields(p *Predicate, out map[string]string) {
 	if p == nil {
 		return
 	}
-	if p.Field != "" {
-		out[p.Field] = struct{}{}
-	}
-	for i := range p.Children {
-		collectPredicateFields(&p.Children[i], out)
+	switch p.Op {
+	case OpAnd, OpOr, OpNot:
+		for i := range p.Children {
+			collectPredicateFields(&p.Children[i], out)
+		}
+	default:
+		out[p.Field] = p.Field
 	}
 }
 
@@ -60,7 +59,7 @@ var errFastJSONFallback = errors.New("fast json fallback")
 // or per-row map allocations, while strictly validating JSON syntax.
 // If a needed key/value uses escapes or nested containers, it falls back cleanly
 // to encoding/json.Unmarshal so semantics remain 100% identical.
-func decodeNeededJSONFields(raw []byte, needed map[string]struct{}, dst map[string]any) error {
+func decodeNeededJSONFields(raw []byte, needed map[string]string, dst map[string]any) error {
 	clear(dst)
 	if err := scanFlatJSONObject(raw, needed, dst); err != nil {
 		if errors.Is(err, errFastJSONFallback) {
@@ -93,7 +92,7 @@ func skipJSONWS(b []byte, i int) int {
 	return i
 }
 
-func scanFlatJSONObject(b []byte, needed map[string]struct{}, dst map[string]any) error {
+func scanFlatJSONObject(b []byte, needed map[string]string, dst map[string]any) error {
 	n := len(b)
 	i := skipJSONWS(b, 0)
 	if i >= n || b[i] != '{' {
@@ -129,16 +128,14 @@ func scanFlatJSONObject(b []byte, needed map[string]struct{}, dst map[string]any
 			return errFastJSONFallback
 		}
 
-		// Zero-allocation map lookup via compiler-optimized string(keyBytes).
-		_, want := needed[string(keyBytes)]
+		// Zero-allocation O(1) map lookup returning the pre-interned canonical key.
+		canonKey, want := needed[string(keyBytes)]
 		if want {
 			val, next, err := parseFastJSONValue(b, i)
 			if err != nil {
 				return err
 			}
-			// Intern/reuse map key from `needed` via canonical key lookup when possible,
-			// or allocate only for matched keys (tiny set).
-			dst[internNeededKey(needed, keyBytes)] = val
+			dst[canonKey] = val
 			i = next
 		} else {
 			next, err := skipFastJSONValue(b, i, 0)
@@ -167,19 +164,14 @@ func scanFlatJSONObject(b []byte, needed map[string]struct{}, dst map[string]any
 	}
 }
 
-func internNeededKey(needed map[string]struct{}, keyBytes []byte) string {
-	for k := range needed {
-		if len(k) == len(keyBytes) && string(keyBytes) == k {
-			return k
-		}
-	}
-	return string(keyBytes)
-}
-
 func scanJSONStringEnd(b []byte, start int) (end int, escaped bool, ok bool) {
+	nonASCII := false
 	for i := start; i < len(b); i++ {
 		c := b[i]
 		if c == '"' {
+			if nonASCII && !utf8.Valid(b[start:i]) {
+				return 0, true, false
+			}
 			return i, escaped, true
 		}
 		if c == '\\' {
@@ -192,6 +184,9 @@ func scanJSONStringEnd(b []byte, start int) (end int, escaped bool, ok bool) {
 		}
 		if c < 0x20 {
 			return 0, escaped, false
+		}
+		if c >= 0x80 {
+			nonASCII = true
 		}
 	}
 	return 0, escaped, false
@@ -224,7 +219,7 @@ func parseFastJSONValue(b []byte, i int) (any, int, error) {
 		}
 		return nil, 0, errFastJSONFallback
 	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-		end, ok := scanJSONNumberEnd(b, i)
+		end, _, ok := scanJSONNumberEnd(b, i)
 		if !ok {
 			return nil, 0, errFastJSONFallback
 		}
@@ -239,14 +234,14 @@ func parseFastJSONValue(b []byte, i int) (any, int, error) {
 	}
 }
 
-func scanJSONNumberEnd(b []byte, start int) (int, bool) {
+func scanJSONNumberEnd(b []byte, start int) (end int, hasExp bool, ok bool) {
 	n := len(b)
 	i := start
 	if i < n && b[i] == '-' {
 		i++
 	}
 	if i >= n {
-		return 0, false
+		return 0, false, false
 	}
 	if b[i] == '0' {
 		i++
@@ -255,30 +250,31 @@ func scanJSONNumberEnd(b []byte, start int) (int, bool) {
 			i++
 		}
 	} else {
-		return 0, false
+		return 0, false, false
 	}
 	if i < n && b[i] == '.' {
 		i++
 		if i >= n || b[i] < '0' || b[i] > '9' {
-			return 0, false
+			return 0, false, false
 		}
 		for i < n && b[i] >= '0' && b[i] <= '9' {
 			i++
 		}
 	}
 	if i < n && (b[i] == 'e' || b[i] == 'E') {
+		hasExp = true
 		i++
 		if i < n && (b[i] == '+' || b[i] == '-') {
 			i++
 		}
 		if i >= n || b[i] < '0' || b[i] > '9' {
-			return 0, false
+			return 0, true, false
 		}
 		for i < n && b[i] >= '0' && b[i] <= '9' {
 			i++
 		}
 	}
-	return i, true
+	return i, hasExp, true
 }
 
 func skipFastJSONValue(b []byte, i int, depth int) (int, error) {
@@ -308,9 +304,17 @@ func skipFastJSONValue(b []byte, i int, depth int) (int, error) {
 		}
 		return 0, errFastJSONFallback
 	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-		end, ok := scanJSONNumberEnd(b, i)
+		end, hasExp, ok := scanJSONNumberEnd(b, i)
 		if !ok {
 			return 0, errFastJSONFallback
+		}
+		// Match encoding/json float64 overflow/underflow checks on large or
+		// exponent-bearing skipped numbers without paying ParseFloat on ordinary
+		// short integers/decimals.
+		if hasExp || end-i > 15 {
+			if _, err := strconv.ParseFloat(string(b[i:end]), 64); err != nil {
+				return 0, errFastJSONFallback
+			}
 		}
 		return end, nil
 	case '[':

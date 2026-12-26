@@ -800,9 +800,23 @@ func (m *PushdownAggregateMerger) AddRow(doc map[string]any) error {
 			}
 			g = &PartialGroup{GroupKey: gKey, GroupValues: gVals, Aggregates: aggs}
 			if err := m.budget.Admit(estimateGroupBytes(g)); err != nil {
+				if cap(m.keyBuf) > 4096 {
+					m.keyBuf = nil
+				}
+				if cap(m.keyTmpBuf) > 4096 {
+					m.keyTmpBuf = nil
+				}
 				return err
 			}
 			m.groups[gKey] = g
+		}
+		// Cap retained scratch capacity so oversized group keys never remain
+		// pinned outside MemoryBudget accounting.
+		if cap(m.keyBuf) > 4096 {
+			m.keyBuf = nil
+		}
+		if cap(m.keyTmpBuf) > 4096 {
+			m.keyTmpBuf = nil
 		}
 	}
 	for i, sp := range m.aggs {

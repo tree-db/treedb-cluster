@@ -11,13 +11,16 @@ import (
 )
 
 func TestDecodeNeededJSONFields_ParityAndEdgeCases(t *testing.T) {
-	needed := map[string]struct{}{
-		"region":   {},
-		"category": {},
-		"amount":   {},
-		"active":   {},
-		"note":     {},
-		"nested":   {},
+	needed := map[string]string{
+		"region":   "region",
+		"category": "category",
+		"amount":   "amount",
+		"active":   "active",
+		"note":     "note",
+		"nested":   "nested",
+		"\ufffd":   "\ufffd",
+		"":         "",
+		"*":        "*",
 	}
 	cases := []string{
 		`{"id":"row/001","region":"us-east","category":"compute","amount":123.45,"active":true,"note":null,"extra":[1,2,{"a":"b"}],"pad":"unused-value"}`,
@@ -26,6 +29,8 @@ func TestDecodeNeededJSONFields_ParityAndEdgeCases(t *testing.T) {
 		`{"category":"old","category":"new","amount":99}`,
 		`{}`,
 		`   { "region" : "us-west" , "amount" : 7 }   `,
+		"{\"region\":\"\xff\",\"\xff\":\"bad-utf8-key\",\"\":\"empty-key\",\"*\":7}",
+		`{"region":"us-east","ignored":1e-400}`,
 	}
 
 	dst := make(map[string]any, len(needed))
@@ -56,11 +61,44 @@ func TestDecodeNeededJSONFields_ParityAndEdgeCases(t *testing.T) {
 		`{"region":"us-east",}`,
 		`{"region":"us-east"} trailing`,
 		`{"amount":01}`,
+		`{"region":"us-east","ignored":[1e400]}`,
 	}
 	for i, raw := range malformed {
 		if err := decodeNeededJSONFields([]byte(raw), needed, dst); err == nil {
 			t.Fatalf("malformed case %d (%q): expected error, got nil", i, raw)
 		}
+	}
+}
+
+func TestCollectReferencedFields_EmptyAndStarFields(t *testing.T) {
+	fields, ok := collectReferencedFields(
+		And(Eq("", "match"), Gt("x", 1)),
+		[]string{""},
+		[]AggregateSpec{
+			{Op: AggCount, Field: "*"},
+			{Op: AggCount, Field: ""},
+			{Op: AggSum, Field: "*"},
+			{Op: AggSum, Field: ""},
+		},
+		[]string{""},
+		[]OrderBySpec{{Field: ""}},
+	)
+	if !ok {
+		t.Fatalf("expected selective field set")
+	}
+	for _, want := range []string{"", "*", "x"} {
+		if got, exists := fields[want]; !exists || got != want {
+			t.Fatalf("missing literal referenced field %q in %#v", want, fields)
+		}
+	}
+
+	// Count(*) alone should not require field "*".
+	countOnly, ok := collectReferencedFields(nil, nil, []AggregateSpec{{Op: AggCount, Field: "*"}}, nil, nil)
+	if !ok {
+		t.Fatalf("expected selective field set for COUNT(*)")
+	}
+	if _, exists := countOnly["*"]; exists {
+		t.Fatalf("COUNT(*) should not require decoding literal field '*': %#v", countOnly)
 	}
 }
 
