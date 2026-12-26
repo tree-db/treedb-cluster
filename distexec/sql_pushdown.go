@@ -676,11 +676,24 @@ func (p *DistributedPlan) ExecuteNaivePull(ctx context.Context, cache *rangedir.
 		topH = newTopNHeap(p.Limit+p.Offset, p.OrderBy, budget)
 	}
 
+	neededFields, useFastJSON := collectReferencedFields(p.Where, p.GroupBy, p.Aggregates, p.Projections, p.OrderBy)
+	var scratchDoc map[string]any
+	if useFastJSON {
+		scratchDoc = make(map[string]any, len(neededFields))
+	}
+
 	for it.Next() {
 		row := it.Row()
 		var doc map[string]any
-		if err := json.Unmarshal(row.Value, &doc); err != nil {
-			return PlanResult{}, err
+		if useFastJSON {
+			if err := decodeNeededJSONFields(row.Value, neededFields, scratchDoc); err != nil {
+				return PlanResult{}, err
+			}
+			doc = scratchDoc
+		} else {
+			if err := json.Unmarshal(row.Value, &doc); err != nil {
+				return PlanResult{}, err
+			}
 		}
 		if p.Where != nil && !p.Where.Eval(doc) {
 			continue
@@ -733,10 +746,12 @@ func (p *DistributedPlan) ExecuteNaivePull(ctx context.Context, cache *rangedir.
 // PushdownAggregateMerger merges partial GROUP BY / aggregate states from
 // arbitrary ranges into exact final aggregates under a strict MemoryBudget.
 type PushdownAggregateMerger struct {
-	groupBy []string
-	aggs    []AggregateSpec
-	budget  *MemoryBudget
-	groups  map[string]*PartialGroup
+	groupBy   []string
+	aggs      []AggregateSpec
+	budget    *MemoryBudget
+	groups    map[string]*PartialGroup
+	keyBuf    []byte
+	keyTmpBuf []byte
 }
 
 func NewPushdownAggregateMerger(groupBy []string, aggs []AggregateSpec, budget *MemoryBudget) (*PushdownAggregateMerger, error) {
@@ -744,27 +759,65 @@ func NewPushdownAggregateMerger(groupBy []string, aggs []AggregateSpec, budget *
 		return nil, fmt.Errorf("%w: merger requires GroupBy or Aggregates", ErrInvalidPlan)
 	}
 	return &PushdownAggregateMerger{
-		groupBy: append([]string(nil), groupBy...),
-		aggs:    append([]AggregateSpec(nil), aggs...),
-		budget:  budget,
-		groups:  make(map[string]*PartialGroup, 32),
+		groupBy:   append([]string(nil), groupBy...),
+		aggs:      append([]AggregateSpec(nil), aggs...),
+		budget:    budget,
+		groups:    make(map[string]*PartialGroup, 32),
+		keyBuf:    make([]byte, 0, 64),
+		keyTmpBuf: make([]byte, 0, 64),
 	}, nil
 }
 
 // AddRow updates the partial group state directly from one decoded row.
 func (m *PushdownAggregateMerger) AddRow(doc map[string]any) error {
-	gKey, gVals := buildGroupKey(m.groupBy, doc)
-	g, ok := m.groups[gKey]
-	if !ok {
-		aggs := make([]PartialAggregate, len(m.aggs))
-		for i, sp := range m.aggs {
-			aggs[i].Op = sp.Op
+	var g *PartialGroup
+	var ok bool
+	if len(m.groupBy) == 0 {
+		g, ok = m.groups[""]
+		if !ok {
+			aggs := make([]PartialAggregate, len(m.aggs))
+			for i, sp := range m.aggs {
+				aggs[i].Op = sp.Op
+			}
+			g = &PartialGroup{GroupKey: "", Aggregates: aggs}
+			if err := m.budget.Admit(estimateGroupBytes(g)); err != nil {
+				return err
+			}
+			m.groups[""] = g
 		}
-		g = &PartialGroup{GroupKey: gKey, GroupValues: gVals, Aggregates: aggs}
-		if err := m.budget.Admit(estimateGroupBytes(g)); err != nil {
-			return err
+	} else {
+		m.keyBuf, m.keyTmpBuf = appendGroupKeyBytes(m.keyBuf, m.keyTmpBuf, m.groupBy, doc)
+		g, ok = m.groups[string(m.keyBuf)]
+		if !ok {
+			gKey := string(m.keyBuf)
+			gVals := make([]any, len(m.groupBy))
+			for i, col := range m.groupBy {
+				gVals[i] = doc[col]
+			}
+			aggs := make([]PartialAggregate, len(m.aggs))
+			for i, sp := range m.aggs {
+				aggs[i].Op = sp.Op
+			}
+			g = &PartialGroup{GroupKey: gKey, GroupValues: gVals, Aggregates: aggs}
+			if err := m.budget.Admit(estimateGroupBytes(g)); err != nil {
+				if cap(m.keyBuf) > 4096 {
+					m.keyBuf = nil
+				}
+				if cap(m.keyTmpBuf) > 4096 {
+					m.keyTmpBuf = nil
+				}
+				return err
+			}
+			m.groups[gKey] = g
 		}
-		m.groups[gKey] = g
+		// Cap retained scratch capacity so oversized group keys never remain
+		// pinned outside MemoryBudget accounting.
+		if cap(m.keyBuf) > 4096 {
+			m.keyBuf = nil
+		}
+		if cap(m.keyTmpBuf) > 4096 {
+			m.keyTmpBuf = nil
+		}
 	}
 	for i, sp := range m.aggs {
 		g.Aggregates[i].update(sp, doc)
@@ -897,6 +950,12 @@ func (e *ScannerPushdownExecutor) ExecuteRange(ctx context.Context, req Pushdown
 		topH = newTopNHeap(req.Limit+req.Offset, req.OrderBy, budget)
 	}
 
+	neededFields, useFastJSON := collectReferencedFields(req.Where, req.GroupBy, req.Aggregates, req.Projections, req.OrderBy)
+	var scratchDoc map[string]any
+	if useFastJSON {
+		scratchDoc = make(map[string]any, len(neededFields))
+	}
+
 	pageSize := req.PageSize
 	if pageSize <= 0 {
 		pageSize = DefaultPageSize
@@ -925,8 +984,15 @@ func (e *ScannerPushdownExecutor) ExecuteRange(ctx context.Context, req Pushdown
 		scanned += page.RowsScanned
 		for _, row := range page.Rows {
 			var doc map[string]any
-			if uerr := json.Unmarshal(row.Value, &doc); uerr != nil {
-				return PartialRangeResult{}, uerr
+			if useFastJSON {
+				if uerr := decodeNeededJSONFields(row.Value, neededFields, scratchDoc); uerr != nil {
+					return PartialRangeResult{}, uerr
+				}
+				doc = scratchDoc
+			} else {
+				if uerr := json.Unmarshal(row.Value, &doc); uerr != nil {
+					return PartialRangeResult{}, uerr
+				}
 			}
 			if req.Where != nil && !req.Where.Eval(doc) {
 				continue
