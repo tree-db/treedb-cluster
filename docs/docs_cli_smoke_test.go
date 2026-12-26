@@ -1150,7 +1150,7 @@ func TestSmokeTestHelpers_StrictValidation(t *testing.T) {
 	if drFlags["bogus-dr-flag"] {
 		t.Fatalf("unexpected bogus-dr-flag in dr-recover flags")
 	}
-	if !drFlags["objstore-dr-mirror"] || !drFlags["dry-run"] || !drFlags["restore-dir"] {
+	if !drFlags["objstore-dr-mirror"] || !drFlags["dry-run"] || !drFlags["restore-dir"] || !drFlags["config"] {
 		t.Fatalf("missing core dr-recover flags: %v", drFlags)
 	}
 	if _, _, err := validateDRRecoverURI("r2://only-account"); err == nil {
@@ -1162,11 +1162,29 @@ func TestSmokeTestHelpers_StrictValidation(t *testing.T) {
 	if _, p, err := validateDRRecoverURI("r2://acct123/my-bucket/prefix"); err != nil || p != "prefix" {
 		t.Fatalf("expected valid r2:// URI with derived prefix, got p=%q err=%v", p, err)
 	}
+	// Env-backed s3:// and -config file invocations must be accepted without deprecated CLI secret flags.
 	if err := validateDRRecoverCommandSemantics(map[string]string{
 		"objstore-dr-mirror": "s3://dr-bucket/p",
 		"dry-run":            "true",
+	}, nil); err != nil {
+		t.Fatalf("expected env-backed s3:// dr-recover to succeed without CLI secret flags, got %v", err)
+	}
+	if err := validateDRRecoverCommandSemantics(map[string]string{
+		"config": "/etc/treedb/dr.json",
+	}, nil); err != nil {
+		t.Fatalf("expected -config dr-recover to succeed, got %v", err)
+	}
+	if err := validateDRRecoverCommandSemantics(map[string]string{
+		"dry-run": "true",
 	}, nil); err == nil {
-		t.Fatalf("expected s3:// dr-recover without -dr-s3-region/-dr-s3-access-key/-dr-s3-secret-key to fail")
+		t.Fatalf("expected dr-recover without -objstore-dr-mirror and without -config to fail")
+	}
+	if err := validateDRRecoverCommandSemantics(map[string]string{
+		"objstore-dr-mirror": "s3://dr-bucket/p",
+		"dr-s3-secret-key":   "leaked",
+		"dry-run":            "true",
+	}, nil); err == nil {
+		t.Fatalf("expected deprecated CLI secret flag in documented dr-recover command to fail")
 	}
 	if err := validateDRRecoverCommandSemantics(map[string]string{
 		"objstore-dr-mirror": "file:///tmp/dr",
@@ -1211,9 +1229,6 @@ func TestSmokeTestHelpers_StrictValidation(t *testing.T) {
 	}
 	if err := validateDRRecoverCommandSemantics(map[string]string{
 		"objstore-dr-mirror": "s3://dr-bucket/cluster-a",
-		"dr-s3-region":       "eu-central-1",
-		"dr-s3-access-key":   "k",
-		"dr-s3-secret-key":   "s",
 		"prefix":             "cluster-b",
 		"dry-run":            "true",
 	}, nil); err == nil {
@@ -1221,9 +1236,6 @@ func TestSmokeTestHelpers_StrictValidation(t *testing.T) {
 	}
 	if err := validateDRRecoverCommandSemantics(map[string]string{
 		"objstore-dr-mirror": "s3://dr-bucket/cluster-a",
-		"dr-s3-region":       "eu-central-1",
-		"dr-s3-access-key":   "k",
-		"dr-s3-secret-key":   "s",
 		"prefix":             "cluster-a",
 		"dry-run":            "true",
 	}, nil); err != nil {
@@ -1457,55 +1469,34 @@ func validateDRRecoverCommandSemantics(flagVals map[string]string, positional []
 	if effPrefix == "" {
 		effPrefix = pAlias
 	}
-	drURI := strings.TrimSpace(flagVals["objstore-dr-mirror"])
-	if drURI == "" {
-		return errors.New("missing required -objstore-dr-mirror flag")
-	}
-	drScheme, drDerivedPrefix, err := validateDRRecoverURI(drURI)
-	if err != nil {
-		return fmt.Errorf("-objstore-dr-mirror: %w", err)
-	}
-	drDerivedNorm := normDRPrefix(drDerivedPrefix)
-	if effPrefix != "" && drDerivedNorm != "" && effPrefix != drDerivedNorm {
-		return fmt.Errorf("conflicting -prefix %q and DR URI prefix %q", effPrefix, drDerivedPrefix)
-	}
-	switch drScheme {
-	case "s3":
-		for _, req := range []string{"dr-s3-region", "dr-s3-access-key", "dr-s3-secret-key"} {
-			if strings.TrimSpace(flagVals[req]) == "" {
-				return fmt.Errorf("s3:// -objstore-dr-mirror requires -%s", req)
-			}
+	for _, dep := range []string{"s3-access-key", "s3-secret-key", "dr-s3-access-key", "dr-s3-secret-key"} {
+		if strings.TrimSpace(flagVals[dep]) != "" {
+			return fmt.Errorf("documented dr-recover command must not pass deprecated CLI secret flag -%s (CWE-214); use -config or env vars", dep)
 		}
-	case "r2":
-		for _, req := range []string{"dr-s3-access-key", "dr-s3-secret-key"} {
-			if strings.TrimSpace(flagVals[req]) == "" {
-				return fmt.Errorf("r2:// -objstore-dr-mirror requires -%s", req)
-			}
+	}
+	hasConfig := strings.TrimSpace(flagVals["config"]) != ""
+	drURI := strings.TrimSpace(flagVals["objstore-dr-mirror"])
+	if drURI == "" && !hasConfig {
+		return errors.New("missing required -objstore-dr-mirror (or -config) flag")
+	}
+	if drURI != "" {
+		_, drDerivedPrefix, err := validateDRRecoverURI(drURI)
+		if err != nil {
+			return fmt.Errorf("-objstore-dr-mirror: %w", err)
+		}
+		drDerivedNorm := normDRPrefix(drDerivedPrefix)
+		if effPrefix != "" && drDerivedNorm != "" && effPrefix != drDerivedNorm {
+			return fmt.Errorf("conflicting -prefix %q and DR URI prefix %q", effPrefix, drDerivedPrefix)
 		}
 	}
 	if primURI := strings.TrimSpace(flagVals["objstore"]); primURI != "" {
-		primScheme, _, err := validateDRRecoverURI(primURI)
-		if err != nil {
+		if _, _, err := validateDRRecoverURI(primURI); err != nil {
 			return fmt.Errorf("-objstore: %w", err)
-		}
-		switch primScheme {
-		case "s3":
-			for _, req := range []string{"s3-region", "s3-access-key", "s3-secret-key"} {
-				if strings.TrimSpace(flagVals[req]) == "" {
-					return fmt.Errorf("s3:// -objstore requires -%s", req)
-				}
-			}
-		case "r2":
-			for _, req := range []string{"s3-access-key", "s3-secret-key"} {
-				if strings.TrimSpace(flagVals[req]) == "" {
-					return fmt.Errorf("r2:// -objstore requires -%s", req)
-				}
-			}
 		}
 	}
 	dryRun := strings.EqualFold(strings.TrimSpace(flagVals["dry-run"]), "true")
-	if !dryRun && strings.TrimSpace(flagVals["restore-dir"]) == "" {
-		return errors.New("-restore-dir is required unless -dry-run is set")
+	if !dryRun && !hasConfig && strings.TrimSpace(flagVals["restore-dir"]) == "" {
+		return errors.New("-restore-dir is required unless -dry-run or -config is set")
 	}
 	return nil
 }
@@ -1629,6 +1620,17 @@ func verifyDRRecoverShellBlock(t *testing.T, docRel string, blk fencedBlock, cpB
 				switch name {
 				case "dry-run":
 					probeArgs = append(probeArgs, "-dry-run="+val)
+				case "config":
+					probeMirror := filepath.Join(t.TempDir(), "probe-config-dr")
+					if err := os.MkdirAll(probeMirror, 0o755); err != nil {
+						t.Fatalf("mkdir probe-config-dr: %v", err)
+					}
+					cfgPath := filepath.Join(t.TempDir(), "probe-dr.json")
+					cfgBytes := []byte(fmt.Sprintf(`{"objstore_dr_mirror":"file://%s","dry_run":true}`, filepath.ToSlash(probeMirror)))
+					if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
+						t.Fatalf("write probe config: %v", err)
+					}
+					probeArgs = append(probeArgs, "-config="+cfgPath)
 				case "objstore", "objstore-dr-mirror":
 					probeArgs = append(probeArgs, "-"+name+"=file://"+filepath.Join(t.TempDir(), "probe-"+name))
 				case "restore-dir":
@@ -1649,10 +1651,11 @@ func verifyDRRecoverShellBlock(t *testing.T, docRel string, blk fencedBlock, cpB
 			outStr := strings.TrimSpace(string(out))
 			if runErr != nil {
 				lower := strings.ToLower(outStr)
-				// On an empty temp file:// directory, the only expected failure is reading the missing DR epoch manifest.
-				if !strings.Contains(lower, "read epoch manifest") &&
-					!strings.Contains(lower, "not found") &&
-					!strings.Contains(lower, "no such file or directory") {
+				// Never mask a config-load error behind the missing-epoch allowlist.
+				if strings.Contains(lower, "open -config") || strings.Contains(lower, "decode -config") ||
+					(!strings.Contains(lower, "read epoch manifest") &&
+						!strings.Contains(lower, "not found") &&
+						!strings.Contains(lower, "no such file or directory")) {
 					t.Errorf("%s:%d: compiled treedb-controlplane dr-recover failed unexpectedly (%v): %s", docRel, cmd.lineNum, probeArgs, outStr)
 				}
 			}
