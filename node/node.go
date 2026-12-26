@@ -33,6 +33,7 @@ import (
 	"github.com/tree-db/treedb-distributed/hlc"
 	"github.com/tree-db/treedb-distributed/loglet/s3cas"
 	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
+	"github.com/tree-db/treedb-distributed/rangedir"
 	"github.com/tree-db/treedb-distributed/transport/tcp"
 	"github.com/tree-db/treedb-distributed/virtuallog"
 )
@@ -142,6 +143,7 @@ type Node struct {
 	objBackend       objstore.Backend
 	host             *virtuallog.PartitionHost
 	queryOnly        *QueryOnlyHostManager
+	queryRangeCache  *rangedir.RangeCache
 	p2pRestoredWM    *replication.Watermark
 
 	cpClient            *controlplane.Client
@@ -317,15 +319,24 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 			return nil, err
 		}
 		n.objBackend = backend
+		rc := rangedir.NewRangeCache(nil)
+		if err := rc.ReplaceAll([]rangedir.RangeDescriptor{{RangeID: 1, RangeEpoch: 1}}); err != nil {
+			return nil, fmt.Errorf("node: init query-only range cache: %w", err)
+		}
 		qo, err := NewQueryOnlyHostManager(ctx, QueryOnlyConfig{
-			NodeID:        normCfg.ControlPlaneNodeID,
-			Backend:       backend,
-			Prefix:        normCfg.S3.Prefix,
-			LocalCacheDir: filepath.Join(normCfg.DataDir, "query-only-cache"),
+			NodeID:         normCfg.ControlPlaneNodeID,
+			Database:       normCfg.QueryDatabase,
+			Backend:        backend,
+			Prefix:         normCfg.S3.Prefix,
+			PerRangePrefix: normCfg.QueryPerRangePrefix,
+			LocalCacheDir:  filepath.Join(normCfg.DataDir, "query-only-cache"),
+			RangeCache:     rc,
+			MaxStaleness:   normCfg.QueryMaxStaleness,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("node: init query-only host manager: %w", err)
 		}
+		n.queryRangeCache = rc
 		n.queryOnly = qo
 	} else if normCfg.isDynamicControlPlane() {
 		if normCfg.S3.Endpoint != "" || normCfg.S3.FSDir != "" {
@@ -522,6 +533,10 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	mux.HandleFunc("/v1/kv/delete", n.rejectClockFenced(n.rejectQueryOnlyWrite(n.handleJepsenDelete)))
 	mux.HandleFunc("/v1/kv/cas", n.rejectClockFenced(n.rejectQueryOnlyWrite(n.handleJepsenCAS)))
 	mux.HandleFunc("/v1/txn/append", n.rejectClockFenced(n.rejectQueryOnlyWrite(n.handleJepsenTxnAppend)))
+
+	// Stateless query-only analytical & hybrid search HTTP/JSON API
+	mux.HandleFunc("/v1/query/plan", n.handleV1QueryPlan)
+	mux.HandleFunc("/v1/query/hybrid", n.handleV1QueryHybrid)
 
 	// Phase 2 Control Plane Node Admin API
 	mux.HandleFunc("/v1/admin/mount", n.rejectQueryOnlyWrite(n.handleV1AdminMount))
@@ -1107,6 +1122,15 @@ func (n *Node) QueryOnlyManager() *QueryOnlyHostManager {
 		return nil
 	}
 	return n.queryOnly
+}
+
+// QueryRangeCache returns the RangeCache backing a RoleQueryOnly node (nil for
+// OLTP compute nodes). Callers may update descriptors programmatically via ReplaceAll.
+func (n *Node) QueryRangeCache() *rangedir.RangeCache {
+	if n == nil {
+		return nil
+	}
+	return n.queryRangeCache
 }
 
 // Status returns a snapshot of the node's current role, epoch, watermark, and endpoints.
