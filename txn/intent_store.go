@@ -64,6 +64,7 @@ type IntentStore struct {
 
 	anchorMu     dst.Mutex
 	localAnchors map[TxnID][]byte
+	coalescer    *commitCoalescer
 }
 
 func NewIntentStore(cfg IntentStoreConfig) (*IntentStore, error) {
@@ -96,12 +97,14 @@ func NewIntentStore(cfg IntentStoreConfig) (*IntentStore, error) {
 		clock: clk, world: w, heartbeatTTL: ttl, durable: cfg.Durable,
 		pushTxnFn: cfg.PushTxnFunc, ownsAnchorFn: cfg.OwnsAnchorFunc,
 		localAnchors: make(map[TxnID][]byte),
+		coalescer:    newCommitCoalescer(cfg.DB, mvccStore, w),
 	}, nil
 }
 
-func (s *IntentStore) Latches() *LatchManager      { return s.latches }
-func (s *IntentStore) WaitQueue() *IntentWaitQueue { return s.waitQueue }
-func (s *IntentStore) MVCC() *mvcc.Store           { return s.mvcc }
+func (s *IntentStore) Latches() *LatchManager             { return s.latches }
+func (s *IntentStore) WaitQueue() *IntentWaitQueue        { return s.waitQueue }
+func (s *IntentStore) MVCC() *mvcc.Store                  { return s.mvcc }
+func (s *IntentStore) GroupCommitStats() GroupCommitStats { return s.coalescer.stats() }
 
 // WriteIntentBatch writes provisional intents (and local anchor TxnRecord),
 // resolving conflicting intents via Wound-Wait / IntentWaitQueue without holding
@@ -611,7 +614,7 @@ func (s *IntentStore) commitMVCCIdempotent(commitMVCC uint64, mutations []mvcc.M
 	if len(pending) == 0 {
 		return nil
 	}
-	return s.mvcc.CommitAt(commitMVCC, pending, s.mvccMode())
+	return s.commitMVCCAt(commitMVCC, pending)
 }
 
 func (s *IntentStore) checkWritePreconditionsLocked(txn *TxnRecord, ownsAnchor bool, norm []WriteIntent) (*TxnRecord, *WriteIntent, error) {
@@ -659,7 +662,7 @@ func (s *IntentStore) checkMVCCWriteConflict(norm []WriteIntent, readMVCC uint64
 }
 
 func (s *IntentStore) persistIntentBatchLocked(txn *TxnRecord, ownsAnchor bool, existingOwn *TxnRecord, norm []WriteIntent) error {
-	batch := s.db.NewBatchWithSize(len(norm) + 1)
+	ops := make([]intentKVOp, 0, len(norm)+1)
 	if ownsAnchor {
 		rec := txn.Clone()
 		rec.State = TxnPending
@@ -676,25 +679,19 @@ func (s *IntentStore) persistIntentBatchLocked(txn *TxnRecord, ownsAnchor bool, 
 			rec.Participants = mergeParticipants(rec.Participants, [][]byte{norm[i].Key})
 		}
 		raw, err := rec.MarshalBinary()
-		if err == nil {
-			err = batch.Set(EncodeTxnRecordKey(rec.AnchorKey, rec.ID), raw)
-		}
 		if err != nil {
-			_ = batch.Close()
 			return err
 		}
+		ops = append(ops, intentKVOp{key: EncodeTxnRecordKey(rec.AnchorKey, rec.ID), val: raw})
 	}
 	for i := range norm {
 		raw, err := norm[i].MarshalBinary()
-		if err == nil {
-			err = batch.Set(EncodeIntentKey(norm[i].Key), raw)
-		}
 		if err != nil {
-			_ = batch.Close()
 			return err
 		}
+		ops = append(ops, intentKVOp{key: EncodeIntentKey(norm[i].Key), val: raw})
 	}
-	return s.writeBatch(batch)
+	return s.writeRawOps(ops)
 }
 
 func (s *IntentStore) collectIntentsToResolve(txnID TxnID, state TxnState, keys [][]byte) ([]mvcc.Mutation, [][]byte, hlc.Timestamp, error) {
@@ -729,39 +726,30 @@ func (s *IntentStore) deleteIntentKeysLocked(deleteKeys [][]byte) error {
 	if len(deleteKeys) == 0 {
 		return nil
 	}
-	batch := s.db.NewBatchWithSize(len(deleteKeys))
-	for _, dk := range deleteKeys {
-		if err := batch.Delete(dk); err != nil {
-			_ = batch.Close()
-			return err
-		}
+	ops := make([]intentKVOp, len(deleteKeys))
+	for i, dk := range deleteKeys {
+		ops[i] = intentKVOp{key: dk, del: true}
 	}
-	return s.writeBatch(batch)
+	return s.writeRawOps(ops)
 }
 
 func (s *IntentStore) persistAbortLocked(rec *TxnRecord, deleteKeys [][]byte) error {
 	if len(deleteKeys) == 0 && rec == nil {
 		return nil
 	}
-	batch := s.db.NewBatchWithSize(len(deleteKeys) + 1)
+	ops := make([]intentKVOp, 0, len(deleteKeys)+1)
 	if rec != nil {
 		rec.State = TxnAborted
 		raw, err := rec.MarshalBinary()
-		if err == nil {
-			err = batch.Set(EncodeTxnRecordKey(rec.AnchorKey, rec.ID), raw)
-		}
 		if err != nil {
-			_ = batch.Close()
 			return err
 		}
+		ops = append(ops, intentKVOp{key: EncodeTxnRecordKey(rec.AnchorKey, rec.ID), val: raw})
 	}
 	for _, dk := range deleteKeys {
-		if err := batch.Delete(dk); err != nil {
-			_ = batch.Close()
-			return err
-		}
+		ops = append(ops, intentKVOp{key: dk, del: true})
 	}
-	return s.writeBatch(batch)
+	return s.writeRawOps(ops)
 }
 
 func (s *IntentStore) pushTxn(ctx context.Context, pusher *TxnRecord, anchor []byte, id TxnID, now hlc.Timestamp, ttl time.Duration) (TxnRecord, error) {
@@ -854,26 +842,56 @@ func (s *IntentStore) mvccMode() mvcc.CommitMode {
 
 func (s *IntentStore) setRaw(key, val []byte) error {
 	if s.durable {
-		return s.db.SetSync(key, val)
+		return s.coalescer.writeRawDurable([]intentKVOp{{key: key, val: val}})
 	}
 	return s.db.Set(key, val)
 }
 
 func (s *IntentStore) deleteRaw(key []byte) error {
 	if s.durable {
-		return s.db.DeleteSync(key)
+		return s.coalescer.writeRawDurable([]intentKVOp{{key: key, del: true}})
 	}
 	return s.db.Delete(key)
 }
 
-func (s *IntentStore) writeBatch(batch treedb.Batch) error {
-	var err error
-	if s.durable {
-		err = batch.WriteSync()
-	} else {
-		err = batch.Write()
+func (s *IntentStore) writeRawOps(ops []intentKVOp) error {
+	if len(ops) == 0 {
+		return nil
 	}
+	if s.durable {
+		return s.coalescer.writeRawDurable(ops)
+	}
+	if len(ops) == 1 {
+		if ops[0].del {
+			return s.db.Delete(ops[0].key)
+		}
+		return s.db.Set(ops[0].key, ops[0].val)
+	}
+	batch := s.db.NewBatchWithSize(len(ops))
+	for _, op := range ops {
+		var err error
+		if op.del {
+			err = batch.Delete(op.key)
+		} else {
+			err = batch.Set(op.key, op.val)
+		}
+		if err != nil {
+			_ = batch.Close()
+			return err
+		}
+	}
+	err := batch.Write()
 	return errors.Join(err, batch.Close())
+}
+
+func (s *IntentStore) commitMVCCAt(ts uint64, muts []mvcc.Mutation) error {
+	if len(muts) == 0 {
+		return nil
+	}
+	if s.durable {
+		return s.coalescer.commitMVCCDurable(ts, muts)
+	}
+	return s.mvcc.CommitAt(ts, muts, mvcc.CommitRelaxed)
 }
 
 // nextMVCCSafeTimestamp returns the smallest quantized HLC timestamp strictly
