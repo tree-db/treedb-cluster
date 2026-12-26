@@ -389,7 +389,11 @@ func mergeCompositeEncoded(localRaw, remoteRaw []byte, sc *crdt.MergeScratch) ([
 	}
 	fields := mergeField(la.Fields, rb.Fields)
 	scratch := crdt.AppendEncodeFieldLWW(make([]byte, 0, 64+len(fields.Fields)*48), fields)
-	dst := appendLenBytes(append(make([]byte, 0, max(len(localRaw), len(remoteRaw))+32), codecMagicComposite, codecVersion1), scratch)
+	estCap := len(scratch) + 24 + (len(la.Counters)+len(rb.Counters))*48 + (len(la.Sets)+len(rb.Sets))*64
+	if inputBound := len(localRaw) + len(remoteRaw) + 16; estCap < inputBound {
+		estCap = inputBound
+	}
+	dst := appendLenBytes(append(make([]byte, 0, estCap), codecMagicComposite, codecVersion1), scratch)
 	dst, scratch = appendMergedCRDTMap(dst, scratch, la.Counters, rb.Counters, mergeCounter, isNonEmptyCounter, crdt.AppendEncodePNCounter)
 	dst, _ = appendMergedCRDTMap(dst, scratch, la.Sets, rb.Sets, mergeSet, isNonEmptyORSet, crdt.AppendEncodeORSet)
 	return dst, nil

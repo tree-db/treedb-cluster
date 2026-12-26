@@ -179,9 +179,7 @@ func mergePNSlotsFast(dst, a, b []PNCounterSlot) ([]PNCounterSlot, bool) {
 	return dst, true
 }
 
-// AppendEncodePNCounter appends the canonical deterministic binary encoding of c to dst.
-func AppendEncodePNCounter(dst []byte, c PNCounter) []byte {
-	c = ensureCanonicalPNCounter(c)
+func appendEncodedPNCounterCanonical(dst []byte, c PNCounter) []byte {
 	dst = binary.AppendUvarint(append(dst, codecMagicPNCounter, codecVersion1), uint64(len(c.Slots)))
 	for i := range c.Slots {
 		s := &c.Slots[i]
@@ -191,10 +189,15 @@ func AppendEncodePNCounter(dst []byte, c PNCounter) []byte {
 	return dst
 }
 
+// AppendEncodePNCounter appends the canonical deterministic binary encoding of c to dst.
+func AppendEncodePNCounter(dst []byte, c PNCounter) []byte {
+	return appendEncodedPNCounterCanonical(dst, ensureCanonicalPNCounter(c))
+}
+
 // EncodePNCounter returns the canonical deterministic binary encoding of c.
 func EncodePNCounter(c PNCounter) []byte {
 	c = ensureCanonicalPNCounter(c)
-	return AppendEncodePNCounter(make([]byte, 0, 8+len(c.Slots)*24), c)
+	return appendEncodedPNCounterCanonical(make([]byte, 0, 8+len(c.Slots)*24), c)
 }
 
 // DecodePNCounter decodes a PNCounter encoded by EncodePNCounter.
@@ -588,9 +591,7 @@ func mergeOREntriesFast(dst []ORSetEntry, tagSlab []OriginStamp, elemSlab []byte
 	return dst, tagSlab, elemSlab, true
 }
 
-// AppendEncodeORSet appends the canonical deterministic binary encoding of s to dst.
-func AppendEncodeORSet(dst []byte, s ORSet) []byte {
-	s = ensureCanonicalORSet(s)
+func appendEncodedORSetCanonical(dst []byte, s ORSet) []byte {
 	dst = binary.AppendUvarint(append(dst, codecMagicORSet, codecVersion1), uint64(len(s.Removed)))
 	for i := range s.Removed {
 		dst = s.Removed[i].RemovedAt.AppendBytes(appendOriginStamp(dst, s.Removed[i].Tag))
@@ -606,10 +607,15 @@ func AppendEncodeORSet(dst []byte, s ORSet) []byte {
 	return dst
 }
 
+// AppendEncodeORSet appends the canonical deterministic binary encoding of s to dst.
+func AppendEncodeORSet(dst []byte, s ORSet) []byte {
+	return appendEncodedORSetCanonical(dst, ensureCanonicalORSet(s))
+}
+
 // EncodeORSet returns the canonical deterministic binary encoding of s.
 func EncodeORSet(s ORSet) []byte {
 	s = ensureCanonicalORSet(s)
-	return AppendEncodeORSet(make([]byte, 0, 16+len(s.Removed)*36+len(s.Entries)*48), s)
+	return appendEncodedORSetCanonical(make([]byte, 0, 16+len(s.Removed)*36+len(s.Entries)*48), s)
 }
 
 // DecodeORSet decodes an ORSet encoded by EncodeORSet.
