@@ -753,6 +753,22 @@ func TestNode_OptInBranchManager_CloneDatabase(t *testing.T) {
 		}
 	})
 
+	t.Run("selfhosted_with_invalid_s3_endpoint_fails_closed_at_startup", func(t *testing.T) {
+		_, err := NewNode(ctx, NodeConfig{
+			Mode:               ModeSelfHosted,
+			NodeID:             1,
+			PartitionID:        "p-bad-s3-ep",
+			DataDir:            t.TempDir(),
+			DisableP2PSnapshot: true,
+			S3: S3Config{
+				Endpoint: "ftp://invalid-endpoint",
+			},
+		})
+		if !errors.Is(err, virtuallog.ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig for invalid S3.Endpoint on ModeSelfHosted, got %v", err)
+		}
+	})
+
 	t.Run("selfhosted_with_opt_in_objstore_wires_branch_manager_for_pgwire_clone", func(t *testing.T) {
 		s3Dir := t.TempDir()
 		n, err := NewNode(ctx, NodeConfig{

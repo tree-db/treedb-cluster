@@ -654,6 +654,16 @@ func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 			}
 			out.P2PSnapshotURL = strings.TrimRight(strings.TrimSpace(out.P2PSnapshotURL), "/")
 		}
+		if strings.TrimSpace(out.S3.Endpoint) != "" {
+			trimmedEP := strings.TrimRight(strings.TrimSpace(out.S3.Endpoint), "/")
+			if err := validateHTTPBaseURL(trimmedEP); err != nil {
+				return NodeConfig{}, fmt.Errorf("%w: invalid s3.endpoint: %v", virtuallog.ErrInvalidConfig, err)
+			}
+			out.S3.Endpoint = trimmedEP
+		}
+		if strings.TrimSpace(out.S3.FSDir) != "" {
+			out.S3.FSDir = filepath.Clean(strings.TrimSpace(out.S3.FSDir))
+		}
 
 	case ModeCloudHot:
 		addrs, err := normalizeHTTPURLList(out.SafekeeperAddrs)
