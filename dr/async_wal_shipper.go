@@ -255,6 +255,7 @@ func (r *lockFreeWALRing) pop() (queuedItem, bool) {
 }
 
 type rangeShipState struct {
+	mirrorMu      dst.Mutex
 	bounds        RangeBounds
 	manifest      RangeDRManifest
 	manifestETag  string
@@ -580,6 +581,8 @@ func (s *AsyncWALShipper) AdvanceClosedTimestamp(rangeID string, closedTS hlc.Ti
 
 // MirrorRangeSnapshot mirrors rangeID's latest snapshot from PrimaryBackend to
 // DRBackend via objstore.MirrorSnapshot with CAS pointer-manifest fencing.
+// Network blob transfers execute outside the global flushMu under a per-range
+// mirrorMu so multi-range DR mirroring and WAL flushing proceed concurrently.
 func (s *AsyncWALShipper) MirrorRangeSnapshot(ctx context.Context, rangeID string, snapshotHLC hlc.Timestamp) (*MirrorRangeSnapshotResult, error) {
 	if ctx == nil {
 		ctx = dst.WithWorld(context.Background(), s.world)
@@ -593,21 +596,39 @@ func (s *AsyncWALShipper) MirrorRangeSnapshot(ctx context.Context, rangeID strin
 	if s.fenced.Load() {
 		return nil, fmt.Errorf("%w: %w", ErrFenced, objstore.ErrPreconditionFailed)
 	}
+
 	s.flushMu.Lock()
-	defer s.flushMu.Unlock()
-	if err := s.verifyNotFencedLocked(ctx); err != nil {
-		return nil, err
+	if s.fenced.Load() {
+		s.flushMu.Unlock()
+		return nil, fmt.Errorf("%w: %w", ErrFenced, objstore.ErrPreconditionFailed)
 	}
 	st, ok := s.ranges[rangeID]
+	s.flushMu.Unlock()
 	if !ok {
 		return nil, fmt.Errorf("%w: range %q not registered", ErrInvalidConfig, rangeID)
 	}
+
+	// Lock order: always st.mirrorMu -> s.flushMu (never reversed).
+	st.mirrorMu.Lock()
+	defer st.mirrorMu.Unlock()
+
+	if err := s.verifyNotFencedUnlocked(ctx); err != nil {
+		return nil, err
+	}
+	s.flushMu.Lock()
+	if s.fenced.Load() {
+		s.flushMu.Unlock()
+		return nil, fmt.Errorf("%w: %w", ErrFenced, objstore.ErrPreconditionFailed)
+	}
+	expectedETag := st.snapPtrETag
+	s.flushMu.Unlock()
+
 	rangePrefix := RangeSnapshotPrefix(s.prefix, rangeID)
 	fencedDst := &fencedMirrorBackend{
 		inner: s.drBackend, cond: s.drCond,
 		pointerKey:    joinKey(rangePrefix, objstore.DefaultManifestFileName),
-		expectedETag:  st.snapPtrETag,
-		verifyEpochFn: s.verifyNotFencedLocked,
+		expectedETag:  expectedETag,
+		verifyEpochFn: s.verifyNotFencedUnlocked,
 	}
 	man, stats, err := objstore.MirrorSnapshot(ctx, s.primary, fencedDst, rangePrefix, objstore.MirrorOptions{
 		Concurrency: s.mirrorConcurrency,
@@ -617,6 +638,12 @@ func (s *AsyncWALShipper) MirrorRangeSnapshot(ctx context.Context, rangeID strin
 			return nil, s.tripFence(fmt.Errorf("%w: mirror snapshot %s: %w", ErrFenced, rangeID, err))
 		}
 		return nil, fmt.Errorf("dr: mirror snapshot %s: %w", rangeID, err)
+	}
+
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+	if s.fenced.Load() {
+		return nil, fmt.Errorf("%w: %w", ErrFenced, objstore.ErrPreconditionFailed)
 	}
 	st.snapPtrETag = fencedDst.newETag
 
@@ -844,6 +871,28 @@ func (s *AsyncWALShipper) ensureEpochLoadedLocked(ctx context.Context) error {
 		DRGeneration: s.drGeneration, ConsensusEpoch: s.consensusEpoch, UpdatedAtUTC: s.world.Now().UTC(),
 	}
 	return s.persistEpochManifestLocked(ctx)
+}
+
+func (s *AsyncWALShipper) verifyNotFencedUnlocked(ctx context.Context) error {
+	if s.fenced.Load() {
+		return fmt.Errorf("%w: %w", ErrFenced, objstore.ErrPreconditionFailed)
+	}
+	epochKey := joinKey(s.prefix, clusterEpochRelKey)
+	raw, _, err := s.drGWE.GetWithETag(ctx, epochKey)
+	if err != nil {
+		if errors.Is(err, objstore.ErrNotFound) {
+			return nil
+		}
+		return fmt.Errorf("dr: check epoch manifest %q: %w", epochKey, err)
+	}
+	var loaded DREpochManifest
+	if uerr := json.Unmarshal(raw, &loaded); uerr != nil {
+		return fmt.Errorf("dr: decode epoch manifest %q: %w", epochKey, uerr)
+	}
+	if loaded.DRGeneration > s.drGeneration {
+		return s.tripFence(fmt.Errorf("%w: %w: DR generation %d > local %d", ErrFenced, objstore.ErrPreconditionFailed, loaded.DRGeneration, s.drGeneration))
+	}
+	return nil
 }
 
 func (s *AsyncWALShipper) verifyNotFencedLocked(ctx context.Context) error {
