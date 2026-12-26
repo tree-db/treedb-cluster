@@ -332,6 +332,7 @@ type ShipperConfig struct {
 	Clock                            *hlc.Clock
 	World                            *dst.World
 	CommitHook                       CommitHook
+	WALCommitHook                    func(ctx context.Context, mut Mutation) error
 	MaxBatchMutations, MaxBatchBytes int
 	ShipInterval                     time.Duration
 }
@@ -388,9 +389,11 @@ type PeerReplicationShipper struct {
 	clock                            *hlc.Clock
 	world                            *dst.World
 	commitHook                       CommitHook
+	walCommitHook                    func(ctx context.Context, mut Mutation) error
 	maxBatchMutations, maxBatchBytes int
 	shipInterval                     time.Duration
 
+	localWriteMu                                 dst.Mutex
 	mu                                           dst.Mutex
 	closed                                       bool
 	kv                                           map[string][]byte
@@ -456,7 +459,8 @@ func NewPeerReplicationShipper(cfg ShipperConfig) (*PeerReplicationShipper, erro
 		table: table, localRegion: localRegion,
 		localNodeID: cfg.LocalNodeID, policy: cfg.Policy, peers: peers,
 		transport: cfg.Transport, pacer: cfg.Pacer, clock: clk, world: world,
-		commitHook: cfg.CommitHook, maxBatchMutations: maxMut, maxBatchBytes: maxBytes,
+		commitHook: cfg.CommitHook, walCommitHook: cfg.WALCommitHook,
+		maxBatchMutations: maxMut, maxBatchBytes: maxBytes,
 		shipInterval: interval, kv: make(map[string][]byte), merkle: NewRangeMerkleTree(),
 		walFirstSeq: 1, peerStates: peerStates, peerAppliedWatermark: make(map[string]uint64),
 	}, nil
@@ -468,13 +472,21 @@ func (s *PeerReplicationShipper) RegionID() string { return s.localRegion }
 // World returns the go-dst-kit World used for virtual clocks and timers.
 func (s *PeerReplicationShipper) World() *dst.World { return s.world }
 
-// MarkPeerSynced clears the active WAL-gap flag for peerRegion and increments
-// MerkleSyncsTotal once a full bidirectional Merkle anti-entropy round succeeds.
+// MarkPeerSynced clears the active WAL-gap flag for peerRegion, advances its
+// acked floor through any already-pruned WAL prefix covered by the converged
+// Merkle repair, and increments MerkleSyncsTotal once a full bidirectional
+// Merkle anti-entropy round succeeds.
 func (s *PeerReplicationShipper) MarkPeerSynced(peerRegion string) {
 	peerRegion = strings.TrimSpace(peerRegion)
 	s.mu.Lock()
 	if ps, ok := s.peerStates[peerRegion]; ok {
 		ps.walGapDetected = false
+		if s.walFirstSeq > 1 && ps.lastAckedSeq < s.walFirstSeq-1 {
+			floor := min(s.walFirstSeq-1, s.localHeadSeq)
+			if floor > ps.lastAckedSeq {
+				ps.lastAckedSeq = floor
+			}
+		}
 	}
 	s.merkleSyncsTotal++
 	s.mu.Unlock()
@@ -623,12 +635,22 @@ func (s *PeerReplicationShipper) ApplyLocalWrite(ctx context.Context, key, encod
 	if err != nil {
 		return Mutation{}, err
 	}
+	s.localWriteMu.Lock()
+	defer s.localWriteMu.Unlock()
+
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return Mutation{}, ErrClosed
 	}
+	existing := cloneBytes(s.kv[string(key)])
+	nextSeq := s.localHeadSeq + 1
 	s.mu.Unlock()
+
+	mergedPreview, _, _, err := MergeEncoded(s.policy, existing, canon, nil)
+	if err != nil {
+		return Mutation{}, err
+	}
 	ts := s.clock.Now()
 	if s.commitHook != nil {
 		if err := s.commitHook(ctx, IdempotentMergeEnvelope{
@@ -638,17 +660,24 @@ func (s *PeerReplicationShipper) ApplyLocalWrite(ctx context.Context, key, encod
 			return Mutation{}, err
 		}
 	}
+	committedAt := s.world.Now()
+	mut := Mutation{
+		Seq: nextSeq, OriginRegion: s.localRegion, OriginNodeID: s.localNodeID,
+		Key: cloneBytes(key), Value: cloneBytes(mergedPreview), HLC: ts, CommittedAt: committedAt,
+	}
+	if s.walCommitHook != nil {
+		if err := s.walCommitHook(ctx, mut); err != nil {
+			return Mutation{}, err
+		}
+	}
 	s.mu.Lock()
 	merged, _, _, err := s.applyKVLocked(key, canon)
 	if err != nil {
 		s.mu.Unlock()
 		return Mutation{}, err
 	}
-	s.localHeadSeq++
-	mut := Mutation{
-		Seq: s.localHeadSeq, OriginRegion: s.localRegion, OriginNodeID: s.localNodeID,
-		Key: cloneBytes(key), Value: cloneBytes(merged), HLC: ts, CommittedAt: s.world.Now(),
-	}
+	s.localHeadSeq = nextSeq
+	mut.Value = cloneBytes(merged)
 	s.wal = append(s.wal, mut)
 	s.localWritesTotal++
 	s.mu.Unlock()

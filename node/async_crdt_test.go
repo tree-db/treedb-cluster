@@ -1069,6 +1069,26 @@ func TestNode_AsyncCRDT_DurableRestartAndWALPruning(t *testing.T) {
 	if wr.Seq != 2 {
 		t.Fatalf("next seq after restart = %d, want 2", wr.Seq)
 	}
+	_ = n2.Close(context.Background())
+
+	// Opening same DataDir with a different table must fail closed (scope binding).
+	if _, err := NewNode(ctx, NodeConfig{
+		Mode:               ModeSelfHosted,
+		NodeID:             1,
+		PartitionID:        "p-durable-crdt",
+		DataDir:            dataDir,
+		HTTPAddr:           "127.0.0.1:0",
+		DisableP2PSnapshot: true,
+		DisableWALSync:     true,
+		AsyncCRDT: AsyncCRDTConfig{
+			Region:         "us-east",
+			Table:          "different_table",
+			Policy:         "LWW_FIELD",
+			RepairInterval: &zeroInterval,
+		},
+	}); !errors.Is(err, virtuallog.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig on persisted scope mismatch, got %v", err)
+	}
 }
 
 func TestNode_AsyncCRDT_MerkleScopeWireLimitAndPartialFailure(t *testing.T) {
@@ -1228,5 +1248,50 @@ func TestNode_AsyncCRDT_MerkleScopeWireLimitAndPartialFailure(t *testing.T) {
 	}
 	if st := nLocal.AsyncCRDT().LagStats(); st.MerkleSyncsTotal != 0 {
 		t.Fatalf("MerkleSyncsTotal = %d after failed remote apply, want 0", st.MerkleSyncsTotal)
+	}
+
+	// 4. Mismatched receiver_region in replicate ack must be rejected without advancing cursor.
+	wrongRegionSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, AsyncCRDTReplicateResponse{
+			ReceiverRegion: "ap-south", // wrong region!
+			AckedSeq:       1,
+			Applied:        1,
+		})
+	}))
+	defer wrongRegionSrv.Close()
+
+	nWrong, err := NewNode(ctx, NodeConfig{
+		Mode:               ModeSelfHosted,
+		NodeID:             1,
+		PartitionID:        "p-wrong-region",
+		DataDir:            t.TempDir(),
+		HTTPAddr:           "127.0.0.1:0",
+		DisableP2PSnapshot: true,
+		DisableWALSync:     true,
+		AsyncCRDT: AsyncCRDTConfig{
+			Region:         "us-east",
+			Table:          "table_a",
+			Policy:         "LWW_ROW",
+			Peers:          map[string]string{"eu-west": wrongRegionSrv.URL},
+			RepairInterval: &zeroInterval,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode(nWrong): %v", err)
+	}
+	defer func() { _ = nWrong.Close(context.Background()) }()
+
+	wrWrong, _ := doJSONPost(t, http.DefaultClient, nWrong.HTTPURL()+"/v1/async-crdt/write", AsyncCRDTWriteRequest{
+		Key:   "k1",
+		Value: "v1",
+	})
+	if wrWrong.StatusCode != http.StatusOK {
+		t.Fatalf("write status=%d", wrWrong.StatusCode)
+	}
+	if _, serr := nWrong.AsyncCRDT().ShipOnce(ctx, "eu-west"); serr == nil {
+		t.Fatal("expected ShipOnce to reject mismatched receiver_region")
+	}
+	if st := nWrong.AsyncCRDT().LagStats(); st.Peers["eu-west"].LastAckedSeq != 0 {
+		t.Fatalf("LastAckedSeq = %d after mismatched receiver_region, want 0", st.Peers["eu-west"].LastAckedSeq)
 	}
 }

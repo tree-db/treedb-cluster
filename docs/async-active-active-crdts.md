@@ -67,9 +67,13 @@ treedb-node -mode=selfhosted -node-id=1 -partition=p0 -role=primary \
   -locality="region=us-east,zone=us-east-1a" \
   -clock-source=ntp -clock-max-offset=250ms \
   -data-dir=/var/lib/treedb/us-east -http-addr=0.0.0.0:8081 \
+  -tls-cert=/etc/treedb/certs/node-1.crt \
+  -tls-key=/etc/treedb/certs/node-1.key \
+  -tls-ca=/etc/treedb/certs/ca.crt \
+  -tls-require-client-cert \
   -async-crdt-region=us-east -async-crdt-table=profiles \
   -async-crdt-policy=LWW_FIELD \
-  -async-crdt-peers="eu-west=http://10.0.2.10:8081" \
+  -async-crdt-peers="eu-west=https://10.0.2.10:8081" \
   -async-crdt-repair-interval=30s
 ```
 
