@@ -30,6 +30,7 @@ import (
 
 	"github.com/tree-db/treedb-distributed/controlplane"
 	"github.com/tree-db/treedb-distributed/gateway"
+	"github.com/tree-db/treedb-distributed/hlc"
 	"github.com/tree-db/treedb-distributed/loglet/s3cas"
 	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
 	"github.com/tree-db/treedb-distributed/transport/tcp"
@@ -122,18 +123,26 @@ var ErrDataDirLocked = errors.New("node: data directory is already locked")
 // Node is a runnable TreeDB cluster daemon supporting ModeSelfHosted (zero S3),
 // ModeCloudHot (disaggregated Safekeeper pool + S3), and ModeCloudCold (S3 CAS).
 type Node struct {
-	cfg           NodeConfig
-	tls           *nodeTLSState
-	dbDir         string
-	dataLock      *os.File
-	bootNonce     string
-	reqSeq        atomic.Uint64
-	raftTransport *tcp.TCPTransport
-	p2pSrv        *tcp.P2PSnapshotServer
-	objBackend    objstore.Backend
-	host          *virtuallog.PartitionHost
-	queryOnly     *QueryOnlyHostManager
-	p2pRestoredWM *replication.Watermark
+	cfg              NodeConfig
+	tls              *nodeTLSState
+	locality         controlplane.Locality
+	clock            *hlc.Clock
+	clockSourceName  string
+	clockCloser      io.Closer
+	offsetMonitor    *hlc.OffsetMonitor
+	clockFenced      *atomic.Bool
+	peerClockMu      sync.Mutex
+	peerClockStarted bool
+	dbDir            string
+	dataLock         *os.File
+	bootNonce        string
+	reqSeq           atomic.Uint64
+	raftTransport    *tcp.TCPTransport
+	p2pSrv           *tcp.P2PSnapshotServer
+	objBackend       objstore.Backend
+	host             *virtuallog.PartitionHost
+	queryOnly        *QueryOnlyHostManager
+	p2pRestoredWM    *replication.Watermark
 
 	cpClient            *controlplane.Client
 	forwardClient       *http.Client
@@ -178,6 +187,16 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	locality, clockRes, err := initNodeLocalityAndClock(normCfg)
+	if err != nil {
+		return nil, err
+	}
+	closeClockOnErr := true
+	defer func() {
+		if closeClockOnErr && clockRes != nil {
+			_ = clockRes.Close()
+		}
+	}()
 	if err := os.MkdirAll(normCfg.DataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("node: create data dir %q: %w", normCfg.DataDir, err)
 	}
@@ -223,20 +242,27 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		peerHTTPInit[id] = addr
 	}
 	n := &Node{
-		cfg:           normCfg,
-		tls:           tlsState,
-		dataLock:      dataLock,
-		bootNonce:     hex.EncodeToString(nonceBuf[:]),
-		cpClient:      cpClient,
-		forwardClient: tlsState.forwardHTTPClient(),
-		routeCache:    make(map[string]cachedRoute),
-		peerHTTPAddrs: peerHTTPInit,
-		collStates:    make(map[*treedb.DB]*dbCollectionState),
-		partitions:    make(map[string]*managedPartition),
-		mounting:      make(map[string]bool),
-		baseCtx:       baseCtx,
-		baseCancel:    baseCancel,
+		cfg:             normCfg,
+		tls:             tlsState,
+		locality:        locality,
+		clock:           clockRes.clock,
+		clockSourceName: clockRes.sourceName,
+		clockCloser:     clockRes,
+		offsetMonitor:   clockRes.offsetMonitor,
+		clockFenced:     clockRes.clockFenced,
+		dataLock:        dataLock,
+		bootNonce:       hex.EncodeToString(nonceBuf[:]),
+		cpClient:        cpClient,
+		forwardClient:   tlsState.forwardHTTPClient(),
+		routeCache:      make(map[string]cachedRoute),
+		peerHTTPAddrs:   peerHTTPInit,
+		collStates:      make(map[*treedb.DB]*dbCollectionState),
+		partitions:      make(map[string]*managedPartition),
+		mounting:        make(map[string]bool),
+		baseCtx:         baseCtx,
+		baseCancel:      baseCancel,
 	}
+	closeClockOnErr = false
 
 	cleanup := true
 	defer func() {
@@ -260,6 +286,10 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 			}
 			if n.raftTransport != nil {
 				_ = n.raftTransport.Close()
+			}
+			if n.clockCloser != nil {
+				_ = n.clockCloser.Close()
+				n.clockCloser = nil
 			}
 			if n.tls != nil {
 				_ = n.tls.Close()
@@ -474,7 +504,7 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	mux := http.NewServeMux()
 	// Phase 1 KV & Admin routes
 	mux.HandleFunc("/healthz", n.handleHealthz)
-	mux.HandleFunc("/kv/", n.handleKV)
+	mux.HandleFunc("/kv/", n.rejectClockFenced(n.handleKV))
 	mux.HandleFunc("/admin/promote", n.handleAdminPromote)
 	mux.HandleFunc("/admin/follow-epoch", n.handleAdminFollowEpoch)
 	mux.HandleFunc("/admin/checkpoint", n.handleAdminCheckpoint)
@@ -483,15 +513,15 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	mux.HandleFunc("/admin/drain", n.handleDrainNode)
 
 	// Unified multi-protocol gateway internal forwarding endpoint
-	mux.HandleFunc(gateway.ForwardHTTPPath, protocols.Router().HandleGatewayForwardHTTP)
+	mux.HandleFunc(gateway.ForwardHTTPPath, n.rejectClockFenced(protocols.Router().HandleGatewayForwardHTTP))
 
 	// Phase 2 Jepsen-wire-compatible HTTP/JSON data API
 	mux.HandleFunc("/v1/health", n.handleV1Health)
-	mux.HandleFunc("/v1/kv/read", n.handleJepsenRead)
-	mux.HandleFunc("/v1/kv/write", n.rejectQueryOnlyWrite(n.handleJepsenWrite))
-	mux.HandleFunc("/v1/kv/delete", n.rejectQueryOnlyWrite(n.handleJepsenDelete))
-	mux.HandleFunc("/v1/kv/cas", n.rejectQueryOnlyWrite(n.handleJepsenCAS))
-	mux.HandleFunc("/v1/txn/append", n.rejectQueryOnlyWrite(n.handleJepsenTxnAppend))
+	mux.HandleFunc("/v1/kv/read", n.rejectClockFenced(n.handleJepsenRead))
+	mux.HandleFunc("/v1/kv/write", n.rejectClockFenced(n.rejectQueryOnlyWrite(n.handleJepsenWrite)))
+	mux.HandleFunc("/v1/kv/delete", n.rejectClockFenced(n.rejectQueryOnlyWrite(n.handleJepsenDelete)))
+	mux.HandleFunc("/v1/kv/cas", n.rejectClockFenced(n.rejectQueryOnlyWrite(n.handleJepsenCAS)))
+	mux.HandleFunc("/v1/txn/append", n.rejectClockFenced(n.rejectQueryOnlyWrite(n.handleJepsenTxnAppend)))
 
 	// Phase 2 Control Plane Node Admin API
 	mux.HandleFunc("/v1/admin/mount", n.rejectQueryOnlyWrite(n.handleV1AdminMount))
@@ -518,6 +548,7 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	if n.cpClient != nil {
 		n.startControlPlaneHeartbeat(initialRestored)
 	}
+	n.ensurePeerClockMonitorStarted()
 
 	cleanup = false
 	return n, nil
@@ -873,13 +904,14 @@ func (n *Node) startControlPlaneHeartbeat(restored bool) {
 	regInfo := controlplane.NodeInfo{
 		NodeID:             n.cfg.ControlPlaneNodeID,
 		AZ:                 n.cfg.AZ,
+		Locality:           n.locality.Clone(),
 		Addr:               n.AdvertiseHTTPURL(),
 		Role:               regRole,
 		CapacityPartitions: capParts,
 	}
 
 	registered := false
-	if restored {
+	if restored && !n.isClockFenced() {
 		regCtx, cancel := context.WithTimeout(n.baseCtx, 2*time.Second)
 		if _, err := n.cpClient.RegisterNode(regCtx, regInfo); err == nil {
 			registered = true
@@ -897,6 +929,9 @@ func (n *Node) startControlPlaneHeartbeat(restored bool) {
 			case <-n.baseCtx.Done():
 				return
 			case <-ticker.C:
+				if n.isClockFenced() {
+					continue
+				}
 				hbCtx, hbCancel := context.WithTimeout(n.baseCtx, 5*time.Second)
 				if !restored && n.cfg.Role != RoleQueryOnly && n.cfg.isDynamicControlPlane() {
 					if _, rerr := n.restoreAssignedPartitions(hbCtx); rerr != nil {
@@ -1034,6 +1069,9 @@ func (n *Node) SetPeerHTTPAddrs(peers map[uint64]string) {
 	n.routeMu.Lock()
 	n.peerHTTPAddrs = next
 	n.routeMu.Unlock()
+	if len(next) > 0 {
+		n.ensurePeerClockMonitorStarted()
+	}
 }
 
 // HTTPURL returns the base HTTP(S) URL of the node.
@@ -1280,6 +1318,9 @@ func (n *Node) Close(ctx context.Context) error {
 				n.closeErr = err
 			}
 		}
+		n.peerClockMu.Lock()
+		n.peerClockStarted = true
+		n.peerClockMu.Unlock()
 		n.baseCancel()
 		n.bgWG.Wait()
 		if n.httpSrv != nil {
@@ -1370,6 +1411,12 @@ func (n *Node) Close(ctx context.Context) error {
 			if err := n.raftTransport.Close(); err != nil && n.closeErr == nil {
 				n.closeErr = err
 			}
+		}
+		if n.clockCloser != nil {
+			if err := n.clockCloser.Close(); err != nil && n.closeErr == nil {
+				n.closeErr = err
+			}
+			n.clockCloser = nil
 		}
 		if n.tls != nil {
 			if err := n.tls.Close(); err != nil && n.closeErr == nil {
@@ -1755,7 +1802,24 @@ func (n *Node) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	fenced := n.isClockFenced()
+	statusCode := http.StatusOK
+	statusStr := "ok"
+	if fenced {
+		statusCode = http.StatusServiceUnavailable
+		statusStr = "clock_fenced"
+	}
+	resp := map[string]any{
+		"ok":           !fenced,
+		"status":       statusStr,
+		"clock_source": n.ClockSourceName(),
+		"clock_fenced": fenced,
+		"wall_time_ns": time.Now().UTC().UnixNano(),
+	}
+	if loc := n.locality.String(); loc != "" {
+		resp["locality"] = loc
+	}
+	writeJSON(w, statusCode, resp)
 }
 
 func (n *Node) rejectQueryOnlyWrite(next http.HandlerFunc) http.HandlerFunc {
@@ -2439,5 +2503,6 @@ func (p *nodeGatewayProvider) RecordWrite(partitionID string) {
 }
 
 func (p *nodeGatewayProvider) IsClosed() bool {
-	return (*Node)(p).isClosed()
+	n := (*Node)(p)
+	return n.isClosed() || n.isClockFencedFast()
 }

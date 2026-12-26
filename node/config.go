@@ -22,6 +22,8 @@ import (
 	treedb "treedb.dev"
 	"treedb.dev/replication"
 
+	"github.com/tree-db/treedb-distributed/controlplane"
+	"github.com/tree-db/treedb-distributed/hlc"
 	"github.com/tree-db/treedb-distributed/transport/tlsconfig"
 	"github.com/tree-db/treedb-distributed/virtuallog"
 )
@@ -372,6 +374,9 @@ type NodeConfig struct {
 	ControlPlaneURL    string            `json:"controlplane_url,omitempty"`
 	ControlPlaneNodeID string            `json:"controlplane_node_id,omitempty"`
 	AZ                 string            `json:"az,omitempty"`
+	Locality           string            `json:"locality,omitempty"`
+	ClockSource        string            `json:"clock_source,omitempty"`
+	ClockMaxOffset     time.Duration     `json:"clock_max_offset,omitempty"`
 	AdvertiseHTTPAddr  string            `json:"advertise_http_addr,omitempty"`
 	HeartbeatInterval  time.Duration     `json:"heartbeat_interval,omitempty"`
 	CapacityPartitions int               `json:"capacity_partitions,omitempty"`
@@ -430,8 +435,31 @@ func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 		return NodeConfig{}, fmt.Errorf("%w: controlplane_node_id (-node-id) is required when controlplane_url is set", virtuallog.ErrInvalidConfig)
 	}
 	out.AZ = strings.TrimSpace(out.AZ)
+	if out.Locality != "" {
+		parsedLoc, err := controlplane.ParseLocality(out.Locality)
+		if err != nil {
+			return NodeConfig{}, fmt.Errorf("%w: invalid locality %q: %w", virtuallog.ErrInvalidConfig, out.Locality, err)
+		}
+		out.Locality = parsedLoc.String()
+		if out.AZ == "" {
+			if zone := parsedLoc.Zone(); zone != "" {
+				out.AZ = zone
+			}
+		}
+	}
 	if out.ControlPlaneURL != "" && out.AZ == "" {
 		out.AZ = "az-1"
+	}
+	clockMode, err := hlc.ParseClockSourceMode(out.ClockSource)
+	if err != nil {
+		return NodeConfig{}, fmt.Errorf("%w: %w", virtuallog.ErrInvalidConfig, err)
+	}
+	out.ClockSource = string(clockMode)
+	if out.ClockMaxOffset < 0 {
+		return NodeConfig{}, fmt.Errorf("%w: clock_max_offset (%s) must be >= 0", virtuallog.ErrInvalidConfig, out.ClockMaxOffset)
+	}
+	if out.ClockMaxOffset == 0 {
+		out.ClockMaxOffset = hlc.DefaultMaxOffset
 	}
 	if out.HeartbeatInterval <= 0 {
 		out.HeartbeatInterval = defaultHeartbeatInterval
