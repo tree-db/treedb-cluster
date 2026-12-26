@@ -240,7 +240,19 @@ func TestDRRecover_ConfigFileEnvAndPermGuard(t *testing.T) {
 		if gotSingleEnv.AccessKeyID != "AK_ONLY_ENV" || gotSingleEnv.SecretAccessKey != "" {
 			t.Fatalf("single TREEDB_* env access key unexpectedly paired with ambient R2 secret: %+v", gotSingleEnv)
 		}
+		// Partial TREEDB_* env rotation over a complete -config pair must NOT mix new ID with stale config secret.
+		gotRotatedEnv := resolveDRCreds("s3://mybucket/pfx", true, cfg, drS3Creds{}, map[string]bool{})
+		if gotRotatedEnv.AccessKeyID != "AK_ONLY_ENV" || gotRotatedEnv.SecretAccessKey != "" || gotRotatedEnv.Region != "eu-west-1" {
+			t.Fatalf("partial TREEDB_* env rotation unexpectedly mixed with config secret: %+v", gotRotatedEnv)
+		}
 		t.Setenv("TREEDB_DR_S3_ACCESS_KEY", "")
+		// Partial single CLI flag over a complete -config pair must NOT mix new CLI ID with stale config secret.
+		gotRotatedFlag := resolveDRCreds("s3://mybucket/pfx", true, cfg, drS3Creds{AccessKeyID: "AK_ONLY_CLI"}, map[string]bool{
+			"dr-s3-access-key": true,
+		})
+		if gotRotatedFlag.AccessKeyID != "AK_ONLY_CLI" || gotRotatedFlag.SecretAccessKey != "" {
+			t.Fatalf("partial CLI flag unexpectedly mixed with config secret: %+v", gotRotatedFlag)
+		}
 		// Incomplete credential pairs must fail closed in openObjStoreURI without leaking secrets.
 		if _, _, err := openObjStoreURI("r2://acct123/mybucket/pfx", "", "AK_ONLY_FLAG", ""); !errors.Is(err, dr.ErrInvalidConfig) {
 			t.Fatalf("expected ErrInvalidConfig for incomplete r2 pair, got %v", err)

@@ -98,6 +98,22 @@ treedb-controlplane dr-recover \
 Execute fenced disaster-recovery cutover and materialize recovered ranges locally in the surviving region using a mode `0600` `-config` file (which may supply credentials alone alongside `-objstore`/`-objstore-dr-mirror` flags, or declare `objstore`/`objstore_dr_mirror` directly in the JSON config):
 
 ```sh
+cat <<'EOF' > /etc/treedb/dr.json
+{
+  "s3": {
+    "region": "us-east-1",
+    "access_key_id": "<PRIMARY_ACCESS_KEY_ID>",
+    "secret_access_key": "<PRIMARY_SECRET_ACCESS_KEY>"
+  },
+  "dr_s3": {
+    "region": "eu-central-1",
+    "access_key_id": "<DR_ACCESS_KEY_ID>",
+    "secret_access_key": "<DR_SECRET_ACCESS_KEY>"
+  }
+}
+EOF
+chmod 0600 /etc/treedb/dr.json
+
 treedb-controlplane dr-recover \
   -config=/etc/treedb/dr.json \
   -objstore="s3://prod-primary-us-east/cluster-a" \

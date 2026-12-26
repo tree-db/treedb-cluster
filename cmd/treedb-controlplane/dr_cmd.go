@@ -179,14 +179,14 @@ func isR2URI(rawURI string) bool {
 }
 
 // resolveDRCreds merges credentials with precedence:
-// explicit CLI flag > environment variable > -config JSON file > default.
-// For r2:// URIs, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY act as fallbacks
-// when TREEDB_* env vars, config, and CLI flags do not supply them.
+// explicit CLI flag > TREEDB_* environment variable > -config JSON file >
+// R2_* fallback (r2:// URIs) > default.
+// Region resolves independently, while (AccessKeyID, SecretAccessKey) resolves
+// strictly as a pair from the highest-precedence source that supplies either
+// half so partial rotation never mixes a new key ID with a stale secret.
 func resolveDRCreds(uri string, isDR bool, fromCfg, fromFlag drS3Creds, setFlags map[string]bool) drS3Creds {
 	out := drS3Creds{
-		Region:          strings.TrimSpace(fromCfg.Region),
-		AccessKeyID:     strings.TrimSpace(fromCfg.AccessKeyID),
-		SecretAccessKey: strings.TrimSpace(fromCfg.SecretAccessKey),
+		Region: strings.TrimSpace(fromCfg.Region),
 	}
 
 	var envRegion, envAK, envSK string
@@ -202,24 +202,30 @@ func resolveDRCreds(uri string, isDR bool, fromCfg, fromFlag drS3Creds, setFlags
 	if v := strings.TrimSpace(os.Getenv(envRegion)); v != "" {
 		out.Region = v
 	}
-	if v := strings.TrimSpace(os.Getenv(envAK)); v != "" {
-		out.AccessKeyID = v
-	}
-	if v := strings.TrimSpace(os.Getenv(envSK)); v != "" {
-		out.SecretAccessKey = v
-	}
-
 	if setFlags[flagRegion] {
 		out.Region = strings.TrimSpace(fromFlag.Region)
 	}
-	if setFlags[flagAK] {
-		out.AccessKeyID = strings.TrimSpace(fromFlag.AccessKeyID)
-	}
-	if setFlags[flagSK] {
-		out.SecretAccessKey = strings.TrimSpace(fromFlag.SecretAccessKey)
-	}
 
-	if isR2URI(uri) && !setFlags[flagAK] && !setFlags[flagSK] && out.AccessKeyID == "" && out.SecretAccessKey == "" {
+	envAKVal := strings.TrimSpace(os.Getenv(envAK))
+	envSKVal := strings.TrimSpace(os.Getenv(envSK))
+	cfgAKVal := strings.TrimSpace(fromCfg.AccessKeyID)
+	cfgSKVal := strings.TrimSpace(fromCfg.SecretAccessKey)
+
+	switch {
+	case setFlags[flagAK] || setFlags[flagSK]:
+		if setFlags[flagAK] {
+			out.AccessKeyID = strings.TrimSpace(fromFlag.AccessKeyID)
+		}
+		if setFlags[flagSK] {
+			out.SecretAccessKey = strings.TrimSpace(fromFlag.SecretAccessKey)
+		}
+	case envAKVal != "" || envSKVal != "":
+		out.AccessKeyID = envAKVal
+		out.SecretAccessKey = envSKVal
+	case cfgAKVal != "" || cfgSKVal != "":
+		out.AccessKeyID = cfgAKVal
+		out.SecretAccessKey = cfgSKVal
+	case isR2URI(uri):
 		out.AccessKeyID = strings.TrimSpace(os.Getenv("R2_ACCESS_KEY_ID"))
 		out.SecretAccessKey = strings.TrimSpace(os.Getenv("R2_SECRET_ACCESS_KEY"))
 	}
