@@ -231,6 +231,9 @@ func buildDistributedPlanFromWire(req QueryPlanHTTPRequest) (*distexec.Distribut
 	if req.Limit < 0 || req.Offset < 0 {
 		return nil, nil, fmt.Errorf("%w: limit and offset must be >= 0", distexec.ErrInvalidPlan)
 	}
+	if req.Limit > 0 && req.Offset > math.MaxInt-req.Limit {
+		return nil, nil, fmt.Errorf("%w: limit + offset overflows int", distexec.ErrInvalidPlan)
+	}
 	if req.PageSize < 0 || req.MaxConcurrency < 0 || req.MaxQueryMemoryBytes < 0 {
 		return nil, nil, fmt.Errorf("%w: page_size, max_concurrency, and max_query_memory_bytes must be >= 0", distexec.ErrInvalidPlan)
 	}

@@ -692,6 +692,8 @@ func TestNode_QueryOnlyHTTP_MTLSAndErrorPaths(t *testing.T) {
 			{"plan_trailing_garbage", "/v1/query/plan", `{"limit": 1} {"extra": 2}`, http.StatusBadRequest},
 			{"plan_invalid_agg_op", "/v1/query/plan", `{"aggregates":[{"op":"median","field":"amount"}]}`, http.StatusBadRequest},
 			{"plan_empty_order_by_field", "/v1/query/plan", `{"order_by":[{"field":""}]}`, http.StatusBadRequest},
+			{"plan_limit_plus_offset_overflow_ordered", "/v1/query/plan", fmt.Sprintf(`{"limit":%d,"offset":1,"order_by":[{"field":"amount"}]}`, math.MaxInt), http.StatusBadRequest},
+			{"plan_limit_plus_offset_overflow_plain", "/v1/query/plan", fmt.Sprintf(`{"limit":%d,"offset":1}`, math.MaxInt), http.StatusBadRequest},
 			{"plan_bad_ranges_override", "/v1/query/plan", `{"ranges":[{"range_id":0,"range_epoch":1}]}`, http.StatusBadRequest},
 			{"plan_non_contiguous_ranges", "/v1/query/plan", `{"ranges":[{"range_id":1,"range_epoch":1,"end_key":"a"},{"range_id":2,"range_epoch":1,"start_key":"b"}]}`, http.StatusBadRequest},
 			{"plan_oversized_body", "/v1/query/plan", `{"start_key":"` + strings.Repeat("a", 600) + `"}`, http.StatusRequestEntityTooLarge},
