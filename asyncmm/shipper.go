@@ -74,26 +74,51 @@ type CompositeCRDT struct {
 	Sets     map[string]crdt.ORSet
 }
 
-func isNonEmptyCounter(c crdt.PNCounter) bool { return len(c.Slots) > 0 }
-func isNonEmptyORSet(s crdt.ORSet) bool       { return len(s.Entries) > 0 || len(s.Removed) > 0 }
+func isNonEmptyCounter(c crdt.PNCounter) bool {
+	for i := range c.Slots {
+		if c.Slots[i].Pos != 0 || c.Slots[i].Neg != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isNonEmptyORSet(s crdt.ORSet) bool {
+	if len(s.Removed) > 0 {
+		return true
+	}
+	for i := range s.Entries {
+		if len(s.Entries[i].Tags) > 0 {
+			return true
+		}
+	}
+	return false
+}
 
 func mergeCRDTMap[T any](a, b map[string]T, cloneFn func(T) T, mergeFn func(T, T) T, nonEmpty func(T) bool) map[string]T {
 	if len(a)+len(b) == 0 {
 		return nil
 	}
-	out := make(map[string]T, len(a)+len(b))
-	for k, v := range a {
-		if cl := cloneFn(v); nonEmpty(cl) {
-			out[k] = cl
-		}
-	}
-	for k, v := range b {
-		if prev, ok := out[k]; ok {
-			if m := mergeFn(prev, v); nonEmpty(m) {
+	out := make(map[string]T, max(len(a), len(b)))
+	for k, va := range a {
+		if vb, ok := b[k]; ok {
+			if m := mergeFn(va, vb); nonEmpty(m) {
 				out[k] = m
 			}
-		} else if cl := cloneFn(v); nonEmpty(cl) {
-			out[k] = cl
+		} else if nonEmpty(va) {
+			if cl := cloneFn(va); nonEmpty(cl) {
+				out[k] = cl
+			}
+		}
+	}
+	for k, vb := range b {
+		if _, ok := a[k]; ok {
+			continue
+		}
+		if nonEmpty(vb) {
+			if cl := cloneFn(vb); nonEmpty(cl) {
+				out[k] = cl
+			}
 		}
 	}
 	if len(out) == 0 {
@@ -111,19 +136,84 @@ func MergeCompositeCRDT(a, b CompositeCRDT) CompositeCRDT {
 	}
 }
 
-func appendCRDTMap[T any](dst []byte, m map[string]T, cloneFn func(T) T, nonEmpty func(T) bool, encFn func(T) []byte) []byte {
-	names := make([]string, 0, len(m))
+func appendCRDTMap[T any](dst, scratch []byte, m map[string]T, nonEmpty func(T) bool, appendEnc func([]byte, T) []byte) ([]byte, []byte) {
+	if len(m) == 0 {
+		return binary.AppendUvarint(dst, 0), scratch
+	}
+	var stackNames [8]string
+	var names []string
+	if len(m) <= len(stackNames) {
+		names = stackNames[:0]
+	} else {
+		names = make([]string, 0, len(m))
+	}
 	for k, v := range m {
-		if nonEmpty(cloneFn(v)) {
+		if nonEmpty(v) {
 			names = append(names, k)
 		}
 	}
-	sort.Strings(names)
+	if len(names) > 1 {
+		sort.Strings(names)
+	}
 	dst = binary.AppendUvarint(dst, uint64(len(names)))
 	for _, name := range names {
-		dst = appendLenBytes(appendLenBytes(dst, []byte(name)), encFn(m[name]))
+		scratch = appendEnc(scratch[:0], m[name])
+		dst = appendLenBytes(appendLenBytes(dst, []byte(name)), scratch)
 	}
-	return dst
+	return dst, scratch
+}
+
+func appendMergedCRDTMap[T any](dst, scratch []byte, a, b map[string]T, mergeFn func(T, T) T, nonEmpty func(T) bool, appendEnc func([]byte, T) []byte) ([]byte, []byte) {
+	total := len(a) + len(b)
+	if total == 0 {
+		return binary.AppendUvarint(dst, 0), scratch
+	}
+	var stackNames [8]string
+	var names []string
+	if total <= len(stackNames) {
+		names = stackNames[:0]
+	} else {
+		names = make([]string, 0, total)
+	}
+	for k := range a {
+		names = append(names, k)
+	}
+	for k := range b {
+		if _, exists := a[k]; !exists {
+			names = append(names, k)
+		}
+	}
+	if len(names) > 1 {
+		sort.Strings(names)
+	}
+	// Reserve count position only if needed; check non-empty in-place and stream-encode.
+	// Since nonEmpty(merge(va,vb)) is true whenever nonEmpty(va) || nonEmpty(vb) for
+	// PNCounter and ORSet, filter empty entries upfront without cloning.
+	live := names[:0]
+	for _, name := range names {
+		va, oka := a[name]
+		vb, okb := b[name]
+		if (oka && nonEmpty(va)) || (okb && nonEmpty(vb)) {
+			live = append(live, name)
+		}
+	}
+	dst = binary.AppendUvarint(dst, uint64(len(live)))
+	for _, name := range live {
+		va, oka := a[name]
+		vb, okb := b[name]
+		var merged T
+		switch {
+		case oka && okb:
+			merged = mergeFn(va, vb)
+		case oka:
+			merged = va
+		default:
+			merged = vb
+		}
+		scratch = appendEnc(scratch[:0], merged)
+		dst = appendLenBytes(appendLenBytes(dst, []byte(name)), scratch)
+	}
+	return dst, scratch
 }
 
 func decodeCRDTMap[T any](rem []byte, decFn func([]byte) (T, error), nonEmpty func(T) bool) (map[string]T, []byte, error) {
@@ -156,10 +246,11 @@ func decodeCRDTMap[T any](rem []byte, decFn func([]byte) (T, error), nonEmpty fu
 
 // EncodeCompositeCRDT returns the canonical deterministic binary encoding of c.
 func EncodeCompositeCRDT(c CompositeCRDT) []byte {
-	fb := crdt.EncodeFieldLWW(c.Fields)
-	dst := appendLenBytes(append(make([]byte, 0, 16+len(fb)+(len(c.Counters)+len(c.Sets))*32), codecMagicComposite, codecVersion1), fb)
-	dst = appendCRDTMap(dst, c.Counters, crdt.PNCounter.Clone, isNonEmptyCounter, crdt.EncodePNCounter)
-	return appendCRDTMap(dst, c.Sets, crdt.ORSet.Clone, isNonEmptyORSet, crdt.EncodeORSet)
+	scratch := crdt.AppendEncodeFieldLWW(make([]byte, 0, 64+len(c.Fields.Fields)*48), c.Fields)
+	dst := appendLenBytes(append(make([]byte, 0, 16+len(scratch)+(len(c.Counters)+len(c.Sets))*32), codecMagicComposite, codecVersion1), scratch)
+	dst, scratch = appendCRDTMap(dst, scratch, c.Counters, isNonEmptyCounter, crdt.AppendEncodePNCounter)
+	dst, _ = appendCRDTMap(dst, scratch, c.Sets, isNonEmptyORSet, crdt.AppendEncodeORSet)
+	return dst
 }
 
 // DecodeCompositeCRDT decodes a CompositeCRDT encoded by EncodeCompositeCRDT.
@@ -267,10 +358,42 @@ func mergeByMagic(magic byte, localRaw, remoteRaw []byte, sc *crdt.MergeScratch)
 		}
 		return mergeCodec(localRaw, remoteRaw, crdt.DecodeORSet, crdt.EncodeORSet, fn)
 	case codecMagicComposite:
-		return mergeCodec(localRaw, remoteRaw, DecodeCompositeCRDT, EncodeCompositeCRDT, MergeCompositeCRDT)
+		return mergeCompositeEncoded(localRaw, remoteRaw, sc)
 	default:
 		return nil, fmt.Errorf("%w: unknown magic 0x%02x", ErrInvalidPayload, magic)
 	}
+}
+
+// mergeCompositeEncoded merges and encodes two CompositeCRDT payloads directly
+// using sc's double-buffered scratch banks without allocating intermediate
+// counter/set maps or redundant clones.
+func mergeCompositeEncoded(localRaw, remoteRaw []byte, sc *crdt.MergeScratch) ([]byte, error) {
+	rb, err := DecodeCompositeCRDT(remoteRaw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidPayload, err)
+	}
+	if len(localRaw) == 0 {
+		return EncodeCompositeCRDT(rb), nil
+	}
+	la, err := DecodeCompositeCRDT(localRaw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidPayload, err)
+	}
+	mergeField := crdt.MergeFieldLWW
+	mergeCounter := crdt.MergePNCounter
+	mergeSet := crdt.MergeORSet
+	if sc != nil {
+		mergeField = sc.MergeFieldLWW
+		mergeCounter = sc.MergePNCounter
+		mergeSet = sc.MergeORSet
+	}
+	fields := mergeField(la.Fields, rb.Fields)
+	scratch := crdt.AppendEncodeFieldLWW(make([]byte, 0, 64+len(fields.Fields)*48), fields)
+	estCap := len(scratch) + 24 + (len(la.Counters)+len(rb.Counters))*48 + (len(la.Sets)+len(rb.Sets))*64
+	dst := appendLenBytes(append(make([]byte, 0, estCap), codecMagicComposite, codecVersion1), scratch)
+	dst, scratch = appendMergedCRDTMap(dst, scratch, la.Counters, rb.Counters, mergeCounter, isNonEmptyCounter, crdt.AppendEncodePNCounter)
+	dst, _ = appendMergedCRDTMap(dst, scratch, la.Sets, rb.Sets, mergeSet, isNonEmptyORSet, crdt.AppendEncodeORSet)
+	return dst, nil
 }
 
 // BulkPacer rate-limits outbound ClassBulk WAN streams (*tcp.BulkPacer satisfies it directly).

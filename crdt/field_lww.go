@@ -391,10 +391,8 @@ func copyFieldValuesInto(fields []FieldEntry, total int, base []byte) []byte {
 	return arena
 }
 
-// EncodeFieldLWW returns the canonical deterministic binary encoding of env.
-func EncodeFieldLWW(env FieldLWWEnvelope) []byte {
-	env = ensureCanonicalFieldLWW(env)
-	dst := append(make([]byte, 0, 56+len(env.Fields)*48), codecMagicFieldLWW, codecVersion1)
+func appendEncodedFieldLWWCanonical(dst []byte, env FieldLWWEnvelope) []byte {
+	dst = append(dst, codecMagicFieldLWW, codecVersion1)
 	dst = appendOriginStamp(dst, env.RowAliveStamp)
 	dst = appendOriginStamp(dst, env.RowDeleteStamp)
 	dst = binary.AppendUvarint(dst, uint64(len(env.Fields)))
@@ -408,6 +406,18 @@ func EncodeFieldLWW(env FieldLWWEnvelope) []byte {
 		}
 	}
 	return dst
+}
+
+// AppendEncodeFieldLWW appends the canonical deterministic binary encoding of env to dst.
+func AppendEncodeFieldLWW(dst []byte, env FieldLWWEnvelope) []byte {
+	return appendEncodedFieldLWWCanonical(dst, ensureCanonicalFieldLWW(env))
+}
+
+// EncodeFieldLWW returns the canonical deterministic binary encoding of env.
+func EncodeFieldLWW(env FieldLWWEnvelope) []byte {
+	env = ensureCanonicalFieldLWW(env)
+	dst := make([]byte, 0, 56+len(env.Fields)*48)
+	return appendEncodedFieldLWWCanonical(dst, env)
 }
 
 // DecodeFieldLWW decodes a FieldLWWEnvelope encoded by EncodeFieldLWW.
