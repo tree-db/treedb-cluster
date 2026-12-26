@@ -207,6 +207,12 @@ func TestAsyncWALShipper_MirrorRangeSnapshot_SerializesFenceWithPointerPublish(t
 		}
 	}
 
+	var releaseOnce sync.Once
+	releasePause := func() {
+		releaseOnce.Do(func() { close(drBack.release) })
+	}
+	t.Cleanup(releasePause)
+
 	r0Done := make(chan error, 1)
 	go func() {
 		_, merr := shipper.MirrorRangeSnapshot(ctx, "r-00", baseTS)
@@ -214,7 +220,13 @@ func TestAsyncWALShipper_MirrorRangeSnapshot_SerializesFenceWithPointerPublish(t
 	}()
 
 	// Wait until r-00 has passed its initial pre-copy fence check and is mid-blob copy.
-	<-drBack.entered
+	select {
+	case <-drBack.entered:
+	case err := <-r0Done:
+		t.Fatalf("r-00 returned before reaching upload hook: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for r-00 upload hook")
+	}
 
 	// Advance the remote DR epoch generation to simulate failover, then trip
 	// local fencing via r-01.
@@ -236,8 +248,18 @@ func TestAsyncWALShipper_MirrorRangeSnapshot_SerializesFenceWithPointerPublish(t
 		t.Fatalf("advance DRGeneration: %v", err)
 	}
 
-	if _, err := shipper.MirrorRangeSnapshot(ctx, "r-01", baseTS); !errors.Is(err, ErrFenced) {
-		t.Fatalf("r-01 MirrorRangeSnapshot err=%v, want ErrFenced", err)
+	r1Done := make(chan error, 1)
+	go func() {
+		_, merr := shipper.MirrorRangeSnapshot(ctx, "r-01", baseTS)
+		r1Done <- merr
+	}()
+	select {
+	case err := <-r1Done:
+		if !errors.Is(err, ErrFenced) {
+			t.Fatalf("r-01 MirrorRangeSnapshot err=%v, want ErrFenced", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for r-01 MirrorRangeSnapshot (flushMu blocked by paused r-00)")
 	}
 	if !shipper.IsFenced() {
 		t.Fatalf("expected shipper to be fenced after r-01 detected DRGeneration=2")
@@ -245,9 +267,14 @@ func TestAsyncWALShipper_MirrorRangeSnapshot_SerializesFenceWithPointerPublish(t
 
 	// Release r-00; its pointer manifest publish MUST fail closed with ErrFenced
 	// and must not write r-00's pointer manifest to DRBackend.
-	close(drBack.release)
-	if err := <-r0Done; !errors.Is(err, ErrFenced) {
-		t.Fatalf("r-00 MirrorRangeSnapshot err=%v, want ErrFenced", err)
+	releasePause()
+	select {
+	case err := <-r0Done:
+		if !errors.Is(err, ErrFenced) {
+			t.Fatalf("r-00 MirrorRangeSnapshot err=%v, want ErrFenced", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for r-00 MirrorRangeSnapshot after releasing pause")
 	}
 	ptrKey := joinKey(RangeSnapshotPrefix("dr-fence", "r-00"), objstore.DefaultManifestFileName)
 	if _, err := drBack.Stat(ctx, ptrKey); !errors.Is(err, objstore.ErrNotFound) {

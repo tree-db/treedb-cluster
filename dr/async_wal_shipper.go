@@ -615,21 +615,12 @@ func (s *AsyncWALShipper) MirrorRangeSnapshot(ctx context.Context, rangeID strin
 	if err := s.verifyNotFencedMirror(ctx); err != nil {
 		return nil, err
 	}
-	s.flushMu.Lock()
-	if s.fenced.Load() {
-		s.flushMu.Unlock()
-		return nil, fmt.Errorf("%w: %w", ErrFenced, objstore.ErrPreconditionFailed)
-	}
-	expectedETag := st.snapPtrETag
-	s.flushMu.Unlock()
 
 	rangePrefix := RangeSnapshotPrefix(s.prefix, rangeID)
+	pointerKey := joinKey(rangePrefix, objstore.DefaultManifestFileName)
 	fencedDst := &fencedMirrorBackend{
 		inner:      s.drBackend,
-		pointerKey: joinKey(rangePrefix, objstore.DefaultManifestFileName),
-		publishPointerFn: func(pctx context.Context, key string, data []byte) (string, error) {
-			return s.publishMirrorPointer(pctx, key, data, expectedETag)
-		},
+		pointerKey: pointerKey,
 	}
 	man, stats, err := objstore.MirrorSnapshot(ctx, s.primary, fencedDst, rangePrefix, objstore.MirrorOptions{
 		Concurrency: s.mirrorConcurrency,
@@ -644,12 +635,28 @@ func (s *AsyncWALShipper) MirrorRangeSnapshot(ctx context.Context, rangeID strin
 		return nil, fmt.Errorf("dr: mirror snapshot %s: %w", rangeID, err)
 	}
 
+	// Commit pointer manifest CAS, local ETag update, and range DR manifest
+	// in one continuous flushMu critical section so local fence checks, pointer
+	// publication, and recovery metadata stay atomic while heavy blob transfers
+	// remain unlocked across ranges.
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
 	if s.fenced.Load() {
 		return nil, fmt.Errorf("%w: %w", ErrFenced, objstore.ErrPreconditionFailed)
 	}
-	st.snapPtrETag = fencedDst.newETag
+	if err := s.verifyNotFencedLocked(ctx); err != nil {
+		return nil, err
+	}
+	if fencedDst.hasPointer {
+		newETag, perr := putConditional(ctx, s.drCond, pointerKey, fencedDst.pointerData, st.snapPtrETag)
+		if perr != nil {
+			if errors.Is(perr, objstore.ErrPreconditionFailed) {
+				return nil, s.tripFence(fmt.Errorf("%w: snapshot pointer %q: %w", ErrFenced, pointerKey, perr))
+			}
+			return nil, fmt.Errorf("dr: mirror snapshot %s pointer %q: %w", rangeID, pointerKey, perr)
+		}
+		st.snapPtrETag = newETag
+	}
 
 	staged := cloneRangeDRManifest(st.manifest)
 	staged.Snapshots = append(staged.Snapshots, DRSnapshotRef{
@@ -905,28 +912,6 @@ func (s *AsyncWALShipper) verifyNotFencedMirror(ctx context.Context) error {
 	return nil
 }
 
-// publishMirrorPointer serializes the final range snapshot pointer CAS and
-// remote DRGeneration check under flushMu alongside WAL publications and local
-// fence transitions, while heavy immutable object blob copies stay unlocked.
-func (s *AsyncWALShipper) publishMirrorPointer(ctx context.Context, key string, data []byte, expectedETag string) (string, error) {
-	s.flushMu.Lock()
-	defer s.flushMu.Unlock()
-	if s.fenced.Load() {
-		return "", fmt.Errorf("%w: %w", ErrFenced, objstore.ErrPreconditionFailed)
-	}
-	if err := s.verifyNotFencedLocked(ctx); err != nil {
-		return "", err
-	}
-	etag, err := putConditional(ctx, s.drCond, key, data, expectedETag)
-	if err != nil {
-		if errors.Is(err, objstore.ErrPreconditionFailed) {
-			return "", s.tripFence(fmt.Errorf("%w: snapshot pointer %q: %w", ErrFenced, key, err))
-		}
-		return "", err
-	}
-	return etag, nil
-}
-
 func (s *AsyncWALShipper) verifyNotFencedLocked(ctx context.Context) error {
 	epochKey := joinKey(s.prefix, clusterEpochRelKey)
 	raw, etag, err := s.drGWE.GetWithETag(ctx, epochKey)
@@ -1001,22 +986,20 @@ func (s *AsyncWALShipper) tripFence(err error) error {
 }
 
 // fencedMirrorBackend wraps DRBackend for objstore.MirrorSnapshot so immutable
-// snapshot blobs stream in parallel outside flushMu while pointer manifest
-// updates serialize DRGeneration verification and CAS publication under flushMu.
+// snapshot blobs stream in parallel outside flushMu while deferring the pointer
+// manifest bytes for MirrorRangeSnapshot to publish atomically with range DR
+// metadata under one flushMu critical section.
 type fencedMirrorBackend struct {
-	inner            objstore.Backend
-	pointerKey       string
-	newETag          string
-	publishPointerFn func(ctx context.Context, key string, data []byte) (string, error)
+	inner       objstore.Backend
+	pointerKey  string
+	hasPointer  bool
+	pointerData []byte
 }
 
 func (f *fencedMirrorBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
 	if key == f.pointerKey {
-		etag, err := f.publishPointerFn(ctx, key, data)
-		if err != nil {
-			return err
-		}
-		f.newETag = etag
+		f.hasPointer = true
+		f.pointerData = append(f.pointerData[:0], data...)
 		return nil
 	}
 	return f.inner.Put(ctx, key, data, contentType)
